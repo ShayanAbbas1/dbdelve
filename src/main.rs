@@ -48,6 +48,7 @@ mod theme;
 mod tls;
 mod ui;
 mod update;
+mod vim;
 mod users_view;
 
 use std::{borrow::Cow, path::PathBuf, rc::Rc, sync::Arc};
