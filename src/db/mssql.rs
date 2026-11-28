@@ -3228,7 +3228,8 @@ fn ends(sql: &str) -> bool {
 
 /// Whether the transaction `sql` ended is still open, `before` being what
 /// `@@TRANCOUNT` read as the batch started and `depth` what it reads once
-/// it ran, with `implicit` transactions on or not.
+/// it ran, with `implicit` transactions on or not. Nothing is open at depth
+/// zero, whatever the option read after the batch says about one before.
 ///
 /// A batch whose only end is a `COMMIT` is told by `before` and the levels
 /// opened ahead of it: the `COMMIT` takes one level off, so the old
@@ -3246,7 +3247,7 @@ fn ends(sql: &str) -> bool {
 /// also have opened one more implicitly, and only a depth beyond that says
 /// the old one is left.
 fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
-    if !ends(sql) {
+    if depth == 0 || !ends(sql) {
         return false;
     }
     let after = crate::sql::after_last_end(Engine::SqlServer, sql);
@@ -3485,6 +3486,14 @@ mod tests {
             "BEGIN TRAN; UPDATE t SET a = 1; COMMIT; SELECT @@TRANCOUNT",
             0,
             1,
+            true
+        ));
+        // Implicit transactions turned on after the BEGIN opened no level
+        // under it, and nothing is open at depth 0.
+        assert!(!outlived_end(
+            "BEGIN TRANSACTION; SET IMPLICIT_TRANSACTIONS ON; COMMIT",
+            0,
+            0,
             true
         ));
         // Turning implicit transactions on opens no level of its own.
