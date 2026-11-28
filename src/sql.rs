@@ -5373,7 +5373,7 @@ pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
         return false;
     }
     if engine.opens_transactions_mid_batch() {
-        return opens_transaction_anywhere(&tokens);
+        return !defines_module(&tokens) && opens_transaction_anywhere(&tokens);
     }
     // Only where a statement starts: a `BEGIN` inside one is a compound
     // block's, which opens no transaction.
@@ -5406,6 +5406,30 @@ fn opens_transaction_anywhere(tokens: &[Token]) -> bool {
                     .is_some_and(|word| word.value.eq_ignore_ascii_case("DISTRIBUTED"))
                     && is_tran(words.get(at + 2)))
     })
+}
+
+/// Whether unreadable `tokens` create or alter a T-SQL procedure, function
+/// or trigger, which stands alone in its batch: the `BEGIN TRAN` its body
+/// holds runs only when it is called. sqlparser reads no `PROC`.
+fn defines_module(tokens: &[Token]) -> bool {
+    let words: Vec<String> = (tokens.iter())
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["CREATE", "OR", "ALTER", kind, ..] | ["CREATE" | "ALTER", kind, ..] => {
+            matches!(*kind, "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER")
+        }
+        _ => false,
+    }
 }
 
 /// The first two keywords of each `;`-separated piece of `tokens`, which is
@@ -12588,6 +12612,18 @@ mod tests {
             Engine::Postgres,
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC selec 1; END"
         ));
+        // A module's body runs only when it is called.
+        for batch in [
+            "CREATE PROC dbo.p AS BEGIN TRAN; COMMIT;",
+            "create or alter proc p as begin tran update t set a = 1",
+            "ALTER PROC dbo.p AS BEGIN TRAN; COMMIT;",
+        ] {
+            assert!(
+                SqlParser::parse_sql(&MsSqlDialect {}, batch).is_err(),
+                "{batch}"
+            );
+            assert!(!transaction_uncertain(Engine::SqlServer, batch), "{batch}");
+        }
     }
 
     #[test]
