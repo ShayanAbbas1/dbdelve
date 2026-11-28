@@ -3242,9 +3242,9 @@ fn ends(sql: &str) -> bool {
 /// Any other batch is read off `depth`: one that ended the outermost level
 /// is left with only the levels it opened after its last end, so any deeper
 /// is the old transaction still there. With implicit transactions on, the
-/// statements after a bare `ROLLBACK`, which leaves no level at all, may also
-/// have opened one more implicitly, and only a depth beyond that says the old
-/// one is left.
+/// statements after an end that left no level, counted from `before`, may
+/// also have opened one more implicitly, and only a depth beyond that says
+/// the old one is left.
 fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
     if !ends(sql) {
         return false;
@@ -3286,8 +3286,12 @@ fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
             .filter(|range| opens(&after[(*range).clone()]))
             .count(),
     );
-    let rolled_back = last_end.is_some_and(|(end, _)| is_bare(&sql[end.clone()], "ROLLBACK"));
-    let implicitly = u64::from(implicit && rolled_back && !behind.is_empty());
+    let zeroed = last_end.is_some_and(|(end, _)| {
+        is_bare(&sql[end.clone()], "ROLLBACK")
+            || crate::sql::trancount_after(Engine::SqlServer, &sql[..end.end], before, implicit)
+                == Some(0)
+    });
+    let implicitly = u64::from(implicit && zeroed && !behind.is_empty());
     depth > opened.saturating_add(implicitly)
 }
 
@@ -3473,6 +3477,10 @@ mod tests {
         );
         assert!(!outlived_end("ROLLBACK; UPDATE t SET a = 1", 3, 1, true));
         assert!(outlived_end("ROLLBACK; UPDATE t SET a = 1", 3, 2, true));
+        // Two COMMITs from two levels end the old transaction, and the BEGIN
+        // behind them opens two; from three, one level of it is left.
+        assert!(!outlived_end("COMMIT; COMMIT; BEGIN TRAN", 2, 2, true));
+        assert!(outlived_end("COMMIT; COMMIT; BEGIN TRAN", 3, 2, true));
         // The BEGIN at depth 0 opened two levels, so the COMMIT left one.
         assert!(outlived_end(
             "BEGIN TRAN; UPDATE t SET a = 1; COMMIT; SELECT @@TRANCOUNT",

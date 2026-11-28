@@ -5486,6 +5486,47 @@ pub(crate) fn ends_transaction_at_any_depth(engine: Engine, sql: &str) -> bool {
     })
 }
 
+/// What SQL Server's `@@TRANCOUNT` reads once `sql` ran whole from `before`,
+/// with implicit transactions on or not: a `BEGIN TRANSACTION` adds a level,
+/// two at zero with implicit transactions on (the one they open, and its own),
+/// a `COMMIT` takes one off and a `ROLLBACK` every one. A statement that opens
+/// a level implicitly needs no counting, since the `BEGIN` or `COMMIT` behind
+/// it lands the same either way. `None` where `sql` cannot be read whole, or
+/// holds transaction control in a block or a branch, which may not run.
+pub(crate) fn trancount_after(
+    engine: Engine,
+    sql: &str,
+    before: u64,
+    implicit: bool,
+) -> Option<u64> {
+    let dialect = dialect(engine)?;
+    let statements = SqlParser::parse_sql(dialect.as_ref(), sql).ok()?;
+    statements
+        .iter()
+        .try_fold(before, |level, statement| match statement {
+            Statement::StartTransaction {
+                has_end_keyword: false,
+                ..
+            } => Some(level.saturating_add(if implicit && level == 0 { 2 } else { 1 })),
+            Statement::Commit { .. } => Some(level.saturating_sub(1)),
+            Statement::Rollback {
+                savepoint: None, ..
+            } => Some(0),
+            Statement::Rollback { .. } => Some(level),
+            _ => visit_statements(statement, |inner| match inner {
+                Statement::StartTransaction {
+                    has_end_keyword: false,
+                    ..
+                }
+                | Statement::Commit { .. }
+                | Statement::Rollback { .. } => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+            .is_continue()
+            .then_some(level),
+        })
+}
+
 /// Whether `sql` may commit somewhere in it: a `COMMIT` it parses to, at
 /// any depth (a `BEGIN … END` block, an `IF` branch), or,
 /// where the text cannot be read whole, the word anywhere in it, the side
