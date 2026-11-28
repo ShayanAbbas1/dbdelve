@@ -15191,6 +15191,7 @@ fn verified_insert_into_u() -> crate::session::Verification {
         }],
         rows: vec!["added row 1".into()],
         identities: Vec::new(),
+        leaves_draft: false,
     }
 }
 
@@ -26086,6 +26087,146 @@ fn delete_row_over_selected_rows_refuses_all_when_one_cannot_be_named(cx: &mut T
     });
 }
 
+/// Several rows are deleted all or none: a row of them changed on the server
+/// after it was read applies nothing, and the review says which.
+#[gpui::test]
+fn delete_row_over_selected_rows_applies_none_when_one_has_changed(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_classic_mode(&workspace, cx);
+        grid.update(cx, |grid, _| {
+            let grid = grid.delegate_mut();
+            grid.select_row(0);
+            grid.extend_row_selection(2);
+        });
+        cx.dispatch_action(crate::actions::DeleteRow);
+        settle(cx);
+        assert_eq!(
+            front_review(&workspace, cx),
+            Some(("Delete rows", false, None))
+        );
+
+        behind_the_grid("update birds set name = 'robin' where id = 2");
+        workspace.update(cx, |workspace, cx| workspace.run_apply_review(cx));
+        settle(cx);
+
+        assert_eq!(
+            front_review(&workspace, cx),
+            Some((
+                "Delete rows",
+                false,
+                Some(
+                    "Nothing was applied. Row id = 2 does not match the row as it was read."
+                        .to_string()
+                )
+            )),
+            "the review stays and says which row changed"
+        );
+        assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("3"));
+        quit(workspace, cx);
+    });
+}
+
+/// A Row view reviews several selected rows as a Classic one does.
+#[gpui::test]
+fn delete_row_over_selected_rows_in_a_row_view_reviews_one_delete_each(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        draft_by_default(&workspace, cx);
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        grid.update(cx, |grid, _| {
+            let grid = grid.delegate_mut();
+            grid.select_row(1);
+            grid.extend_row_selection(2);
+        });
+        grid.read_with(cx, |grid, _| {
+            assert_eq!(
+                grid.delegate().delete_label().as_deref(),
+                Some("Delete 2 Rows\u{2026}")
+            )
+        });
+        cx.dispatch_action(crate::actions::DeleteRow);
+        settle(cx);
+        assert_eq!(
+            front_review(&workspace, cx),
+            Some(("Delete rows", false, None))
+        );
+        workspace.update(cx, |workspace, cx| workspace.run_apply_review(cx));
+        settle(cx);
+        assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("1"));
+        assert_eq!(on_disk("select name from birds").as_deref(), Some("wren"));
+        quit(workspace, cx);
+    });
+}
+
+/// One row selected away from the ring is the row deleted: the selection
+/// says which rows, as the row menu reads it.
+#[gpui::test]
+fn delete_row_over_one_selected_row_deletes_it_and_not_the_rings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_classic_mode(&workspace, cx);
+        // Row 2 picked by cmd-click, then row 0 taken back out: the ring stays
+        // on row 0.
+        grid.update(cx, |grid, _| {
+            let grid = grid.delegate_mut();
+            grid.select_row(0);
+            grid.toggle_row_selection(2);
+            grid.toggle_row_selection(0);
+        });
+        grid.read_with(cx, |grid, _| {
+            let grid = grid.delegate();
+            assert_eq!(grid.selected_row_indices(), vec![2]);
+            assert_eq!(grid.active().map(|(row, _)| row), Some(0));
+        });
+        cx.dispatch_action(crate::actions::DeleteRow);
+        settle(cx);
+        assert_eq!(
+            front_review(&workspace, cx),
+            Some(("Delete row", false, None))
+        );
+        workspace.update(cx, |workspace, cx| workspace.run_apply_review(cx));
+        settle(cx);
+        assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("2"));
+        assert_eq!(
+            on_disk("select count(*) from birds where id = 3").as_deref(),
+            Some("0")
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A switch out of Draft renames the row menu's entry for what Delete row
+/// does in the new view.
+#[gpui::test]
+fn the_row_menu_entry_follows_a_switch_from_draft_to_classic(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        draft_by_default(&workspace, cx);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        grid.update(cx, |grid, _| {
+            let grid = grid.delegate_mut();
+            grid.select_row(0);
+            grid.extend_row_selection(1);
+        });
+        let label = |grid: &Grid, cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().delete_label())
+        };
+        assert_eq!(
+            label(&grid, cx).as_deref(),
+            Some("Mark 2 Rows for Deletion")
+        );
+        go_classic(&workspace, cx);
+        assert_eq!(
+            edit_mode_of(&workspace, cx, id),
+            crate::session::EditMode::Classic
+        );
+        assert_eq!(label(&grid, cx).as_deref(), Some("Delete 2 Rows\u{2026}"));
+        quit(workspace, cx);
+    });
+}
+
 /// In a Draft view the row menu's entry says what Delete row does there:
 /// marks the rows picked, and takes the marks back once they all hold one.
 #[gpui::test]
@@ -27530,6 +27671,7 @@ fn a_row_send_whose_read_back_is_not_a_select_writes_nothing(cx: &mut TestAppCon
             }],
             rows: vec!["id = 1".into()],
             identities: Vec::new(),
+            leaves_draft: false,
         });
         workspace.update(cx, |workspace, cx| {
             workspace.execute_and_then(

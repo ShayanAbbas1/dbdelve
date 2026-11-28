@@ -1425,7 +1425,8 @@ impl Workspace {
     ///
     /// Deliberately not on a keybinding, for the reason [`Workspace::apply_edits`]
     /// is not: a destructive write one fat finger from a navigation key is a
-    /// write nobody asked for. The palette row is how it is reached.
+    /// write nobody asked for. The palette row and the grid's row menu are how
+    /// it is reached.
     pub(crate) fn delete_row(
         &mut self,
         _: &DeleteRow,
@@ -1497,25 +1498,37 @@ impl Workspace {
             .delegate()
             .read_only_reason()
             .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
+        // The rows the selection says, as the row menu reads them: the active
+        // cell's row only where no row has been picked.
         let rows = grid.delegate().selected_row_indices();
-        if rows.len() > 1 {
-            match deletes {
-                RowDeletes::One => self.note(
+        let row = match (rows.as_slice(), deletes) {
+            ([], _) => {
+                self.note("Select the row to delete.".into(), cx);
+                return;
+            }
+            ([row], _) => *row,
+            (_, RowDeletes::Selected) => {
+                self.delete_rows(tab, &results, &rows, unnameable, window, cx);
+                return;
+            }
+            (_, RowDeletes::One) => {
+                self.note(
                     "Select one row to delete it: this connection deletes one row at a time."
                         .into(),
                     cx,
-                ),
-                _ => self.delete_rows(tab, &results, &rows, unnameable, window, cx),
+                );
+                return;
             }
-            return;
-        }
-        let key = grid.delegate().active().and_then(|(row, _)| {
-            Some((
-                row,
-                grid.delegate().row_key(row)?,
-                grid.delegate().row_types(row),
-            ))
-        });
+            // A Draft view with no edit target, whose rows cannot be named.
+            (_, RowDeletes::Marks | RowDeletes::Not) => {
+                self.note(unnameable, cx);
+                return;
+            }
+        };
+        let key = grid
+            .delegate()
+            .row_key(row)
+            .map(|key| (row, key, grid.delegate().row_types(row)));
         let Some((row, (schema, table, keys, null_keys), types)) = key else {
             self.note(unnameable, cx);
             return;
@@ -1653,7 +1666,14 @@ impl Workspace {
         }
         let verify = if target.verifies_applies() {
             let order = rows.iter().copied().map(DraftRow::Marked).collect();
-            match verification_of(engine, results.read(cx).delegate(), &batch, false, order) {
+            match verification_of(
+                engine,
+                results.read(cx).delegate(),
+                &batch,
+                false,
+                order,
+                false,
+            ) {
                 Ok(verify) => Some(verify),
                 Err(message) => {
                     self.note(message, cx);
@@ -3167,17 +3187,19 @@ pub(super) fn verification(
     batch: &str,
     read_back: bool,
 ) -> Result<Verification, String> {
-    verification_of(engine, grid, batch, read_back, grid.draft_order())
+    verification_of(engine, grid, batch, read_back, grid.draft_order(), true)
 }
 
 /// [`verification`] against `order`, the row each statement was written for,
-/// where that is not the draft's own: Delete row over several selected rows.
+/// where that is not the draft's own: Delete row over several selected rows,
+/// which leaves no draft (`leaves_draft`).
 fn verification_of(
     engine: Engine,
     grid: &ResultGrid,
     batch: &str,
     read_back: bool,
     order: Vec<DraftRow>,
+    leaves_draft: bool,
 ) -> Result<Verification, String> {
     let statements = sql::generated_writes(engine, batch).ok_or(UNPAIRED)?;
     let identities = grid.identities_of(order.clone());
@@ -3220,6 +3242,7 @@ fn verification_of(
         steps,
         rows,
         identities,
+        leaves_draft,
     })
 }
 
@@ -3275,6 +3298,7 @@ fn lone_verification(
         }],
         rows: vec![label],
         identities: Vec::new(),
+        leaves_draft: false,
     })
 }
 

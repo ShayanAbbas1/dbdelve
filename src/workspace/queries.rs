@@ -59,25 +59,38 @@ impl Workspace {
         })
     }
 
-    /// Whether the row the ring is on can be named by its primary key, which is
-    /// the whole of what makes it deletable. Read off the grid for the reason
+    /// How many rows Delete row would review: the rows selected, when every
+    /// one can be named by its primary key, which is the whole of what makes
+    /// it deletable, and 0 otherwise, or where several are selected and only
+    /// one is deleted at a time. Read off the grid for the reason
     /// [`Workspace::has_editable_cell`] is.
-    pub(crate) fn has_nameable_row(&self, cx: &App) -> bool {
-        self.profile().is_some_and(|profile| {
-            profile.config.target().edits_rows()
-                && profile.session.active_results().is_some_and(|results| {
-                    let grid = results.read(cx);
-                    grid.delegate()
-                        .active()
-                        .is_some_and(|(row, _)| grid.delegate().row_key(row).is_some())
-                })
-        })
+    pub(crate) fn nameable_rows(&self, cx: &App) -> usize {
+        let Some(profile) = self.profile() else {
+            return 0;
+        };
+        let target = profile.config.target();
+        let tab = profile.session.active;
+        let Some(results) = profile.session.active_results() else {
+            return 0;
+        };
+        let grid = results.read(cx).delegate();
+        let rows = grid.selected_row_indices();
+        let several = match row_deletes(target, tab, profile.session.edit_mode(tab)) {
+            RowDeletes::Not => return 0,
+            RowDeletes::Selected => true,
+            RowDeletes::One | RowDeletes::Marks => false,
+        };
+        match (rows.len(), several) {
+            (2.., false) => 0,
+            _ if rows.iter().all(|&row| grid.row_key(row).is_some()) => rows.len(),
+            _ => 0,
+        }
     }
 
     /// Whether the selection of a Draft view of a table holds a row that Delete
     /// row can mark: an added row, which it removes, or a row named by its
     /// primary key. Read off the grid for the reason
-    /// [`Workspace::has_nameable_row`] is.
+    /// [`Workspace::nameable_rows`] is.
     pub(crate) fn has_markable_row(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
             let tab = profile.session.active;
@@ -2285,6 +2298,13 @@ impl Workspace {
         // Whether a failed apply of this target has written the statements before
         // the one that failed (`Target::ordered_edits`).
         let ordered = target.ordered_edits();
+        // A relation's Delete row over selected rows holds no draft for what
+        // an ordered apply wrote before it stopped to leave, so the rows are
+        // read again instead, or the deleted ones would stay on screen.
+        let rereads_part_way = matches!(refresh, Some(Refresh::Relation { .. }))
+            && verification
+                .as_ref()
+                .is_some_and(|verify| !verify.leaves_draft);
         // Whether the batch is the grid's staged cells: Apply edits, from its
         // review or appended to a query tab's buffer. An Insert or a Delete
         // row sends none of them, and a relation tab's send without a review
@@ -3952,6 +3972,25 @@ impl Workspace {
                                 "The change was applied. Run the statement again to see it.".into(),
                             );
                         }
+                    } else if !succeeded
+                        && part_way
+                        && rereads_part_way
+                        && in_front
+                        && let Tab::Object(object) = tab
+                        && !workspace
+                            .issued_to(&id, generation)
+                            .and_then(|profile| profile.session.slot(tab))
+                            .is_some_and(|(_, results)| results.read(cx).delegate().has_pending())
+                    {
+                        // The read takes the notice down; what it reads is
+                        // what the notice explains, so it goes back up.
+                        let said = workspace
+                            .issued_to(&id, generation)
+                            .and_then(|profile| profile.session.tab_notice.clone());
+                        workspace.refresh_relation(object, cx);
+                        if let Some(profile) = workspace.issued_to(&id, generation) {
+                            profile.session.tab_notice = said;
+                        }
                     } else if succeeded && let Some(refresh) = refresh {
                         match refresh {
                             Refresh::Statement { sql, .. } => workspace.execute_sql(sql, tab, cx),
@@ -4631,22 +4670,25 @@ fn pour(
     changed
 }
 
-/// [`Workspace::has_markable_row`] over what it reads: a Draft view of a
-/// relation's rows on a target whose edits stay in the grid until the server
-/// answers, whose selection holds an added row or a row named by its key.
 /// What Delete row does on tab `tab`'s grid in a view of `mode`, before the
 /// grid's own rows are asked whether they can be named. A view whose edits
 /// stay in the grid until the server answers (`Target::keeps_edits`) marks
-/// rows in Draft and otherwise reviews one `DELETE` per selected row, written
-/// as a draft's marks are; a target whose rows are written one guarded
-/// statement at a time reviews one row's. A query tab takes a delete only
-/// where its engine reviews it there (`Target::edits_query_rows`).
+/// rows in Draft; otherwise, where the apply is verified, it reviews one
+/// `DELETE` per selected row, written as a draft's marks are. A target whose
+/// rows are written one guarded statement at a time reviews one row's. A query
+/// tab takes a delete only where its engine reviews it there
+/// (`Target::edits_query_rows`).
+///
+/// Several rows want the verified apply, not just the transaction: on a table
+/// with no primary key, two rows of the same values would each be named by a
+/// `DELETE` that matches both, and only the re-read counting one refuses that.
 pub(crate) fn row_deletes(target: Target, tab: Tab, mode: EditMode) -> RowDeletes {
     match tab {
         _ if target.unwritable().is_some() => RowDeletes::Not,
         Tab::Object(_) if target.keeps_edits() => match mode {
             EditMode::Draft => RowDeletes::Marks,
-            EditMode::Classic | EditMode::Row => RowDeletes::Selected,
+            EditMode::Classic | EditMode::Row if target.verifies_applies() => RowDeletes::Selected,
+            EditMode::Classic | EditMode::Row => RowDeletes::One,
         },
         Tab::Object(_) => RowDeletes::One,
         Tab::Query(_) if target.edits_query_rows() => RowDeletes::One,
@@ -4654,6 +4696,9 @@ pub(crate) fn row_deletes(target: Target, tab: Tab, mode: EditMode) -> RowDelete
     }
 }
 
+/// [`Workspace::has_markable_row`] over what it reads: a Draft view of a
+/// relation's rows on a target whose edits stay in the grid until the server
+/// answers, whose selection holds an added row or a row named by its key.
 fn markable_row(target: Target, tab: Tab, mode: EditMode, grid: &ResultGrid) -> bool {
     row_deletes(target, tab, mode) == RowDeletes::Marks
         && grid.insert_target().is_some()
@@ -4787,7 +4832,8 @@ fn stopped_part_way(verify: &Verification, stopped: usize, sentence: String) -> 
 }
 
 /// [`stopped_part_way`]'s sentences for `(applied, stopped)`: the first
-/// `applied` statements applied and have left the draft, the one at index
+/// `applied` statements applied (and have left the draft, where the steps are
+/// one: `Verification::leaves_draft`), the one at index
 /// `stopped` is what `sentence` says, and the rest were not sent. A
 /// `stopped` of `None` says nothing of how many applied, for a first write
 /// whose own outcome is not known. `after` closes it.
@@ -4798,13 +4844,15 @@ fn told_part_way(
     after: Option<&str>,
 ) -> String {
     let total = verify.steps.len();
-    let applied = match (applied, stopped) {
-        (0, None) => None,
-        (0, _) => Some("Nothing was applied.".to_string()),
-        (1, _) => Some("Statement 1 was applied and has left the draft.".to_string()),
-        (written, _) => Some(format!(
+    let applied = match (applied, stopped, verify.leaves_draft) {
+        (0, None, _) => None,
+        (0, _, _) => Some("Nothing was applied.".to_string()),
+        (1, _, true) => Some("Statement 1 was applied and has left the draft.".to_string()),
+        (1, _, false) => Some("Statement 1 was applied.".to_string()),
+        (written, _, true) => Some(format!(
             "Statements 1 to {written} were applied and have left the draft."
         )),
+        (written, _, false) => Some(format!("Statements 1 to {written} were applied.")),
     };
     let last = stopped.unwrap_or(0);
     let unsent = match total.saturating_sub(last + 1) {
@@ -5130,6 +5178,7 @@ mod tests {
             ],
             rows: vec!["id = 1".into(), "id = 2".into(), "added row 1".into()],
             identities: Vec::new(),
+            leaves_draft: true,
         }
     }
 
@@ -5342,6 +5391,7 @@ mod tests {
                 "added row 3".into(),
             ],
             identities: Vec::new(),
+            leaves_draft: true,
         };
         let failed = |stage| ApplyOutcome::Failed {
             stage,
@@ -5482,6 +5532,29 @@ mod tests {
         let landed = verified_result(failed(db::ApplyStage::Write(2)), &verify, true)
             .expect_err("a part-way failure is an error");
         assert!(landed.message.starts_with("Statements 1 to 2 were applied"));
+    }
+
+    /// A Delete row over selected documents holds no draft, so a stop part
+    /// way says what was applied and not that it left one.
+    #[test]
+    fn a_stop_part_way_with_no_draft_does_not_speak_of_one() {
+        let step = db::VerifiedStep {
+            sql: String::new(),
+            kind: db::StepKind::Delete,
+            reread: None,
+            before: Vec::new(),
+            read_back: None,
+            by_key: true,
+        };
+        let verify = Verification {
+            steps: vec![step.clone(), step.clone(), step],
+            rows: vec!["_id = 1".into(), "_id = 2".into(), "_id = 3".into()],
+            identities: Vec::new(),
+            leaves_draft: false,
+        };
+        let said = stopped_part_way(&verify, 2, "It failed.".into());
+        assert_eq!(said, "Statements 1 to 2 were applied. It failed.");
+        assert!(!said.contains("draft"));
     }
 
     #[test]

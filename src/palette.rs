@@ -3843,7 +3843,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 ROWS,
             ));
         }
-        if profile.config.target().edits_query_rows() && workspace.has_nameable_row(cx) {
+        if profile.config.target().edits_query_rows() && workspace.nameable_rows(cx) == 1 {
             items.push(command(
                 "Delete row…",
                 icon::DELETE,
@@ -4028,13 +4028,15 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     Command::DeleteRow,
                     ROWS,
                 ));
-            } else if workspace.has_nameable_row(cx) {
-                items.push(command(
-                    "Delete row…",
-                    icon::DELETE,
-                    Command::DeleteRow,
-                    ROWS,
-                ));
+            } else {
+                let label = match workspace.nameable_rows(cx) {
+                    0 => None,
+                    1 => Some("Delete row…".to_string()),
+                    n => Some(format!("Delete {n} rows…")),
+                };
+                if let Some(label) = label {
+                    items.push(command(&label, icon::DELETE, Command::DeleteRow, ROWS));
+                }
             }
         }
         if let Some(ObjectKind::Relation(kind)) = tab.kind

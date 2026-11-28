@@ -63,7 +63,8 @@ require it, stop and raise it instead.
    NULL as `IS NULL`, and only when exactly one row matches), shown before it
    runs (`sql::delete_row`),
    or as one `DELETE` per row the user marked in a reviewed draft or selected
-   for a reviewed Delete row, each naming that row's key. The explorer's Copy DROP and Copy TRUNCATE put text on the clipboard and
+   for a reviewed Delete row, each naming that row's key. The explorer's Copy
+   DROP and Copy TRUNCATE put text on the clipboard and
    nothing else. It never writes into a statement it cannot parse whole: `sql::with_order_by` refuses rather
    than guessing at a clause boundary, because a corrupted statement is worse
    than an unsorted grid.

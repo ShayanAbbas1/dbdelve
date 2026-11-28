@@ -769,9 +769,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`queries::row_deletes`, a `RowDeletes`) is pushed into it beside its row
   washes, so the row menu offers it last, in a group of its own, under the
   name of what it does there (`ResultGrid::delete_label`: `Delete Row…`,
-  `Delete N Rows…`, `Mark N Rows for Deletion`, `Unmark …`), and leaves it
-  out where several rows are picked and only one is deleted at a time. A
-  Classic view paints no whole-row washes (`ResultGrid::set_row_washes`); a switch into
+  `Delete N Rows…`, `Mark N Rows for Deletion`, `Unmark N Rows for
+  Deletion`, `Remove N Added Rows`, each singular for one), and leaves it
+  out where several rows are picked and only one is deleted at a time. The
+  palette counts the same rows (`Workspace::nameable_rows`: `Delete row…` or
+  `Delete N rows…`). A Delete row reads the selection, and the active cell's
+  row only where no row has been picked. A
+  Classic view paints no whole-row washes (`ResultGrid::set_row_washes`); a
+  switch into
   Classic is refused while the grid holds an added row or a mark. Added
   rows live beside `pending` (`ResultGrid`'s added rows) and are never sorted
   or written into a `sort`; marks follow their rows through a sort. Deleting an

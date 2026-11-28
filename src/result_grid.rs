@@ -1522,6 +1522,12 @@ impl ResultGrid {
         self.click_row(row, true, false);
     }
 
+    /// A cmd-click on row `row`'s gutter, which leaves the ring where it was.
+    #[cfg(test)]
+    pub(crate) fn toggle_row_selection(&mut self, row: usize) {
+        self.click_row(row, false, true);
+    }
+
     /// What a right click does to the selection: a row already in it is left
     /// untouched, so the menu acts on the selection the user made; a row
     /// outside it becomes the whole selection, the way a plain left click
@@ -1586,41 +1592,36 @@ impl ResultGrid {
 
     /// The row menu's Delete entry for the rows picked, or `None` where Delete
     /// row is not offered: rows written back nowhere, a surface that takes no
-    /// delete, or several rows picked where only one is deleted at a time.
+    /// delete, or several rows picked where only one is deleted at a time. A
+    /// Draft view's counts the fetched rows it marks or unmarks; the added rows
+    /// picked with them are removed, and named only when they are all it does.
     pub fn delete_label(&self) -> Option<String> {
         self.result.edit.as_ref()?;
-        let rows = match self.row_deletes {
-            RowDeletes::Marks => self.selected_draft_rows(),
-            _ => self.selected_row_indices(),
-        };
-        let n = rows.len();
-        let label = match (self.row_deletes, n) {
-            (RowDeletes::Not, _) | (_, 0) => return None,
-            (RowDeletes::One | RowDeletes::Selected, 1) => "Delete Row\u{2026}".into(),
-            (RowDeletes::One, _) => return None,
-            (RowDeletes::Selected, n) => format!("Delete {n} Rows\u{2026}"),
-            (RowDeletes::Marks, n) => {
-                let fetched: Vec<usize> = rows
-                    .into_iter()
-                    .filter(|&row| row < self.fetched_rows())
-                    .collect();
-                // `toggle_marks`' own rule: unmarked only when every fetched
-                // row picked already is, and an added row is removed.
-                match (
-                    fetched.is_empty(),
-                    fetched.iter().all(|&row| self.is_marked(row)),
-                    n,
-                ) {
-                    (true, _, 1) => "Remove Added Row".into(),
-                    (true, _, n) => format!("Remove {n} Added Rows"),
-                    (false, true, 1) => "Unmark Row for Deletion".into(),
-                    (false, true, n) => format!("Unmark {n} Rows for Deletion"),
-                    (false, false, 1) => "Mark Row for Deletion".into(),
-                    (false, false, n) => format!("Mark {n} Rows for Deletion"),
+        Some(match self.row_deletes {
+            RowDeletes::Not => return None,
+            RowDeletes::One | RowDeletes::Selected => {
+                match (self.row_deletes, self.selected_row_indices().len()) {
+                    (_, 0) | (RowDeletes::One, 2..) => return None,
+                    (_, 1) => "Delete Row\u{2026}".into(),
+                    (_, n) => format!("Delete {n} Rows\u{2026}"),
                 }
             }
-        };
-        Some(label)
+            RowDeletes::Marks => {
+                let picked = self.selected_draft_rows();
+                let (fetched, added): (Vec<usize>, Vec<usize>) = picked
+                    .into_iter()
+                    .partition(|&row| row < self.fetched_rows());
+                match (fetched.len(), added.len()) {
+                    (0, 0) => return None,
+                    (0, 1) => "Remove Added Row".into(),
+                    (0, n) => format!("Remove {n} Added Rows"),
+                    (1, _) if self.all_marked(&fetched) => "Unmark Row for Deletion".into(),
+                    (n, _) if self.all_marked(&fetched) => format!("Unmark {n} Rows for Deletion"),
+                    (1, _) => "Mark Row for Deletion".into(),
+                    (n, _) => format!("Mark {n} Rows for Deletion"),
+                }
+            }
+        })
     }
 
     pub fn mark_primary_key(&mut self, columns: &[String]) {
@@ -2884,7 +2885,7 @@ impl ResultGrid {
             }
         }
         let fetched_picked: Vec<usize> = picked.into_iter().filter(|&row| row < fetched).collect();
-        if fetched_picked.iter().all(|row| self.marked.contains(row)) {
+        if self.all_marked(&fetched_picked) {
             for row in &fetched_picked {
                 self.marked.remove(row);
             }
@@ -2896,6 +2897,12 @@ impl ResultGrid {
             }
         }
         true
+    }
+
+    /// Whether every one of fetched `rows` is marked, which is when
+    /// [`Self::toggle_marks`] takes their marks back rather than adding them.
+    fn all_marked(&self, rows: &[usize]) -> bool {
+        rows.iter().all(|row| self.marked.contains(row))
     }
 
     /// The `DELETE` each marked row is written as, in grid order, each named by
@@ -5563,6 +5570,43 @@ mod tests {
             },
             Mode::ReadWrite,
         )
+    }
+
+    /// The row menu names what Delete row does for the rows picked, and offers
+    /// nothing where several are picked and only one is deleted at a time.
+    #[test]
+    fn the_delete_entry_is_named_by_what_it_does_to_the_rows_picked() {
+        let mut grid = editable_grid();
+        grid.click_row(0, false, false);
+        assert_eq!(grid.delete_label(), None, "no surface pushed a delete");
+        for (deletes, one, both) in [
+            (RowDeletes::One, Some("Delete Row\u{2026}"), None),
+            (
+                RowDeletes::Selected,
+                Some("Delete Row\u{2026}"),
+                Some("Delete 2 Rows\u{2026}"),
+            ),
+            (
+                RowDeletes::Marks,
+                Some("Mark Row for Deletion"),
+                Some("Mark 2 Rows for Deletion"),
+            ),
+        ] {
+            grid.set_row_deletes(deletes);
+            grid.click_row(0, false, false);
+            assert_eq!(grid.delete_label().as_deref(), one, "{deletes:?}");
+            grid.click_row(1, true, false);
+            assert_eq!(grid.delete_label().as_deref(), both, "{deletes:?}");
+        }
+        assert!(grid.toggle_marks(&[0, 1]));
+        assert_eq!(
+            grid.delete_label().as_deref(),
+            Some("Unmark 2 Rows for Deletion")
+        );
+        // An emptied selection picks nothing, whatever the ring is on.
+        grid.click_row(0, false, true);
+        grid.click_row(1, false, true);
+        assert_eq!(grid.delete_label(), None);
     }
 
     #[test]
