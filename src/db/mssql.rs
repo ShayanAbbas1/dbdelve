@@ -3255,7 +3255,12 @@ fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
         crate::sql::Buffer::for_engine(Engine::SqlServer, after),
     );
     let (statements, behind) = (whole.statements(), rest.statements());
-    let opens = |text: &str| crate::sql::leaves(Engine::SqlServer, text).transaction == Some(true);
+    // `SET IMPLICIT_TRANSACTIONS ON` reads as opening a transaction but adds
+    // no level to `@@TRANCOUNT`; a `BEGIN TRANSACTION` touches no setting.
+    let opens = |text: &str| {
+        let leaves = crate::sql::leaves(Engine::SqlServer, text);
+        leaves.transaction == Some(true) && !leaves.settings
+    };
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let last_end = (statements.len().checked_sub(behind.len()))
         .and_then(|upto| statements[..upto].split_last());
@@ -3473,6 +3478,13 @@ mod tests {
             "BEGIN TRAN; UPDATE t SET a = 1; COMMIT; SELECT @@TRANCOUNT",
             0,
             1,
+            true
+        ));
+        // Turning implicit transactions on opens no level of its own.
+        assert!(!outlived_end(
+            "SET IMPLICIT_TRANSACTIONS ON; COMMIT",
+            1,
+            0,
             true
         ));
         // Each ends at the same depth from one level as from two: only the
