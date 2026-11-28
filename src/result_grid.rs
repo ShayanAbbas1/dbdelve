@@ -159,6 +159,21 @@ pub(crate) enum StepRow {
     Added(usize),
 }
 
+/// What Delete row does on a grid, which turns on its tab, its view and its
+/// target, none of which the grid can see: whether the row menu offers it, and
+/// what the entry says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowDeletes {
+    #[default]
+    Not,
+    /// One `DELETE`, of the active row, reviewed.
+    One,
+    /// One `DELETE` per selected row, reviewed as one batch.
+    Selected,
+    /// The selected rows' deletion marks toggled, in a Draft view.
+    Marks,
+}
+
 /// A grid's schema and table, and the columns a new row of it fills as
 /// column/type pairs — what the New row form is built from.
 pub type InsertTarget = (String, String, Vec<(String, String)>);
@@ -543,6 +558,9 @@ pub struct ResultGrid {
     /// Whether the rows are a table's that Import Rows writes into, marked the
     /// way the structure's keys are, so the cell menu offers a paste.
     takes_imports: bool,
+    /// What Delete row does here, written by the workspace beside
+    /// `row_washes`, so the row menu can offer it under the right name.
+    row_deletes: RowDeletes,
     /// The table's own focus handle, recorded by the right click that opens the
     /// row menu. The menu dispatches its action into whatever holds focus, and
     /// `context_menu` is handed the delegate alone -- the table is mid-update
@@ -759,6 +777,7 @@ impl ResultGrid {
             binary_forms: Vec::new(),
             edits_bytes: false,
             takes_imports: false,
+            row_deletes: RowDeletes::Not,
             focus: None,
         };
         grid.refit();
@@ -1497,6 +1516,12 @@ impl ResultGrid {
         self.row_selection_anchor = Some(row);
     }
 
+    /// A shift-click on row `row`'s gutter, for a test that picks several rows.
+    #[cfg(test)]
+    pub(crate) fn extend_row_selection(&mut self, row: usize) {
+        self.click_row(row, true, false);
+    }
+
     /// What a right click does to the selection: a row already in it is left
     /// untouched, so the menu acts on the selection the user made; a row
     /// outside it becomes the whole selection, the way a plain left click
@@ -1553,6 +1578,49 @@ impl ResultGrid {
 
     pub fn takes_imports(&self) -> bool {
         self.takes_imports
+    }
+
+    pub fn set_row_deletes(&mut self, deletes: RowDeletes) {
+        self.row_deletes = deletes;
+    }
+
+    /// The row menu's Delete entry for the rows picked, or `None` where Delete
+    /// row is not offered: rows written back nowhere, a surface that takes no
+    /// delete, or several rows picked where only one is deleted at a time.
+    pub fn delete_label(&self) -> Option<String> {
+        self.result.edit.as_ref()?;
+        let rows = match self.row_deletes {
+            RowDeletes::Marks => self.selected_draft_rows(),
+            _ => self.selected_row_indices(),
+        };
+        let n = rows.len();
+        let label = match (self.row_deletes, n) {
+            (RowDeletes::Not, _) | (_, 0) => return None,
+            (RowDeletes::One | RowDeletes::Selected, 1) => "Delete Row\u{2026}".into(),
+            (RowDeletes::One, _) => return None,
+            (RowDeletes::Selected, n) => format!("Delete {n} Rows\u{2026}"),
+            (RowDeletes::Marks, n) => {
+                let fetched: Vec<usize> = rows
+                    .into_iter()
+                    .filter(|&row| row < self.fetched_rows())
+                    .collect();
+                // `toggle_marks`' own rule: unmarked only when every fetched
+                // row picked already is, and an added row is removed.
+                match (
+                    fetched.is_empty(),
+                    fetched.iter().all(|&row| self.is_marked(row)),
+                    n,
+                ) {
+                    (true, _, 1) => "Remove Added Row".into(),
+                    (true, _, n) => format!("Remove {n} Added Rows"),
+                    (false, true, 1) => "Unmark Row for Deletion".into(),
+                    (false, true, n) => format!("Unmark {n} Rows for Deletion"),
+                    (false, false, 1) => "Mark Row for Deletion".into(),
+                    (false, false, n) => format!("Mark {n} Rows for Deletion"),
+                }
+            }
+        };
+        Some(label)
     }
 
     pub fn mark_primary_key(&mut self, columns: &[String]) {
@@ -2845,20 +2913,27 @@ impl ResultGrid {
     fn deletable(&self) -> Vec<(usize, crate::sql::DraftDelete)> {
         self.marked
             .iter()
-            .filter_map(|&row| {
-                let (schema, table, keys, null_keys) = self.row_key(row)?;
-                Some((
-                    row,
-                    crate::sql::DraftDelete {
-                        schema,
-                        table,
-                        keys,
-                        null_keys,
-                        types: self.row_types(row),
-                    },
-                ))
-            })
+            .filter_map(|&row| Some((row, self.draft_delete(row)?)))
             .collect()
+    }
+
+    /// The `DELETE` of each of `rows`, as a marked row's is written, for a
+    /// Delete row over several selected rows. `None` when any of them cannot
+    /// be named by its key: deleting the rest would be a subset of what was
+    /// asked.
+    pub(crate) fn deletes_of(&self, rows: &[usize]) -> Option<Vec<crate::sql::DraftDelete>> {
+        rows.iter().map(|&row| self.draft_delete(row)).collect()
+    }
+
+    fn draft_delete(&self, row: usize) -> Option<crate::sql::DraftDelete> {
+        let (schema, table, keys, null_keys) = self.row_key(row)?;
+        Some(crate::sql::DraftDelete {
+            schema,
+            table,
+            keys,
+            null_keys,
+            types: self.row_types(row),
+        })
     }
 
     /// The change after the ring in reading order (before it, when `back`),
@@ -4608,9 +4683,13 @@ impl TableDelegate for ResultGrid {
                 ))
             })
             .when(!stages.is_empty(), PopupMenu::separator);
+        let delete = self.delete_label();
         stages
             .into_iter()
             .fold(menu, |menu, (label, action)| menu.menu(label, action))
+            .when_some(delete, |menu, label| {
+                menu.separator().menu(label, Box::new(crate::DeleteRow))
+            })
     }
 }
 

@@ -10,7 +10,7 @@ use gpui_component::table::TableState;
 use crate::db::{
     ApplyOutcome, ApplyStage, Drift, Feed, Fetch, QueryResult, Row, StepKind, Stopped,
 };
-use crate::result_grid::{ColumnView, ColumnWidth, StepRow};
+use crate::result_grid::{ColumnView, ColumnWidth, RowDeletes, StepRow};
 
 use super::*;
 use crate::session::{
@@ -3175,6 +3175,7 @@ impl Workspace {
                         // answers Draft and keeps them.
                         let row_washes =
                             profile.session.edit_mode(tab) != crate::session::EditMode::Classic;
+                        let deletes = row_deletes(target, tab, profile.session.edit_mode(tab));
                         // Read before `slot` for the same reason. A view sorted
                         // in memory is sorted again as its rows land: a page
                         // turn or a re-run hands them back in the server's order.
@@ -3611,6 +3612,7 @@ impl Workspace {
                                         .with_layout(&carried_names, &carried_widths)
                                         .with_column_view(&column_view);
                                     table.delegate_mut().set_row_washes(row_washes);
+                                    table.delegate_mut().set_row_deletes(deletes);
                                     // Streamed rows are the finished result's
                                     // first rows, in order, so what was picked
                                     // out of them as they came still names
@@ -4632,10 +4634,28 @@ fn pour(
 /// [`Workspace::has_markable_row`] over what it reads: a Draft view of a
 /// relation's rows on a target whose edits stay in the grid until the server
 /// answers, whose selection holds an added row or a row named by its key.
+/// What Delete row does on tab `tab`'s grid in a view of `mode`, before the
+/// grid's own rows are asked whether they can be named. A view whose edits
+/// stay in the grid until the server answers (`Target::keeps_edits`) marks
+/// rows in Draft and otherwise reviews one `DELETE` per selected row, written
+/// as a draft's marks are; a target whose rows are written one guarded
+/// statement at a time reviews one row's. A query tab takes a delete only
+/// where its engine reviews it there (`Target::edits_query_rows`).
+pub(crate) fn row_deletes(target: Target, tab: Tab, mode: EditMode) -> RowDeletes {
+    match tab {
+        _ if target.unwritable().is_some() => RowDeletes::Not,
+        Tab::Object(_) if target.keeps_edits() => match mode {
+            EditMode::Draft => RowDeletes::Marks,
+            EditMode::Classic | EditMode::Row => RowDeletes::Selected,
+        },
+        Tab::Object(_) => RowDeletes::One,
+        Tab::Query(_) if target.edits_query_rows() => RowDeletes::One,
+        Tab::Query(_) => RowDeletes::Not,
+    }
+}
+
 fn markable_row(target: Target, tab: Tab, mode: EditMode, grid: &ResultGrid) -> bool {
-    matches!(tab, Tab::Object(_))
-        && mode == EditMode::Draft
-        && target.keeps_edits()
+    row_deletes(target, tab, mode) == RowDeletes::Marks
         && grid.insert_target().is_some()
         && grid
             .selected_draft_rows()
@@ -5011,6 +5031,45 @@ pub(super) fn answered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several rows are deleted at once only where a draft's marks are
+    /// written: a target that writes one guarded statement at a time deletes
+    /// one row, and a query tab takes a delete only where its engine reviews
+    /// one there.
+    #[test]
+    fn delete_row_takes_the_selection_where_a_draft_deletes_it() {
+        let (table, query) = (Tab::Object(1), Tab::Query(1));
+        let sqlite = Target::built_in(Engine::Sqlite);
+        assert_eq!(
+            row_deletes(sqlite, table, EditMode::Classic),
+            RowDeletes::Selected
+        );
+        assert_eq!(
+            row_deletes(sqlite, table, EditMode::Row),
+            RowDeletes::Selected
+        );
+        assert_eq!(
+            row_deletes(sqlite, table, EditMode::Draft),
+            RowDeletes::Marks
+        );
+        assert_eq!(row_deletes(sqlite, query, EditMode::Draft), RowDeletes::Not);
+        let mongo = Target::built_in(Engine::MongoDb);
+        assert_eq!(
+            row_deletes(mongo, table, EditMode::Classic),
+            RowDeletes::Selected
+        );
+        let clickhouse = Target::built_in(Engine::ClickHouse);
+        assert_eq!(
+            row_deletes(clickhouse, table, EditMode::Classic),
+            RowDeletes::One
+        );
+        assert_eq!(
+            row_deletes(clickhouse, query, EditMode::Draft),
+            RowDeletes::One
+        );
+        let redis = Target::built_in(Engine::Redis);
+        assert_eq!(row_deletes(redis, query, EditMode::Draft), RowDeletes::One);
+    }
 
     #[gpui::test]
     fn the_first_streamed_set_restores_horizontal_scroll(cx: &mut gpui::TestAppContext) {

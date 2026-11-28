@@ -25978,6 +25978,146 @@ fn delete_row_over_staged_edits_in_a_classic_view_keeps_them_and_says_so(cx: &mu
     });
 }
 
+/// Several rows picked in a Classic view are reviewed as one `DELETE` each,
+/// in one transaction, and Run deletes exactly those rows.
+#[gpui::test]
+fn delete_row_over_selected_rows_in_a_classic_view_reviews_one_delete_each(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_classic_mode(&workspace, cx);
+        grid.update(cx, |grid, _| {
+            let grid = grid.delegate_mut();
+            grid.select_row(0);
+            grid.extend_row_selection(1);
+        });
+        grid.read_with(cx, |grid, _| {
+            assert_eq!(
+                grid.delegate().delete_label().as_deref(),
+                Some("Delete 2 Rows\u{2026}")
+            )
+        });
+
+        cx.dispatch_action(crate::actions::DeleteRow);
+        settle(cx);
+        assert_eq!(
+            front_review(&workspace, cx),
+            Some(("Delete rows", false, None))
+        );
+        workspace.read_with(cx, |workspace, _| {
+            let review = workspace
+                .profile()
+                .unwrap()
+                .session
+                .apply_review
+                .as_ref()
+                .expect("a review is open");
+            assert_eq!(review.sql.matches("DELETE").count(), 2, "{}", review.sql);
+            assert!(review.sql.starts_with("BEGIN"), "{}", review.sql);
+            assert!(!review.sql.contains("UPDATE") && !review.sql.contains("INSERT"));
+            let verify = review.verify.as_ref().expect("the deletes are verified");
+            assert_eq!(verify.steps.len(), 2);
+            assert!(verify.steps.iter().all(|step| step.reread.is_some()));
+        });
+        assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("3"));
+
+        workspace.update(cx, |workspace, cx| workspace.run_apply_review(cx));
+        settle(cx);
+        assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("1"));
+        assert_eq!(on_disk("select name from birds").as_deref(), Some("kite"));
+        grid.read_with(cx, |grid, _| {
+            assert_eq!(grid.delegate().result().rows.len(), 1)
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// One row picked is the one-row review it always was, and the row menu
+/// names it in the singular.
+#[gpui::test]
+fn delete_row_over_one_selected_row_in_a_classic_view_is_offered_as_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_classic_mode(&workspace, cx);
+        grid.update(cx, |grid, _| grid.delegate_mut().select_row(2));
+        grid.read_with(cx, |grid, _| {
+            assert_eq!(
+                grid.delegate().delete_label().as_deref(),
+                Some("Delete Row\u{2026}")
+            )
+        });
+        cx.dispatch_action(crate::actions::DeleteRow);
+        settle(cx);
+        assert_eq!(
+            front_review(&workspace, cx),
+            Some(("Delete row", false, None))
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A selected row that cannot be named refuses the whole delete: the rest
+/// would be a subset of what was asked.
+#[gpui::test]
+fn delete_row_over_selected_rows_refuses_all_when_one_cannot_be_named(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // SQLite keeps a NULL in a primary key that is not an integer one.
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id text primary key, name text not null); \
+             insert into birds values ('a', 'wren'), (null, 'tit');",
+        );
+        let (_, grid) = open_in_classic_mode(&workspace, cx);
+        grid.update(cx, |grid, _| {
+            let grid = grid.delegate_mut();
+            grid.select_row(0);
+            grid.extend_row_selection(1);
+        });
+        cx.dispatch_action(crate::actions::DeleteRow);
+        settle(cx);
+        assert_eq!(front_review(&workspace, cx), None);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("dbdelve cannot name this row by its primary key, so it will not delete it.")
+        );
+        assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("2"));
+        quit(workspace, cx);
+    });
+}
+
+/// In a Draft view the row menu's entry says what Delete row does there:
+/// marks the rows picked, and takes the marks back once they all hold one.
+#[gpui::test]
+fn the_row_menu_marks_the_selected_rows_in_a_draft_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        draft_by_default(&workspace, cx);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        grid.update(cx, |grid, _| {
+            let grid = grid.delegate_mut();
+            grid.select_row(0);
+            grid.extend_row_selection(1);
+        });
+        let label = |grid: &Grid, cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().delete_label())
+        };
+        assert_eq!(
+            label(&grid, cx).as_deref(),
+            Some("Mark 2 Rows for Deletion")
+        );
+        cx.dispatch_action(crate::actions::DeleteRow);
+        settle(cx);
+        grid.read_with(cx, |grid, _| assert_eq!(grid.delegate().marked_count(), 2));
+        assert_eq!(
+            label(&grid, cx).as_deref(),
+            Some("Unmark 2 Rows for Deletion")
+        );
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn switching_into_and_out_of_classic_keeps_reviewed_edits_and_sends_a_row_first(
     cx: &mut TestAppContext,
