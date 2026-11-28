@@ -3262,8 +3262,9 @@ fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
         .and_then(|upto| statements[..upto].split_last());
     if let Some((end, ahead)) = last_end
         && is_commit(&sql[end.clone()])
-        && !(ahead.iter())
-            .any(|range| crate::sql::ends_transaction(Engine::SqlServer, &sql[range.clone()]))
+        && !(ahead.iter()).any(|range| {
+            crate::sql::ends_transaction_at_any_depth(Engine::SqlServer, &sql[range.clone()])
+        })
     {
         let opened = count(
             ahead
@@ -3459,6 +3460,13 @@ mod tests {
         let block = "BEGIN SET NOCOUNT ON; BEGIN TRAN; END; COMMIT;";
         assert!(outlived_end(block, 1, 1, false));
         assert!(!outlived_end(block, 0, 0, false));
+        // The block's ROLLBACK ended the old transaction before its BEGIN TRAN.
+        assert!(!outlived_end(
+            "BEGIN ROLLBACK; BEGIN TRAN; END; COMMIT; BEGIN TRAN;",
+            1,
+            1,
+            false
+        ));
         // A batch that ends nothing is not asked about.
         assert!(!outlived_end("SELECT 1", 3, 3, false));
         assert!(!outlived_end("BEGIN TRANSACTION", 2, 2, false));
