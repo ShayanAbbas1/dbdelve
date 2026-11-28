@@ -3255,12 +3255,7 @@ fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
         crate::sql::Buffer::for_engine(Engine::SqlServer, after),
     );
     let (statements, behind) = (whole.statements(), rest.statements());
-    // `SET IMPLICIT_TRANSACTIONS ON` reads as opening a transaction but adds
-    // no level to `@@TRANCOUNT`; a `BEGIN TRANSACTION` touches no setting.
-    let opens = |text: &str| {
-        let leaves = crate::sql::leaves(Engine::SqlServer, text);
-        leaves.transaction == Some(true) && !leaves.settings
-    };
+    let opens = |text: &str| crate::sql::opens_level(Engine::SqlServer, text);
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let last_end = (statements.len().checked_sub(behind.len()))
         .and_then(|upto| statements[..upto].split_last());
@@ -3459,6 +3454,10 @@ mod tests {
             0,
             false
         ));
+        // A SET in a block opens no level, but the block's BEGIN TRAN does.
+        let block = "BEGIN SET NOCOUNT ON; BEGIN TRAN; END; COMMIT;";
+        assert!(outlived_end(block, 1, 1, false));
+        assert!(!outlived_end(block, 0, 0, false));
         // A batch that ends nothing is not asked about.
         assert!(!outlived_end("SELECT 1", 3, 3, false));
         assert!(!outlived_end("BEGIN TRANSACTION", 2, 2, false));

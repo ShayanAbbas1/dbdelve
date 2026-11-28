@@ -5510,6 +5510,34 @@ pub(crate) fn ends_transaction_at_any_depth(engine: Engine, sql: &str) -> bool {
     })
 }
 
+/// Whether `sql` leaves a level open by `BEGIN TRANSACTION`, its own or one
+/// in a T-SQL `BEGIN … END` block, as [`leaves`] reads its transaction but
+/// with no `SET` counted: `SET IMPLICIT_TRANSACTIONS ON` adds no level to
+/// `@@TRANCOUNT`.
+pub(crate) fn opens_level(engine: Engine, sql: &str) -> bool {
+    fn opened(statement: &Statement) -> Option<bool> {
+        match statement {
+            Statement::StartTransaction {
+                has_end_keyword: true,
+                statements,
+                ..
+            } => statements.iter().rev().find_map(opened),
+            Statement::StartTransaction { .. } => Some(true),
+            Statement::Commit { chain, .. }
+            | Statement::Rollback {
+                chain,
+                savepoint: None,
+            } => Some(*chain),
+            _ => None,
+        }
+    }
+    let Some(dialect) = dialect(engine) else {
+        return false;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql)
+        .is_ok_and(|statements| statements.iter().rev().find_map(opened) == Some(true))
+}
+
 /// What SQL Server's `@@TRANCOUNT` reads once `sql` ran whole from `before`,
 /// with implicit transactions on or not: a `BEGIN TRANSACTION` adds a level,
 /// two at zero with implicit transactions on (the one they open, and its own),
