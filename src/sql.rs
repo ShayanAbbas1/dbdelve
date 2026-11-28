@@ -31,7 +31,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace, Word};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::db::{
@@ -5342,9 +5342,10 @@ pub(crate) fn ends_by_autocommit_alone(engine: Engine, sql: &str) -> bool {
 
 /// Whether `sql` may leave a transaction open where [`leaves`] cannot say:
 /// text sqlparser cannot read with a statement that starts `BEGIN` or
-/// `START TRANSACTION`, which the server may well read, or transaction control among other statements,
-/// which an error part way through stops short of a `COMMIT` that would end
-/// it.
+/// `START TRANSACTION` (or, where [`Engine::opens_transactions_mid_batch`],
+/// with a `BEGIN TRAN` anywhere), which the server may well read, or
+/// transaction control among other statements, which an error part way
+/// through stops short of a `COMMIT` that would end it.
 pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
     let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
         return false;
@@ -5371,6 +5372,9 @@ pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
     if defines_stored_program(engine, &tokens) {
         return false;
     }
+    if engine.opens_transactions_mid_batch() {
+        return !defines_module(&tokens) && opens_transaction_anywhere(&tokens);
+    }
     // Only where a statement starts: a `BEGIN` inside one is a compound
     // block's, which opens no transaction.
     statement_heads(&tokens).any(|keywords| match keywords.first() {
@@ -5378,6 +5382,54 @@ pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
         Some(Keyword::START) => keywords.get(1) == Some(&Keyword::TRANSACTION),
         _ => false,
     })
+}
+
+/// Whether `tokens` hold a `BEGIN TRAN`, `BEGIN TRANSACTION` or `BEGIN
+/// DISTRIBUTED TRAN[SACTION]` anywhere, the only `BEGIN`s that open one where
+/// [`Engine::opens_transactions_mid_batch`].
+fn opens_transaction_anywhere(tokens: &[Token]) -> bool {
+    let words: Vec<&Word> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word),
+            _ => None,
+        })
+        .collect();
+    let is_tran = |word: Option<&&Word>| {
+        word.is_some_and(|word| matches!(word.keyword, Keyword::TRAN | Keyword::TRANSACTION))
+    };
+    (0..words.len()).any(|at| {
+        words[at].keyword == Keyword::BEGIN
+            && (is_tran(words.get(at + 1))
+                || words
+                    .get(at + 1)
+                    .is_some_and(|word| word.value.eq_ignore_ascii_case("DISTRIBUTED"))
+                    && is_tran(words.get(at + 2)))
+    })
+}
+
+/// Whether unreadable `tokens` create or alter a T-SQL procedure, function
+/// or trigger, which stands alone in its batch: the `BEGIN TRAN` its body
+/// holds runs only when it is called. sqlparser reads no `PROC`.
+fn defines_module(tokens: &[Token]) -> bool {
+    let words: Vec<String> = (tokens.iter())
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["CREATE", "OR", "ALTER", kind, ..] | ["CREATE" | "ALTER", kind, ..] => {
+            matches!(*kind, "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER")
+        }
+        _ => false,
+    }
 }
 
 /// The first two keywords of each `;`-separated piece of `tokens`, which is
@@ -5456,6 +5508,75 @@ pub(crate) fn ends_transaction_at_any_depth(engine: Engine, sql: &str) -> bool {
         })
         .is_break()
     })
+}
+
+/// How many levels `sql` leaves open by `BEGIN TRANSACTION`, its own or ones
+/// in a T-SQL `BEGIN … END` block, as [`leaves`] reads its transaction but
+/// counting each level and no `SET`: `SET IMPLICIT_TRANSACTIONS ON` adds no
+/// level to `@@TRANCOUNT`.
+pub(crate) fn levels_opened(engine: Engine, sql: &str) -> u64 {
+    fn add(level: u64, statement: &Statement) -> u64 {
+        match statement {
+            Statement::StartTransaction {
+                has_end_keyword: true,
+                statements,
+                ..
+            } => statements.iter().fold(level, add),
+            Statement::StartTransaction { .. } => level.saturating_add(1),
+            Statement::Commit { chain, .. } => level.saturating_sub(1) + u64::from(*chain),
+            Statement::Rollback {
+                chain,
+                savepoint: None,
+            } => u64::from(*chain),
+            _ => level,
+        }
+    }
+    let Some(dialect) = dialect(engine) else {
+        return 0;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql)
+        .map_or(0, |statements| statements.iter().fold(0, add))
+}
+
+/// What SQL Server's `@@TRANCOUNT` reads once `sql` ran whole from `before`,
+/// with implicit transactions on or not: a `BEGIN TRANSACTION` adds a level,
+/// two at zero with implicit transactions on (the one they open, and its own),
+/// a `COMMIT` takes one off and a `ROLLBACK` every one. A statement that opens
+/// a level implicitly needs no counting, since the `BEGIN` or `COMMIT` behind
+/// it lands the same either way. `None` where `sql` cannot be read whole, or
+/// holds transaction control in a block or a branch, which may not run.
+pub(crate) fn trancount_after(
+    engine: Engine,
+    sql: &str,
+    before: u64,
+    implicit: bool,
+) -> Option<u64> {
+    let dialect = dialect(engine)?;
+    let statements = SqlParser::parse_sql(dialect.as_ref(), sql).ok()?;
+    statements
+        .iter()
+        .try_fold(before, |level, statement| match statement {
+            Statement::StartTransaction {
+                has_end_keyword: false,
+                ..
+            } => Some(level.saturating_add(if implicit && level == 0 { 2 } else { 1 })),
+            Statement::Commit { .. } => Some(level.saturating_sub(1)),
+            Statement::Rollback {
+                savepoint: None, ..
+            } => Some(0),
+            Statement::Rollback { .. } => Some(level),
+            _ => visit_statements(statement, |inner| match inner {
+                Statement::StartTransaction {
+                    has_end_keyword: false,
+                    ..
+                }
+                | Statement::Commit { .. }
+                | Statement::Rollback { .. } => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+            .is_continue()
+            .then_some(level),
+        })
 }
 
 /// Whether `sql` may commit somewhere in it: a `COMMIT` it parses to, at
@@ -12498,6 +12619,39 @@ mod tests {
             );
         }
         assert!(!transaction_uncertain(Engine::MySql, "selec begin"));
+    }
+
+    #[test]
+    fn a_begin_tran_mid_batch_unread_on_sql_server_may_open_a_transaction() {
+        for batch in [
+            "SET XACT_ABORT ON BEGIN TRY BEGIN TRAN UPDATE t SET a = 1 END TRY \
+             BEGIN CATCH END CATCH",
+            "SET XACT_ABORT ON\nbegin distributed transaction\nUPDATE t SET a = 1",
+        ] {
+            assert!(transaction_uncertain(Engine::SqlServer, batch), "{batch}");
+        }
+        for batch in [
+            "BEGIN TRY UPDATE t SET a = 1 END TRY BEGIN CATCH SELECT 1 END CATCH",
+            "SET NOCOUNT ON IF 1 = 1 BEGIN UPDATE t SET a = 1 END",
+        ] {
+            assert!(!transaction_uncertain(Engine::SqlServer, batch), "{batch}");
+        }
+        assert!(!transaction_uncertain(
+            Engine::Postgres,
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC selec 1; END"
+        ));
+        // A module's body runs only when it is called.
+        for batch in [
+            "CREATE PROC dbo.p AS BEGIN TRAN; COMMIT;",
+            "create or alter proc p as begin tran update t set a = 1",
+            "ALTER PROC dbo.p AS BEGIN TRAN; COMMIT;",
+        ] {
+            assert!(
+                SqlParser::parse_sql(&MsSqlDialect {}, batch).is_err(),
+                "{batch}"
+            );
+            assert!(!transaction_uncertain(Engine::SqlServer, batch), "{batch}");
+        }
     }
 
     #[test]
