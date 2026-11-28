@@ -762,8 +762,21 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   `Target::keeps_edits()` target (`row_edits()`, or MongoDB below), `NewRow` (Insert) adds a grid row and
   `DeleteRow` toggles a mark on the selected rows (the palette's `Mark row for
   deletion`, offered while `has_markable_row` holds, else `Delete row…`). A
-  Classic view keeps the insert form and the one-row `DELETE` review, and
-  paints no whole-row washes (`ResultGrid::set_row_washes`); a switch into
+  Classic view keeps the insert form and the `DELETE` review: one row's, or
+  with several rows selected a `Delete rows` review of one `DELETE` each,
+  written and checked as marks are (`Workspace::delete_rows`); Row mode
+  reviews the same. What Delete row does on a grid
+  (`queries::row_deletes`, a `RowDeletes`) is pushed into it beside its row
+  washes, so the row menu offers it last, in a group of its own, under the
+  name of what it does there (`ResultGrid::delete_label`: `Delete Row…`,
+  `Delete N Rows…`, `Mark N Rows for Deletion`, `Unmark N Rows for
+  Deletion`, `Remove N Added Rows`, each singular for one), and leaves it
+  out where several rows are picked and only one is deleted at a time. The
+  palette counts the same rows (`Workspace::nameable_rows`: `Delete row…` or
+  `Delete N rows…`). A Delete row reads the selection, and the active cell's
+  row only where no row has been picked. A
+  Classic view paints no whole-row washes (`ResultGrid::set_row_washes`); a
+  switch into
   Classic is refused while the grid holds an added row or a mark. Added
   rows live beside `pending` (`ResultGrid`'s added rows) and are never sorted
   or written into a `sort`; marks follow their rows through a sort. Deleting an

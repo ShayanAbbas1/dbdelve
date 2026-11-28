@@ -2330,13 +2330,14 @@ impl Workspace {
         let Some(snapshot) = store::read_grid(&profile_id, &key) else {
             return;
         };
-        let Some((results, mode, row_washes)) = self.profile().and_then(|profile| {
+        let Some((results, mode, row_washes, deletes)) = self.profile().and_then(|profile| {
             Some((
                 profile.session.results(tab)?.clone(),
                 profile.mode,
                 // A restored table starts from the default mode, and its grid
                 // takes edits once the stale rows are confirmed.
                 profile.session.edit_mode(tab) != crate::session::EditMode::Classic,
+                queries::row_deletes(self.target(), tab, profile.session.edit_mode(tab)),
             ))
         }) else {
             return;
@@ -2344,7 +2345,9 @@ impl Workspace {
         let engine = self.engine();
         show_snapshot(&results, &snapshot, mode, self.target(), cx);
         results.update(cx, |table, _| {
-            table.delegate_mut().set_row_washes(row_washes)
+            let grid = table.delegate_mut();
+            grid.set_row_washes(row_washes);
+            grid.set_row_deletes(deletes);
         });
         // The snapshot holds the rows already in this order. Sorted again so
         // the headers take a click, which a restored grid's do not.

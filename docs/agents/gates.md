@@ -95,7 +95,9 @@ mode, always where the user can read it before it runs:
   The New row form's `INSERT` and a lone Delete row's `DELETE` are reviewed as
   before and run through the same verified apply on such a target: the
   `INSERT` must count one row, and the `DELETE` re-reads its row first and
-  must count one.
+  must count one. A Delete row over several selected rows is a draft of
+  deletes alone (`sql::draft_batch`), verified as a draft's marks are, one
+  step per selected row.
 - A relation tab's Draft apply on a target that verifies it
   (`Target::verifies_applies`: SQLite, DuckDB, Postgres, MySQL, MariaDB and SQL Server so
   far, widened an engine at a time as each one's arm of `Connection::apply_verified` lands) is not sent as the text
@@ -211,8 +213,9 @@ into a buffer or onto the wire, whatever the user asked for. It writes
 table with no primary key, by all of the row's values as read, a NULL as
 `IS NULL`, and only when exactly one row matches), from a direct ask, with the statement shown before it runs
 (`sql::delete_row`), or as one `DELETE` per row the user marked in a reviewed
-draft, each naming that row's key and shown with the rest of the draft before it
-runs. The one exception to both is the explorer's
+draft or selected for a reviewed Delete row, each naming that row's key and
+shown with the rest of the batch before it runs. The one exception to both is
+the explorer's
 right-click menu, whose Copy DROP and Copy TRUNCATE (SQLite's spelling is
 `DELETE FROM`, MongoDB's `drop()` and `deleteMany({})`, Redis's Copy
 TRUNCATE `FLUSHDB`, with no Copy DROP) put the text on the
@@ -354,6 +357,16 @@ or the table, so `sql::draft_deletes_match` reads them out of the same parse
 tree, and the draft is reviewed only when both hold and the `DELETE`s it
 counts are the marks the grid holds. It holds the draft's `UPDATE`s to the
 same table and key, and its `INSERT`s to the same table.
+
+A Delete row over several selected rows in a Classic or Row view is the same
+batch with deletes alone, held to the same two checks and counted against the
+rows selected; a row of them that cannot be named refuses the whole delete. It
+is offered only where a draft's marks are (`Target::keeps_edits`) and the apply
+is verified (`Target::verifies_applies`), since on a table with no primary key
+only the re-read counting one keeps two rows of the same values from both
+going; elsewhere one row is deleted at a time. On MongoDB it is ordered and
+not atomic, as a draft is, and the review says so; a stop part way reads the
+collection again, there being no draft for the applied rows to leave.
 
 A cell is editable only when DBDelve can name its row by primary key; when
 it cannot, the grid stays read-only and says why, and never guesses at a

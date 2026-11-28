@@ -1486,6 +1486,10 @@ pub(crate) struct Verification {
     /// for step `i` (`ResultGrid::draft_identities`). Empty for the one step of
     /// a Row send or a form, whose failure applies nothing.
     pub(crate) identities: Vec<crate::result_grid::StepRow>,
+    /// Whether the steps are the grid's draft, so the ones an ordered apply
+    /// wrote before it stopped are said to have left it. Not for a Delete row
+    /// over selected rows, whose view holds no draft.
+    pub(crate) leaves_draft: bool,
 }
 
 impl ApplyReview {

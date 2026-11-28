@@ -692,7 +692,8 @@ pub fn delete_row(
 ///
 /// One row per statement. Multi-row deletion by predicate is cut: deleting
 /// several rows is one `DELETE` per row, each naming its own key, in a reviewed
-/// draft ([`draft_batch`]) inside the `BEGIN`/`COMMIT` multi-row edits use on
+/// draft ([`draft_batch`], which also writes a Delete row over several
+/// selected rows) inside the `BEGIN`/`COMMIT` multi-row edits use on
 /// the engines that commit each statement alone, never one statement with a
 /// predicate covering several.
 ///

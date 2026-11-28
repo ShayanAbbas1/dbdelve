@@ -814,6 +814,16 @@ impl Engine {
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self {
             Self::ClickHouse => clickhouse::review_notes(sql),
+            // The apply is ordered and not atomic (`Target::ordered_edits`).
+            Self::MongoDb => match crate::sql::generated_writes(self, sql) {
+                Some(writes) if writes.len() > 1 => vec![
+                    "MongoDB runs these without a transaction. The statements run one at a \
+                     time and stop at the first one refused or that counts other than one \
+                     document; the ones before it stay applied."
+                        .into(),
+                ],
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }
