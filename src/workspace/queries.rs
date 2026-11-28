@@ -3975,21 +3975,24 @@ impl Workspace {
                     } else if !succeeded
                         && part_way
                         && rereads_part_way
-                        && in_front
                         && let Tab::Object(object) = tab
-                        && !workspace
+                    {
+                        let pending = workspace
                             .issued_to(&id, generation)
                             .and_then(|profile| profile.session.slot(tab))
-                            .is_some_and(|(_, results)| results.read(cx).delegate().has_pending())
-                    {
-                        // The read takes the notice down; what it reads is
-                        // what the notice explains, so it goes back up.
-                        let said = workspace
-                            .issued_to(&id, generation)
-                            .and_then(|profile| profile.session.tab_notice.clone());
-                        workspace.refresh_relation(object, cx);
-                        if let Some(profile) = workspace.issued_to(&id, generation) {
-                            profile.session.tab_notice = said;
+                            .is_some_and(|(_, results)| results.read(cx).delegate().has_pending());
+                        if in_front && !pending {
+                            // The read takes the notice down; what it reads is
+                            // what the notice explains, so it goes back up.
+                            let said = workspace
+                                .issued_to(&id, generation)
+                                .and_then(|profile| profile.session.tab_notice.clone());
+                            workspace.refresh_relation(object, cx);
+                            if let Some(profile) = workspace.issued_to(&id, generation) {
+                                profile.session.tab_notice = said;
+                            }
+                        } else if let Some(profile) = workspace.issued_to(&id, generation) {
+                            profile.session.mark_stale(object);
                         }
                     } else if succeeded && let Some(refresh) = refresh {
                         match refresh {
