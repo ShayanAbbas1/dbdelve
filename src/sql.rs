@@ -5510,32 +5510,32 @@ pub(crate) fn ends_transaction_at_any_depth(engine: Engine, sql: &str) -> bool {
     })
 }
 
-/// Whether `sql` leaves a level open by `BEGIN TRANSACTION`, its own or one
+/// How many levels `sql` leaves open by `BEGIN TRANSACTION`, its own or ones
 /// in a T-SQL `BEGIN … END` block, as [`leaves`] reads its transaction but
-/// with no `SET` counted: `SET IMPLICIT_TRANSACTIONS ON` adds no level to
-/// `@@TRANCOUNT`.
-pub(crate) fn opens_level(engine: Engine, sql: &str) -> bool {
-    fn opened(statement: &Statement) -> Option<bool> {
+/// counting each level and no `SET`: `SET IMPLICIT_TRANSACTIONS ON` adds no
+/// level to `@@TRANCOUNT`.
+pub(crate) fn levels_opened(engine: Engine, sql: &str) -> u64 {
+    fn add(level: u64, statement: &Statement) -> u64 {
         match statement {
             Statement::StartTransaction {
                 has_end_keyword: true,
                 statements,
                 ..
-            } => statements.iter().rev().find_map(opened),
-            Statement::StartTransaction { .. } => Some(true),
-            Statement::Commit { chain, .. }
-            | Statement::Rollback {
+            } => statements.iter().fold(level, add),
+            Statement::StartTransaction { .. } => level.saturating_add(1),
+            Statement::Commit { chain, .. } => level.saturating_sub(1) + u64::from(*chain),
+            Statement::Rollback {
                 chain,
                 savepoint: None,
-            } => Some(*chain),
-            _ => None,
+            } => u64::from(*chain),
+            _ => level,
         }
     }
     let Some(dialect) = dialect(engine) else {
-        return false;
+        return 0;
     };
     SqlParser::parse_sql(dialect.as_ref(), sql)
-        .is_ok_and(|statements| statements.iter().rev().find_map(opened) == Some(true))
+        .map_or(0, |statements| statements.iter().fold(0, add))
 }
 
 /// What SQL Server's `@@TRANCOUNT` reads once `sql` ran whole from `before`,

@@ -3256,8 +3256,11 @@ fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
         crate::sql::Buffer::for_engine(Engine::SqlServer, after),
     );
     let (statements, behind) = (whole.statements(), rest.statements());
-    let opens = |text: &str| crate::sql::opens_level(Engine::SqlServer, text);
-    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let opened_in = |text: &str, ranges: &[std::ops::Range<usize>]| -> u64 {
+        (ranges.iter())
+            .map(|range| crate::sql::levels_opened(Engine::SqlServer, &text[range.clone()]))
+            .fold(0, u64::saturating_add)
+    };
     let last_end = (statements.len().checked_sub(behind.len()))
         .and_then(|upto| statements[..upto].split_last());
     if let Some((end, ahead)) = last_end
@@ -3266,23 +3269,13 @@ fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
             crate::sql::ends_transaction_at_any_depth(Engine::SqlServer, &sql[range.clone()])
         })
     {
-        let opened = count(
-            ahead
-                .iter()
-                .filter(|range| opens(&sql[(*range).clone()]))
-                .count(),
-        );
+        let opened = opened_in(sql, ahead);
         return before
             .saturating_add(opened)
             .saturating_add(u64::from(implicit && before == 0))
             > 1;
     }
-    let opened = count(
-        behind
-            .iter()
-            .filter(|range| opens(&after[(*range).clone()]))
-            .count(),
-    );
+    let opened = opened_in(after, behind);
     let zeroed = last_end.is_some_and(|(end, _)| {
         is_bare(&sql[end.clone()], "ROLLBACK")
             || crate::sql::trancount_after(Engine::SqlServer, &sql[..end.end], before, implicit)
@@ -3460,6 +3453,16 @@ mod tests {
         let block = "BEGIN SET NOCOUNT ON; BEGIN TRAN; END; COMMIT;";
         assert!(outlived_end(block, 1, 1, false));
         assert!(!outlived_end(block, 0, 0, false));
+        // The block opened two levels, so the COMMIT left one of them open.
+        let nested = "BEGIN BEGIN TRAN; BEGIN TRAN; END; COMMIT;";
+        assert!(outlived_end(nested, 0, 1, false));
+        assert!(outlived_end(nested, 1, 2, false));
+        assert!(!outlived_end(
+            "COMMIT; BEGIN BEGIN TRAN; BEGIN TRAN; END",
+            1,
+            2,
+            false
+        ));
         // The block's ROLLBACK ended the old transaction before its BEGIN TRAN.
         assert!(!outlived_end(
             "BEGIN ROLLBACK; BEGIN TRAN; END; COMMIT; BEGIN TRAN;",
