@@ -999,6 +999,7 @@ impl ResultGrid {
 
     pub fn append_rows(&mut self, rows: Vec<db::Row>) {
         self.result.rows.extend(rows);
+        self.ring_onto_picked_column();
         if self.fitted_rows < FITTED_ROWS {
             self.refit();
         }
@@ -1649,6 +1650,24 @@ impl ResultGrid {
         }
     }
 
+    /// A column picked before any row came had no cell for the ring, which
+    /// the palette's copies are asked of: once rows are here, the ring lands
+    /// on it as a header click would have put it.
+    fn ring_onto_picked_column(&mut self) {
+        if self.active.is_none()
+            && !self.emptied
+            && self.rows_total() > 0
+            && let Some(col) = self
+                .column_anchor
+                .filter(|col| self.selected_cols.contains(col))
+                .into_iter()
+                .chain(self.selected_cols.iter().copied())
+                .find(|&col| self.position_of(col).is_some())
+        {
+            self.set_active(0, col);
+        }
+    }
+
     /// The shown columns from `from` to `to` in the order they are drawn, or
     /// `to` alone when `from` is hidden now.
     fn view_span(&self, from: usize, to: usize) -> Vec<usize> {
@@ -1787,6 +1806,7 @@ impl ResultGrid {
         self.cell_anchor = selection.cell_anchor;
         self.column_anchor = selection.column_anchor;
         self.emptied = selection.emptied;
+        self.ring_onto_picked_column();
         true
     }
 
@@ -8997,7 +9017,16 @@ mod tests {
         grid.click_column(2, false, true);
         grid.click_column(2, false, true);
         grid.append_rows(rows);
+        assert_eq!(grid.active(), Some((0, 2)));
         let copied = grid.copy().and_then(|item| item.text());
+
+        // The finished result, a fresh grid, takes the ring the same way.
+        let mut early = people_grid();
+        let _ = early.take_rows();
+        early.click_column(2, false, true);
+        let mut fresh = people_grid();
+        assert!(fresh.select(early.selection()));
+        assert_eq!(fresh.active(), Some((0, 2)));
         assert_eq!(
             copied.as_deref(),
             Some("email\nemail0\nemail1\nemail2\nemail3\n")
