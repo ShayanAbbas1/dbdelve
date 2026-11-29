@@ -1548,9 +1548,10 @@ impl ResultGrid {
     /// rows the cells are in become the row selection, so a row action acts
     /// on the rows the user sees picked.
     ///
-    /// Call before the ring moves: a modified click with nothing picked starts
-    /// from the cell the ring is on, or from the rows the gutter picked, so it
-    /// adds to what the user already had rather than starting over.
+    /// Moves the ring itself, after reading it: a modified click with nothing
+    /// picked starts from the cell the ring is on, or from the rows the gutter
+    /// picked, so it adds to what the user already had rather than starting
+    /// over.
     fn click_cell(&mut self, row: usize, col: usize, shift: bool, toggle: bool) {
         self.selected_cols.clear();
         self.column_anchor = None;
@@ -1591,6 +1592,15 @@ impl ResultGrid {
         self.selected_rows = self.selected_cells.iter().map(|&(row, _)| row).collect();
         self.cell_cols = self.selected_cells.iter().map(|&(_, col)| col).collect();
         self.row_selection_anchor = self.cell_anchor.map(|(row, _)| row);
+        // A toggle that took the cell out leaves the ring on one still picked,
+        // so a copy of one cell is a copy of what is shown picked.
+        let ring = match self.selected_cells.contains(&(row, col)) {
+            true => Some((row, col)),
+            false => self.selected_cells.last().copied(),
+        };
+        if let Some((row, col)) = ring {
+            self.set_active(row, col);
+        }
     }
 
     /// A cmd-click (Ctrl elsewhere) or shift-click on a column's header, the
@@ -1612,12 +1622,17 @@ impl ResultGrid {
                 self.selected_cols.clear();
             }
             self.selected_cols.extend(self.view_span(from, col));
-            return;
+        } else {
+            if !self.selected_cols.remove(&col) {
+                self.selected_cols.insert(col);
+            }
+            self.column_anchor = Some(col);
         }
-        if !self.selected_cols.remove(&col) {
-            self.selected_cols.insert(col);
+        // Onto the column, as a sorting header click moves it: the copies the
+        // palette offers are asked of the ring, which a sort in memory drops.
+        if self.rows_total() > 0 {
+            self.set_active(self.active.map_or(0, |(row, _)| row), col);
         }
-        self.column_anchor = Some(col);
     }
 
     /// The shown columns from `from` to `to` in the order they are drawn, or
@@ -2326,7 +2341,10 @@ impl ResultGrid {
     /// Copy Results writes them, once the gutter has picked rows or more than
     /// one is selected; the active cell otherwise, as Copy Cell does.
     pub fn copy(&self) -> Option<ClipboardItem> {
-        if self.editing.is_some() {
+        // A toggle emptied the selection: the ring is on a cell or row the
+        // user just took out, which is not a thing they picked to copy.
+        let emptied = self.row_selection_anchor.is_some() && self.selected_rows.is_empty();
+        if self.editing.is_some() || emptied {
             return None;
         }
         if let Some((rows, cols)) = self.covered() {
@@ -5462,7 +5480,6 @@ fn click_row(
     match col {
         Some(col) => {
             grid.click_cell(row, col, shift, toggle);
-            grid.set_active(row, col);
         }
         None => grid.click_row(row, shift, toggle),
     }
@@ -8911,6 +8928,34 @@ mod tests {
         grid.click_cell(3, 3, false, true);
         assert_eq!(grid.covered(), None);
         assert_eq!(grid.selected_row_indices(), vec![1]);
+    }
+
+    /// A toggle that leaves one cell copies that cell, and one that leaves
+    /// none copies nothing: never the cell the toggle just took out.
+    #[test]
+    fn a_toggled_off_cell_is_never_what_a_copy_takes() {
+        let mut grid = people_grid();
+        let copied = |grid: &ResultGrid| grid.copy().and_then(|item| item.text());
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(2, 3, false, true);
+        grid.click_cell(2, 3, false, true);
+        assert_eq!(grid.active(), Some((0, 1)));
+        assert_eq!(copied(&grid).as_deref(), Some("name0"));
+
+        grid.click_cell(0, 1, false, true);
+        assert_eq!(copied(&grid), None);
+        assert!(grid.rows_as(RowsAs::Text).is_none());
+    }
+
+    /// A column picked with no ring, as a sort in memory leaves it, puts the
+    /// ring on that column, which the palette's copies are asked of.
+    #[test]
+    fn a_picked_column_takes_the_ring() {
+        let mut grid = people_grid();
+        assert_eq!(grid.active(), None);
+        grid.click_column(2, false, true);
+        assert_eq!(grid.active(), Some((0, 2)));
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![2])));
     }
 
     #[test]
