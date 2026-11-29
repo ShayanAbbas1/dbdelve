@@ -189,6 +189,7 @@ pub struct GridSelection {
     columns: std::collections::BTreeSet<usize>,
     cell_anchor: Option<(usize, usize)>,
     column_anchor: Option<usize>,
+    emptied: bool,
 }
 
 /// The columns a grid hides and pins, and the binary ones it parses, by name,
@@ -1635,8 +1636,10 @@ impl ResultGrid {
             }
             self.column_anchor = Some(col);
         }
-        if self.selected_cols.is_empty() {
-            self.emptied = true;
+        // A column picked again on a result with no rows yet leaves the ring
+        // where it is, so the marker cannot wait for the ring to move.
+        self.emptied = self.selected_cols.is_empty();
+        if self.emptied {
             return;
         }
         // Onto the column, as a sorting header click moves it: the copies the
@@ -1742,6 +1745,7 @@ impl ResultGrid {
             columns: self.selected_cols.clone(),
             cell_anchor: self.cell_anchor,
             column_anchor: self.column_anchor,
+            emptied: self.emptied,
         }
     }
 
@@ -1782,6 +1786,7 @@ impl ResultGrid {
         self.selected_cols = selection.columns;
         self.cell_anchor = selection.cell_anchor;
         self.column_anchor = selection.column_anchor;
+        self.emptied = selection.emptied;
         true
     }
 
@@ -8981,6 +8986,33 @@ mod tests {
         grid.select_col(2);
         assert_eq!(copied(&grid).as_deref(), Some("email0"));
         assert_eq!(grid.selected_row_indices(), vec![0]);
+    }
+
+    /// A column picked again before any row arrives copies once rows do.
+    #[test]
+    fn a_column_picked_again_before_rows_arrive_copies_them() {
+        let mut grid = people_grid();
+        let rows = std::mem::take(&mut grid.result.rows);
+        grid.click_column(2, false, true);
+        grid.click_column(2, false, true);
+        grid.click_column(2, false, true);
+        grid.append_rows(rows);
+        let copied = grid.copy().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("email\nemail0\nemail1\nemail2\nemail3\n")
+        );
+    }
+
+    /// A refreshed grid keeps an emptied selection empty.
+    #[test]
+    fn an_emptied_selection_stays_empty_across_a_refresh() {
+        let mut grid = people_grid();
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(0, 1, false, true);
+        let mut fresh = people_grid();
+        assert!(fresh.select(grid.selection()));
+        assert_eq!(fresh.copy().and_then(|item| item.text()), None);
     }
 
     /// A column picked with no ring, as a sort in memory leaves it, puts the
