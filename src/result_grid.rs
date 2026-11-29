@@ -546,6 +546,10 @@ pub struct ResultGrid {
     cell_anchor: Option<(usize, usize)>,
     /// The column a shift-click on a header extends a span from.
     column_anchor: Option<usize>,
+    /// Set when a toggle took out the last row, cell or column picked, until
+    /// the ring moves: the ring is then on what the user took out, and a copy
+    /// or a row action takes nothing rather than it.
+    emptied: bool,
     /// A row the pointer has just selected itself. Telling the library about
     /// it echoes back as `TableEvent::SelectRow`, which must not collapse the
     /// range or toggle the click just made the way a keyboard move does.
@@ -793,6 +797,7 @@ impl ResultGrid {
             selected_cols: std::collections::BTreeSet::new(),
             cell_anchor: None,
             column_anchor: None,
+            emptied: false,
             pointer_row: None,
             selected_row: None,
             reference_anchor: None,
@@ -1535,6 +1540,7 @@ impl ResultGrid {
                 self.selected_rows.insert(row);
             }
             self.row_selection_anchor = Some(row);
+            self.emptied = self.selected_rows.is_empty();
             return;
         }
         self.selected_rows.clear();
@@ -1598,8 +1604,9 @@ impl ResultGrid {
             true => Some((row, col)),
             false => self.selected_cells.last().copied(),
         };
-        if let Some((row, col)) = ring {
-            self.set_active(row, col);
+        match ring {
+            Some((row, col)) => self.set_active(row, col),
+            None => self.emptied = true,
         }
     }
 
@@ -1627,6 +1634,10 @@ impl ResultGrid {
                 self.selected_cols.insert(col);
             }
             self.column_anchor = Some(col);
+        }
+        if self.selected_cols.is_empty() {
+            self.emptied = true;
+            return;
         }
         // Onto the column, as a sorting header click moves it: the copies the
         // palette offers are asked of the ring, which a sort in memory drops.
@@ -1779,6 +1790,7 @@ impl ResultGrid {
         self.selected_rows.clear();
         self.row_selection_anchor = None;
         self.rows_from_gutter = false;
+        self.emptied = false;
         self.clear_cell_selection();
     }
 
@@ -2341,10 +2353,7 @@ impl ResultGrid {
     /// Copy Results writes them, once the gutter has picked rows or more than
     /// one is selected; the active cell otherwise, as Copy Cell does.
     pub fn copy(&self) -> Option<ClipboardItem> {
-        // A toggle emptied the selection: the ring is on a cell or row the
-        // user just took out, which is not a thing they picked to copy.
-        let emptied = self.row_selection_anchor.is_some() && self.selected_rows.is_empty();
-        if self.editing.is_some() || emptied {
+        if self.editing.is_some() || self.emptied {
             return None;
         }
         if let Some((rows, cols)) = self.covered() {
@@ -2443,6 +2452,9 @@ impl ResultGrid {
     /// [`Self::selected_row_indices`] with the added rows kept: what Delete
     /// row acts on in a Draft view, where an added row is removed.
     pub fn selected_draft_rows(&self) -> Vec<usize> {
+        if self.emptied {
+            return Vec::new();
+        }
         match self.row_selection_anchor.is_some() {
             true => self.selected_rows.iter().copied().collect(),
             false => self.active.map(|(row, _)| row).into_iter().collect(),
@@ -2501,8 +2513,12 @@ impl ResultGrid {
             return;
         }
         // An arrow, a tab or a sorting header click: each moves the ring off
-        // the cells picked, as `up` and `down` collapse the rows.
+        // the cells picked, as `up` and `down` collapse the rows. Rows a
+        // toggle emptied leave no selection, so the ring's row is the one.
         self.clear_cell_selection();
+        if self.selected_rows.is_empty() {
+            self.row_selection_anchor = None;
+        }
         self.set_active(self.active.map_or(0, |(row, _)| row), col);
     }
 
@@ -2515,6 +2531,7 @@ impl ResultGrid {
     /// the workspace ([`Self::take_left_row`]), which decides what the view's
     /// edit mode does about it.
     fn set_active(&mut self, row: usize, col: usize) {
+        self.emptied = false;
         let closing = self
             .editing
             .as_ref()
@@ -8945,6 +8962,25 @@ mod tests {
         grid.click_cell(0, 1, false, true);
         assert_eq!(copied(&grid), None);
         assert!(grid.rows_as(RowsAs::Text).is_none());
+    }
+
+    /// The last column toggled off copies nothing, and neither does the last
+    /// cell, until the ring moves: then the cell it moved to copies.
+    #[test]
+    fn an_emptied_selection_copies_nothing_until_the_ring_moves() {
+        let mut grid = people_grid();
+        let copied = |grid: &ResultGrid| grid.copy().and_then(|item| item.text());
+        grid.click_column(2, false, true);
+        grid.click_column(2, false, true);
+        assert_eq!(copied(&grid), None);
+        assert!(grid.rows_as(RowsAs::Text).is_none());
+
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(0, 1, false, true);
+        assert_eq!(copied(&grid), None);
+        grid.select_col(2);
+        assert_eq!(copied(&grid).as_deref(), Some("email0"));
+        assert_eq!(grid.selected_row_indices(), vec![0]);
     }
 
     /// A column picked with no ring, as a sort in memory leaves it, puts the
