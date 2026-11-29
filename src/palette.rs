@@ -4303,7 +4303,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         && let Some((row, col)) = grid.active()
         && let Some(name) = grid.columns().get(col).map(|column| column.name.clone())
     {
-        let rows = match grid.selected_row_indices().len() {
+        let rows = match grid.copied_row_count() {
             0 | 1 => "row",
             _ => "rows",
         };

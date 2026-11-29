@@ -17,7 +17,7 @@ use gpui::{
 };
 use gpui_base::{
     SelectableText,
-    actions::{SelectNextColumn, SelectPrevColumn},
+    actions::{SelectDown, SelectNextColumn, SelectPrevColumn, SelectUp},
 };
 use gpui_component::{
     ActiveTheme, Disableable, ElementExt, FocusableExt, IconName, RopeExt, Sizable, ThemeStyled,
@@ -1717,6 +1717,28 @@ fn render_results(
                     let results = results.clone();
                     move |_: &SelectPrevColumn, _, cx| {
                         results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
+                    }
+                })
+                // Not stopped: the library steps the row once it has one.
+                // The grid's own keys only, not a menu's over it.
+                .capture_action({
+                    let results = results.clone();
+                    move |_: &SelectDown, window, cx| {
+                        results.update(cx, |table, cx| {
+                            if table.focus_handle(cx).is_focused(window) {
+                                result_grid::ring_to_library(table, cx);
+                            }
+                        })
+                    }
+                })
+                .capture_action({
+                    let results = results.clone();
+                    move |_: &SelectUp, window, cx| {
+                        results.update(cx, |table, cx| {
+                            if table.focus_handle(cx).is_focused(window) {
+                                result_grid::ring_to_library(table, cx);
+                            }
+                        })
                     }
                 })
                 .on_action(cx.listener(Workspace::hide_column))

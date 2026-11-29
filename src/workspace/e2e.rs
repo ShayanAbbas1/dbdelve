@@ -5671,6 +5671,86 @@ fn tab_walks_the_import_dialog_and_its_buttons_answer_the_keyboard(cx: &mut Test
     });
 }
 
+/// Cells picked apart copy the rows and the columns they cover, and columns
+/// picked from the header copy every row of them, through the real clicks.
+#[gpui::test]
+fn picked_cells_and_columns_copy_only_what_they_cover(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text, email text, created_at text);
+             insert into people values
+               (1, 'ana', 'a@x', 'd1'), (2, 'bo', 'b@x', 'd2'),
+               (3, 'cy', 'c@x', 'd3'), (4, 'di', 'd@x', 'd4');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+
+        let cell = |row: usize, col: usize, cx: &mut VisualTestContext| {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let gutter: &'static str = format!("row-number-{row}").leak();
+            let x = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center()
+                .x;
+            let y = cx
+                .debug_bounds(gutter)
+                .expect("the row is drawn")
+                .center()
+                .y;
+            gpui::point(x, y)
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+
+        // The name of the second row and the date of the fourth.
+        let from = cell(1, 1, cx);
+        cx.simulate_click(from, gpui::Modifiers::default());
+        let to = cell(3, 3, cx);
+        cx.simulate_click(to, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "name\tcreated_at\nbo\td2\ndi\td4\n");
+        cx.dispatch_action(crate::CopyRows {
+            kind: crate::export::RowsAs::Json,
+        });
+        settle(cx);
+        let json = copied(cx);
+        assert!(
+            json.contains("bo") && json.contains("d4") && !json.contains("@x"),
+            "{json}"
+        );
+
+        // `up` steps the ring from where it is, not from the first row.
+        cx.simulate_keystrokes("up secondary-c");
+        settle(cx);
+        assert_eq!(copied(cx), "d3");
+
+        // Two columns picked from the header: every row of them.
+        for col in [1, 3] {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let at = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center();
+            cx.simulate_click(at, gpui::Modifiers::secondary_key());
+            settle(cx);
+        }
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(
+            copied(cx),
+            "name\tcreated_at\nana\td1\nbo\td2\ncy\td3\ndi\td4\n"
+        );
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn copy_and_paste_in_a_table_carry_rows_into_the_import_dialog(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
