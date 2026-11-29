@@ -535,6 +535,10 @@ pub struct ResultGrid {
     /// every row action reads, so a cell selection changes what a copy cuts
     /// to and nothing else ([`Self::covered`]).
     selected_cells: std::collections::BTreeSet<(usize, usize)>,
+    /// The columns `selected_cells` are in, kept beside them: every drawn cell
+    /// asks whether it is covered on every frame, and asking the cells for
+    /// their columns each time would walk all of them.
+    cell_cols: std::collections::BTreeSet<usize>,
     /// The whole columns picked from the header, by index into `columns`. A
     /// column selection selects no row: it is for copying.
     selected_cols: std::collections::BTreeSet<usize>,
@@ -785,6 +789,7 @@ impl ResultGrid {
             row_selection_anchor: None,
             rows_from_gutter: false,
             selected_cells: std::collections::BTreeSet::new(),
+            cell_cols: std::collections::BTreeSet::new(),
             selected_cols: std::collections::BTreeSet::new(),
             cell_anchor: None,
             column_anchor: None,
@@ -1584,6 +1589,7 @@ impl ResultGrid {
         }
         self.rows_from_gutter = false;
         self.selected_rows = self.selected_cells.iter().map(|&(row, _)| row).collect();
+        self.cell_cols = self.selected_cells.iter().map(|&(_, col)| col).collect();
         self.row_selection_anchor = self.cell_anchor.map(|(row, _)| row);
     }
 
@@ -1596,6 +1602,7 @@ impl ResultGrid {
         self.row_selection_anchor = None;
         self.rows_from_gutter = false;
         self.selected_cells.clear();
+        self.cell_cols.clear();
         self.cell_anchor = None;
         if shift {
             let from = *self
@@ -1629,9 +1636,13 @@ impl ResultGrid {
         self.selected_cells.len() > 1 || !self.selected_cols.is_empty()
     }
 
+    /// Whether a cell is in what a copy takes ([`Self::covered`]), so what is
+    /// painted picked is exactly what is copied: a cell nobody clicked is
+    /// covered where a picked cell's row meets another picked cell's column.
     fn cell_picked(&self, row: usize, col: usize) -> bool {
         self.picks_cells()
-            && (self.selected_cols.contains(&col) || self.selected_cells.contains(&(row, col)))
+            && (self.selected_cols.contains(&col)
+                || (self.cell_cols.contains(&col) && self.selected_rows.contains(&row)))
     }
 
     /// The rows and the columns a cell or column selection covers, each in
@@ -1660,10 +1671,7 @@ impl ResultGrid {
             .view
             .iter()
             .copied()
-            .filter(|col| {
-                self.selected_cols.contains(col)
-                    || self.selected_cells.iter().any(|(_, picked)| picked == col)
-            })
+            .filter(|col| self.selected_cols.contains(col) || self.cell_cols.contains(col))
             .collect();
         Some((rows, cols))
     }
@@ -1744,6 +1752,7 @@ impl ResultGrid {
         self.rows_from_gutter = selection.from_gutter;
         self.selected_row = selection.row;
         self.selected_cells = selection.cells;
+        self.cell_cols = self.selected_cells.iter().map(|&(_, col)| col).collect();
         self.selected_cols = selection.columns;
         self.cell_anchor = selection.cell_anchor;
         self.column_anchor = selection.column_anchor;
@@ -1760,6 +1769,7 @@ impl ResultGrid {
 
     fn clear_cell_selection(&mut self) {
         self.selected_cells.clear();
+        self.cell_cols.clear();
         self.selected_cols.clear();
         self.cell_anchor = None;
         self.column_anchor = None;
@@ -8876,6 +8886,9 @@ mod tests {
         grid.click_cell(1, 1, false, false);
         grid.click_cell(3, 3, false, true);
         assert_eq!(grid.covered(), Some((vec![1, 3], vec![1, 3])));
+        // Painted as copied: the crossings nobody clicked too, and nothing else.
+        assert!(grid.cell_picked(1, 3) && grid.cell_picked(3, 1));
+        assert!(!grid.cell_picked(2, 1) && !grid.cell_picked(1, 2));
         assert_eq!(
             copied_text(&grid).as_deref(),
             Some("name1\tat1\nname3\tat3")

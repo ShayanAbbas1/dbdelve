@@ -1314,7 +1314,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   cell, or every row once a column is picked. The columns are each shown
   column with a picked cell or picked whole. INSERT SQL keeps its rows
   whole, because an `INSERT` that names some columns fails on a `NOT NULL`
-  column without a default.
+  column without a default. The grid paints the same cells that a copy
+  takes (`ResultGrid::cell_picked`), including the crossings nobody clicked.
 
   The rows of picked cells are the row selection, so Delete row and marks
   act on the rows the gutter tints. Picked columns pick no row. While cells
