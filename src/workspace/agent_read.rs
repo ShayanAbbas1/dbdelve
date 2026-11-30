@@ -1276,6 +1276,7 @@ fn read_on(
         Fetch {
             limit: Some(AGENT_ROWS),
             reads_only: crate::sql::stoppable(engine, sql),
+            skip_edit_target: true,
             ..Fetch::default()
         },
     );
@@ -1301,6 +1302,7 @@ fn explain_on(
         cancel,
         Fetch {
             limit: Some(PLAN_ROWS),
+            skip_edit_target: true,
             ..Fetch::default()
         },
     );

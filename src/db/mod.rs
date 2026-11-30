@@ -4463,6 +4463,9 @@ pub struct Fetch<'a> {
     /// on a connection it shares ([`Connection::query_alongside`]'s fallback),
     /// so a Cancel before then drops it rather than stopping the other.
     pub held: Option<&'a dyn Fn() -> bool>,
+    /// Skip the post-query edit-target metadata lookup (primary key / storage
+    /// engine / column types). Used for agent reads, which never edit a grid.
+    pub skip_edit_target: bool,
     /// Called once the statement is over, before it lets go of its
     /// connection: a Cancel that found it while it held the connection has
     /// been sent by then, and none that comes later reaches whatever takes the

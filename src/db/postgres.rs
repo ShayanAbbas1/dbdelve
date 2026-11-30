@@ -7300,8 +7300,7 @@ mod tests {
                     limit: Some(3),
                     reads_only: true,
                     feed: Some(&feed),
-                    held: None,
-                    let_go: None,
+                    ..Fetch::default()
                 },
             );
             let _ = sender.send(result);

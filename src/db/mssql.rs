@@ -1318,10 +1318,11 @@ impl Connection {
         fetch: Fetch,
         cancellable: bool,
     ) -> Result<QueryResult, DbError> {
+        let skip_edit = fetch.skip_edit_target;
         let mut guard = self.acquire(cancellable)?;
         let (mut result, probed) =
-            self.run_held(&mut guard, sql, origin, fetch, cancellable, true)?;
-        if !probed.is_empty() {
+            self.run_held(&mut guard, sql, origin, fetch, cancellable, !skip_edit)?;
+        if !skip_edit && !probed.is_empty() {
             drop(guard);
             (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
         }

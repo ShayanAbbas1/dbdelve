@@ -2856,8 +2856,7 @@ impl Workspace {
                 limit,
                 feed: fed.as_ref(),
                 reads_only,
-                held: None,
-                let_go: None,
+                ..Fetch::default()
             };
             // A verified Row send's row, read inside the transaction that
             // wrote it.

@@ -1360,6 +1360,7 @@ impl Connection {
                 .map_err(|error| super::unplaced(query_error(&error)))?;
         }
 
+        let skip_edit = fetch.skip_edit_target;
         let (mut result, probed) = match self.ran(&mut connection, sql, editable, fetch, false) {
             Ok(ran) => ran,
             Err(error) => return Err(rolled_back(&mut connection, sql, error)),
@@ -1369,7 +1370,7 @@ impl Connection {
         // query through it, so the lock has to go before the question is asked.
         drop(held);
         drop(connection);
-        if editable {
+        if editable && !skip_edit {
             (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
         }
 

@@ -746,8 +746,10 @@ impl Connection {
         let result = self.request(sql, kind, cancel, fetch);
         self.forget_if_changing(sql);
         let mut result = result.map_err(hinted)?;
-        (result.edit, result.read_only_reason) =
-            self.edit_of_query(sql, &result.columns, kind, cancel);
+        if !fetch.skip_edit_target {
+            (result.edit, result.read_only_reason) =
+                self.edit_of_query(sql, &result.columns, kind, cancel);
+        }
         Ok(result)
     }
 
