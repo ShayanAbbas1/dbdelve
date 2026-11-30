@@ -21,6 +21,7 @@
 pub(crate) mod policy;
 pub(crate) mod result;
 pub(crate) mod shim;
+pub(crate) mod skills;
 pub(crate) mod tools;
 
 #[cfg(unix)]

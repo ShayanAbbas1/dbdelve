@@ -22,9 +22,11 @@ use std::{
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        JsonObject, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
-        ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomRequest,
+        CustomResult, ExtensionCapabilities, Implementation, JsonObject, ListResourcesResult,
+        ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+        ResourceContents, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     transport::stdio,
@@ -42,7 +44,7 @@ use tokio::{
 };
 
 #[cfg(unix)]
-use super::{CallArgs, Reply, Status, tools::Tool, wire};
+use super::{CallArgs, Reply, Status, skills, tools::Tool, wire};
 
 /// What an agent is told when it cannot reach the app. The shim cannot tell an
 /// app that is closed from one with its agent access off, so it says both.
@@ -232,11 +234,86 @@ impl Shim {
 #[cfg(unix)]
 impl ServerHandler for Shim {
     fn get_info(&self) -> ServerConfig {
-        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(skills::EXTENSION_ID.to_string(), JsonObject::new());
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_extensions_with(extensions)
+            .build();
+        let mut info = ServerConfig::new(capabilities);
         // The struct cannot be built by literal from here, and its default
         // name would announce the library rather than this program.
         info.server_info = Implementation::new("dbdelve", env!("CARGO_PKG_VERSION"));
         info
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let resources = skills::all_files()
+            .map(|file| {
+                Resource::new(file.uri, file.name)
+                    .with_mime_type(file.mime_type)
+                    .with_size(file.content.len() as u64)
+            })
+            .collect();
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let file = skills::read(&request.uri).ok_or_else(|| {
+            ErrorData::resource_not_found(
+                format!("There is no resource at `{}`.", request.uri),
+                None,
+            )
+        })?;
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(file.content, file.uri).with_mime_type(file.mime_type),
+        ])
+        .into())
+    }
+
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        match request.method.as_str() {
+            "skills/list" => {
+                let value = serde_json::to_value(skills::list()).map_err(|error| {
+                    ErrorData::internal_error(format!("Could not encode skills: {error}"), None)
+                })?;
+                Ok(CustomResult::new(value))
+            }
+            "skills/get" => {
+                let params: skills::GetSkillParams =
+                    request.params_as().ok().flatten().ok_or_else(|| {
+                        ErrorData::invalid_params("`skills/get` takes a string `uri`.", None)
+                    })?;
+                let result = skills::get(&params.uri).ok_or_else(|| {
+                    ErrorData::resource_not_found(
+                        format!("There is no skill at `{}`.", params.uri),
+                        None,
+                    )
+                })?;
+                let value = serde_json::to_value(result).map_err(|error| {
+                    ErrorData::internal_error(format!("Could not encode skill: {error}"), None)
+                })?;
+                Ok(CustomResult::new(value))
+            }
+            other => Err(ErrorData::new(
+                rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+                format!("Method not found: {other}"),
+                None,
+            )),
+        }
     }
 
     async fn list_tools(
@@ -2343,6 +2420,95 @@ mod tests {
             assert_eq!(names.len(), Tool::ALL.len() - 2);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skills_extension_capabilities_discovery_and_resource_reads() {
+        testing::block_on(async {
+            let shim = Shim::new(Err("no socket".to_string()));
+            let mut client = testing::Client::serve(shim);
+            let init = client.initialize().await;
+
+            // Capabilities advertise both `resources` and `io.modelcontextprotocol/skills`.
+            let caps = &init["result"]["capabilities"];
+            assert!(caps["resources"].is_object(), "{caps}");
+            assert!(
+                caps["extensions"][skills::EXTENSION_ID].is_object(),
+                "{caps}"
+            );
+
+            // `skills/list` returns all bundled skills with manifests.
+            let listed = client.request("skills/list", json!({})).await;
+            let skills_arr = listed["result"]["skills"]
+                .as_array()
+                .expect("skills/list returns skills array");
+            assert_eq!(skills_arr.len(), 3, "{listed}");
+
+            for skill in skills_arr {
+                let uri = skill["uri"].as_str().expect("skill uri");
+                let name = skill["frontmatter"]["name"].as_str().expect("skill name");
+                assert_eq!(uri, format!("skill://{name}/SKILL.md"));
+
+                // `skills/get` returns the same skill metadata.
+                let fetched = client.request("skills/get", json!({ "uri": uri })).await;
+                assert_eq!(&fetched["result"]["skill"], skill, "{fetched}");
+
+                // Every manifest entry is readable via `resources/read` with matching size.
+                let manifest = skill["resources"].as_array().expect("resources array");
+                assert!(!manifest.is_empty());
+                for entry in manifest {
+                    let res_uri = entry["uri"].as_str().expect("resource uri");
+                    let res_size = entry["size"].as_u64().expect("resource size") as usize;
+                    let read = client
+                        .request("resources/read", json!({ "uri": res_uri }))
+                        .await;
+                    let contents = read["result"]["contents"]
+                        .as_array()
+                        .expect("contents array");
+                    assert_eq!(contents.len(), 1, "{read}");
+                    assert_eq!(contents[0]["uri"].as_str(), Some(res_uri));
+                    assert_eq!(contents[0]["mimeType"].as_str(), Some("text/markdown"));
+                    let text = contents[0]["text"].as_str().expect("markdown text");
+                    assert_eq!(text.len(), res_size);
+                }
+            }
+
+            // `resources/list` enumerates all skill files.
+            let res_list = client.request("resources/list", json!({})).await;
+            let resources = res_list["result"]["resources"]
+                .as_array()
+                .expect("resources array");
+            assert_eq!(resources.len(), 5, "{res_list}");
+
+            // Unknown / traversal URIs are rejected on both `resources/read` and `skills/get`.
+            let bad_read = client
+                .request(
+                    "resources/read",
+                    json!({ "uri": "skill://dbdelve-explore/../secret.md" }),
+                )
+                .await;
+            assert!(bad_read["error"].is_object(), "{bad_read}");
+
+            let bad_get = client
+                .request("skills/get", json!({ "uri": "skill://nope/SKILL.md" }))
+                .await;
+            assert!(bad_get["error"].is_object(), "{bad_get}");
+
+            // `resources/directory/read` is not advertised (`directoryRead` omitted),
+            // so calling it returns METHOD_NOT_FOUND (-32601).
+            let dir_read = client
+                .request(
+                    "resources/directory/read",
+                    json!({ "uri": "skill://dbdelve-explore" }),
+                )
+                .await;
+            assert_eq!(
+                dir_read["error"]["code"].as_i64(),
+                Some(-32601),
+                "{dir_read}"
+            );
+        });
     }
 
     #[cfg(unix)]
