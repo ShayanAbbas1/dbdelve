@@ -4573,15 +4573,18 @@ pub(crate) fn take_keyboard(
 ) {
     table.focus_handle(cx).focus(window, cx);
     if table.delegate().active.is_some() {
-        ring_to_library(table, cx);
+        // The library's row would paint the ring's whole row over the cells.
+        if !table.delegate().picks_cells() {
+            ring_to_library(table, cx);
+        }
     } else if table.delegate().rows_total() > 0 && table.selected_row().is_none() {
         table.set_selected_row(0, cx);
     }
 }
 
 /// Tell the library the ring's row when it holds none, which picked cells
-/// leave it ([`ResultGrid::picks_cells`]): its `up` and `down` step from that
-/// row, and from none they jump to the first.
+/// leave it ([`ResultGrid::picks_cells`]): its `up`, `down` and page keys
+/// step from that row, and from none they jump from the first.
 pub(crate) fn ring_to_library(
     table: &mut TableState<ResultGrid>,
     cx: &mut Context<TableState<ResultGrid>>,

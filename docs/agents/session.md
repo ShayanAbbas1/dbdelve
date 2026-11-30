@@ -1325,7 +1325,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   The rows of picked cells are the row selection, so Delete row and marks
   act on the rows the gutter tints. Picked columns pick no row. While cells
   are picked, the library holds no row, because its highlight paints the
-  whole row. So `up` and `down` first get the ring's row
+  whole row. So `up`, `down` and the page keys first get the ring's row
   (`result_grid::ring_to_library`) and step from it. `left`, `right` and
   `tab` drop the picks and leave the ring's row selected, as `up` and `down`
   do; rows the gutter picked stay picked.
