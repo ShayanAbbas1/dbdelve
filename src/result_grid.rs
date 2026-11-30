@@ -2658,12 +2658,17 @@ impl ResultGrid {
             return;
         }
         // An arrow, a tab or a sorting header click: each moves the ring off
-        // the cells picked, as `up` and `down` collapse the rows. Rows a
-        // toggle emptied leave no selection, so the ring's row is the one.
-        self.clear_cell_selection();
-        if self.selected_rows.is_empty() {
+        // the cells picked onto its own row, as `up` and `down` do. Rows the
+        // gutter picked stay picked. Rows a toggle emptied leave no
+        // selection, so the ring's row is the one.
+        if !self.cell_picks.is_empty()
+            || !self.selected_cols.is_empty()
+            || self.selected_rows.is_empty()
+        {
+            self.selected_rows.clear();
             self.row_selection_anchor = None;
         }
+        self.clear_cell_selection();
         self.set_active(self.active.map_or(0, |(row, _)| row), col);
     }
 
@@ -9275,6 +9280,28 @@ mod tests {
         grid.click_cell(1, 3, false, true);
         assert_eq!(grid.covered(), Some((vec![1], vec![0, 1, 2])));
         assert_eq!(grid.active(), Some((1, 2)));
+    }
+
+    /// An arrow off picked cells leaves the ring's row alone selected, as
+    /// `up` and `down` do, and off rows the gutter picked leaves them picked.
+    #[test]
+    fn an_arrow_off_picked_cells_selects_the_rings_row_alone() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 1, false, false);
+        grid.click_cell(3, 3, false, true);
+        grid.select_col(2);
+        assert_eq!(grid.covered(), None);
+        assert_eq!(grid.selected_row_indices(), vec![3]);
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("email3")
+        );
+
+        grid.click_row(0, false, false);
+        grid.click_row(2, true, false);
+        grid.rows_from_gutter = true;
+        grid.select_col(1);
+        assert_eq!(grid.selected_row_indices(), vec![0, 1, 2]);
     }
 
     #[test]

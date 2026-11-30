@@ -1326,7 +1326,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   act on the rows the gutter tints. Picked columns pick no row. While cells
   are picked, the library holds no row, because its highlight paints the
   whole row. So `up` and `down` first get the ring's row
-  (`result_grid::ring_to_library`) and step from it.
+  (`result_grid::ring_to_library`) and step from it. `left`, `right` and
+  `tab` drop the picks and leave the ring's row selected, as `up` and `down`
+  do; rows the gutter picked stay picked.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's
