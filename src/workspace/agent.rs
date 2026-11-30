@@ -542,7 +542,7 @@ impl Approval {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn gone(&self) -> &std::sync::Arc<std::sync::atomic::AtomicBool> {
         match self {
             Self::Sql(sql) => &sql.gone,
