@@ -676,6 +676,13 @@ Decided, and not to be re-litigated:
   `timestamp` are binary on SQL Server alone (`Engine::is_binary_type`). A
   binary alias type is known only by its alias name, so it is quoted as an
   unknown type (known limitation).
+- **SQL Server's catalog queries aggregate with `FOR XML PATH`, never
+  `STRING_AGG`.** `STRING_AGG` needs 2017, and its `WITHIN GROUP` is a syntax
+  error in a database at compatibility level 100, even on a newer server,
+  so neither a version check nor the compose server (level 160) would catch
+  it. `FOR XML` refuses a control character, so an index's key list, which
+  splits on `\u{1f}`, is read a row per column and joined in Rust
+  (`attach_index_columns`).
 - **SQL Server previews page with `OFFSET … FETCH`.** T-SQL has no `LIMIT` and
   the grammar has no `FETCH`, so a preview is generated, sorted and gated as
   `LIMIT n OFFSET m` and re-spelled by `sql::paged` afterwards. `OFFSET`
