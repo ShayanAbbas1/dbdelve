@@ -397,7 +397,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   no migration from `agent_access`) and configured in Settings tab "05 · AI
   FEATURES" (master switch, MCP server On/Off button pair mapping to
   `agent_access`, reachable connections with per-connection switch/remove/add,
-  and the `claude mcp add` command with Copy). Per-tool and per-class policy
+  and the agent registration snippet with Copy for Claude Code, Codex,
+  Antigravity CLI and Antigravity App). Per-tool and per-class policy
   lives in `Settings::agent_policy` (`agent::policy::AgentPolicy`): the 9 schema
   tools and `execute_sql` reads default to `Auto`, `execute_sql` writes default
   to `Ask` (switching to `Auto` asks in `agent-writes-auto` with Cancel default),
