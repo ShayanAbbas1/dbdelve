@@ -18104,6 +18104,361 @@ fn a_hung_open_ends_its_call_at_the_deadline_and_frees_the_lane(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_structure_call_past_deadline_stops_its_statement_on_the_server(cx: &mut TestAppContext) {
+    use std::{
+        io::{Read, Write},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    use super::agent_read::CALL_DEADLINE;
+    use crate::{
+        agent::{CallArgs, Status, tools::Tool},
+        db::{CancelToken, Connection, ConnectionConfig, Fetch, ServerConfig, SslMode},
+    };
+
+    fn write_packet(stream: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
+        let len = payload.len();
+        let header = [
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            seq,
+        ];
+        let _ = stream.write_all(&header);
+        let _ = stream.write_all(payload);
+    }
+
+    fn read_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).ok()?;
+        let len = (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).ok()?;
+        Some((header[3], payload))
+    }
+
+    fn write_result_set(
+        stream: &mut std::net::TcpStream,
+        seq: u8,
+        columns: &[&str],
+        rows: &[Vec<&[u8]>],
+    ) {
+        let mut s = seq.wrapping_add(1);
+        write_packet(stream, s, &[columns.len() as u8]);
+        s = s.wrapping_add(1);
+        for name in columns {
+            let mut def = Vec::new();
+            for field in ["def", "", "", "", *name, *name] {
+                def.push(field.len() as u8);
+                def.extend_from_slice(field.as_bytes());
+            }
+            def.extend_from_slice(&[
+                0x0c, 0x21, 0x00, 0x40, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]);
+            write_packet(stream, s, &def);
+            s = s.wrapping_add(1);
+        }
+        write_packet(stream, s, &[0xfe, 0, 0, 2, 0]);
+        s = s.wrapping_add(1);
+        for row in rows {
+            let mut buf = Vec::new();
+            for cell in row {
+                buf.push(cell.len() as u8);
+                buf.extend_from_slice(cell);
+            }
+            write_packet(stream, s, &buf);
+            s = s.wrapping_add(1);
+        }
+        write_packet(stream, s, &[0xfe, 0, 0, 2, 0]);
+    }
+
+    fn send_handshake(stream: &mut std::net::TcpStream, connection_id: u32) {
+        let mut body = Vec::new();
+        body.push(0x0a);
+        body.extend_from_slice(b"5.6.21\0");
+        body.extend_from_slice(&connection_id.to_le_bytes());
+        body.extend_from_slice(&[1u8; 8]);
+        body.push(0x00);
+        body.extend_from_slice(&0x8205u16.to_le_bytes());
+        body.push(0x21);
+        body.extend_from_slice(&0x0002u16.to_le_bytes());
+        body.extend_from_slice(&0x0008u16.to_le_bytes());
+        body.push(21);
+        body.extend_from_slice(&[0u8; 10]);
+        body.extend_from_slice(&[2u8; 12]);
+        body.push(0x00);
+        body.extend_from_slice(b"mysql_native_password\0");
+        write_packet(stream, 0, &body);
+        let _ = read_packet(stream);
+        write_packet(stream, 2, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let processlist: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
+    let (kill_tx, kill_rx) = mpsc::channel::<()>();
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let pl_server = Arc::clone(&processlist);
+    let shutdown_server = Arc::clone(&shutdown);
+    let server = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let mut next_id = 42u32;
+        let kill_rx = Arc::new(Mutex::new(Some(kill_rx)));
+        let stalled_tx = Arc::new(Mutex::new(Some(stalled_tx)));
+        let mut threads = Vec::new();
+        while !shutdown_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let id = next_id;
+                    next_id += 1;
+                    let pl = Arc::clone(&pl_server);
+                    let kill_tx = kill_tx.clone();
+                    let kill_rx = Arc::clone(&kill_rx);
+                    let stalled_tx = Arc::clone(&stalled_tx);
+                    threads.push(std::thread::spawn(move || {
+                        send_handshake(&mut stream, id);
+                        while let Some((seq, payload)) = read_packet(&mut stream) {
+                            if payload.first() == Some(&0x01) {
+                                break;
+                            }
+                            if payload.first() != Some(&0x03) {
+                                write_packet(
+                                    &mut stream,
+                                    seq.wrapping_add(1),
+                                    &[0x00, 0, 0, 2, 0, 0, 0],
+                                );
+                                continue;
+                            }
+                            let sql = String::from_utf8_lossy(&payload[1..]).into_owned();
+                            let upper = sql.to_ascii_uppercase();
+                            if upper.starts_with("KILL QUERY ") {
+                                let target: u32 = upper
+                                    .trim_start_matches("KILL QUERY ")
+                                    .trim()
+                                    .parse()
+                                    .unwrap_or(0);
+                                pl.lock().unwrap().retain(|(tid, _)| *tid != target);
+                                let _ = kill_tx.send(());
+                                write_packet(
+                                    &mut stream,
+                                    seq.wrapping_add(1),
+                                    &[0x00, 0, 0, 2, 0, 0, 0],
+                                );
+                            } else if upper.contains("INFORMATION_SCHEMA.PROCESSLIST") {
+                                let active: Vec<(String, String)> = pl
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|(tid, info)| (tid.to_string(), info.clone()))
+                                    .collect();
+                                let rows: Vec<Vec<&[u8]>> = active
+                                    .iter()
+                                    .map(|(tid, info)| vec![tid.as_bytes(), info.as_bytes()])
+                                    .collect();
+                                write_result_set(&mut stream, seq, &["ID", "INFO"], &rows);
+                            } else if upper.starts_with("SHOW FULL COLUMNS FROM") {
+                                pl.lock().unwrap().push((id, sql.clone()));
+                                if let Some(tx) = stalled_tx.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = kill_rx.lock().unwrap().take() {
+                                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                                }
+                                pl.lock().unwrap().retain(|(tid, _)| *tid != id);
+                                let mut err = vec![0xff];
+                                err.extend_from_slice(&1317u16.to_le_bytes());
+                                err.extend_from_slice(b"#70100Query execution was interrupted");
+                                write_packet(&mut stream, seq.wrapping_add(1), &err);
+                            } else if upper.starts_with("SHOW FULL TABLES FROM") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["Tables_in_shop", "Table_type"],
+                                    &[vec![b"orders", b"BASE TABLE"]],
+                                );
+                            } else if upper.contains("INFORMATION_SCHEMA.SCHEMATA") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["name", "is_current"],
+                                    &[vec![b"shop", b"1"]],
+                                );
+                            } else if upper.starts_with("SHOW GRANTS") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["Grants"],
+                                    &[vec![b"GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost'"]],
+                                );
+                            } else if upper.contains("MAX_ALLOWED_PACKET") {
+                                write_result_set(
+                                    &mut stream,
+                                    seq,
+                                    &["max_allowed_packet"],
+                                    &[vec![b"4194304"]],
+                                );
+                            } else {
+                                write_packet(
+                                    &mut stream,
+                                    seq.wrapping_add(1),
+                                    &[0x00, 0, 0, 2, 0, 0, 0],
+                                );
+                            }
+                        }
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for thread in threads {
+            let _ = thread.join();
+        }
+    });
+
+    store::tests::with_home(|| {
+        let mysql_config = ConnectionConfig::MySql(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            database: "shop".into(),
+            user: "root".into(),
+            sslmode: SslMode::Disable,
+            // Profile timeout 0 -> agent_timeout 30s; our mock clock triggers
+            // CALL_DEADLINE immediately while wall-clock stays < 1s.
+            statement_timeout: 0,
+            ..ServerConfig::default()
+        });
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}\n[[profiles]]\nid = \"shop\"\nname = \"Shop\"\nengine = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"shop\"\nuser = \"root\"\nsslmode = \"disable\"\nmode = \"read-only\"\nagent_visible = true\n",
+                sqlite_profile("secret", "Secret", ""),
+            ),
+        );
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, _| {
+            let shop = workspace
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == "shop")
+                .expect("Shop profile loaded");
+            // Keep the test off the OS keychain: non-empty password skips `store::password`.
+            if let Some(slot) = shop.config.password_mut() {
+                *slot = "test".into();
+            }
+        });
+
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::DescribeTable,
+            Some("Shop"),
+            CallArgs {
+                schema: Some("shop".into()),
+                table: Some("orders".into()),
+                ..Default::default()
+            },
+        );
+
+        // Advance until the agent connection is opened and held on the lane,
+        // before the test executor runs the blocking closure inline on this
+        // thread.
+        assert!(
+            connection_is_held_before_the_statement_runs(&workspace, cx, "shop", &answers),
+            "agent connection should be opened and held on the lane"
+        );
+        let (conn, cancel) = workspace.update(cx, |workspace, _| {
+            workspace
+                .agent
+                .lanes
+                .get_mut("shop")
+                .and_then(|lane| lane.running.as_mut())
+                .and_then(|running| running.take_work_for_thread())
+                .expect("running call holds connection and cancel token")
+        });
+
+        // Run the structure call on a real OS thread so it is genuinely
+        // in-flight on the mock MySQL server when CALL_DEADLINE fires on this
+        // thread.
+        let structure_thread =
+            std::thread::spawn(move || conn.structure_cancellable("shop", "orders", &cancel));
+
+        stalled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("structure call should reach SHOW FULL COLUMNS");
+        assert!(
+            !processlist.lock().unwrap().is_empty(),
+            "SHOW FULL COLUMNS should be active in PROCESSLIST before deadline"
+        );
+
+        cx.executor()
+            .advance_clock(CALL_DEADLINE + Duration::from_secs(1));
+        cx.run_until_parked();
+
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Failed, "{}", reply.text);
+        assert!(
+            reply
+                .text
+                .starts_with("The call did not finish within 60 seconds."),
+            "{}",
+            reply.text
+        );
+        assert!(
+            reply
+                .text
+                .contains("The statement was stopped on the server."),
+            "{}",
+            reply.text
+        );
+
+        let err = structure_thread
+            .join()
+            .expect("structure thread joins")
+            .expect_err("server-side structure statement should be interrupted");
+        assert!(
+            err.message.contains("Query execution was interrupted"),
+            "{}",
+            err.message
+        );
+
+        // Assert via PROCESSLIST on a fresh connection that no DBDelve statement
+        // remains running on the server after the agent call returned.
+        let observer = Connection::open(mysql_config).expect("observer connects to mock server");
+        let pl = observer
+            .query(
+                "SELECT ID, INFO FROM information_schema.PROCESSLIST",
+                &CancelToken::default(),
+                Fetch {
+                    skip_edit_target: true,
+                    ..Fetch::default()
+                },
+            )
+            .expect("PROCESSLIST query succeeds");
+        assert!(
+            pl.rows.is_empty(),
+            "no server-side statement should remain in PROCESSLIST, found {} rows",
+            pl.rows.len()
+        );
+
+        quit(workspace, cx);
+    });
+
+    shutdown.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+#[gpui::test]
 fn a_deadline_and_a_hangup_on_the_same_call_end_it_once(cx: &mut TestAppContext) {
     use std::{sync::mpsc::TryRecvError, time::Duration};
 

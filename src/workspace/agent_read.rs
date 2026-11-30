@@ -291,6 +291,12 @@ impl Running {
     pub(crate) fn holds_connection(&self) -> bool {
         self.connection.is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn take_work_for_thread(&mut self) -> Option<(Connection, CancelToken)> {
+        self._work = gpui::Task::ready(());
+        Some((self.connection.clone()?, self.cancel.clone()))
+    }
 }
 
 /// A call that has not started: it holds its caller's reply and what to do.
@@ -1397,6 +1403,14 @@ fn list(
         let (text, shown) = schemas_text(&catalog, note);
         return Ok(Some(Listing::shown(text, shown, rows)));
     };
+    if catalog.unread.contains_key(schema) {
+        let loaded = connection.schema_relations_cancellable(
+            schema,
+            &crate::db::Shown::everything(),
+            cancel,
+        )?;
+        catalog.read_relations(schema, loaded);
+    }
     let Some(rows) = catalog
         .schemas
         .iter()
@@ -1425,7 +1439,15 @@ fn describe_on(
 ) -> Ran {
     let listed = connection
         .catalog_cancellable(&crate::db::Shown::everything(), cancel)
-        .and_then(|catalog| {
+        .and_then(|mut catalog| {
+            if catalog.unread.contains_key(schema) {
+                let loaded = connection.schema_relations_cancellable(
+                    schema,
+                    &crate::db::Shown::everything(),
+                    cancel,
+                )?;
+                catalog.read_relations(schema, loaded);
+            }
             describe(&catalog, schema, table, note, |s, t| {
                 connection.structure_cancellable(s, t, cancel)
             })

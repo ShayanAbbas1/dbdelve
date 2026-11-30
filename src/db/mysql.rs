@@ -30,10 +30,11 @@ use ::mysql::{Conn, OptsBuilder, SslOpts, Value};
 
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
-    ApplyOutcome, ApplyStage, CancelToken, Catalog, Column, DbError, EditTarget, Engine, Fetch,
-    GraphCancel, Index, IndexKind, QueryResult, Reference, RowBuilder, RowMatch, Schema,
-    SchemaGraph, Sending, ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure,
-    VerifiedStep, assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
+    ApplyOutcome, ApplyStage, CancelToken, Catalog, Column, ColumnDefinition, DbError, EditTarget,
+    Engine, Fetch, GraphCancel, Index, IndexKind, NamedDefinition, QueryResult, Reference,
+    Relation, RelationKind, RowBuilder, RowMatch, Schema, SchemaGraph, Sending, ServerConfig,
+    Shown, Sizes, SslMode, Statistics, StepKind, Stopped, Structure, VerifiedStep,
+    assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
     optional_cell, plain_error, required_cell,
 };
@@ -233,6 +234,118 @@ fn schema_relations_sql(engine: Engine, schema: &str) -> String {
 fn lists_lazily(engine: Engine, version: (u16, u16, u16)) -> bool {
     engine == Engine::MySql && version < (8, 0, 0)
 }
+
+/// Whether `engine` at `version` resolves relation metadata through `SHOW`
+/// statements instead of `information_schema` joins: MySQL before 8.0 has no
+/// data dictionary, so `information_schema.TABLES` / `STATISTICS` joins open
+/// every table's `.frm` and stall in `checking permissions` on large schemas.
+/// MariaDB and MySQL 8.0+ keep `information_schema`.
+fn uses_show_metadata(engine: Engine, version: (u16, u16, u16)) -> bool {
+    engine == Engine::MySql && version < (8, 0, 0)
+}
+
+/// Exact-match `LIKE` literal for `SHOW TABLE STATUS … LIKE …`: escapes LIKE
+/// wildcards (`\`, `%`, `_`) before quoting as a MySQL string literal.
+fn like_literal(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    Engine::MySql.quote_literal(&escaped)
+}
+
+fn show_tables_sql(schema: &str) -> String {
+    format!(
+        "SHOW FULL TABLES FROM {}",
+        Engine::MySql.quote_identifier(schema)
+    )
+}
+
+fn show_columns_sql(schema: &str, relation: &str) -> String {
+    format!(
+        "SHOW FULL COLUMNS FROM {}",
+        Engine::MySql.qualified(schema, relation)
+    )
+}
+
+fn show_index_sql(schema: &str, relation: &str) -> String {
+    format!(
+        "SHOW INDEX FROM {}",
+        Engine::MySql.qualified(schema, relation)
+    )
+}
+
+fn show_table_status_sql(schema: &str, relation: Option<&str>) -> String {
+    let db = Engine::MySql.quote_identifier(schema);
+    match relation {
+        Some(table) => format!("SHOW TABLE STATUS FROM {db} LIKE {}", like_literal(table)),
+        None => format!("SHOW TABLE STATUS FROM {db}"),
+    }
+}
+
+fn schema_relations_query(engine: Engine, version: (u16, u16, u16), schema: &str) -> String {
+    if uses_show_metadata(engine, version) {
+        show_tables_sql(schema)
+    } else {
+        schema_relations_sql(engine, schema)
+    }
+}
+
+fn structure_columns_query(
+    engine: Engine,
+    version: (u16, u16, u16),
+    schema: &str,
+    relation: &str,
+) -> String {
+    if uses_show_metadata(engine, version) {
+        show_columns_sql(schema, relation)
+    } else {
+        structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation)
+    }
+}
+
+fn structure_indexes_query(
+    engine: Engine,
+    version: (u16, u16, u16),
+    has_expression: bool,
+    schema: &str,
+    relation: &str,
+) -> String {
+    if uses_show_metadata(engine, version) {
+        show_index_sql(schema, relation)
+    } else {
+        structure_sql(&structure_indexes_sql(has_expression), schema, relation)
+    }
+}
+
+fn table_engine_query(
+    engine: Engine,
+    version: (u16, u16, u16),
+    schema: &str,
+    relation: &str,
+) -> String {
+    if uses_show_metadata(engine, version) {
+        show_table_status_sql(schema, Some(relation))
+    } else {
+        structure_sql(UNTRANSACTIONAL_SQL, schema, relation)
+    }
+}
+
+const STRUCTURE_FOREIGN_KEYS_WITH_NAME_SQL: &str = "
+SELECT CONSTRAINT_NAME AS constraint_name,
+       COLUMN_NAME AS column_name,
+       REFERENCED_TABLE_SCHEMA AS referenced_schema,
+       REFERENCED_TABLE_NAME AS referenced_table,
+       REFERENCED_COLUMN_NAME AS referenced_column
+FROM information_schema.KEY_COLUMN_USAGE
+WHERE TABLE_SCHEMA = {schema}
+  AND TABLE_NAME = {relation}
+  AND REFERENCED_TABLE_NAME IS NOT NULL
+ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION
+";
 
 fn sizes_sql(engine: Engine, names: Option<&[String]>) -> String {
     SIZES_SQL
@@ -587,6 +700,296 @@ fn assemble_indexes(result: &QueryResult) -> Result<Vec<Index>, DbError> {
     Ok(indexes)
 }
 
+/// Case-insensitive column lookup for `SHOW` result sets, whose column labels
+/// vary in casing across server versions (`Field`/`FIELD`, `Key_name`/`KEY_NAME`).
+fn cell_ci<'a>(result: &'a QueryResult, row: &'a super::Row, column: &str) -> Option<&'a str> {
+    let at = result
+        .columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(column))?;
+    row.get(at)
+}
+
+/// Whether `error` is MySQL's ER_WRONG_OBJECT (1347, `is not BASE TABLE`),
+/// returned when `SHOW INDEX` is asked of a view.
+fn is_not_base_table_error(error: &DbError) -> bool {
+    error.message.contains("is not BASE TABLE") || error.message.contains("1347")
+}
+
+fn assemble_show_tables(schema: &str, result: &QueryResult) -> Catalog {
+    let mut relations = Vec::new();
+    for row in &result.rows {
+        let Some(name) = row.get(0) else {
+            continue;
+        };
+        let kind = match row.get(1).unwrap_or("BASE TABLE") {
+            "VIEW" | "SYSTEM VIEW" => RelationKind::View,
+            "BASE TABLE" | "SYSTEM VERSIONED" => RelationKind::Table,
+            _ => continue,
+        };
+        relations.push(Relation {
+            name: name.to_string(),
+            kind,
+            partition_of: None,
+            size: None,
+            rows: None,
+        });
+    }
+    relations.sort_by(|a, b| a.name.cmp(&b.name));
+    Catalog {
+        schemas: vec![Schema {
+            name: schema.to_string(),
+            relations,
+            routines: Vec::new(),
+            sequences: Vec::new(),
+        }],
+        ..Catalog::default()
+    }
+}
+
+fn assemble_show_columns(result: &QueryResult) -> Result<Vec<ColumnDefinition>, DbError> {
+    let mut columns = Vec::with_capacity(result.rows.len());
+    for row in &result.rows {
+        let name = cell_ci(result, row, "Field")
+            .ok_or_else(|| plain_error("SHOW FULL COLUMNS returned no Field column.".into()))?;
+        let data_type = cell_ci(result, row, "Type").unwrap_or_default();
+        let nullable = cell_ci(result, row, "Null").is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+        let extra = cell_ci(result, row, "Extra").unwrap_or_default();
+        let raw_default = cell_ci(result, row, "Default");
+        let default = if extra.to_ascii_lowercase().contains("auto_increment") {
+            Some("AUTO_INCREMENT".to_string())
+        } else if extra.to_ascii_uppercase().contains("GENERATED") {
+            raw_default
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .or_else(|| Some(extra.to_string()))
+        } else {
+            raw_default.filter(|v| !v.is_empty()).map(str::to_string)
+        };
+        columns.push(ColumnDefinition {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            nullable,
+            default,
+        });
+    }
+    Ok(columns)
+}
+
+fn assemble_show_indexes(
+    result: &QueryResult,
+) -> Result<(Vec<Index>, Vec<NamedDefinition>), DbError> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, Vec<&super::Row>> = HashMap::new();
+    for row in &result.rows {
+        let Some(name) = cell_ci(result, row, "Key_name") else {
+            continue;
+        };
+        if !grouped.contains_key(name) {
+            order.push(name.to_string());
+        }
+        grouped.entry(name.to_string()).or_default().push(row);
+    }
+    order.sort();
+    let mut indexes = Vec::with_capacity(order.len());
+    let mut constraints = Vec::new();
+    for name in order {
+        let mut parts = grouped.remove(&name).unwrap_or_default();
+        parts.sort_by_key(|row| {
+            cell_ci(result, row, "Seq_in_index")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+        });
+        let unique = cell_ci(result, parts[0], "Non_unique") == Some("0");
+        let mut covered = Vec::new();
+        let mut key_parts = Vec::new();
+        for row in &parts {
+            let col = cell_ci(result, row, "Column_name");
+            if let Some(c) = col {
+                covered.push(c);
+            }
+            let expr = col
+                .or_else(|| cell_ci(result, row, "Expression"))
+                .unwrap_or("(expression)");
+            let mut part = expr.to_string();
+            if let Some(sub) = cell_ci(result, row, "Sub_part").filter(|s| !s.is_empty()) {
+                part.push('(');
+                part.push_str(sub);
+                part.push(')');
+            }
+            if cell_ci(result, row, "Collation") == Some("D") {
+                part.push_str(" DESC");
+            }
+            key_parts.push(part);
+        }
+        if unique {
+            let kind_label = if name == "PRIMARY" {
+                "PRIMARY KEY"
+            } else {
+                "UNIQUE"
+            };
+            constraints.push(NamedDefinition {
+                name: name.clone(),
+                definition: format!("{kind_label} ({})", covered.join(", ")),
+            });
+        }
+        indexes.push(Index {
+            kind: match () {
+                _ if name == "PRIMARY" => IndexKind::Primary,
+                _ if unique => IndexKind::Unique,
+                _ => IndexKind::Plain,
+            },
+            name,
+            columns: key_parts,
+            predicate: None,
+            definition: format!(
+                "{} ({})",
+                if unique { "UNIQUE INDEX" } else { "INDEX" },
+                covered.join(", ")
+            ),
+        });
+    }
+    Ok((indexes, constraints))
+}
+
+fn assemble_show_primary_key(result: &QueryResult) -> Vec<String> {
+    let mut parts: Vec<(u32, String)> = result
+        .rows
+        .iter()
+        .filter(|row| cell_ci(result, row, "Key_name") == Some("PRIMARY"))
+        .filter_map(|row| {
+            let col = cell_ci(result, row, "Column_name")?.to_string();
+            let seq = cell_ci(result, row, "Seq_in_index")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            Some((seq, col))
+        })
+        .collect();
+    parts.sort_by_key(|(seq, _)| *seq);
+    parts.into_iter().map(|(_, col)| col).collect()
+}
+
+fn assemble_show_engines(result: &QueryResult) -> HashMap<String, bool> {
+    result
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let engine = cell_ci(result, row, "Engine")?.to_ascii_lowercase();
+            let transactional =
+                cell_ci(result, row, "Transactions").is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+            Some((engine, transactional))
+        })
+        .collect()
+}
+
+fn assemble_show_table_status_engine(result: &QueryResult) -> Option<String> {
+    let row = result.rows.first()?;
+    cell_ci(result, row, "Engine")
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+}
+
+fn assemble_show_table_status_sizes(schema: &str, result: &QueryResult) -> Sizes {
+    let mut tables = HashMap::new();
+    for row in &result.rows {
+        if cell_ci(result, row, "Engine").is_none_or(str::is_empty) {
+            continue;
+        }
+        let Some(name) = cell_ci(result, row, "Name") else {
+            continue;
+        };
+        let data_len = cell_ci(result, row, "Data_length").and_then(|v| v.parse::<u64>().ok());
+        let idx_len = cell_ci(result, row, "Index_length").and_then(|v| v.parse::<u64>().ok());
+        let size_bytes = match (data_len, idx_len) {
+            (Some(d), Some(i)) => Some(d.saturating_add(i)),
+            _ => None,
+        };
+        let row_estimate = cell_ci(result, row, "Rows").and_then(|v| v.parse::<u64>().ok());
+        tables.insert(
+            name.to_string(),
+            Statistics {
+                size: size_bytes,
+                rows: row_estimate,
+            },
+        );
+    }
+    let mut sizes = Sizes::new();
+    if !tables.is_empty() {
+        sizes.insert(schema.to_string(), tables);
+    }
+    sizes
+}
+
+fn assemble_foreign_key_constraints(result: &QueryResult) -> Vec<NamedDefinition> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, (&str, Vec<&str>, Vec<&str>)> = HashMap::new();
+    for row in &result.rows {
+        let (Some(name), Some(col), Some(ref_table), Some(ref_col)) = (
+            optional_cell(result, row, "constraint_name"),
+            optional_cell(result, row, "column_name"),
+            optional_cell(result, row, "referenced_table"),
+            optional_cell(result, row, "referenced_column"),
+        ) else {
+            continue;
+        };
+        if !grouped.contains_key(name) {
+            order.push(name.to_string());
+        }
+        let entry = grouped
+            .entry(name.to_string())
+            .or_insert_with(|| (ref_table, Vec::new(), Vec::new()));
+        entry.1.push(col);
+        entry.2.push(ref_col);
+    }
+    order
+        .into_iter()
+        .filter_map(|name| {
+            let (ref_table, cols, ref_cols) = grouped.remove(&name)?;
+            Some(NamedDefinition {
+                name,
+                definition: format!(
+                    "FOREIGN KEY ({}) REFERENCES {ref_table} ({})",
+                    cols.join(", "),
+                    ref_cols.join(", ")
+                ),
+            })
+        })
+        .collect()
+}
+
+fn show_table_columns(
+    result: &QueryResult,
+    session_tz: &str,
+    system_tz: &str,
+) -> Option<Vec<TableColumn>> {
+    let fixed = fixed_time_zone(session_tz, system_tz);
+    let columns = result
+        .rows
+        .iter()
+        .map(|row| {
+            let name = cell_ci(result, row, "Field")?.to_string();
+            let raw_type = cell_ci(result, row, "Type")?;
+            // Strip length/attributes (e.g. `int(11) unsigned` -> `int`) to
+            // match `information_schema.COLUMNS.DATA_TYPE`.
+            let data_type = raw_type
+                .split(|c: char| c == '(' || c.is_ascii_whitespace())
+                .next()
+                .unwrap_or(raw_type)
+                .to_ascii_lowercase();
+            let extra = cell_ci(result, row, "Extra").unwrap_or_default();
+            let generated =
+                extra.contains("VIRTUAL GENERATED") || extra.contains("STORED GENERATED");
+            Some(TableColumn {
+                name,
+                zoned: data_type == "timestamp" && !fixed,
+                data_type,
+                generated,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!columns.is_empty()).then_some(columns)
+}
+
 /// A `mysql://` URL, read by dbdelve rather than by the driver.
 ///
 /// The driver has its own URL parser with a fixed key list, and it would refuse
@@ -786,6 +1189,37 @@ fn over(options: OptsBuilder, tls: Option<SslOpts>) -> OptsBuilder {
     }
 }
 
+/// Whether a server at `version` recognises the session statement-timeout
+/// variable: MySQL added `max_execution_time` in 5.7.8 and MariaDB added
+/// `max_statement_time` in 10.1.0.
+fn supports_statement_timeout(engine: Engine, version: (u16, u16, u16)) -> bool {
+    match engine {
+        Engine::MariaDb => version >= (10, 1, 0),
+        _ => version >= (5, 7, 8),
+    }
+}
+
+/// The session timeout statement for `engine` at `version`, or `None` when no
+/// timeout is asked for or the server is too old to know the variable (in
+/// which case [`Connection::deadline`] enforces it on the client side with
+/// `KILL QUERY`).
+fn timeout_statement(
+    statement_timeout: u32,
+    engine: Engine,
+    version: (u16, u16, u16),
+) -> Option<String> {
+    if statement_timeout == 0 || !supports_statement_timeout(engine, version) {
+        return None;
+    }
+    Some(match engine {
+        Engine::MariaDb => format!("SET SESSION max_statement_time = {statement_timeout}"),
+        _ => format!(
+            "SET SESSION max_execution_time = {}",
+            u64::from(statement_timeout) * 1_000
+        ),
+    })
+}
+
 /// What a profile's connection runs once at connect, as session defaults.
 ///
 /// The read-only hold comes first, for an agent's config
@@ -793,23 +1227,16 @@ fn over(options: OptsBuilder, tls: Option<SslOpts>) -> OptsBuilder {
 /// before any statement of its own. The timeout is never spliced into the
 /// user's own submission -- see `ServerConfig::statement_timeout` for what
 /// it does and does not bound. MySQL's `max_execution_time` counts
-/// milliseconds and MariaDB's `max_statement_time` seconds, and a server too
-/// old to know the variable fails the connect here rather than the statement
-/// later.
-fn init_statements(server: &ServerConfig, engine: Engine) -> Vec<String> {
+/// milliseconds (from 5.7.8) and MariaDB's `max_statement_time` seconds (from
+/// 10.1.0); older servers skip the variable and use [`Connection::deadline`].
+#[cfg(test)]
+fn init_statements(server: &ServerConfig, engine: Engine, version: (u16, u16, u16)) -> Vec<String> {
     let mut init = Vec::new();
     if server.read_only {
         init.extend(read_only_hold(engine));
     }
-    match server.statement_timeout {
-        0 => {}
-        seconds if engine == Engine::MariaDb => {
-            init.push(format!("SET SESSION max_statement_time = {seconds}"));
-        }
-        seconds => init.push(format!(
-            "SET SESSION max_execution_time = {}",
-            u64::from(seconds) * 1_000
-        )),
+    if let Some(timeout) = timeout_statement(server.statement_timeout, engine, version) {
+        init.push(timeout);
     }
     init
 }
@@ -829,8 +1256,28 @@ fn connect(
     let (mut connection, _) = open(server, engine, dial, false, |dial| {
         session_options(server, engine, dial)
     })?;
+    set_statement_timeout(&mut connection, server, engine)?;
     set_time_zone(&mut connection, server, engine)?;
     Ok(connection)
+}
+
+/// The profile's statement timeout on a session `open` just made, when the
+/// server's handshake version supports the session variable. Applied after
+/// `open` rather than in the driver's `init` because the version is not known
+/// until the handshake completes.
+fn set_statement_timeout(
+    connection: &mut Conn,
+    server: &ServerConfig,
+    engine: Engine,
+) -> Result<(), DbError> {
+    match timeout_statement(
+        server.statement_timeout,
+        engine,
+        connection.server_version(),
+    ) {
+        Some(statement) => replay(connection, &[statement]),
+        None => Ok(()),
+    }
 }
 
 /// The profile's session time zone on a session `open` just made. Never in
@@ -854,10 +1301,9 @@ fn set_time_zone(
 }
 
 fn session_options(server: &ServerConfig, engine: Engine, dial: Option<SocketAddr>) -> OptsBuilder {
-    let init = init_statements(server, engine);
-    match init.is_empty() {
-        true => base_options(server, dial),
-        false => base_options(server, dial).init(init),
+    match server.read_only.then(|| read_only_hold(engine)).flatten() {
+        Some(hold) => base_options(server, dial).init(vec![hold]),
+        None => base_options(server, dial),
     }
 }
 
@@ -941,9 +1387,19 @@ pub struct Connection {
     /// unread ([`super::Catalog::unread`]). MariaDB is never: its catalog read
     /// is left as it was.
     lists_lazily: bool,
+    /// Server version from the handshake, kept so metadata strategy decisions
+    /// (`uses_show_metadata`) need no lock.
+    server_version: (u16, u16, u16),
+    /// Cached `SHOW ENGINES` map (lowercased engine name -> transactional),
+    /// populated on first lookup on MySQL 5.x.
+    engines: Arc<OnceLock<HashMap<String, bool>>>,
     /// Connection id of an in-flight `sizes_session` so [`Self::cancel`] can
     /// `KILL QUERY` it too.
     sizes_cancel: Arc<Mutex<Option<u32>>>,
+    /// Client-side wall-clock timeout when a statement timeout is configured
+    /// on a server too old to support `max_execution_time` / `max_statement_time`.
+    /// Fires [`Self::cancel`] (`KILL QUERY`) on expiry.
+    client_timeout: Option<Duration>,
 }
 
 /// The profile's startup statements on `connection`, in the order written.
@@ -968,11 +1424,19 @@ impl Connection {
             let (mut connection, address) = open(server, engine, dial, true, |dial| {
                 session_options(server, engine, dial)
             })?;
+            set_statement_timeout(&mut connection, server, engine)?;
             set_time_zone(&mut connection, server, engine)?;
-            let lists_lazily = lists_lazily(engine, connection.server_version());
+            let version = connection.server_version();
+            let lists_lazily = lists_lazily(engine, version);
+            let client_timeout = (server.statement_timeout > 0
+                && !supports_statement_timeout(engine, version))
+            .then(|| Duration::from_secs(u64::from(server.statement_timeout)));
             Ok(Self {
                 lists_lazily,
+                server_version: version,
+                engines: Arc::default(),
                 sizes_cancel: Arc::default(),
+                client_timeout,
                 connection_id: connection.connection_id(),
                 server: server.clone(),
                 engine,
@@ -1037,6 +1501,7 @@ impl Connection {
         let reset = connection
             .reset()
             .map_err(|error| query_error(&error))
+            .and_then(|()| set_statement_timeout(connection, &self.server, self.engine))
             .and_then(|()| set_time_zone(connection, &self.server, self.engine))
             .and_then(|()| self.hold_and_replay(connection));
         if reset.is_err() {
@@ -1158,6 +1623,21 @@ impl Connection {
         main
     }
 
+    /// Arms the client-side statement timeout, when the server lacks the
+    /// timeout variable, until the returned sender is dropped. Fires
+    /// [`Self::cancel`] (`KILL QUERY`) on expiry, matching SQLite's timer.
+    fn deadline(&self) -> Option<std::sync::mpsc::Sender<()>> {
+        let limit = self.client_timeout?;
+        let connection = self.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if receiver.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = connection.cancel();
+            }
+        });
+        Some(sender)
+    }
+
     /// Run one statement verbatim, keeping what `fetch` asks for of its rows;
     /// see [`super::Connection::query`].
     ///
@@ -1214,6 +1694,7 @@ impl Connection {
         if !proceed() {
             return failed(plain_error("Cancelled before it was sent.".into()));
         }
+        let _deadline = self.deadline();
         if bound && let Err(error) = connection.select_db(&self.server.database) {
             return failed(super::unplaced(query_error(&error)));
         }
@@ -1286,6 +1767,43 @@ impl Connection {
             return Err(plain_error(super::CANCELLED_UNSENT.into()));
         }
         self.run(sql, false, Fetch::default(), false)
+    }
+
+    /// Cached `SHOW ENGINES` map (lowercased engine name -> transactional).
+    fn storage_engines(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> Result<&HashMap<String, bool>, DbError> {
+        if let Some(known) = self.engines.get() {
+            return Ok(known);
+        }
+        let result = self.internal_query_cancellable("SHOW ENGINES", cancel)?;
+        let map = assemble_show_engines(&result);
+        let _ = self.engines.set(map);
+        Ok(self.engines.get().expect("just set"))
+    }
+
+    /// Returns the table's storage engine on MySQL 5.x (None for a view or missing
+    /// table) and whether it is untransactional, using `SHOW TABLE STATUS` +
+    /// cached `SHOW ENGINES` without touching `information_schema.TABLES`.
+    fn show_table_engine(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(Option<String>, Option<String>), DbError> {
+        let status = self
+            .internal_query_cancellable(&show_table_status_sql(schema, Some(relation)), cancel)?;
+        let Some(engine_name) = assemble_show_table_status_engine(&status) else {
+            return Ok((None, None));
+        };
+        let engines = self.storage_engines(cancel)?;
+        let transactional = engines
+            .get(&engine_name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(false);
+        let reason = (!transactional).then(|| untransactional(&engine_name));
+        Ok((Some(engine_name), reason))
     }
 
     /// Whether the server refuses `probe` for want of a privilege
@@ -1383,6 +1901,7 @@ impl Connection {
         }
 
         let skip_edit = fetch.skip_edit_target;
+        let _deadline = self.deadline();
         let (mut result, probed) = match self.ran(&mut connection, sql, editable, fetch, false) {
             Ok(ran) => ran,
             Err(error) => return Err(rolled_back(&mut connection, sql, error)),
@@ -1390,6 +1909,7 @@ impl Connection {
 
         // The connection mutex is not reentrant and `edit_target` runs a catalog
         // query through it, so the lock has to go before the question is asked.
+        drop(_deadline);
         drop(held);
         drop(connection);
         if editable && !skip_edit {
@@ -1578,6 +2098,52 @@ impl Connection {
         let Some((schema, table)) = sole_table(probed) else {
             return (None, None);
         };
+        if uses_show_metadata(self.engine, self.server_version) {
+            let Ok((engine_name, reason)) = self.show_table_engine(&schema, &table, None) else {
+                return (None, None);
+            };
+            if let Some(reason) = reason {
+                return (None, Some(reason));
+            }
+            let indexes = match self.internal_query(&show_index_sql(&schema, &table)) {
+                Ok(indexes) => indexes,
+                Err(error) if is_not_base_table_error(&error) => QueryResult::default(),
+                Err(_) => return (None, None),
+            };
+            let key = assemble_show_primary_key(&indexes);
+            if !key.is_empty() {
+                return (resolve_edit_target(probed, &schema, &table, &key), None);
+            }
+            // A view has no storage engine and no base-table row to match.
+            if engine_name.is_none() {
+                return (None, None);
+            }
+            if let Err(why) = crate::sql::table_read_or_why(self.engine, sql) {
+                return (None, Some(why.reason().into()));
+            }
+            let Ok(columns_result) = self.internal_query(&show_columns_sql(&schema, &table)) else {
+                return (None, None);
+            };
+            let Ok(tz) =
+                self.internal_query("SELECT @@session.time_zone AS s, @@system_time_zone AS sys")
+            else {
+                return (None, None);
+            };
+            let session_tz = tz
+                .rows
+                .first()
+                .and_then(|row| row.get(0))
+                .unwrap_or_default();
+            let system_tz = tz
+                .rows
+                .first()
+                .and_then(|row| row.get(1))
+                .unwrap_or_default();
+            return match show_table_columns(&columns_result, session_tz, system_tz) {
+                Some(columns) => resolve_keyless_target(probed, &schema, &table, &columns),
+                None => (None, None),
+            };
+        }
         // An apply is verified inside a transaction, and its `ROLLBACK` is what
         // undoes a write that drifted, counted wrong or failed part way. On an
         // engine with none, that write stays and a kept draft sends it again.
@@ -1730,10 +2296,7 @@ impl Connection {
         };
         let own = listed.current.as_ref().filter(|name| drawn(name));
         let mut catalog = match own {
-            Some(own) => assemble_catalog(
-                self.internal_query_cancellable(&schema_relations_sql(self.engine, own), cancel)?,
-                QueryResult::default(),
-            )?,
+            Some(own) => self.schema_relations_with(own, cancel)?,
             None => Catalog::default(),
         };
         for name in listed.names.iter().filter(|name| drawn(name)) {
@@ -1756,8 +2319,29 @@ impl Connection {
 
     /// The relations of `schema`, a server-listed name, alone.
     pub fn schema_relations(&self, schema: &str) -> Result<Catalog, DbError> {
-        let relations = self.internal_query(&schema_relations_sql(self.engine, schema))?;
-        let mut catalog = assemble_catalog(relations, QueryResult::default())?;
+        self.schema_relations_with(schema, None)
+    }
+
+    pub fn schema_relations_cancellable(
+        &self,
+        schema: &str,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
+        self.schema_relations_with(schema, Some(cancel))
+    }
+
+    fn schema_relations_with(
+        &self,
+        schema: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Catalog, DbError> {
+        let query = schema_relations_query(self.engine, self.server_version, schema);
+        let relations = self.internal_query_cancellable(&query, cancel)?;
+        let mut catalog = if uses_show_metadata(self.engine, self.server_version) {
+            assemble_show_tables(schema, &relations)
+        } else {
+            assemble_catalog(relations, QueryResult::default())?
+        };
         if catalog.schemas.is_empty() {
             catalog.schemas.push(Schema {
                 name: schema.to_string(),
@@ -1880,6 +2464,15 @@ impl Connection {
         }
         let side = self.sizes_session()?;
         let _guard = self.track_sizes_cancel(side.connection_id);
+        if uses_show_metadata(self.engine, self.server_version) {
+            let mut sizes = Sizes::new();
+            for schema in schemas {
+                let result =
+                    side.internal_query_cancellable(&show_table_status_sql(schema, None), cancel)?;
+                sizes.extend(assemble_show_table_status_sizes(schema, &result));
+            }
+            return Ok(sizes);
+        }
         assemble_sizes(
             side.internal_query_cancellable(&sizes_sql(self.engine, Some(schemas)), cancel)?,
         )
@@ -1917,7 +2510,10 @@ impl Connection {
             startup: Arc::default(),
             held: self.held.clone(),
             lists_lazily: self.lists_lazily,
+            server_version: self.server_version,
+            engines: self.engines.clone(),
             sizes_cancel: Arc::default(),
+            client_timeout: self.client_timeout,
         })
     }
 
@@ -1954,18 +2550,43 @@ impl Connection {
         relation: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<Structure, DbError> {
-        let columns_result = self.internal_query_cancellable(
-            &structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation),
-            cancel,
-        )?;
-        let indexes = self.internal_query_cancellable(
-            &structure_sql(
-                &structure_indexes_sql(self.statistics_has_expression()),
-                schema,
-                relation,
-            ),
-            cancel,
-        )?;
+        let columns_sql =
+            structure_columns_query(self.engine, self.server_version, schema, relation);
+        let columns_result = self.internal_query_cancellable(&columns_sql, cancel)?;
+        if uses_show_metadata(self.engine, self.server_version) {
+            let indexes_sql =
+                structure_indexes_query(self.engine, self.server_version, false, schema, relation);
+            let indexes_result = match self.internal_query_cancellable(&indexes_sql, cancel) {
+                Ok(result) => result,
+                Err(error) if is_not_base_table_error(&error) => QueryResult::default(),
+                Err(error) => return Err(error),
+            };
+            let keys_result = self.internal_query_cancellable(
+                &structure_sql(STRUCTURE_FOREIGN_KEYS_WITH_NAME_SQL, schema, relation),
+                cancel,
+            )?;
+
+            let columns = assemble_show_columns(&columns_result)?;
+            let (indexes, mut constraints) = assemble_show_indexes(&indexes_result)?;
+            let foreign_keys = assemble_foreign_keys(&keys_result)?;
+            constraints.extend(assemble_foreign_key_constraints(&keys_result));
+            constraints.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok(Structure {
+                columns,
+                indexes,
+                constraints,
+                foreign_keys,
+                referenced_by: Vec::new(),
+            });
+        }
+        let indexes_sql = structure_indexes_query(
+            self.engine,
+            self.server_version,
+            self.statistics_has_expression(),
+            schema,
+            relation,
+        );
+        let indexes = self.internal_query_cancellable(&indexes_sql, cancel)?;
         let constraints = self.internal_query_cancellable(
             &structure_sql(
                 &STRUCTURE_CONSTRAINTS_SQL.replace("{columns}", CONSTRAINT_COLUMNS_SQL),
@@ -2615,7 +3236,7 @@ fn open_verified(
         .query_drop(opening)
         .map_err(|error| query_error(&error))?;
     // The transaction is the apply's own now, so a refusal ends it.
-    if let Err(error) = transactional_targets(connection, &tables, engine) {
+    if let Err(error) = transactional_targets(owner, connection, &tables) {
         if connection.query_drop("ROLLBACK").is_err() {
             let _ = owner.reset_session(connection);
         }
@@ -2631,10 +3252,11 @@ fn open_verified(
 /// from another session waits for it, so the engine checked is the engine the
 /// writes land in.
 fn transactional_targets(
+    owner: &Connection,
     connection: &mut Conn,
     tables: &[Vec<String>],
-    engine: Engine,
 ) -> Result<(), DbError> {
+    let engine = owner.engine;
     for table in tables {
         let (schema, relation) = match table.as_slice() {
             [schema, relation] => (schema.clone(), relation.clone()),
@@ -2654,8 +3276,38 @@ fn transactional_targets(
         connection
             .query_drop(metadata_lock_sql(engine, &schema, &relation))
             .map_err(|error| query_error(&error))?;
+        let engine_query =
+            table_engine_query(owner.engine, owner.server_version, &schema, &relation);
+        if uses_show_metadata(owner.engine, owner.server_version) {
+            let (status, _) =
+                owner.ran(connection, &engine_query, false, Fetch::default(), false)?;
+            if let Some(storage) = assemble_show_table_status_engine(&status) {
+                let engines = match owner.engines.get() {
+                    Some(map) => map,
+                    None => {
+                        let (shown, _) = owner.ran(
+                            connection,
+                            "SHOW ENGINES",
+                            false,
+                            Fetch::default(),
+                            false,
+                        )?;
+                        let _ = owner.engines.set(assemble_show_engines(&shown));
+                        owner.engines.get().expect("just set")
+                    }
+                };
+                if !engines
+                    .get(&storage.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    return Err(plain_error(untransactional(&storage)));
+                }
+            }
+            continue;
+        }
         let engines: Vec<String> = connection
-            .query(structure_sql(UNTRANSACTIONAL_SQL, &schema, &relation))
+            .query(engine_query)
             .map_err(|error| query_error(&error))?;
         if let Some(storage) = engines.first() {
             return Err(plain_error(untransactional(storage)));
@@ -4480,11 +5132,222 @@ ORDER BY 1, 2
     }
 
     #[test]
-    fn init_carries_the_timeout_and_never_the_time_zone() {
-        // The zone is user-typed text the server may refuse, and a refused
-        // init is retried in plaintext under `prefer`.
-        let init = |time_zone: Option<&str>| -> Vec<String> {
+    fn metadata_sql_chosen_by_engine_and_version() {
+        let show_cases = [(Engine::MySql, (5, 6, 21)), (Engine::MySql, (5, 7, 44))];
+        let info_schema_cases = [
+            (Engine::MySql, (8, 0, 36)),
+            (Engine::MariaDb, (10, 0, 38)),
+            (Engine::MariaDb, (10, 5, 23)),
+        ];
+
+        for (engine, version) in show_cases {
+            assert!(
+                uses_show_metadata(engine, version),
+                "{engine:?} {version:?} should use SHOW metadata"
+            );
+            let catalog = schema_relations_query(engine, version, "shop");
+            assert_eq!(catalog, "SHOW FULL TABLES FROM `shop`");
+            assert!(!catalog.contains("information_schema"));
+
+            let columns = structure_columns_query(engine, version, "shop", "orders");
+            assert_eq!(columns, "SHOW FULL COLUMNS FROM `shop`.`orders`");
+
+            let indexes = structure_indexes_query(engine, version, false, "shop", "orders");
+            assert_eq!(indexes, "SHOW INDEX FROM `shop`.`orders`");
+
+            let status = table_engine_query(engine, version, "shop", "orders");
+            assert_eq!(status, "SHOW TABLE STATUS FROM `shop` LIKE 'orders'");
+        }
+
+        for (engine, version) in info_schema_cases {
+            assert!(
+                !uses_show_metadata(engine, version),
+                "{engine:?} {version:?} should keep information_schema"
+            );
+            assert!(
+                schema_relations_query(engine, version, "shop")
+                    .contains("information_schema.TABLES"),
+                "{engine:?} {version:?}"
+            );
+            assert!(
+                structure_columns_query(engine, version, "shop", "orders")
+                    .contains("information_schema.COLUMNS"),
+                "{engine:?} {version:?}"
+            );
+            assert!(
+                structure_indexes_query(engine, version, false, "shop", "orders")
+                    .contains("information_schema.STATISTICS"),
+                "{engine:?} {version:?}"
+            );
+            assert!(
+                table_engine_query(engine, version, "shop", "orders")
+                    .contains("information_schema.TABLES"),
+                "{engine:?} {version:?}"
+            );
+        }
+
+        // Backticks inside identifiers are doubled, and LIKE wildcards escaped.
+        assert_eq!(show_tables_sql("my`db"), "SHOW FULL TABLES FROM `my``db`");
+        assert_eq!(
+            show_columns_sql("my`db", "a`b"),
+            "SHOW FULL COLUMNS FROM `my``db`.`a``b`"
+        );
+        assert_eq!(
+            show_index_sql("my`db", "a`b"),
+            "SHOW INDEX FROM `my``db`.`a``b`"
+        );
+        assert_eq!(
+            show_table_status_sql("my`db", Some("a_b%c\\d'e")),
+            "SHOW TABLE STATUS FROM `my``db` LIKE 'a\\\\_b\\\\%c\\\\\\\\d''e'"
+        );
+    }
+
+    #[test]
+    fn show_metadata_assemblers_handle_tables_columns_indexes_engines_and_sizes() {
+        let cols = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| Column {
+                    name: (*name).into(),
+                    data_type: None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let tables = QueryResult {
+            columns: cols(&["Tables_in_shop", "Table_type"]),
+            rows: crate::db::rows(vec![
+                vec![Some("z_view".into()), Some("VIEW".into())],
+                vec![Some("orders".into()), Some("BASE TABLE".into())],
+            ]),
+            ..QueryResult::default()
+        };
+        let catalog = assemble_show_tables("shop", &tables);
+        assert_eq!(catalog.schemas.len(), 1);
+        assert_eq!(catalog.schemas[0].relations[0].name, "orders");
+        assert_eq!(catalog.schemas[0].relations[0].kind, RelationKind::Table);
+        assert_eq!(catalog.schemas[0].relations[1].name, "z_view");
+        assert_eq!(catalog.schemas[0].relations[1].kind, RelationKind::View);
+
+        let columns_res = QueryResult {
+            columns: cols(&["Field", "Type", "Null", "Default", "Extra"]),
+            rows: crate::db::rows(vec![
+                vec![
+                    Some("id".into()),
+                    Some("int(11)".into()),
+                    Some("NO".into()),
+                    None,
+                    Some("auto_increment".into()),
+                ],
+                vec![
+                    Some("name".into()),
+                    Some("varchar(64)".into()),
+                    Some("YES".into()),
+                    Some("anon".into()),
+                    Some("".into()),
+                ],
+            ]),
+            ..QueryResult::default()
+        };
+        let assembled_cols = assemble_show_columns(&columns_res).unwrap();
+        assert_eq!(assembled_cols.len(), 2);
+        assert_eq!(assembled_cols[0].name, "id");
+        assert!(!assembled_cols[0].nullable);
+        assert_eq!(assembled_cols[0].default.as_deref(), Some("AUTO_INCREMENT"));
+        assert!(assembled_cols[1].nullable);
+        assert_eq!(assembled_cols[1].default.as_deref(), Some("anon"));
+
+        let index_res = QueryResult {
+            columns: cols(&[
+                "Table",
+                "Non_unique",
+                "Key_name",
+                "Seq_in_index",
+                "Column_name",
+                "Collation",
+                "Sub_part",
+            ]),
+            rows: crate::db::rows(vec![
+                vec![
+                    Some("orders".into()),
+                    Some("0".into()),
+                    Some("PRIMARY".into()),
+                    Some("1".into()),
+                    Some("id".into()),
+                    Some("A".into()),
+                    None,
+                ],
+                vec![
+                    Some("orders".into()),
+                    Some("1".into()),
+                    Some("idx_name".into()),
+                    Some("1".into()),
+                    Some("name".into()),
+                    Some("A".into()),
+                    Some("20".into()),
+                ],
+            ]),
+            ..QueryResult::default()
+        };
+        assert_eq!(assemble_show_primary_key(&index_res), ["id"]);
+        let (indexes, constraints) = assemble_show_indexes(&index_res).unwrap();
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].name, "PRIMARY");
+        assert_eq!(indexes[0].kind, IndexKind::Primary);
+        assert_eq!(indexes[1].name, "idx_name");
+        assert_eq!(indexes[1].columns, ["name(20)"]);
+        assert_eq!(constraints.len(), 1);
+        assert_eq!(constraints[0].definition, "PRIMARY KEY (id)");
+
+        let engines_res = QueryResult {
+            columns: cols(&["Engine", "Support", "Transactions"]),
+            rows: crate::db::rows(vec![
+                vec![
+                    Some("InnoDB".into()),
+                    Some("DEFAULT".into()),
+                    Some("YES".into()),
+                ],
+                vec![Some("MyISAM".into()), Some("YES".into()), Some("NO".into())],
+            ]),
+            ..QueryResult::default()
+        };
+        let engines = assemble_show_engines(&engines_res);
+        assert_eq!(engines.get("innodb"), Some(&true));
+        assert_eq!(engines.get("myisam"), Some(&false));
+
+        let status_res = QueryResult {
+            columns: cols(&["Name", "Engine", "Rows", "Data_length", "Index_length"]),
+            rows: crate::db::rows(vec![
+                vec![
+                    Some("orders".into()),
+                    Some("InnoDB".into()),
+                    Some("42".into()),
+                    Some("16384".into()),
+                    Some("8192".into()),
+                ],
+                vec![Some("z_view".into()), None, None, None, None],
+            ]),
+            ..QueryResult::default()
+        };
+        assert_eq!(
+            assemble_show_table_status_engine(&status_res).as_deref(),
+            Some("InnoDB")
+        );
+        let sizes = assemble_show_table_status_sizes("shop", &status_res);
+        let stat = &sizes["shop"]["orders"];
+        assert_eq!(stat.size, Some(24576));
+        assert_eq!(stat.rows, Some(42));
+        assert!(!sizes["shop"].contains_key("z_view"));
+    }
+
+    #[test]
+    fn init_carries_only_the_read_only_hold_and_never_the_timeout_or_time_zone() {
+        // The timeout depends on the server's handshake version and the zone is
+        // user-typed text the server may refuse; a refused `init` is retried in
+        // plaintext under `prefer`, so both run after `open`.
+        let init = |read_only: bool, time_zone: Option<&str>| -> Vec<String> {
             let server = ServerConfig {
+                read_only,
                 statement_timeout: 30,
                 time_zone: time_zone.map(str::to_string),
                 ..ServerConfig::default()
@@ -4493,40 +5356,268 @@ ORDER BY 1, 2
                 .get_init()
                 .to_vec()
         };
-        let expected = ["SET SESSION max_execution_time = 30000"];
-        assert_eq!(init(Some("Europe/Paris")), expected);
-        assert_eq!(init(None), expected);
+        assert!(init(false, Some("Europe/Paris")).is_empty());
+        assert!(init(false, None).is_empty());
+        assert_eq!(
+            init(true, Some("Europe/Paris")),
+            ["SET SESSION TRANSACTION READ ONLY"]
+        );
     }
 
     #[test]
-    fn a_read_only_hold_runs_at_connect() {
+    fn a_read_only_hold_and_versioned_timeout_run_at_connect() {
         let server = |read_only, statement_timeout| ServerConfig {
             read_only,
             statement_timeout,
             ..ServerConfig::default()
         };
+        // MySQL < 5.7.8 lacks `max_execution_time`; keep the read-only hold only.
+        for old_mysql in [(5, 6, 21), (5, 7, 7)] {
+            assert_eq!(
+                init_statements(&server(true, 30), Engine::MySql, old_mysql),
+                ["SET SESSION TRANSACTION READ ONLY"],
+                "MySQL {old_mysql:?}"
+            );
+            assert!(
+                init_statements(&server(false, 30), Engine::MySql, old_mysql).is_empty(),
+                "MySQL {old_mysql:?}"
+            );
+        }
+        // MySQL >= 5.7.8 sets `max_execution_time` in milliseconds after the hold.
+        for new_mysql in [(5, 7, 8), (8, 0, 36)] {
+            assert_eq!(
+                init_statements(&server(true, 30), Engine::MySql, new_mysql),
+                [
+                    "SET SESSION TRANSACTION READ ONLY",
+                    "SET SESSION max_execution_time = 30000"
+                ],
+                "MySQL {new_mysql:?}"
+            );
+            assert_eq!(
+                init_statements(&server(false, 30), Engine::MySql, new_mysql),
+                ["SET SESSION max_execution_time = 30000"],
+                "MySQL {new_mysql:?}"
+            );
+        }
+        // MariaDB < 10.1 lacks `max_statement_time`; keep the read-only hold only.
         assert_eq!(
-            init_statements(&server(true, 30), Engine::MySql),
-            [
-                "SET SESSION TRANSACTION READ ONLY",
-                "SET SESSION max_execution_time = 30000"
-            ]
-        );
-        assert_eq!(
-            init_statements(&server(true, 30), Engine::MariaDb),
-            [
-                "SET SESSION TRANSACTION READ ONLY",
-                "SET SESSION max_statement_time = 30"
-            ]
-        );
-        assert_eq!(
-            init_statements(&server(true, 0), Engine::MySql),
+            init_statements(&server(true, 30), Engine::MariaDb, (10, 0, 38)),
             ["SET SESSION TRANSACTION READ ONLY"]
         );
-        assert!(init_statements(&server(false, 0), Engine::MySql).is_empty());
+        assert!(init_statements(&server(false, 30), Engine::MariaDb, (10, 0, 38)).is_empty());
+        // MariaDB >= 10.1 sets `max_statement_time` in seconds after the hold.
+        for new_mariadb in [(10, 1, 0), (11, 4, 0)] {
+            assert_eq!(
+                init_statements(&server(true, 30), Engine::MariaDb, new_mariadb),
+                [
+                    "SET SESSION TRANSACTION READ ONLY",
+                    "SET SESSION max_statement_time = 30"
+                ],
+                "MariaDB {new_mariadb:?}"
+            );
+            assert_eq!(
+                init_statements(&server(false, 30), Engine::MariaDb, new_mariadb),
+                ["SET SESSION max_statement_time = 30"],
+                "MariaDB {new_mariadb:?}"
+            );
+        }
         assert_eq!(
-            init_statements(&server(false, 30), Engine::MariaDb),
-            ["SET SESSION max_statement_time = 30"]
+            init_statements(&server(true, 0), Engine::MySql, (8, 0, 36)),
+            ["SET SESSION TRANSACTION READ ONLY"]
+        );
+        assert!(init_statements(&server(false, 0), Engine::MySql, (8, 0, 36)).is_empty());
+    }
+
+    /// A MySQL 5.6 server lacks `max_execution_time`: `Connection::open` still
+    /// sends the read-only hold, skips the missing variable, and falls back to
+    /// the client-side timer firing `KILL QUERY` on a long read.
+    #[test]
+    fn client_timeout_cancels_a_long_read_on_an_older_server() {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+
+        fn write_packet(stream: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
+            let len = payload.len() as u32;
+            let header = [
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                seq,
+            ];
+            stream.write_all(&header).unwrap();
+            stream.write_all(payload).unwrap();
+            stream.flush().unwrap();
+        }
+
+        fn read_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+            let mut header = [0u8; 4];
+            if stream.read_exact(&mut header).is_err() {
+                return None;
+            }
+            let len = usize::from(header[0])
+                | (usize::from(header[1]) << 8)
+                | (usize::from(header[2]) << 16);
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).ok()?;
+            Some((header[3], payload))
+        }
+
+        fn write_single_cell(stream: &mut std::net::TcpStream, seq: u8, bytes: &[u8]) {
+            write_packet(stream, seq.wrapping_add(1), &[1]); // 1 column
+            #[rustfmt::skip]
+            let col_def = [
+                3, b'd', b'e', b'f', // catalog
+                0, 0, 0,             // schema, table, org_table
+                1, b'v',             // name
+                0,                   // org_name
+                0x0c,                // length of fixed-length fields
+                0x21, 0x00,          // charset utf8
+                0x10, 0x00, 0x00, 0x00, // column_length
+                0xfd,                // MYSQL_TYPE_VAR_STRING
+                0x00, 0x00,          // flags
+                0x00,                // decimals
+                0x00, 0x00,          // filler
+            ];
+            write_packet(stream, seq.wrapping_add(2), &col_def);
+            write_packet(stream, seq.wrapping_add(3), &[0xfe, 0, 0, 2, 0]); // EOF
+            let mut row = Vec::with_capacity(1 + bytes.len());
+            row.push(bytes.len() as u8);
+            row.extend_from_slice(bytes);
+            write_packet(stream, seq.wrapping_add(4), &row);
+            write_packet(stream, seq.wrapping_add(5), &[0xfe, 0, 0, 2, 0]); // EOF
+        }
+
+        fn send_handshake(stream: &mut std::net::TcpStream, connection_id: u32) {
+            let mut body = Vec::new();
+            body.push(0x0a); // protocol v10
+            body.extend_from_slice(b"5.6.21\0");
+            body.extend_from_slice(&connection_id.to_le_bytes());
+            body.extend_from_slice(&[1u8; 8]); // auth-plugin-data-part-1
+            body.push(0x00); // filler
+            // CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION
+            body.extend_from_slice(&0x8205u16.to_le_bytes());
+            body.push(0x21); // utf8_general_ci
+            body.extend_from_slice(&0x0002u16.to_le_bytes()); // SERVER_STATUS_AUTOCOMMIT
+            // CLIENT_PLUGIN_AUTH >> 16
+            body.extend_from_slice(&0x0008u16.to_le_bytes());
+            body.push(21); // auth_plugin_data_len
+            body.extend_from_slice(&[0u8; 10]); // reserved
+            body.extend_from_slice(&[2u8; 12]); // auth-plugin-data-part-2
+            body.push(0x00);
+            body.extend_from_slice(b"mysql_native_password\0");
+            write_packet(stream, 0, &body);
+            let _ = read_packet(stream); // HandshakeResponse41
+            write_packet(stream, 2, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]); // OK
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (kill_tx, kill_rx) = mpsc::channel::<()>();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_server = Arc::clone(&seen);
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: the agent read session.
+            let (mut main, _) = listener.accept().unwrap();
+            let seen_main = Arc::clone(&seen_server);
+            let main_thread = std::thread::spawn(move || {
+                send_handshake(&mut main, 42);
+                while let Some((seq, payload)) = read_packet(&mut main) {
+                    if payload.first() == Some(&0x01) {
+                        break; // COM_QUIT
+                    }
+                    if payload.first() != Some(&0x03) {
+                        write_packet(&mut main, seq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
+                        continue;
+                    }
+                    let sql = String::from_utf8_lossy(&payload[1..]).into_owned();
+                    seen_main.lock().unwrap().push(sql.clone());
+                    if sql == "SELECT 1" {
+                        // Stall until the client-side timer sends KILL QUERY 42.
+                        let _ = kill_rx.recv_timeout(Duration::from_secs(5));
+                        let mut err = vec![0xff];
+                        err.extend_from_slice(&1317u16.to_le_bytes());
+                        err.extend_from_slice(b"#70100Query execution was interrupted");
+                        write_packet(&mut main, seq.wrapping_add(1), &err);
+                    } else if sql.to_ascii_lowercase().contains("max_allowed_packet") {
+                        write_single_cell(&mut main, seq, b"4194304");
+                    } else if sql.to_ascii_uppercase().starts_with("SELECT ") {
+                        write_single_cell(&mut main, seq, b"");
+                    } else {
+                        write_packet(&mut main, seq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
+                    }
+                }
+            });
+
+            // Connection 2: the cancel socket opened by `Connection::deadline`.
+            let (mut cancel, _) = listener.accept().unwrap();
+            send_handshake(&mut cancel, 43);
+            while let Some((seq, payload)) = read_packet(&mut cancel) {
+                if payload.first() == Some(&0x01) {
+                    break;
+                }
+                if payload.first() == Some(&0x03) {
+                    let sql = String::from_utf8_lossy(&payload[1..]).into_owned();
+                    seen_server.lock().unwrap().push(sql.clone());
+                    if sql.to_ascii_lowercase().contains("max_allowed_packet") {
+                        write_single_cell(&mut cancel, seq, b"4194304");
+                    } else if sql.to_ascii_uppercase().starts_with("SELECT ") {
+                        write_single_cell(&mut cancel, seq, b"");
+                    } else {
+                        write_packet(&mut cancel, seq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
+                    }
+                    if sql == "KILL QUERY 42" {
+                        let _ = kill_tx.send(());
+                    }
+                }
+            }
+            main_thread.join().unwrap();
+        });
+
+        let config = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            user: "agent".into(),
+            sslmode: SslMode::Disable,
+            read_only: true,
+            statement_timeout: 1,
+            ..ServerConfig::default()
+        };
+        let connection =
+            Connection::open(&config, Engine::MySql).expect("5.6 connect should succeed");
+        let started = Instant::now();
+        let error = connection
+            .query("SELECT 1", Fetch::default())
+            .expect_err("the client-side timeout should interrupt the long read");
+        assert!(
+            error.message.contains("Query execution was interrupted"),
+            "{}",
+            error.message
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(connection);
+        server.join().unwrap();
+
+        let statements = seen.lock().unwrap();
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql == "SET SESSION TRANSACTION READ ONLY"),
+            "missing read-only hold: {statements:?}"
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|sql| sql.contains("max_execution_time")),
+            "5.6 should not receive max_execution_time: {statements:?}"
+        );
+        assert!(
+            statements.iter().any(|sql| sql == "KILL QUERY 42"),
+            "client timeout should fire KILL QUERY: {statements:?}"
         );
     }
 

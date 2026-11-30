@@ -2413,4 +2413,33 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn mysql_show_reads_pass_agent_gate() {
+        let statements = [
+            "SHOW INDEX FROM orders",
+            "SHOW INDEX FROM `shop`.`orders`",
+            "SHOW INDEXES FROM orders",
+            "SHOW KEYS FROM orders",
+            "SHOW COLUMNS FROM orders",
+            "SHOW FULL COLUMNS FROM `shop`.`orders`",
+            "SHOW TABLE STATUS",
+            "SHOW TABLE STATUS FROM `shop`",
+            "SHOW TABLE STATUS FROM `shop` LIKE 'orders'",
+            "SHOW TABLE STATUS LIKE 'orders'",
+            "SHOW CREATE TABLE orders",
+            "SHOW CREATE TABLE `shop`.`orders`",
+        ];
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for mode in Mode::ALL {
+                for sql in statements {
+                    assert_eq!(
+                        agent_gate(engine, sql, mode),
+                        AgentVerdict::Run,
+                        "{engine:?} {mode:?}: {sql}"
+                    );
+                }
+            }
+        }
+    }
 }

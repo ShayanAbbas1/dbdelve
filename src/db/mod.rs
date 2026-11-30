@@ -1499,15 +1499,14 @@ pub struct ServerConfig {
     /// answers cost is worth knowing, because they are not the same bargain:
     ///
     /// - Postgres sets `statement_timeout`, which bounds any statement.
-    /// - MySQL sets `max_execution_time`, which bounds **read-only `SELECT`s
-    ///   only** -- a runaway `UPDATE` or `ALTER` runs to completion and Cancel
-    ///   is the only recourse against it. The server has also only had the
-    ///   variable since 5.7.8, so asking for a timeout on an older one fails the
-    ///   connect rather than the statement.
-    /// - MariaDB sets `max_statement_time`, in seconds, which bounds any
-    ///   statement, as Postgres's does. Before 10.1 the variable does not
-    ///   exist, so asking for a timeout there fails the connect as it does on
-    ///   an old MySQL.
+    /// - MySQL sets `max_execution_time` from 5.7.8 on, which bounds
+    ///   **read-only `SELECT`s only** -- a runaway `UPDATE` or `ALTER` runs to
+    ///   completion and Cancel is the only recourse against it. Older servers
+    ///   lack the variable and get a client-side timer firing `KILL QUERY`
+    ///   instead.
+    /// - MariaDB sets `max_statement_time`, in seconds, from 10.1 on, which
+    ///   bounds any statement, as Postgres's does. Older servers lack the
+    ///   variable and fall back to the same client-side `KILL QUERY` timer.
     /// - SQLite has no such setting and gets a wall-clock timer firing
     ///   [`Connection::cancel`]'s interrupt instead, so it counts time a
     ///   statement spent blocked on a lock as readily as time it spent scanning.
@@ -3041,6 +3040,32 @@ impl Connection {
             Self::MongoDb(connection) => connection.catalog_cancellable(cancel),
             Self::Redis(connection) => connection.catalog(),
             Self::External(connection) => connection.catalog(),
+        }?;
+        Ok(shown.narrow_catalog(catalog))
+    }
+
+    /// [`Self::schema_relations`] that honours `cancel`.
+    pub fn schema_relations_cancellable(
+        &self,
+        schema: &str,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        let catalog = match self {
+            Self::MySql(connection) => connection.schema_relations_cancellable(schema, cancel),
+            Self::Postgres(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_)
+            | Self::External(_) => Ok(Catalog::default()),
         }?;
         Ok(shown.narrow_catalog(catalog))
     }

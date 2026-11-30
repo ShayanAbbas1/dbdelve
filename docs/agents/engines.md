@@ -232,12 +232,13 @@ Decided, and not to be re-litigated:
   reset took any open transaction and temp tables with it.
 - **A statement timeout is one number per profile, applied at connect**, and
   each engine buys something different with it. Postgres's `statement_timeout`
-  bounds any statement; MySQL's `max_execution_time` bounds read-only `SELECT`s
-  only, so a runaway `UPDATE` or `ALTER` there is Cancel's problem alone, and a
-  server older than 5.7.8 fails the connect rather than the statement;
-  MariaDB's `max_statement_time` bounds any statement, as Postgres's does (an
-  interrupted `DO` there is only a warning, so its live test bounds a `SET`),
-  and a server older than 10.1 lacks it and fails the connect the same way;
+  bounds any statement; MySQL's `max_execution_time` (from 5.7.8) bounds
+  read-only `SELECT`s only, so a runaway `UPDATE` or `ALTER` there is Cancel's
+  problem alone, and older servers skip the variable and use a client-side
+  timer firing `KILL QUERY`; MariaDB's `max_statement_time` (from 10.1) bounds
+  any statement, as Postgres's does (an interrupted `DO` there is only a
+  warning, so its live test bounds a `SET`), and older servers fall back to the
+  same client-side `KILL QUERY` timer;
   SQLite has no such setting and gets a wall-clock timer firing
   `sqlite3_interrupt`, which counts waiting on a lock the same as scanning; SQL
   Server has none either and gets a timer around the run, which stops the
