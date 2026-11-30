@@ -2659,17 +2659,17 @@ impl ResultGrid {
         }
         // An arrow, a tab or a sorting header click: each moves the ring off
         // the cells picked onto its own row, as `up` and `down` do. Rows the
-        // gutter picked stay picked. Rows a toggle emptied leave no
-        // selection, so the ring's row is the one.
-        if !self.cell_picks.is_empty()
-            || !self.selected_cols.is_empty()
-            || self.selected_rows.is_empty()
-        {
-            self.selected_rows.clear();
+        // gutter or a plain click picked stay picked. Rows a toggle emptied
+        // leave no selection, so the ring's row is the one.
+        let row = self.active.map_or(0, |(row, _)| row);
+        if self.picks_cells() {
+            self.selected_rows = std::collections::BTreeSet::from([row]);
+            self.row_selection_anchor = Some(row);
+        } else if self.selected_rows.is_empty() {
             self.row_selection_anchor = None;
         }
         self.clear_cell_selection();
-        self.set_active(self.active.map_or(0, |(row, _)| row), col);
+        self.set_active(row, col);
     }
 
     /// Move the ring to a cell. An input open on some other cell goes with it:
@@ -9295,7 +9295,8 @@ mod tests {
         grid.click_cell(3, 3, false, true);
         grid.select_col(2);
         assert_eq!(grid.covered(), None);
-        assert_eq!(grid.selected_row_indices(), vec![3]);
+        assert_eq!(grid.selected_rows, [3].into());
+        assert_eq!(grid.row_selection_anchor, Some(3));
         assert_eq!(
             grid.copy().and_then(|item| item.text()).as_deref(),
             Some("email3")
@@ -9306,6 +9307,19 @@ mod tests {
         grid.rows_from_gutter = true;
         grid.select_col(1);
         assert_eq!(grid.selected_row_indices(), vec![0, 1, 2]);
+    }
+
+    /// A plain click keeps its row through an arrow, so the gutter extends
+    /// from it.
+    #[test]
+    fn an_arrow_after_a_plain_click_keeps_its_row_for_the_gutter() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 2, false, false);
+        grid.select_col(3);
+        assert_eq!(grid.selected_rows, [1].into());
+        assert_eq!(grid.row_selection_anchor, Some(1));
+        grid.click_row(3, true, false);
+        assert_eq!(grid.selected_row_indices(), vec![1, 2, 3]);
     }
 
     #[test]
