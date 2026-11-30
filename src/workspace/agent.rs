@@ -628,7 +628,12 @@ pub(crate) fn tool_approval_source(tool: Tool, args: &CallArgs) -> String {
 
 fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
     match tool {
+        Tool::ListDatabases => AgentWork::Databases,
         Tool::DescribeTable => AgentWork::Structure {
+            schema: args.schema.unwrap_or_default(),
+            table: args.table.unwrap_or_default(),
+        },
+        Tool::ShowDdl => AgentWork::Ddl {
             schema: args.schema.unwrap_or_default(),
             table: args.table.unwrap_or_default(),
         },
@@ -640,6 +645,10 @@ fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
         },
         Tool::ListRelationships => AgentWork::Relationships {
             schema: args.schema.unwrap_or_default(),
+        },
+        Tool::ListReferences => AgentWork::References {
+            schema: args.schema.unwrap_or_default(),
+            table: args.table.unwrap_or_default(),
         },
         Tool::ListRoutines => AgentWork::Routines {
             schema: args.schema.unwrap_or_default(),
@@ -2414,10 +2423,13 @@ impl Workspace {
             Inbound::Call {
                 tool:
                     tool @ (Tool::SearchSchema
+                    | Tool::ListDatabases
                     | Tool::ListSchemas
                     | Tool::ListTables
                     | Tool::DescribeTable
+                    | Tool::ShowDdl
                     | Tool::ListRelationships
+                    | Tool::ListReferences
                     | Tool::ListRoutines
                     | Tool::DescribeRoutine),
                 id,

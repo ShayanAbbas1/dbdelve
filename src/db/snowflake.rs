@@ -692,9 +692,17 @@ impl Connection {
     /// No session means no current database to ask the server for: it is the
     /// one every request names.
     pub fn databases(&self) -> Result<Databases, DbError> {
+        self.databases_with(None)
+    }
+
+    pub fn databases_cancellable(&self, cancel: &CancelToken) -> Result<Databases, DbError> {
+        self.databases_with(Some(cancel))
+    }
+
+    fn databases_with(&self, cancel: Option<&CancelToken>) -> Result<Databases, DbError> {
         Ok(Databases {
             current: Some(self.config.stored_database()),
-            ..assemble_databases(&self.internal_query("SHOW DATABASES")?)?
+            ..assemble_databases(&self.internal_query_with("SHOW DATABASES", cancel)?)?
         })
     }
 
@@ -1299,6 +1307,26 @@ impl Connection {
     /// Named from the database down, like a `SHOW`, so the answer does not
     /// hang on which database the request's field resolves a schema in.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
+        self.ddl_with(schema, relation, kind, None)
+    }
+
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: &CancelToken,
+    ) -> Result<String, DbError> {
+        self.ddl_with(schema, relation, kind, Some(cancel))
+    }
+
+    fn ddl_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, DbError> {
         let kind = match kind {
             RelationKind::View | RelationKind::MaterializedView => "VIEW",
             RelationKind::Table
@@ -1306,7 +1334,7 @@ impl Connection {
             | RelationKind::ForeignTable
             | RelationKind::Dictionary => "TABLE",
         };
-        self.get_ddl(kind, schema, relation)
+        self.get_ddl(kind, schema, relation, cancel)
     }
 
     /// `GET_DDL('SEQUENCE', ..)`, named from the database down like
@@ -1315,20 +1343,29 @@ impl Connection {
     /// `live_a_sequences_ddl_comes_from_get_ddl` advances the counter first to
     /// settle it.
     pub fn sequence_ddl(&self, schema: &str, name: &str) -> Result<String, DbError> {
-        self.get_ddl("SEQUENCE", schema, name)
+        self.get_ddl("SEQUENCE", schema, name, None)
     }
 
     /// `kind` is one of `GET_DDL`'s object types, a fixed word and not a name.
-    fn get_ddl(&self, kind: &str, schema: &str, name: &str) -> Result<String, DbError> {
+    fn get_ddl(
+        &self,
+        kind: &str,
+        schema: &str,
+        name: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, DbError> {
         let name = format!(
             "{}.{}",
             Engine::Snowflake.qualified(&self.config.stored_database(), schema),
             Engine::Snowflake.quote_identifier(name)
         );
-        let result = self.internal_query(&format!(
-            "SELECT GET_DDL('{kind}', {})",
-            Engine::Snowflake.quote_literal(&name)
-        ))?;
+        let result = self.internal_query_with(
+            &format!(
+                "SELECT GET_DDL('{kind}', {})",
+                Engine::Snowflake.quote_literal(&name)
+            ),
+            cancel,
+        )?;
         result
             .rows
             .first()

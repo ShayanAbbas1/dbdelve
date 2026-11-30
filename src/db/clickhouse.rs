@@ -842,6 +842,10 @@ impl Connection {
         assemble_databases(&self.internal_query(DATABASES_SQL)?)
     }
 
+    pub fn databases_cancellable(&self, cancel: &CancelToken) -> Result<Databases, DbError> {
+        assemble_databases(&self.internal_query_cancellable(DATABASES_SQL, cancel)?)
+    }
+
     /// The databases holding something the catalog reads, the server's own
     /// left out: what the unfiltered tree draws.
     pub fn catalog_databases(&self) -> Result<Databases, DbError> {
@@ -891,18 +895,24 @@ impl Connection {
         Ok(structure)
     }
 
-    pub fn ddl(
+    pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
+        self.ddl_cancellable(schema, relation, kind, &CancelToken::default())
+    }
+
+    pub fn ddl_cancellable(
         &self,
         schema: &str,
         relation: &str,
         _kind: RelationKind,
+        cancel: &CancelToken,
     ) -> Result<String, DbError> {
         let name = format!(
             "{}.{}",
             Engine::ClickHouse.quote_identifier(schema),
             Engine::ClickHouse.quote_identifier(relation)
         );
-        let result = self.internal_query(&format!("SHOW CREATE TABLE {name}"))?;
+        let result =
+            self.internal_query_cancellable(&format!("SHOW CREATE TABLE {name}"), cancel)?;
         result
             .rows
             .first()

@@ -312,15 +312,17 @@ fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, Cal
             "`list_connections` takes no arguments.",
             None,
         )),
-        Tool::ListSchemas => match (arguments.len(), arguments.get("connection")) {
-            (1, Some(serde_json::Value::String(name))) => {
-                Ok((tool, Some(name.clone()), CallArgs::default()))
+        Tool::ListDatabases | Tool::ListSchemas => {
+            match (arguments.len(), arguments.get("connection")) {
+                (1, Some(serde_json::Value::String(name))) => {
+                    Ok((tool, Some(name.clone()), CallArgs::default()))
+                }
+                _ => Err(ErrorData::invalid_params(
+                    format!("`{}` takes one string argument, `connection`.", tool.name()),
+                    None,
+                )),
             }
-            _ => Err(ErrorData::invalid_params(
-                "`list_schemas` takes one string argument, `connection`.",
-                None,
-            )),
-        },
+        }
         Tool::ListTables => match (
             arguments.len(),
             arguments.get("connection"),
@@ -341,7 +343,7 @@ fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, Cal
                 None,
             )),
         },
-        Tool::DescribeTable => match (
+        Tool::DescribeTable | Tool::ShowDdl | Tool::ListReferences => match (
             arguments.len(),
             arguments.get("connection"),
             arguments.get("schema"),
@@ -362,7 +364,10 @@ fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, Cal
                 },
             )),
             _ => Err(ErrorData::invalid_params(
-                "`describe_table` takes three string arguments, `connection`, `schema` and `table`.",
+                format!(
+                    "`{}` takes three string arguments, `connection`, `schema` and `table`.",
+                    tool.name()
+                ),
                 None,
             )),
         },
@@ -1314,21 +1319,8 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
             let listed = client.request("tools/list", json!({})).await;
-            assert_eq!(
-                listed_names(&listed),
-                [
-                    "list_connections",
-                    "search_schema",
-                    "list_schemas",
-                    "list_tables",
-                    "describe_table",
-                    "list_relationships",
-                    "list_routines",
-                    "describe_routine",
-                    "execute_sql",
-                    "explain_query"
-                ]
-            );
+            let expected: Vec<&str> = Tool::ALL.into_iter().map(Tool::name).collect();
+            assert_eq!(listed_names(&listed), expected);
         });
     }
 
@@ -1353,21 +1345,8 @@ mod tests {
             let listed = client
                 .request("tools/list", json!({"_meta": modern_meta()}))
                 .await;
-            assert_eq!(
-                listed_names(&listed),
-                [
-                    "list_connections",
-                    "search_schema",
-                    "list_schemas",
-                    "list_tables",
-                    "describe_table",
-                    "list_relationships",
-                    "list_routines",
-                    "describe_routine",
-                    "execute_sql",
-                    "explain_query"
-                ]
-            );
+            let expected: Vec<&str> = Tool::ALL.into_iter().map(Tool::name).collect();
+            assert_eq!(listed_names(&listed), expected);
         });
     }
 

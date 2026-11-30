@@ -321,16 +321,22 @@ pub(crate) enum AgentWork {
         sql: String,
         approved: Option<Approved>,
     },
+    /// The agent connection's databases on the server and which one is current.
+    Databases,
     /// The agent connection's catalog: its schemas, or with `schema` the
     /// relations of that one. DBDelve reads it through the driver and sends no
     /// statement of its own for it.
     Catalog { schema: Option<String> },
     /// One relation's definition, read through the driver like the catalog.
     Structure { schema: String, table: String },
+    /// One relation's CREATE statement (DDL), read through the driver.
+    Ddl { schema: String, table: String },
     /// The catalog's schema, relation and routine names that match `query`.
     Search { query: String },
     /// One schema's foreign keys, read in bulk as the ER diagram reads them.
     Relationships { schema: String },
+    /// Incoming single-column foreign keys pointing at `schema.table`.
+    References { schema: String, table: String },
     /// One schema's routines by signature, or with `routine` the definitions
     /// of every one of that name.
     Routines {
@@ -346,11 +352,14 @@ impl AgentWork {
     fn tool(&self) -> Tool {
         match self {
             AgentWork::Query { .. } => Tool::ExecuteSql,
+            AgentWork::Databases => Tool::ListDatabases,
             AgentWork::Catalog { schema: None } => Tool::ListSchemas,
             AgentWork::Catalog { schema: Some(_) } => Tool::ListTables,
             AgentWork::Structure { .. } => Tool::DescribeTable,
+            AgentWork::Ddl { .. } => Tool::ShowDdl,
             AgentWork::Search { .. } => Tool::SearchSchema,
             AgentWork::Relationships { .. } => Tool::ListRelationships,
+            AgentWork::References { .. } => Tool::ListReferences,
             AgentWork::Routines { routine: None, .. } => Tool::ListRoutines,
             AgentWork::Routines {
                 routine: Some(_), ..
@@ -372,10 +381,13 @@ impl AgentWork {
         match self {
             AgentWork::Query { sql, .. } => Some(sql.clone()),
             AgentWork::Explain { statement } => Some(statement.clone()),
-            AgentWork::Catalog { .. }
+            AgentWork::Databases
+            | AgentWork::Catalog { .. }
             | AgentWork::Structure { .. }
+            | AgentWork::Ddl { .. }
             | AgentWork::Search { .. }
             | AgentWork::Relationships { .. }
+            | AgentWork::References { .. }
             | AgentWork::Routines { .. } => None,
         }
     }
@@ -406,10 +418,13 @@ fn no_longer_admitted(
     let sql = match &waiting.work {
         AgentWork::Query { sql, .. } => sql,
         AgentWork::Explain { statement } => statement,
-        AgentWork::Catalog { .. }
+        AgentWork::Databases
+        | AgentWork::Catalog { .. }
         | AgentWork::Structure { .. }
+        | AgentWork::Ddl { .. }
         | AgentWork::Search { .. }
         | AgentWork::Relationships { .. }
+        | AgentWork::References { .. }
         | AgentWork::Routines { .. } => return None,
     };
     let version = waiting
@@ -972,7 +987,7 @@ impl Workspace {
         // whether it was a schema or a relation.
         let tool = lane.running.as_ref().map(|running| running.tool);
         let not_found = match tool {
-            Some(Tool::DescribeTable) => NOT_IN_CATALOG,
+            Some(Tool::DescribeTable | Tool::ShowDdl | Tool::ListReferences) => NOT_IN_CATALOG,
             Some(Tool::DescribeRoutine) => NO_SUCH_ROUTINE,
             _ => NO_SUCH_SCHEMA,
         };
@@ -1281,6 +1296,14 @@ fn run_work(
 ) -> Ran {
     match work {
         AgentWork::Query { sql, .. } => read_on(connection, hidden, &sql, cancel, engine),
+        AgentWork::Databases => {
+            let listed = list_databases(&connection, engine, cancel);
+            Ran::Listed {
+                connection,
+                hidden,
+                listed,
+            }
+        }
         AgentWork::Catalog { schema } => list_on(
             connection,
             hidden,
@@ -1299,6 +1322,14 @@ fn run_work(
             engine.agent_catalog_note(),
             cancel,
         ),
+        AgentWork::Ddl { schema, table } => {
+            let listed = show_ddl(&connection, &schema, &table, cancel);
+            Ran::Listed {
+                connection,
+                hidden,
+                listed,
+            }
+        }
         AgentWork::Search { query } => {
             let listed = search(&connection, &query, engine.agent_catalog_note(), cancel);
             Ran::Listed {
@@ -1309,6 +1340,14 @@ fn run_work(
         }
         AgentWork::Relationships { schema } => {
             let listed = relationships(&connection, &schema, engine, cancel);
+            Ran::Listed {
+                connection,
+                hidden,
+                listed,
+            }
+        }
+        AgentWork::References { schema, table } => {
+            let listed = list_references(&connection, &schema, &table, cancel);
             Ran::Listed {
                 connection,
                 hidden,
@@ -1569,6 +1608,109 @@ fn search(
         text,
         rows: (shown, Total::Exact(matched)),
     }))
+}
+
+/// The reply for `list_databases`: every database on the server and whether it
+/// is the connection's current one.
+fn list_databases(
+    connection: &Connection,
+    engine: Engine,
+    cancel: &CancelToken,
+) -> Result<Option<Listing>, DbError> {
+    let databases =
+        connection.databases_cancellable(engine, &crate::db::Shown::everything(), cancel)?;
+    let count = databases.names.len();
+    let rows: Vec<_> = databases
+        .names
+        .iter()
+        .map(|name| {
+            let current = databases.current.as_deref() == Some(name.as_str());
+            vec![Some(name.clone()), Some(current.to_string())]
+        })
+        .collect();
+    let mut table = table_of_names(&["name", "current"], rows);
+    table.label = "databases";
+    let (text, shown) = result::text_shown(&[table], 0, None);
+    Ok(Some(Listing::shown(text, shown, count)))
+}
+
+/// Look up `schema.table` in the catalog, loading `schema` lazily when it is
+/// unread (MySQL 5.x), and return its [`RelationKind`] or `None` if absent.
+fn relation_kind_in_catalog(
+    connection: &Connection,
+    schema: &str,
+    table: &str,
+    cancel: &CancelToken,
+) -> Result<Option<RelationKind>, DbError> {
+    let mut catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel)?;
+    if catalog.unread.contains_key(schema) {
+        let loaded = connection.schema_relations_cancellable(
+            schema,
+            &crate::db::Shown::everything(),
+            cancel,
+        )?;
+        catalog.read_relations(schema, loaded);
+    }
+    Ok(catalog
+        .schemas
+        .iter()
+        .find(|held| held.name == schema)
+        .and_then(|held| {
+            held.relations
+                .iter()
+                .find(|relation| relation.name == table)
+                .map(|relation| relation.kind)
+        }))
+}
+
+/// The reply for `show_ddl`: the CREATE statement for `schema.table`, once the
+/// catalog holds both by exact name. Returned as raw text clipped to
+/// [`result::RESULT_BUDGET`] rather than inside a table cell (which clips at
+/// 2,000 characters).
+fn show_ddl(
+    connection: &Connection,
+    schema: &str,
+    table: &str,
+    cancel: &CancelToken,
+) -> Result<Option<Listing>, DbError> {
+    let Some(kind) = relation_kind_in_catalog(connection, schema, table, cancel)? else {
+        return Ok(None);
+    };
+    let ddl = connection.ddl_cancellable(schema, table, kind, cancel)?;
+    let (text, kept) = result::clipped_kept(&ddl, result::RESULT_BUDGET);
+    let shown = usize::from(kept == ddl.len());
+    Ok(Some(Listing::shown(text, shown, 1)))
+}
+
+/// The reply for `list_references`: every single-column foreign key across
+/// schemas pointing at `schema.table`, once the catalog holds both by exact
+/// name.
+fn list_references(
+    connection: &Connection,
+    schema: &str,
+    table: &str,
+    cancel: &CancelToken,
+) -> Result<Option<Listing>, DbError> {
+    if relation_kind_in_catalog(connection, schema, table, cancel)?.is_none() {
+        return Ok(None);
+    }
+    let refs = connection.references_cancellable(schema, table, cancel)?;
+    let count = refs.len();
+    let rows: Vec<_> = refs
+        .into_iter()
+        .map(|reference| {
+            vec![
+                Some(reference.schema),
+                Some(reference.table),
+                Some(reference.column),
+                Some(reference.referenced_column),
+            ]
+        })
+        .collect();
+    let mut table = table_of_names(&["schema", "table", "column", "referenced_column"], rows);
+    table.label = "references";
+    let (text, shown) = result::text_shown(&[table], 0, None);
+    Ok(Some(Listing::shown(text, shown, count)))
 }
 
 /// The reply for `list_relationships`: one row per foreign key of `schema`,
@@ -2924,6 +3066,85 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        drop(connection);
+        std::fs::remove_dir_all(&dir).expect("the directory goes");
+    }
+
+    #[test]
+    fn show_ddl_returns_create_statement_for_tables_and_views_and_rejects_unknown() {
+        let (connection, dir) = agent_sqlite("show-ddl", SHOP);
+        let cancel = CancelToken::default();
+
+        let table_ddl = show_ddl(&connection, "main", "orders", &cancel)
+            .expect("table ddl succeeds")
+            .expect("orders is in catalog");
+        assert_eq!(table_ddl.rows, (1, Total::Exact(1)));
+        assert!(
+            table_ddl.text.contains("CREATE TABLE orders"),
+            "{}",
+            table_ddl.text
+        );
+
+        let view_ddl = show_ddl(&connection, "main", "recent_orders", &cancel)
+            .expect("view ddl succeeds")
+            .expect("recent_orders is in catalog");
+        assert!(
+            view_ddl.text.contains("CREATE VIEW recent_orders"),
+            "{}",
+            view_ddl.text
+        );
+
+        assert!(
+            show_ddl(&connection, "main", "does_not_exist", &cancel)
+                .unwrap()
+                .is_none()
+        );
+        drop(connection);
+        std::fs::remove_dir_all(&dir).expect("the directory goes");
+    }
+
+    #[test]
+    fn list_references_lists_incoming_foreign_keys_and_rejects_unknown() {
+        let (connection, dir) = agent_sqlite("list-references", SHOP);
+        let cancel = CancelToken::default();
+
+        let listing = list_references(&connection, "main", "orders", &cancel)
+            .expect("references succeed")
+            .expect("orders is in catalog");
+        assert_eq!(listing.rows, (1, Total::Exact(1)), "{}", listing.text);
+        assert!(listing.text.contains("references:"), "{}", listing.text);
+        assert!(
+            listing
+                .text
+                .contains(r#"["main","order_items","order_id","id"]"#),
+            "{}",
+            listing.text
+        );
+
+        let none = list_references(&connection, "main", "customers", &cancel)
+            .expect("references succeed")
+            .expect("customers is in catalog");
+        assert_eq!(none.rows, (0, Total::Exact(0)));
+
+        assert!(
+            list_references(&connection, "main", "nope", &cancel)
+                .unwrap()
+                .is_none()
+        );
+        drop(connection);
+        std::fs::remove_dir_all(&dir).expect("the directory goes");
+    }
+
+    #[test]
+    fn list_databases_returns_databases_table() {
+        let (connection, dir) = agent_sqlite("list-databases", SHOP);
+        let cancel = CancelToken::default();
+
+        let listing = list_databases(&connection, Engine::Sqlite, &cancel)
+            .expect("list_databases succeeds")
+            .expect("always answers");
+        assert_eq!(listing.rows, (0, Total::Exact(0)), "{}", listing.text);
+        assert!(listing.text.contains("databases:"), "{}", listing.text);
         drop(connection);
         std::fs::remove_dir_all(&dir).expect("the directory goes");
     }

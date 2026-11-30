@@ -3635,6 +3635,91 @@ impl Connection {
         }
     }
 
+    /// [`Self::references`] that honours `cancel`.
+    pub fn references_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Reference>, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        match self {
+            Self::Postgres(connection) => connection.references(schema, relation),
+            Self::MySql(connection) => connection.references_cancellable(schema, relation, cancel),
+            Self::SqlServer(connection) => {
+                connection.references_cancellable(schema, relation, cancel)
+            }
+            Self::Sqlite(connection) => connection.references(schema, relation),
+            Self::Turso(connection) => connection.references(schema, relation),
+            Self::DuckDb(connection) => connection.references(schema, relation),
+            Self::External(connection) => connection.references(schema, relation),
+            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// [`Self::databases`] that honours `cancel`.
+    pub fn databases_cancellable(
+        &self,
+        engine: Engine,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Databases, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        let mut databases = match self {
+            Self::Postgres(connection) => connection.databases(),
+            Self::MySql(connection) => connection.databases_cancellable(cancel),
+            Self::SqlServer(connection) => connection.databases_cancellable(cancel),
+            Self::MongoDb(connection) => connection.databases(),
+            Self::Redis(connection) => connection.databases(),
+            Self::Snowflake(connection) => connection.databases_cancellable(cancel),
+            Self::ClickHouse(connection) => connection.databases_cancellable(cancel),
+            Self::DuckDb(connection) => connection.databases(),
+            Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Ok(Databases::default()),
+        }?;
+        databases.system_last(engine);
+        Ok(shown.narrow_databases(databases))
+    }
+
+    /// [`Self::ddl`] that honours `cancel`.
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: &CancelToken,
+    ) -> Result<String, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        match self {
+            Self::Postgres(connection) => connection.ddl(schema, relation, kind),
+            Self::MySql(connection) => connection.ddl_cancellable(schema, relation, cancel),
+            Self::SqlServer(connection) => {
+                connection.ddl_cancellable(schema, relation, kind, cancel)
+            }
+            Self::Sqlite(connection) => connection.ddl(schema, relation),
+            Self::Turso(connection) => connection.ddl(schema, relation),
+            Self::DuckDb(connection) => connection.ddl(schema, relation),
+            Self::Snowflake(connection) => {
+                connection.ddl_cancellable(schema, relation, kind, cancel)
+            }
+            Self::ClickHouse(connection) => {
+                connection.ddl_cancellable(schema, relation, kind, cancel)
+            }
+            Self::MongoDb(connection) => connection.ddl(schema, relation),
+            Self::Redis(connection) => connection.ddl(schema, relation),
+            Self::External(_) => Err(plain_error(
+                "Copy DDL is not offered through a plugin driver.".into(),
+            )),
+        }
+    }
+
     /// The statement that would create the sequence `schema.name`, for
     /// reading: nothing dbdelve does runs it, and no current value is read.
     /// Apart from [`Self::ddl`], which takes a [`RelationKind`] a sequence is

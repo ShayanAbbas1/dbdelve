@@ -13,14 +13,20 @@ pub(crate) enum Tool {
     /// Finds schemas, relations and routines by name across a connection's
     /// whole catalog.
     SearchSchema,
+    /// Lists a connection's databases on the server and marks the current one.
+    ListDatabases,
     /// Lists a connection's schemas from its catalog.
     ListSchemas,
     /// Lists one schema's relations from the connection's catalog.
     ListTables,
     /// Describes one relation the catalog holds: columns, keys and indexes.
     DescribeTable,
+    /// Returns the CREATE statement (DDL) for one table or view.
+    ShowDdl,
     /// Lists one schema's foreign keys, every relation's at once.
     ListRelationships,
+    /// Lists incoming foreign keys pointing at one table across schemas.
+    ListReferences,
     /// Lists one schema's functions and procedures by signature.
     ListRoutines,
     /// Gives the definition of every routine of one name in one schema.
@@ -35,13 +41,16 @@ pub(crate) enum Tool {
 
 impl Tool {
     /// Every tool, in the order the agent is shown them.
-    pub(crate) const ALL: [Tool; 10] = [
+    pub(crate) const ALL: [Tool; 13] = [
         Tool::ListConnections,
         Tool::SearchSchema,
+        Tool::ListDatabases,
         Tool::ListSchemas,
         Tool::ListTables,
         Tool::DescribeTable,
+        Tool::ShowDdl,
         Tool::ListRelationships,
+        Tool::ListReferences,
         Tool::ListRoutines,
         Tool::DescribeRoutine,
         Tool::ExecuteSql,
@@ -53,10 +62,13 @@ impl Tool {
         match self {
             Tool::ListConnections => "list_connections",
             Tool::SearchSchema => "search_schema",
+            Tool::ListDatabases => "list_databases",
             Tool::ListSchemas => "list_schemas",
             Tool::ListTables => "list_tables",
             Tool::DescribeTable => "describe_table",
+            Tool::ShowDdl => "show_ddl",
             Tool::ListRelationships => "list_relationships",
+            Tool::ListReferences => "list_references",
             Tool::ListRoutines => "list_routines",
             Tool::DescribeRoutine => "describe_routine",
             Tool::ExecuteSql => "execute_sql",
@@ -76,6 +88,9 @@ impl Tool {
             Tool::SearchSchema => {
                 "Finds schemas, tables, views, functions and procedures of a named connection whose names match `query`, best match first. The match is fuzzy: the query's characters in order, not necessarily together. Column names are not searched; describe_table gives a relation's columns."
             }
+            Tool::ListDatabases => {
+                "Lists the databases on the server of a named connection and marks which database the connection is currently on."
+            }
             Tool::ListSchemas => "Lists the schemas of a named connection, in name order.",
             Tool::ListTables => {
                 "Lists the tables and views of one schema of a named connection, with each one's kind, its parent when it is a partition, its estimated row count and its size on disk in bytes, either null where the database keeps none."
@@ -83,8 +98,14 @@ impl Tool {
             Tool::DescribeTable => {
                 "Describes one table or view of a named connection: its columns with type, nullability and default, its primary key, its foreign keys and its indexes."
             }
+            Tool::ShowDdl => {
+                "Returns the CREATE statement (DDL) for one table or view of a named connection, including view SQL definitions, constraints and table options."
+            }
             Tool::ListRelationships => {
                 "Lists the foreign keys of one schema of a named connection: for each, the table and columns that hold it and the schema, table and columns it references, columns paired by position."
+            }
+            Tool::ListReferences => {
+                "Lists the single-column foreign keys across schemas that point at one table of a named connection: source schema, source table, source column and referenced column."
             }
             Tool::ListRoutines => {
                 "Lists the functions and procedures of one schema of a named connection, with each one's kind, arguments, result type and language. Overloads are listed one per row."
@@ -113,7 +134,7 @@ impl Tool {
                 schema.insert("required".to_string(), json!(["connection", "query"]));
                 json!({ "connection": { "type": "string" }, "query": { "type": "string" } })
             }
-            Tool::ListSchemas => {
+            Tool::ListDatabases | Tool::ListSchemas => {
                 schema.insert("required".to_string(), json!(["connection"]));
                 json!({ "connection": { "type": "string" } })
             }
@@ -121,7 +142,7 @@ impl Tool {
                 schema.insert("required".to_string(), json!(["connection", "schema"]));
                 json!({ "connection": { "type": "string" }, "schema": { "type": "string" } })
             }
-            Tool::DescribeTable => {
+            Tool::DescribeTable | Tool::ShowDdl | Tool::ListReferences => {
                 schema.insert(
                     "required".to_string(),
                     json!(["connection", "schema", "table"]),
@@ -199,11 +220,15 @@ mod tests {
             assert_eq!(schema["type"], "object");
             assert_eq!(schema["additionalProperties"], false);
         }
-        assert_eq!(Tool::ALL.len(), 10);
-        assert_eq!(
-            Tool::ListSchemas.input_schema()["required"],
-            json!(["connection"])
-        );
+        assert_eq!(Tool::ALL.len(), 13);
+        for tool in [Tool::ListDatabases, Tool::ListSchemas] {
+            assert_eq!(tool.input_schema()["required"], json!(["connection"]));
+        }
+        for tool in [Tool::DescribeTable, Tool::ShowDdl, Tool::ListReferences] {
+            let schema = tool.input_schema();
+            assert_eq!(schema["required"], json!(["connection", "schema", "table"]));
+            assert_eq!(schema["properties"]["table"], json!({"type": "string"}));
+        }
         let schema = Tool::ListTables.input_schema();
         assert_eq!(schema["required"], json!(["connection", "schema"]));
         assert_eq!(schema["properties"]["schema"], json!({"type": "string"}));
@@ -220,9 +245,6 @@ mod tests {
             schema["required"],
             json!(["connection", "schema", "routine"])
         );
-        let schema = Tool::DescribeTable.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "schema", "table"]));
-        assert_eq!(schema["properties"]["table"], json!({"type": "string"}));
         let schema = Tool::ExecuteSql.input_schema();
         assert_eq!(schema["required"], json!(["connection", "sql"]));
         assert_eq!(

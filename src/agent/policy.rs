@@ -49,33 +49,39 @@ impl PolicyLevel {
     }
 }
 
-/// Every row in the policy table: the 9 schema/plan tools and the 3 classes of
+/// Every row in the policy table: the 12 schema/plan tools and the 3 classes of
 /// `execute_sql` statements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum PolicyRow {
     ListConnections = 0,
     SearchSchema = 1,
-    ListSchemas = 2,
-    ListTables = 3,
-    DescribeTable = 4,
-    ListRelationships = 5,
-    ListRoutines = 6,
-    DescribeRoutine = 7,
-    ExplainQuery = 8,
-    ExecuteSqlReads = 9,
-    ExecuteSqlWrites = 10,
-    ExecuteSqlSensitiveReads = 11,
+    ListDatabases = 2,
+    ListSchemas = 3,
+    ListTables = 4,
+    DescribeTable = 5,
+    ShowDdl = 6,
+    ListRelationships = 7,
+    ListReferences = 8,
+    ListRoutines = 9,
+    DescribeRoutine = 10,
+    ExplainQuery = 11,
+    ExecuteSqlReads = 12,
+    ExecuteSqlWrites = 13,
+    ExecuteSqlSensitiveReads = 14,
 }
 
 impl PolicyRow {
-    pub(crate) const SCHEMA_TOOLS: [Self; 9] = [
+    pub(crate) const SCHEMA_TOOLS: [Self; 12] = [
         Self::ListConnections,
         Self::SearchSchema,
+        Self::ListDatabases,
         Self::ListSchemas,
         Self::ListTables,
         Self::DescribeTable,
+        Self::ShowDdl,
         Self::ListRelationships,
+        Self::ListReferences,
         Self::ListRoutines,
         Self::DescribeRoutine,
         Self::ExplainQuery,
@@ -87,13 +93,16 @@ impl PolicyRow {
         Self::ExecuteSqlSensitiveReads,
     ];
 
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::ListConnections,
         Self::SearchSchema,
+        Self::ListDatabases,
         Self::ListSchemas,
         Self::ListTables,
         Self::DescribeTable,
+        Self::ShowDdl,
         Self::ListRelationships,
+        Self::ListReferences,
         Self::ListRoutines,
         Self::DescribeRoutine,
         Self::ExplainQuery,
@@ -108,10 +117,13 @@ impl PolicyRow {
         match tool {
             Tool::ListConnections => Some(Self::ListConnections),
             Tool::SearchSchema => Some(Self::SearchSchema),
+            Tool::ListDatabases => Some(Self::ListDatabases),
             Tool::ListSchemas => Some(Self::ListSchemas),
             Tool::ListTables => Some(Self::ListTables),
             Tool::DescribeTable => Some(Self::DescribeTable),
+            Tool::ShowDdl => Some(Self::ShowDdl),
             Tool::ListRelationships => Some(Self::ListRelationships),
+            Tool::ListReferences => Some(Self::ListReferences),
             Tool::ListRoutines => Some(Self::ListRoutines),
             Tool::DescribeRoutine => Some(Self::DescribeRoutine),
             Tool::ExplainQuery => Some(Self::ExplainQuery),
@@ -123,10 +135,13 @@ impl PolicyRow {
         match self {
             Self::ListConnections => "list_connections",
             Self::SearchSchema => "search_schema",
+            Self::ListDatabases => "list_databases",
             Self::ListSchemas => "list_schemas",
             Self::ListTables => "list_tables",
             Self::DescribeTable => "describe_table",
+            Self::ShowDdl => "show_ddl",
             Self::ListRelationships => "list_relationships",
+            Self::ListReferences => "list_references",
             Self::ListRoutines => "list_routines",
             Self::DescribeRoutine => "describe_routine",
             Self::ExplainQuery => "explain_query",
@@ -176,12 +191,12 @@ impl PolicyRow {
 /// The saved and live policy across every tool and `execute_sql` class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentPolicy {
-    levels: [PolicyLevel; 12],
+    levels: [PolicyLevel; PolicyRow::ALL.len()],
 }
 
 impl Default for AgentPolicy {
     fn default() -> Self {
-        let mut levels = [PolicyLevel::Deny; 12];
+        let mut levels = [PolicyLevel::Deny; PolicyRow::ALL.len()];
         for row in PolicyRow::ALL {
             levels[row as usize] = row.default_level();
         }

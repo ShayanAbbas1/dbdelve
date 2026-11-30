@@ -2231,6 +2231,10 @@ impl Connection {
         assemble_databases(&self.internal_query(DATABASES_SQL)?)
     }
 
+    pub fn databases_cancellable(&self, cancel: &CancelToken) -> Result<super::Databases, DbError> {
+        assemble_databases(&self.internal_query_cancellable(DATABASES_SQL, Some(cancel))?)
+    }
+
     /// The databases the catalog draws, the server's own left out: what the
     /// unfiltered tree shows, so a filtered catalog counts its hidden ones on
     /// the same basis and the filter picker lists exactly these.
@@ -2461,7 +2465,7 @@ impl Connection {
         if self.engine != Engine::MariaDb {
             return Err(plain_error("MySQL has no sequences.".into()));
         }
-        self.show_create("SEQUENCE", schema, name)
+        self.show_create("SEQUENCE", schema, name, None)
     }
 
     /// The whole read, the database listing a filter needs included, runs on a
@@ -2567,6 +2571,18 @@ impl Connection {
             schema,
             relation,
         ))?)
+    }
+
+    pub fn references_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Reference>, DbError> {
+        assemble_references(&self.internal_query_cancellable(
+            &structure_sql(REFERENCES_SQL, schema, relation),
+            Some(cancel),
+        )?)
     }
 
     fn statistics_has_expression(&self) -> bool {
@@ -2690,16 +2706,31 @@ impl Connection {
     /// `SHOW CREATE TABLE` answers for a view too, with its `CREATE VIEW` in
     /// the same second column.
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
-        self.show_create("TABLE", schema, relation)
+        self.show_create("TABLE", schema, relation, None)
+    }
+
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<String, DbError> {
+        self.show_create("TABLE", schema, relation, Some(cancel))
     }
 
     /// `SHOW CREATE {what}` for `schema.name`, the statement being the second
     /// column.
-    fn show_create(&self, what: &str, schema: &str, name: &str) -> Result<String, DbError> {
-        let shown = self.internal_query(&format!(
-            "SHOW CREATE {what} {}",
-            self.engine.qualified(schema, name)
-        ))?;
+    fn show_create(
+        &self,
+        what: &str,
+        schema: &str,
+        name: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, DbError> {
+        let shown = self.internal_query_cancellable(
+            &format!("SHOW CREATE {what} {}", self.engine.qualified(schema, name)),
+            cancel,
+        )?;
         shown
             .rows
             .first()

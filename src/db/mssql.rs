@@ -1729,6 +1729,14 @@ impl Connection {
         assemble_databases(&listed)
     }
 
+    pub fn databases_cancellable(
+        &self,
+        cancel: &super::CancelToken,
+    ) -> Result<super::Databases, DbError> {
+        let listed = self.internal_query_cancellable(DATABASES_SQL, cancel)?;
+        assemble_databases(&listed)
+    }
+
     pub fn catalog(&self) -> Result<Catalog, DbError> {
         assemble_catalog(self.internal_query(RELATIONS_SQL)?, QueryResult::default())
     }
@@ -1794,6 +1802,20 @@ impl Connection {
             schema,
             relation,
         ))?)
+    }
+
+    pub fn references_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Vec<Reference>, DbError> {
+        assemble_references(
+            &self.internal_query_cancellable(
+                &structure_sql(REFERENCES_SQL, schema, relation),
+                cancel,
+            )?,
+        )
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
@@ -1898,13 +1920,25 @@ impl Connection {
     /// key and reading `sys.xml_indexes` / `sys.spatial_index_tessellations`
     /// are the upgrade paths.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
-        Ok(self.render_ddl(schema, relation, kind, false)?.create)
+        Ok(self.render_ddl(schema, relation, kind, false, None)?.create)
+    }
+
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: &super::CancelToken,
+    ) -> Result<String, DbError> {
+        Ok(self
+            .render_ddl(schema, relation, kind, false, Some(cancel))?
+            .create)
     }
 
     /// A table's DDL with its foreign keys left to statements of their own,
     /// each as enforced as it is.
     pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
-        self.render_ddl(schema, relation, RelationKind::Table, true)
+        self.render_ddl(schema, relation, RelationKind::Table, true, None)
     }
 
     /// `added`, the `ALTER TABLE … ADD CONSTRAINT` of each of the table's
@@ -1964,14 +1998,19 @@ impl Connection {
         relation: &str,
         kind: RelationKind,
         keys_apart: bool,
+        cancel: Option<&super::CancelToken>,
     ) -> Result<ExportDdl, DbError> {
         let name = Engine::SqlServer.qualified(schema, relation);
         if let RelationKind::View | RelationKind::MaterializedView = kind {
-            let result = self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 "SELECT OBJECT_DEFINITION({object}) AS definition",
                 schema,
                 relation,
-            ))?;
+            );
+            let result = match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel)?,
+                None => self.internal_query(&sql)?,
+            };
             return result
                 .rows
                 .first()
@@ -1983,7 +2022,7 @@ impl Connection {
                 .ok_or_else(|| plain_error(format!("{name} has no definition to show.")));
         }
 
-        let structure = self.structure_for(schema, relation, true, None)?;
+        let structure = self.structure_for(schema, relation, true, cancel)?;
         // Every SQL Server table has a column, so none means no such table.
         if structure.columns.is_empty() {
             return Err(plain_error(format!("{schema} has no relation {relation}.")));
