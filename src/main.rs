@@ -13,12 +13,14 @@ mod explorer;
 mod export;
 mod filter;
 mod fuzzy;
+mod grants;
 mod import;
 mod import_rows;
 // Nothing calls it until the MongoDB engine is wired in (phase 1b).
 #[cfg_attr(not(test), allow(dead_code))]
 mod mql;
 mod palette;
+mod prompt;
 mod redis_cmd;
 mod result_grid;
 mod scroller;
@@ -42,6 +44,7 @@ mod theme;
 mod tls;
 mod ui;
 mod update;
+mod users_view;
 
 use std::{borrow::Cow, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -61,27 +64,28 @@ use gpui_component::{
 
 use actions::{
     AddFilter, ApplyEdits, CancelQuery, ClearFilter, CloseAllTabs, CloseTab, CollapseAllSchemas,
-    CommandPalette, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow, CopyRows,
-    CopySelection, CustomRowLimit, CycleMode, DeleteRow, DiscardEdits, Disconnect, EditCell,
-    ExpandAllSchemas, ExplainQuery, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn,
+    CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow,
+    CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow, DiscardEdits, Disconnect,
+    EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn,
     HideColumn, ImportConnections, ImportRows, ImportRowsFromClipboard, LimitTarget,
     MenuImportRowsFromClipboard, Minimize, MoveTabLeft, MoveTabRight, NewConnection, NewProject,
     NewQuery, NewRow, NextEdit, NextPage, NextProfile, NextResult, NextTab, OpenLogsFolder,
     OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit, PreviousPage, PreviousProfile,
     PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation, RefuseEdit,
-    RemoveFilter, RequestWriteMode, ResetConfirmations, ResetEditorZoom, RunQuery, SaveQuery,
-    SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit,
-    SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit,
-    SetRowLimit, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
-    SortColumn, SubmitConnection, SwitchConnection, ToggleComment, ToggleFilterJoin,
-    ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar,
-    ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    RemoveFilter, RequestWriteMode, ResetConfirmations, ResetEditorZoom, RollbackTransaction,
+    RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
+    SetDefaultRowLimit, SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode,
+    SetNull, SetQueryLimit, SetRowLimit, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences,
+    SortActiveColumn, SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit,
+    ToggleComment, ToggleFilterJoin, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
+    ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
 use db::{
     CancelToken, Catalog, Connection, ConnectionConfig, Databases, DbError, Engine, ExplainMode,
-    Fields, PostgresConfig, RelationKind, ServerConfig, SnowflakeConfig, SslMode, Target,
+    Fields, PostgresConfig, Properties, RelationKind, ServerConfig, SnowflakeConfig, SslMode,
+    Target,
 };
 use explorer::{ExplorerTarget, ObjectKind, PREVIEW_ROW_LIMIT, tree as build_explorer_tree};
 use export::{FileAs, Format};
@@ -95,8 +99,8 @@ use palette::{Command, Mode as PaletteMode, Palette, PaletteEvent, Scope, Stroke
 use result_grid::{NewValue, ResultGrid};
 use session::{
     ApplyReview, CatalogState, EditMode, Explained, Focus, InsertField, InsertForm, ObjectBody,
-    ObjectTab, OpenedObject, Profile, ProfileState, QueryState, QueryTab, Refresh, Routines,
-    RowCount, Session, Sorting, StructureState, Tab, TabKey, insert_value, matching_tab,
+    ObjectTab, OpenedObject, Profile, ProfileState, QueryState, QueryTab, Refresh, RolesState,
+    Routines, RowCount, Session, Sorting, StructureState, Tab, TabKey, insert_value, matching_tab,
     relation_kind, restored_state, show_snapshot,
 };
 use sql::{Buffer, SortKey};
@@ -208,6 +212,8 @@ fn connection_config_from(
         ssm: None,
         ssh: None,
         schema: None,
+        time_zone: None,
+        properties: Properties::default(),
     })))
 }
 
@@ -245,10 +251,11 @@ fn main() {
             // theme is applied through them, and `apply_to_components` reads the
             // global rather than naming a family itself.
             cx.set_global(Fonts::default());
-            theme::user::load();
+            theme::user::reload();
             let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
             theme.apply_to_components(cx);
             cx.set_global(theme);
+            prompt::install(cx);
             // The keymap is built from `keybindings::REGISTRY` plus whatever
             // overrides are on disk, so a chord shown here is a default rather
             // than gospel -- see `src/keybindings.rs` for the full list and
@@ -273,7 +280,7 @@ fn main() {
             // to discover the keystroke rather than a second path to the work. No
             // Edit menu -- dbdelve does not own cut, copy and paste, the focused
             // field does, and a menu claiming them would take them from it.
-            cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+            workspace::answer_quit_from_app(cx);
             cx.on_action(|_: &Minimize, cx: &mut App| {
                 cx.defer(|cx| {
                     if let Some(window) = cx.active_window() {

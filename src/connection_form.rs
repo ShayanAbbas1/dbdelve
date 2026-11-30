@@ -11,17 +11,17 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use gpui::{App, AppContext, Context, Entity, SharedString, Subscription, Task, TextAlign, Window};
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 
 use crate::{
     Workspace,
     db::{
         ConnectionConfig, Driver, Engine, ExternalConfig, Fields, MongoConfig, PasswordCommand,
-        Plugin, PostgresConfig, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel,
-        Target, odbc_string,
+        Plugin, PostgresConfig, Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode,
+        SsmTunnel, Target, check_time_zone, odbc_string,
     },
     explorer::Shortcuts,
-    session::Profile,
+    session::{Behaviour, Depth, MAX_IDLE_TIMEOUT, MAX_KEEP_ALIVE, MIN_KEEP_ALIVE, Profile},
     sql::Mode,
     theme::ConnectionColor,
     ui::Status,
@@ -105,9 +105,27 @@ pub(crate) struct ConnectionForm {
     /// The profile's login database, which the form does not show and keeps
     /// as it was.
     pub(crate) login_database: Option<String>,
+    /// The session time zone, where `Target::takes_time_zone`. Blank is none.
+    /// Kept, not read, under any other target, as another engine's fields are.
+    pub(crate) time_zone: Entity<InputState>,
+    /// The profile's driver properties, one `key = value` per line, where
+    /// `Target::driver_properties` is not empty.
+    pub(crate) properties: Entity<TextareaState>,
     /// Seconds, and blank is the same as 0: no limit. Every engine has one, so
     /// unlike the credential fields it is drawn whichever engine is selected.
     pub(crate) statement_timeout: Entity<InputState>,
+    /// Seconds between pings of the sessions the connection holds open, read
+    /// only under a target where `Target::keeps_alive`. Kept, not read, under
+    /// any other.
+    pub(crate) keep_alive: Entity<InputState>,
+    pub(crate) idle_timeout: Entity<InputState>,
+    /// Which connect-time loads run, read on save for every target as the
+    /// statement timeout is.
+    pub(crate) depth: Depth,
+    /// SQL run on every session opened for this connection, where
+    /// `Target::takes_startup_script`. Kept, not read, under any other target,
+    /// as another engine's fields are.
+    pub(crate) startup_script: Entity<TextareaState>,
     /// An input to focus once it has been mounted.
     ///
     /// A picker can unmount the field the user was typing in, and a window with
@@ -136,12 +154,20 @@ pub(crate) struct ConnectionForm {
     /// the same ones, are there from the start rather than fading in again.
     pub(crate) backdrop_shown: bool,
     /// The target the target-dependent placeholders were last written for,
-    /// whether a service was typed then, the root certificate's, and the
-    /// password's.
-    pub(crate) placeholders_for: Option<(Target, bool, &'static str, &'static str)>,
+    /// whether a service was typed then, the root certificate's, the
+    /// password's, and whether the host is an SRV name.
+    pub(crate) placeholders_for: Option<(Target, bool, &'static str, &'static str, bool)>,
     /// The URL field as of its last change, to tell a URL pasted whole from
     /// one being typed.
     pub(crate) last_url: SharedString,
+    /// The name the app itself last wrote into the name field: a URL import's,
+    /// or the default of the profile the form was opened on. A name that still
+    /// equals it was never the user's.
+    pub(crate) auto_name: String,
+    /// The host the app itself last wrote into a new form, which follows the
+    /// target for as long as the field still holds it. `None` when the host
+    /// came from a profile or a URL, which nothing rewrites.
+    pub(crate) auto_host: Option<&'static str>,
     /// What a duplicate takes from the connection it copies, given on save.
     pub(crate) shortcuts: Shortcuts,
     pub(crate) folds: BTreeMap<String, bool>,
@@ -199,6 +225,19 @@ impl ConnectionForm {
         self.test = None;
     }
 
+    pub(crate) fn set_sslmode(&mut self, mode: SslMode) {
+        if self.sslmode == mode {
+            return;
+        }
+        // Stepping down from a verifying mode unmounts the certificate field,
+        // which may be the one holding focus.
+        if self.sslmode.checks_certificate() && !mode.checks_certificate() {
+            self.needs_focus = Some(self.password.clone());
+        }
+        self.sslmode = mode;
+        self.test = None;
+    }
+
     pub(crate) fn new(
         config: Option<&ConnectionConfig>,
         window: &mut Window,
@@ -228,6 +267,8 @@ impl ConnectionForm {
         };
 
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a connection URL"));
+        // The placeholder is the target's, written by `sync_placeholders`.
+        let startup_script = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
         let name = cx.new(|cx| {
             InputState::new(window, cx).default_value(value(
                 server
@@ -246,11 +287,20 @@ impl ConnectionForm {
                 .placeholder("DSN or connection string")
                 .default_value(value(external.map(|external| external.connection.as_str())))
         });
+        let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
+        let auto_host = config
+            .is_none()
+            .then(|| prefilled_host(Target::built_in(engine), false, false));
         let host = cx.new(|cx| {
-            InputState::new(window, cx).default_value(value(
-                server
-                    .map(|server| server.host.as_str())
-                    .or_else(|| account.and_then(|account| account.host.as_deref())),
+            InputState::new(window, cx).default_value(auto_host.map_or_else(
+                || {
+                    value(
+                        server
+                            .map(|server| server.host.as_str())
+                            .or_else(|| account.and_then(|account| account.host.as_deref())),
+                    )
+                },
+                str::to_string,
             ))
         });
         let port = cx.new(|cx| {
@@ -397,6 +447,20 @@ impl ConnectionForm {
                 .default_value(value(config.and_then(ConnectionConfig::service)))
         });
         let project_name = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        let time_zone = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("UTC")
+                .default_value(value(server.and_then(|server| server.time_zone.as_deref())))
+        });
+        let properties = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 8)
+                .placeholder("application_name = billing")
+        });
+        if let Some(server) = server {
+            let lines = server.properties.lines();
+            properties.update(cx, |input, cx| input.set_value(lines, window, cx));
+        }
         let statement_timeout = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("No limit")
@@ -412,6 +476,10 @@ impl ConnectionForm {
         for seconds in [&statement_timeout, &password_expires] {
             seconds.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
         }
+        let keep_alive = cx.new(|cx| InputState::new(window, cx).placeholder("120"));
+        keep_alive.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
+        let idle_timeout = cx.new(|cx| InputState::new(window, cx).placeholder("30"));
+        idle_timeout.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
 
         let mut subscriptions = vec![cx.subscribe_in(
             &url,
@@ -422,29 +490,50 @@ impl ConnectionForm {
                 _ => {}
             },
         )];
-        // What the header reads: its title and the line saying where the
-        // form points.
+        // The header reads the display name, which does not change how the
+        // connection opens and must keep any Test result.
+        subscriptions.push(cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        // Every field that affects how DBDelve connects invalidates the last
+        // Test result (and cancels an in-flight one by dropping it).
         for input in [
-            &name,
             &path,
             &connection,
             &host,
             &port,
             &database,
             &user,
-            &service,
-            &ssh_host,
+            &password,
+            &password_command,
+            &password_expires,
+            &root_certificate,
             &ssm_target,
             &ssm_profile,
             &ssm_region,
             &ssm_aws_cli,
             &ssm_plugin,
+            &ssh_host,
+            &ssh_port,
+            &ssh_user,
+            &ssh_identity_file,
+            &ssh_passphrase,
+            &ssh_run_as,
             &account_name,
-            // And the Password field, disabled while a command is typed.
-            &password_command,
+            &private_key,
+            &warehouse,
+            &role,
+            &options,
+            &service,
+            &statement_timeout,
         ] {
-            subscriptions.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+            subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    if let Some(form) = &mut workspace.form {
+                        form.test = None;
+                    }
                     cx.notify();
                 }
             }));
@@ -455,7 +544,6 @@ impl ConnectionForm {
                 if matches!(event, InputEvent::Change) {
                     if let Some(form) = &mut workspace.form {
                         form.ssm_dependencies = None;
-                        form.test = None;
                     }
                     cx.notify();
                 }
@@ -464,7 +552,7 @@ impl ConnectionForm {
         let mut form = Self {
             needs_focus: None,
             url,
-            engine: config.map(ConnectionConfig::engine).unwrap_or_default(),
+            engine,
             driver: config.map_or(Driver::BuiltIn, |config| config.target().driver),
             name,
             color: None,
@@ -506,7 +594,13 @@ impl ConnectionForm {
             service,
             srv: mongo.is_some_and(|mongo| mongo.srv),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
+            time_zone,
+            properties,
             statement_timeout,
+            keep_alive,
+            idle_timeout,
+            depth: Depth::default(),
+            startup_script,
             error: None,
             test: None,
             notice: None,
@@ -518,6 +612,8 @@ impl ConnectionForm {
             backdrop_shown: false,
             placeholders_for: None,
             last_url: SharedString::default(),
+            auto_name: String::new(),
+            auto_host,
             shortcuts: Shortcuts::default(),
             folds: BTreeMap::new(),
             _subscriptions: subscriptions,
@@ -543,6 +639,32 @@ impl ConnectionForm {
         let mut form = Self::new(Some(&profile.config), window, cx);
         form.editing = Some(profile.id.clone());
         form.color = profile.color;
+        form.depth = profile.behaviour.depth;
+        form.startup_script.update(cx, |input, cx| {
+            input.set_value(profile.behaviour.startup_script.clone(), window, cx);
+        });
+        form.keep_alive.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .keep_alive
+                    .map(|seconds| seconds.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        form.idle_timeout.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .idle_timeout
+                    .map(|minutes| minutes.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
         // No `form.mode` here: the mode dropdown draws only on a fresh form and
         // `save_profile` has no mode to take, so copying it in was a write
         // nothing ever read. The titlebar picker is where an existing
@@ -550,6 +672,7 @@ impl ConnectionForm {
         form.name.update(cx, |name, cx| {
             name.set_value(profile.name.clone(), window, cx);
         });
+        form.auto_name = default_profile_name(&profile.config);
         for secret in [&form.password, &form.ssh_passphrase] {
             secret.update(cx, |secret, cx| {
                 secret.set_value("", window, cx);
@@ -582,13 +705,62 @@ impl ConnectionForm {
         }
         let mut form = Self::new(Some(&config), window, cx);
         form.color = profile.color;
+        form.depth = profile.behaviour.depth;
+        form.startup_script.update(cx, |input, cx| {
+            input.set_value(profile.behaviour.startup_script.clone(), window, cx);
+        });
+        form.keep_alive.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .keep_alive
+                    .map(|seconds| seconds.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        form.idle_timeout.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .idle_timeout
+                    .map(|minutes| minutes.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
         form.mode = starting_mode(Some(profile.mode));
         form.shortcuts = profile.shortcuts.duplicated();
         form.folds = profile.folds.clone();
         form.name.update(cx, |input, cx| {
             input.set_value(name, window, cx);
         });
+        form.auto_name = default_profile_name(&config);
         form
+    }
+
+    /// What the profile does with its connection, as the form has it. Applied
+    /// by `Workspace::set_behaviour` after the profile is saved.
+    pub(crate) fn behaviour(&self, cx: &App) -> Result<Behaviour, String> {
+        Ok(Behaviour {
+            depth: self.depth,
+            startup_script: match self.target().takes_startup_script() {
+                true => self.startup_script.read(cx).value().to_string(),
+                false => String::new(),
+            },
+            keep_alive: typed_keep_alive(self.target(), &self.keep_alive.read(cx).value())?,
+            // Not read for a DuckDB in memory, whose tables close with it:
+            // text left in the row from a file is neither kept nor refused.
+            idle_timeout: match self.driver == Driver::BuiltIn
+                && self.engine == Engine::DuckDb
+                && crate::db::duckdb_in_memory(&self.path.read(cx).value())
+            {
+                true => None,
+                false => typed_idle_timeout(&self.idle_timeout.read(cx).value())?,
+            },
+        })
     }
 
     pub(crate) fn config(&self, cx: &App) -> Result<(String, ConnectionConfig), String> {
@@ -737,21 +909,49 @@ impl ConnectionForm {
     /// The placeholders that say what a blank field means, which is the
     /// engine's to say: its port, whether it asks for a user, what it names
     /// a connection after, unless a service answers for the blank instead.
-    /// Written whenever any of that has changed since.
+    /// Written whenever any of that has changed since, along with a new
+    /// form's Host while it still holds the one the app wrote.
     pub(crate) fn sync_placeholders(&mut self, window: &mut Window, cx: &mut App) {
+        if self
+            .auto_host
+            .is_some_and(|written| self.host.read(cx).value().trim() != written)
+        {
+            self.auto_host = None;
+        }
         let beside_a_service = self.typed_service(cx).is_some();
         let root_certificate = root_certificate_placeholder(self.sslmode, beside_a_service);
         let password = password_placeholder(
             self.typed_password_command(cx).is_some(),
             self.editing.is_some(),
         );
-        let written = (self.target(), beside_a_service, root_certificate, password);
+        let srv_name = self.host_is_srv_name();
+        let written = (
+            self.target(),
+            beside_a_service,
+            root_certificate,
+            password,
+            srv_name,
+        );
         if self.placeholders_for == Some(written) {
             return;
         }
         self.placeholders_for = Some(written);
+        let host = prefilled_host(self.target(), beside_a_service, srv_name);
+        if let Some(written_host) = self.auto_host
+            && written_host != host
+            && self.host.read(cx).value().trim() == written_host
+        {
+            self.auto_host = Some(host);
+            self.host
+                .update(cx, |input, cx| input.set_value(host, window, cx));
+        }
         let blank = if beside_a_service {
             from_the_service(placeholders(self.target()))
+        } else if self.target().fields() == Fields::Server {
+            Placeholders {
+                host: "Required",
+                ..placeholders(self.target())
+            }
         } else {
             placeholders(self.target())
         };
@@ -771,6 +971,10 @@ impl ConnectionForm {
                 input.set_placeholder(placeholder, window, cx)
             });
         }
+        // A textarea, so not one of the inputs above.
+        self.startup_script.update(cx, |input, cx| {
+            input.set_placeholder(blank.startup_script, window, cx)
+        });
     }
 
     /// The service typed, where the engine has one.
@@ -874,6 +1078,12 @@ impl ConnectionForm {
         })
     }
 
+    /// Whether the host is an SRV name, which is looked up rather than
+    /// connected to, so `localhost` can never stand for it.
+    fn host_is_srv_name(&self) -> bool {
+        self.srv && self.engine.resolves_srv()
+    }
+
     pub(crate) fn server(&self, cx: &App) -> Result<ServerConfig, String> {
         self.server_requiring(&["Username"], cx)
     }
@@ -938,6 +1148,8 @@ impl ConnectionForm {
             ssm: self.ssm_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
+            time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
+            properties: typed_driver_properties(self.target(), &self.properties.read(cx).value())?,
         };
         // A blank Host beside a service is whatever the service names, which
         // may be a socket directory; connect checks the Host it resolves to.
@@ -999,6 +1211,7 @@ pub(crate) struct Placeholders {
     pub(crate) database: &'static str,
     pub(crate) user: &'static str,
     pub(crate) path: &'static str,
+    pub(crate) startup_script: &'static str,
 }
 
 /// Read against `ConnectionConfig::server`, `account` and
@@ -1029,6 +1242,7 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
             hints.user
         },
         path: hints.path,
+        startup_script: hints.startup_script,
     }
 }
 
@@ -1305,6 +1519,65 @@ fn password_placeholder(from_command: bool, editing: bool) -> &'static str {
     }
 }
 
+/// What the Time zone row says, where `target` draws it. Blank is none, and a
+/// zone that fails [`check_time_zone`] is the form's error, since it is spliced
+/// into a statement on every session. Text left in the row under a target that
+/// takes none is not read.
+fn typed_time_zone(target: Target, text: &str) -> Result<Option<String>, String> {
+    let zone = text.trim();
+    if !target.takes_time_zone() || zone.is_empty() {
+        return Ok(None);
+    }
+    check_time_zone(zone)?;
+    Ok(Some(zone.to_string()))
+}
+
+/// What the Keep-alive row says, where `target` draws it. Blank and 0 are off;
+/// anything else is whole seconds from [`MIN_KEEP_ALIVE`] to
+/// [`MAX_KEEP_ALIVE`], and one that is not is the form's error. Text left in the row under a target that keeps no
+/// session is not read.
+fn typed_keep_alive(target: Target, text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if !target.keeps_alive() || text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(seconds) if (MIN_KEEP_ALIVE..=MAX_KEEP_ALIVE).contains(&seconds) => Ok(Some(seconds)),
+        _ => Err(format!(
+            "Keep-alive must be a whole number of seconds, from {MIN_KEEP_ALIVE} to {MAX_KEEP_ALIVE}."
+        )),
+    }
+}
+
+/// What the Idle timeout row says. Blank and 0 are off; anything else is whole
+/// minutes up to [`MAX_IDLE_TIMEOUT`], and one that is not is the form's error.
+/// Read for every target,
+/// since every engine's connection can be left unused.
+fn typed_idle_timeout(text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(minutes) if minutes <= MAX_IDLE_TIMEOUT => Ok(Some(minutes)),
+        _ => Err(format!(
+            "Idle timeout must be a whole number of minutes, at most {MAX_IDLE_TIMEOUT}."
+        )),
+    }
+}
+
+/// What the Driver properties row says, where `target` draws it: only a key
+/// the target lists is taken, and one it does not is refused by name. Text left
+/// in the row under a target that lists none is not read.
+fn typed_driver_properties(target: Target, text: &str) -> Result<Properties, String> {
+    if target.driver_properties().is_empty() {
+        return Ok(Properties::default());
+    }
+    Properties::from_lines(target.engine, text)
+}
+
 /// Blank is the default port.
 fn parse_port(label: &str, value: &str) -> Result<Option<u16>, String> {
     if value.is_empty() {
@@ -1342,6 +1615,25 @@ impl Reported {
     pub(crate) fn sentence(&self) -> String {
         format!("Connected to {} through {}.", self.dbms, self.driver)
     }
+}
+
+/// What a new form's Host holds until the user types one: the engine's own
+/// hint, as an editable value, so a blank Host can stay an error. Blank where
+/// something else names the host: a service, an SRV name, Snowflake's account
+/// (whose host shares the field), or a target with no host at all.
+fn prefilled_host(target: Target, beside_a_service: bool, srv_name: bool) -> &'static str {
+    if target.fields() == Fields::Server && !beside_a_service && !srv_name {
+        target.engine.spec().hints.host
+    } else {
+        ""
+    }
+}
+
+/// Whether a name in the field may be replaced by one derived from a URL: it
+/// is blank, or it is still the one the app wrote last.
+pub(crate) fn name_is_automatic(current: &str, auto_name: &str) -> bool {
+    let current = current.trim();
+    current.is_empty() || current == auto_name.trim()
 }
 
 /// What a profile is called when nobody has named it: the database for an
@@ -1429,6 +1721,33 @@ mod tests {
     use super::*;
     use crate::db::{ConnectionConfig, ServerConfig, SslMode};
 
+    #[test]
+    fn a_new_form_prefills_the_host_only_where_it_is_a_servers_own() {
+        for engine in Engine::ALL {
+            let target = Target::built_in(engine);
+            let expected = match engine.fields() {
+                Fields::Server => "localhost",
+                Fields::File | Fields::Account | Fields::ConnectionString => "",
+            };
+            assert_eq!(prefilled_host(target, false, false), expected, "{engine:?}");
+            assert_eq!(prefilled_host(target, true, false), "", "{engine:?}");
+        }
+        assert_eq!(
+            prefilled_host(Target::built_in(Engine::MongoDb), false, true),
+            ""
+        );
+    }
+
+    #[test]
+    fn only_a_blank_or_app_written_name_gives_way_to_a_url() {
+        assert!(name_is_automatic("", ""));
+        assert!(name_is_automatic("  ", "shop"));
+        assert!(name_is_automatic("shop", "shop"));
+        assert!(name_is_automatic(" shop ", " shop "));
+        assert!(!name_is_automatic("Production", "shop"));
+        assert!(!name_is_automatic("Production", ""));
+    }
+
     fn fields(host: &str, port: &str) -> [String; 5] {
         [
             host.into(),
@@ -1437,6 +1756,182 @@ mod tests {
             String::new(),
             String::new(),
         ]
+    }
+
+    #[test]
+    fn session_rows_are_asked_of_the_target() {
+        use crate::db::{Driver, Engine, Target};
+
+        for engine in Engine::ALL {
+            let takes = matches!(
+                engine,
+                Engine::Postgres
+                    | Engine::MySql
+                    | Engine::MariaDb
+                    | Engine::SqlServer
+                    | Engine::Sqlite
+                    | Engine::Turso
+                    | Engine::DuckDb
+            );
+            assert_eq!(
+                Target::built_in(engine).takes_startup_script(),
+                takes,
+                "{engine:?}"
+            );
+        }
+        let plugin = Target {
+            engine: Engine::Postgres,
+            driver: Driver::Plugin(crate::store::tests::odbc_plugin()),
+        };
+        assert!(
+            !plugin.takes_startup_script(),
+            "a plugin owns its process, whatever dialect it speaks"
+        );
+    }
+
+    #[test]
+    fn the_startup_script_placeholder_is_written_in_each_engines_own_dialect() {
+        use crate::db::Hints;
+        use crate::sql::{Mode, startup_statements};
+
+        let postgres = placeholders(Target::built_in(Engine::Postgres)).startup_script;
+        assert_eq!(postgres, "SET search_path TO app, public;");
+        for engine in Engine::ALL {
+            let target = Target::built_in(engine);
+            if !target.takes_startup_script() {
+                continue;
+            }
+            let example = placeholders(target).startup_script;
+            assert!(!example.is_empty(), "{engine:?}");
+            if engine != Engine::Postgres {
+                assert_ne!(example, postgres, "{engine:?} shows Postgres's example");
+            }
+            if example != Hints::DEFAULT.startup_script {
+                assert!(
+                    startup_statements(engine, Mode::ReadOnly, &[], example).is_ok(),
+                    "{engine:?}: {example}"
+                );
+            }
+        }
+        for engine in [Engine::Sqlite, Engine::Turso] {
+            assert_eq!(
+                placeholders(Target::built_in(engine)).startup_script,
+                Hints::DEFAULT.startup_script,
+                "{engine:?} has no statement Read-only admits"
+            );
+        }
+    }
+
+    #[test]
+    fn driver_property_lines_are_read_and_refused_by_name() {
+        let postgres = Target::built_in(Engine::Postgres);
+        let read = typed_driver_properties(
+            postgres,
+            "application_name = o'brien app\nconnect_timeout = 5",
+        )
+        .expect("both are listed on Postgres");
+        assert_eq!(read.application_name.as_deref(), Some("o'brien app"));
+        assert_eq!(read.connect_timeout, Some(5));
+
+        let message = typed_driver_properties(postgres, "foo = 1").expect_err("not listed");
+        assert!(message.contains("`foo`"), "{message}");
+        let message =
+            typed_driver_properties(postgres, "connect_timeout = 5\nfoo").expect_err("no `=`");
+        assert!(message.contains("line 2"), "{message}");
+
+        // Not read where the row is not drawn, so text left in it by another
+        // engine neither fails the save nor is stored.
+        let sqlite = Target::built_in(Engine::Sqlite);
+        assert_eq!(
+            typed_driver_properties(sqlite, "foo = 1"),
+            Ok(Properties::default())
+        );
+        let sql_server = Target::built_in(Engine::SqlServer);
+        assert!(typed_driver_properties(sql_server, "connect_timeout = 5").is_err());
+
+        for engine in Engine::ALL {
+            let target = Target::built_in(engine);
+            let listed = matches!(
+                engine,
+                Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::SqlServer
+            );
+            assert_eq!(!target.driver_properties().is_empty(), listed, "{engine:?}");
+        }
+        let plugin = Target {
+            engine: Engine::Postgres,
+            driver: crate::db::Driver::Plugin(crate::store::tests::odbc_plugin()),
+        };
+        assert!(plugin.driver_properties().is_empty());
+    }
+
+    #[test]
+    fn an_idle_timeout_that_is_not_a_whole_number_of_minutes_up_to_a_day_is_refused() {
+        assert_eq!(typed_idle_timeout(""), Ok(None));
+        assert_eq!(typed_idle_timeout("  "), Ok(None));
+        assert_eq!(typed_idle_timeout("0"), Ok(None), "0 reads as off");
+        for refused in ["half", "-5", "1.5", "4294967296"] {
+            let error = typed_idle_timeout(refused).expect_err(refused);
+            assert!(error.starts_with("Idle timeout"), "{refused}: {error}");
+        }
+        assert_eq!(typed_idle_timeout("1"), Ok(Some(1)));
+        assert_eq!(typed_idle_timeout(" 30 "), Ok(Some(30)));
+        assert_eq!(typed_idle_timeout("1440"), Ok(Some(1440)), "a day is kept");
+        let error = typed_idle_timeout("1441").expect_err("past a day");
+        assert!(error.starts_with("Idle timeout"), "{error}");
+        assert!(error.contains("1440"), "{error}");
+    }
+
+    #[test]
+    fn a_keep_alive_that_is_not_a_whole_number_of_seconds_from_ten_to_an_hour_is_refused() {
+        let postgres = Target::built_in(Engine::Postgres);
+        assert_eq!(typed_keep_alive(postgres, ""), Ok(None));
+        assert_eq!(typed_keep_alive(postgres, "  "), Ok(None));
+        assert_eq!(typed_keep_alive(postgres, "0"), Ok(None), "0 reads as off");
+        for refused in ["9", "ten", "-1", "1.5", "4294967296"] {
+            let error = typed_keep_alive(postgres, refused).expect_err(refused);
+            assert!(error.starts_with("Keep-alive"), "{refused}: {error}");
+        }
+        assert_eq!(typed_keep_alive(postgres, "10"), Ok(Some(10)));
+        assert_eq!(typed_keep_alive(postgres, " 120 "), Ok(Some(120)));
+        assert_eq!(
+            typed_keep_alive(postgres, "3600"),
+            Ok(Some(3600)),
+            "an hour is kept"
+        );
+        let error = typed_keep_alive(postgres, "3601").expect_err("past an hour");
+        assert!(error.starts_with("Keep-alive"), "{error}");
+        assert!(error.contains("10") && error.contains("3600"), "{error}");
+        // Not read where the row is not drawn, so text left in it by another
+        // engine neither fails the save nor is stored.
+        let sqlite = Target::built_in(Engine::Sqlite);
+        assert_eq!(typed_keep_alive(sqlite, "9"), Ok(None));
+        assert_eq!(typed_keep_alive(sqlite, "120"), Ok(None));
+    }
+
+    #[test]
+    fn the_time_zone_row_is_asked_of_the_target() {
+        let postgres = Target::built_in(Engine::Postgres);
+        assert_eq!(
+            typed_time_zone(postgres, " Europe/Paris "),
+            Ok(Some("Europe/Paris".to_string()))
+        );
+        assert!(typed_time_zone(postgres, "Europe/Paris'").is_err());
+        assert_eq!(typed_time_zone(postgres, "  "), Ok(None));
+        for engine in Engine::ALL {
+            let takes = matches!(
+                engine,
+                Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::ClickHouse
+            );
+            assert_eq!(
+                Target::built_in(engine).takes_time_zone(),
+                takes,
+                "{engine:?}"
+            );
+        }
+        // Not read where the row is not drawn, so text left in it by another
+        // engine neither fails the save nor is stored.
+        let sql_server = Target::built_in(Engine::SqlServer);
+        assert_eq!(typed_time_zone(sql_server, "Europe/Paris'"), Ok(None));
     }
 
     #[test]
@@ -1832,6 +2327,8 @@ mod tests {
             ssm: None,
             ssh: None,
             schema: None,
+            time_zone: None,
+            properties: Properties::default(),
         };
         let typed = ConnectionConfig::postgres(server("hunter2"));
         assert_eq!(password_to_persist(&typed, Origin::Form), Some("hunter2"));

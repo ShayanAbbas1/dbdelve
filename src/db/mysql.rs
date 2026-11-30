@@ -18,9 +18,10 @@
 //! read and nothing else here has to know how a `Catalog` is built.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use ::mysql::consts::{ColumnFlags, ColumnType};
@@ -31,10 +32,10 @@ use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, Fetch, GraphCancel,
     Index, IndexKind, QueryResult, Reference, RowBuilder, RowMatch, Schema, SchemaGraph, Sending,
-    ServerConfig, Sizes, SslMode, StepKind, Stopped, Structure, VerifiedStep, assemble_catalog,
-    assemble_databases, assemble_foreign_keys, assemble_references, assemble_schema_graph,
-    assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error, optional_cell,
-    plain_error, required_cell,
+    ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure, VerifiedStep,
+    assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
+    assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
+    optional_cell, plain_error, required_cell,
 };
 
 /// Without this the driver waits out the OS SYN retry budget, so a host that
@@ -88,6 +89,17 @@ FROM information_schema.SCHEMATA
 WHERE SCHEMA_NAME NOT IN {system} OR SCHEMA_NAME = DATABASE()
 ";
 
+// The databases the unfiltered tree draws: every one `SCHEMAS_SQL` lists, by
+// its own predicate, since `catalog` adds each of those whether or not it
+// holds a relation. Routines and sequences are read under the same predicate,
+// so they name no database outside it.
+const CATALOG_DATABASES_SQL: &str = "
+SELECT SCHEMA_NAME AS name, SCHEMA_NAME = DATABASE() AS is_current
+FROM information_schema.SCHEMATA
+WHERE SCHEMA_NAME NOT IN {system} OR SCHEMA_NAME = DATABASE()
+ORDER BY SCHEMA_NAME
+";
+
 const RELATIONS_SQL: &str = "
 SELECT TABLE_SCHEMA AS schema_name,
        TABLE_NAME AS relation_name,
@@ -96,22 +108,29 @@ SELECT TABLE_SCHEMA AS schema_name,
            WHEN TABLE_TYPE IN {views} THEN 'view'
        END AS relation_kind
 FROM information_schema.TABLES
-WHERE (TABLE_SCHEMA NOT IN {system} OR TABLE_SCHEMA = DATABASE())
+WHERE {schemas}
   AND (TABLE_TYPE IN {tables} OR TABLE_TYPE IN {views})
 ORDER BY TABLE_SCHEMA, TABLE_NAME
 ";
 
+/// The schemas [`RELATIONS_SQL`] reads on a server with a data dictionary:
+/// every one but the server's own, unless it is the one selected.
+const EVERY_SCHEMA: &str = "(TABLE_SCHEMA NOT IN {system} OR TABLE_SCHEMA = DATABASE()){only}";
+
 // Apart from `RELATIONS_SQL` because naming `DATA_LENGTH` makes the server open
-// every table for its engine's statistics, where the name and type alone come
-// from the data dictionary. `TABLE_ROWS` is InnoDB's sampled estimate, from the
-// same statistics.
+// every table for its engine's statistics, where on MySQL 8 the name and type
+// alone come from the data dictionary. Before 8.0 there is none and the type
+// opens each table's definition file too, which is why such a server's
+// relations are read one database at a time (`Connection::lists_lazily`), and
+// its sizes only for the databases read. `TABLE_ROWS` is InnoDB's sampled
+// estimate, from the same statistics.
 const SIZES_SQL: &str = "
 SELECT TABLE_SCHEMA AS schema_name,
        TABLE_NAME AS relation_name,
        DATA_LENGTH + INDEX_LENGTH AS size_bytes,
        TABLE_ROWS AS row_estimate
 FROM information_schema.TABLES
-WHERE (TABLE_SCHEMA NOT IN {system} OR TABLE_SCHEMA = DATABASE())
+WHERE (TABLE_SCHEMA NOT IN {system} OR TABLE_SCHEMA = DATABASE()){only}
   AND TABLE_TYPE IN {stored}
 ";
 
@@ -119,6 +138,10 @@ WHERE (TABLE_SCHEMA NOT IN {system} OR TABLE_SCHEMA = DATABASE())
 // these are null for reasons that are not errors: `ROUTINE_DEFINITION` is null
 // for a user without the privilege to read bodies, and `DTD_IDENTIFIER` is null
 // for a procedure, which returns nothing by definition.
+//
+// The parameters are aggregated once and joined, never read by a subquery per
+// routine: before 8.0 the server has no data dictionary and rescans
+// `PARAMETERS` for each, 7 s for 900 routines against 0.03 s joined.
 const ROUTINES_SQL: &str = "
 SELECT routine.ROUTINE_SCHEMA AS schema_name,
        routine.ROUTINE_NAME AS routine_name,
@@ -126,23 +149,28 @@ SELECT routine.ROUTINE_SCHEMA AS schema_name,
            WHEN 'FUNCTION' THEN 'function'
            WHEN 'PROCEDURE' THEN 'procedure'
        END AS routine_kind,
-       COALESCE((
-           SELECT GROUP_CONCAT(
-                      CONCAT_WS(' ', parameter.PARAMETER_NAME, parameter.DTD_IDENTIFIER)
-                      ORDER BY parameter.ORDINAL_POSITION
-                      SEPARATOR ', '
-                  )
-           FROM information_schema.PARAMETERS AS parameter
-           WHERE parameter.SPECIFIC_SCHEMA = routine.ROUTINE_SCHEMA
-             AND parameter.SPECIFIC_NAME = routine.SPECIFIC_NAME
-             -- Position zero is a function's return value, not an argument.
-             AND parameter.ORDINAL_POSITION > 0
-       ), '') AS identity_arguments,
+       COALESCE(argument.list, '') AS identity_arguments,
        COALESCE(routine.DTD_IDENTIFIER, '') AS result_type,
        LOWER(COALESCE(routine.ROUTINE_BODY, '')) AS language,
        COALESCE(routine.ROUTINE_DEFINITION, '') AS definition
 FROM information_schema.ROUTINES AS routine
-WHERE (routine.ROUTINE_SCHEMA NOT IN {system} OR routine.ROUTINE_SCHEMA = DATABASE())
+LEFT JOIN (
+    SELECT parameter.SPECIFIC_SCHEMA AS routine_schema,
+           parameter.SPECIFIC_NAME AS specific_name,
+           GROUP_CONCAT(
+               CONCAT_WS(' ', parameter.PARAMETER_NAME, parameter.DTD_IDENTIFIER)
+               ORDER BY parameter.ORDINAL_POSITION
+               SEPARATOR ', '
+           ) AS list
+    FROM information_schema.PARAMETERS AS parameter
+    WHERE (parameter.SPECIFIC_SCHEMA NOT IN {system} OR parameter.SPECIFIC_SCHEMA = DATABASE()){parameter_only}
+      -- Position zero is a function's return value, not an argument.
+      AND parameter.ORDINAL_POSITION > 0
+    GROUP BY parameter.SPECIFIC_SCHEMA, parameter.SPECIFIC_NAME
+) AS argument
+    ON argument.routine_schema = routine.ROUTINE_SCHEMA
+   AND argument.specific_name = routine.SPECIFIC_NAME
+WHERE (routine.ROUTINE_SCHEMA NOT IN {system} OR routine.ROUTINE_SCHEMA = DATABASE()){only}
   AND routine.ROUTINE_TYPE IN ('FUNCTION', 'PROCEDURE')
 ORDER BY routine.ROUTINE_SCHEMA, routine.ROUTINE_NAME
 ";
@@ -154,9 +182,83 @@ SELECT TABLE_SCHEMA AS schema_name,
        TABLE_NAME AS sequence_name
 FROM information_schema.TABLES
 WHERE TABLE_TYPE = 'SEQUENCE'
-  AND TABLE_SCHEMA NOT IN {system}
+  AND TABLE_SCHEMA NOT IN {system}{only}
 ORDER BY 1, 2
 ";
+
+/// ` AND column IN (...)` over the server-listed names a filter matched, on a
+/// line of its own, or nothing when no filter narrows the read. Every name is
+/// quoted by the engine, so none can end the literal; the pattern a person
+/// typed never gets here. Never called with an empty slice, for `IN ()` is a
+/// syntax error on both servers.
+fn only_clause(engine: Engine, column: &str, names: Option<&[String]>) -> String {
+    let Some(names) = names else {
+        return String::new();
+    };
+    let quoted = names
+        .iter()
+        .map(|name| engine.quote_literal(name))
+        .collect::<Vec<_>>();
+    format!("\n  AND {column} IN ({})", quoted.join(", "))
+}
+
+fn catalog_databases_sql() -> String {
+    CATALOG_DATABASES_SQL.replace("{system}", SYSTEM_SCHEMAS)
+}
+
+fn relations_sql(engine: Engine, names: Option<&[String]>) -> String {
+    RELATIONS_SQL
+        .replace("{schemas}", EVERY_SCHEMA)
+        .replace("{system}", SYSTEM_SCHEMAS)
+        .replace("{tables}", TABLES)
+        .replace("{views}", VIEWS)
+        .replace("{only}", &only_clause(engine, "TABLE_SCHEMA", names))
+}
+
+/// [`RELATIONS_SQL`] for one server-listed schema, by equality: the one
+/// predicate a server before 8.0 answers without opening every database's
+/// tables. The name is quoted by the engine.
+fn schema_relations_sql(engine: Engine, schema: &str) -> String {
+    RELATIONS_SQL
+        .replace(
+            "{schemas}",
+            &format!("TABLE_SCHEMA = {}", engine.quote_literal(schema)),
+        )
+        .replace("{tables}", TABLES)
+        .replace("{views}", VIEWS)
+}
+
+/// Whether a server reads its catalog lazily: MySQL before 8.0, which has no
+/// data dictionary. MariaDB never, whatever its version.
+fn lists_lazily(engine: Engine, version: (u16, u16, u16)) -> bool {
+    engine == Engine::MySql && version < (8, 0, 0)
+}
+
+fn sizes_sql(engine: Engine, names: Option<&[String]>) -> String {
+    SIZES_SQL
+        .replace("{system}", SYSTEM_SCHEMAS)
+        .replace("{stored}", STORED_TABLES)
+        .replace("{only}", &only_clause(engine, "TABLE_SCHEMA", names))
+}
+
+fn routines_sql(engine: Engine, names: Option<&[String]>) -> String {
+    ROUTINES_SQL
+        .replace("{system}", SYSTEM_SCHEMAS)
+        .replace(
+            "{parameter_only}",
+            &only_clause(engine, "parameter.SPECIFIC_SCHEMA", names),
+        )
+        .replace(
+            "{only}",
+            &only_clause(engine, "routine.ROUTINE_SCHEMA", names),
+        )
+}
+
+fn sequences_sql(engine: Engine, names: Option<&[String]>) -> String {
+    SEQUENCES_SQL
+        .replace("{system}", SYSTEM_SCHEMAS)
+        .replace("{only}", &only_clause(engine, "TABLE_SCHEMA", names))
+}
 
 // The four structure queries name one relation, so they carry `{schema}` and
 // `{relation}` placeholders substituted by `structure_sql`.
@@ -182,14 +284,17 @@ ORDER BY ORDINAL_POSITION
 // One row per key part, grouped by `indexes` rather than `GROUP_CONCAT`, which
 // `group_concat_max_len` cuts short without a word. A functional key part has
 // no `COLUMN_NAME`, only an `EXPRESSION`, a column MySQL grew in 8.0.13 and
-// MariaDB lacks. The versioned comment reads it on such a MySQL alone: MariaDB
-// skips one written for a MySQL version.
+// MariaDB lacks. `{key_name}` names the expression where the server has the
+// column and a placeholder where it does not, so such a key part is shown
+// rather than failing the whole tab. A `/*!80013 … */` comment would pick the
+// column on MySQL and MariaDB alike, but PolarDB-X parses it as a hint and
+// fails.
 const STRUCTURE_INDEXES_SQL: &str = "
 SELECT INDEX_NAME AS object_name,
        NON_UNIQUE AS non_unique,
        COLUMN_NAME AS column_name,
        CONCAT(
-           COALESCE(COLUMN_NAME /*!80013 , EXPRESSION */),
+           {key_name},
            COALESCE(CONCAT('(', SUB_PART, ')'), ''),
            CASE WHEN COLLATION = 'D' THEN ' DESC' ELSE '' END
        ) AS key_part
@@ -198,6 +303,47 @@ WHERE TABLE_SCHEMA = {schema}
   AND TABLE_NAME = {relation}
 ORDER BY INDEX_NAME, SEQ_IN_INDEX
 ";
+
+// Asks the table the index query reads, not the catalog's description of it:
+// servers that emulate `information_schema` disagree on how they report
+// either. An empty result still describes its columns.
+const STATISTICS_COLUMNS_SQL: &str = "SELECT * FROM information_schema.STATISTICS LIMIT 0";
+
+/// `None` when the probe failed, which says nothing about the column.
+fn expression_probe(described: Result<QueryResult, DbError>) -> Option<bool> {
+    let described = described.ok()?;
+    Some(
+        described
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case("EXPRESSION")),
+    )
+}
+
+/// The cached answer, or the probe's when it has one. A failed probe reads as
+/// no column for this call only and is asked again next time: a wrong `false`
+/// kept for the session would label every functional key part a placeholder.
+fn cached_probe(cell: &OnceLock<bool>, probe: impl FnOnce() -> Option<bool>) -> bool {
+    if let Some(known) = cell.get() {
+        return *known;
+    }
+    let probed = probe();
+    if let Some(known) = probed {
+        let _ = cell.set(known);
+    }
+    probed.unwrap_or(false)
+}
+
+fn structure_indexes_sql(has_expression: bool) -> String {
+    STRUCTURE_INDEXES_SQL.replace(
+        "{key_name}",
+        if has_expression {
+            "COALESCE(COLUMN_NAME, EXPRESSION)"
+        } else {
+            "COALESCE(COLUMN_NAME, '(expression)')"
+        },
+    )
+}
 
 // `CHECK` is deliberately absent. Its clause lives in
 // `information_schema.CHECK_CONSTRAINTS`, a table MySQL only grew in 8.0.16, and
@@ -459,7 +605,7 @@ fn base_options(server: &ServerConfig, dial: Option<SocketAddr>) -> OptsBuilder 
         Some(dial) => (dial.ip().to_string(), dial.port()),
         None => (server.host.clone(), server.port.unwrap_or(DEFAULT_PORT)),
     };
-    OptsBuilder::new()
+    let options = OptsBuilder::new()
         .ip_or_hostname(Some(host))
         .tcp_port(port)
         // A loopback address would otherwise have the driver ask the server
@@ -470,7 +616,27 @@ fn base_options(server: &ServerConfig, dial: Option<SocketAddr>) -> OptsBuilder 
         .prefer_socket(dial.is_none())
         .db_name((!server.database.is_empty()).then(|| server.database.clone()))
         .user(Some(server.user.clone()))
-        .tcp_connect_timeout(Some(Duration::from_secs(CONNECT_TIMEOUT_SECONDS)))
+        .tcp_connect_timeout(Some(Duration::from_secs(
+            server
+                .properties
+                .connect_timeout
+                .map_or(CONNECT_TIMEOUT_SECONDS, u64::from),
+        )));
+    // Set only when the profile names one: unset, the driver sends its own
+    // `program_name`, as it did before the property existed. Never through
+    // `init`, which carries the statement timeout.
+    match &server.properties.application_name {
+        Some(name) => options.connect_attrs(Some(HashMap::from([("program_name", name.as_str())]))),
+        None => options,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Connection attempts `open` has made on this thread. The compose
+    /// healthchecks connect every two seconds, so the server's own counters
+    /// cannot count one open's attempts.
+    static OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Open a connection to `dial`, or to the host by name where there is none,
@@ -514,24 +680,37 @@ fn open(
 }
 
 fn handshake(options: OptsBuilder, server: &ServerConfig) -> Result<Conn, ::mysql::Error> {
-    match Conn::new(over(options.clone(), server, ssl_options(server))) {
+    #[cfg(test)]
+    OPEN_ATTEMPTS.set(OPEN_ATTEMPTS.get() + 1);
+    match Conn::new(over(options.clone(), ssl_options(server))) {
         // `prefer` is the one rung where a weaker connection is reachable, and
         // reaching it is what the word means. The driver cannot say "encrypt if
         // you can" in one attempt, so this is two — which is what libpq's own
         // `prefer` amounts to. No other mode falls back, and not where nothing
         // answered at all: plaintext would find nobody there either.
         Err(encrypted) if server.sslmode == SslMode::Prefer && !unusable_address(&encrypted) => {
-            // A server did answer the first attempt, so a plaintext one that
-            // finds nobody must not read as nothing there.
-            Conn::new(over(options, server, None)).map_err(|plaintext| {
-                if unusable_address(&plaintext) {
-                    encrypted
-                } else {
-                    plaintext
-                }
-            })
+            #[cfg(test)]
+            OPEN_ATTEMPTS.set(OPEN_ATTEMPTS.get() + 1);
+            Conn::new(over(options, None)).map_err(|plaintext| after_prefer(encrypted, plaintext))
         }
         connected => connected,
+    }
+}
+
+/// Which of `prefer`'s two failures to show. A server did answer the encrypted
+/// attempt, so a plaintext one that finds nobody must not read as nothing
+/// there. Nor may one refused for wanting the password in clear text, unless
+/// the server could not take TLS: the encrypted attempt got past that point,
+/// and its error (a rejected token, say) is the one to act on.
+fn after_prefer(encrypted: ::mysql::Error, plaintext: ::mysql::Error) -> ::mysql::Error {
+    let tls_refused = matches!(
+        encrypted,
+        ::mysql::Error::DriverError(::mysql::DriverError::TlsNotSupported)
+    );
+    if unusable_address(&plaintext) || (wants_cleartext(&plaintext) && !tls_refused) {
+        encrypted
+    } else {
+        plaintext
     }
 }
 
@@ -586,14 +765,25 @@ fn unusable_address(error: &::mysql::Error) -> bool {
     )
 }
 
-/// `options` over `tls`, answering a server that asks for
-/// `mysql_clear_password` only when the password is a command's and goes
-/// encrypted: RDS IAM asks for it, the driver refuses it by default, and a
-/// plaintext socket must never carry a token in the clear. With TLS asked for,
-/// the driver fails rather than carry on unencrypted.
-fn over(options: OptsBuilder, server: &ServerConfig, tls: Option<SslOpts>) -> OptsBuilder {
-    let cleartext = tls.is_some() && server.password_command.is_some();
-    options.ssl_opts(tls).enable_cleartext_plugin(cleartext)
+/// `options` over `tls`, answering a server that asks for the password in
+/// clear text (`mysql_clear_password`, which RDS IAM and Azure Entra ID use)
+/// only when this attempt goes encrypted. The driver refuses the plugin by
+/// default, as libmysqlclient does, and a plaintext socket must never carry a
+/// password in the clear. With TLS asked for, the driver fails rather than
+/// carry on unencrypted, and `prefer`'s plaintext retry is built without TLS,
+/// so without the plugin. Over TLS it gives away nothing new: a
+/// `caching_sha2_password` server already gets the password in clear text
+/// over TLS whenever its cache misses.
+fn over(options: OptsBuilder, tls: Option<SslOpts>) -> OptsBuilder {
+    let encrypted = tls.is_some();
+    let options = options.ssl_opts(tls).enable_cleartext_plugin(encrypted);
+    // The driver would otherwise leave a TLS login on loopback for the server's
+    // Unix socket, which carries no TLS, and the cleartext password with it.
+    if encrypted {
+        options.prefer_socket(false)
+    } else {
+        options
+    }
 }
 
 /// Another session at the server `dial` names, as the one a profile keeps.
@@ -602,10 +792,31 @@ fn connect(
     engine: Engine,
     dial: Option<SocketAddr>,
 ) -> Result<Conn, DbError> {
-    open(server, engine, dial, false, |dial| {
+    let (mut connection, _) = open(server, engine, dial, false, |dial| {
         session_options(server, engine, dial)
-    })
-    .map(|(connection, _)| connection)
+    })?;
+    set_time_zone(&mut connection, server, engine)?;
+    Ok(connection)
+}
+
+/// The profile's session time zone on a session `open` just made. Never in
+/// `init`: the zone is user-typed text the server may refuse when its tz
+/// tables are not loaded, and a failing init is retried without TLS under
+/// `sslmode=prefer`, the hazard [`replay`]'s comment names. Before the
+/// callers' script replay, so a zone the script sets wins.
+fn set_time_zone(
+    connection: &mut Conn,
+    server: &ServerConfig,
+    engine: Engine,
+) -> Result<(), DbError> {
+    match server
+        .time_zone
+        .as_deref()
+        .and_then(|zone| super::time_zone_statement(engine, zone))
+    {
+        Some(statement) => replay(connection, &[statement]),
+        None => Ok(()),
+    }
 }
 
 fn session_options(server: &ServerConfig, engine: Engine, dial: Option<SocketAddr>) -> OptsBuilder {
@@ -683,6 +894,36 @@ pub struct Connection {
     side: Arc<Mutex<Option<Conn>>>,
     /// A Cancel for this session's schema graph read ([`Self::schema_graph`]).
     graph: GraphCancel,
+    /// Whether `information_schema.STATISTICS` has an `EXPRESSION` column,
+    /// asked once per session: Structure would otherwise pay a round trip for
+    /// it on every open.
+    statistics_expression: Arc<OnceLock<bool>>,
+    /// The statements the profile's gated startup script came to, replayed by
+    /// [`Self::alongside`] and [`Self::on_database`] on every session opened
+    /// for the user. Empty until [`Self::with_startup`] sets it.
+    startup: Arc<[String]>,
+    /// Whether the profile holds this connection to reads
+    /// ([`super::Connection::set_read_only`]): every session opened for the
+    /// user, and one reset, takes the hold before the startup script runs,
+    /// so the script never runs unheld.
+    held: Arc<AtomicBool>,
+    /// MySQL before 8.0, which keeps no data dictionary: `information_schema`
+    /// opens a table's definition file for its type, so the catalog reads the
+    /// relations of the connection's own database alone and lists the rest
+    /// unread ([`super::Catalog::unread`]). MariaDB is never: its catalog read
+    /// is left as it was.
+    lists_lazily: bool,
+}
+
+/// The profile's startup statements on `connection`, in the order written.
+/// Ordinary statements after the connect and never the driver's `init`: a
+/// failing `init` is retried without TLS under `sslmode=prefer`, and the
+/// script is the user's text, which has no business causing that.
+fn replay(connection: &mut Conn, startup: &[String]) -> Result<(), DbError> {
+    startup
+        .iter()
+        .try_for_each(|statement| connection.query_drop(statement))
+        .map_err(|error| query_error(&error))
 }
 
 impl Connection {
@@ -693,10 +934,13 @@ impl Connection {
         }
         tunnelled(server, DEFAULT_PORT, |tunnel| {
             let dial = tunnel.as_deref().map(Tunnel::dial).transpose()?;
-            let (connection, address) = open(server, engine, dial, true, |dial| {
+            let (mut connection, address) = open(server, engine, dial, true, |dial| {
                 session_options(server, engine, dial)
             })?;
+            set_time_zone(&mut connection, server, engine)?;
+            let lists_lazily = lists_lazily(engine, connection.server_version());
             Ok(Self {
+                lists_lazily,
                 connection_id: connection.connection_id(),
                 server: server.clone(),
                 engine,
@@ -705,22 +949,81 @@ impl Connection {
                 address,
                 side: Arc::default(),
                 graph: GraphCancel::default(),
+                statistics_expression: Arc::default(),
+                startup: Arc::default(),
+                held: Arc::default(),
             })
         })
+    }
+
+    /// Runs `statements` now on this session and keeps them for every session
+    /// opened beside it. The first error stops the rest. Cancel and `KILL`
+    /// sessions never run them.
+    pub fn with_startup(mut self, statements: Vec<String>) -> Result<Self, DbError> {
+        replay(
+            &mut *self.connection.lock().map_err(|_| DbError {
+                message: "The connection is unavailable after an earlier internal failure.".into(),
+                position: None,
+            })?,
+            &statements,
+        )?;
+        self.startup = statements.into();
+        Ok(self)
     }
 
     pub fn engine(&self) -> Engine {
         self.engine
     }
 
+    /// What [`super::Connection::set_read_only`] just set on this session,
+    /// for the sessions opened or reset from here on to take too.
+    pub(super) fn remember_hold(&self, read_only: bool) {
+        self.held.store(read_only, Ordering::SeqCst);
+    }
+
+    /// The Read-only hold, where the profile has one, then the startup
+    /// script, on a session just opened for the user: the hold first, so
+    /// nothing in the script runs unheld.
+    fn hold_and_replay(&self, connection: &mut Conn) -> Result<(), DbError> {
+        if self.held.load(Ordering::SeqCst)
+            && let Some(hold) = super::read_only_statement(self.engine, true)
+        {
+            replay(connection, &[hold.to_string()])?;
+        }
+        replay(connection, &self.startup)
+    }
+
+    /// `COM_RESET_CONNECTION`, which runs the driver's `init` again and drops
+    /// every other setting, and then the rest of what a session opened for
+    /// the user starts with: the time zone, the hold and the script.
+    ///
+    /// A session that fails any of it is killed, not kept: it has lost the
+    /// profile's settings, the Read-only hold among them, and the next
+    /// statement would run without them. Killed, it finds the session lost
+    /// and the profile reconnects with all of them.
+    fn reset_session(&self, connection: &mut Conn) -> Result<(), DbError> {
+        let reset = connection
+            .reset()
+            .map_err(|error| query_error(&error))
+            .and_then(|()| set_time_zone(connection, &self.server, self.engine))
+            .and_then(|()| self.hold_and_replay(connection));
+        if reset.is_err() {
+            let id = connection.connection_id();
+            let _ = connection.query_drop(format!("KILL CONNECTION {id}"));
+        }
+        reset
+    }
+
     /// A second session, for a statement to run on beside this one's; see
     /// [`super::Connection::query_alongside`]. It shares the side session.
     pub fn alongside(&self) -> Result<Self, DbError> {
-        let connection = connect(&self.server, self.engine, self.dial()?)?;
+        let mut connection = connect(&self.server, self.engine, self.dial()?)?;
+        self.hold_and_replay(&mut connection)?;
         Ok(Self {
             connection_id: connection.connection_id(),
             connection: Arc::new(Mutex::new(connection)),
             graph: GraphCancel::default(),
+            statistics_expression: Arc::default(),
             ..self.clone()
         })
     }
@@ -737,15 +1040,19 @@ impl Connection {
             database: database.to_string(),
             ..self.server.clone()
         };
-        let connection = connect(&server, self.engine, self.dial()?)?;
+        let mut connection = connect(&server, self.engine, self.dial()?)?;
+        self.hold_and_replay(&mut connection)?;
         Ok(Self {
             connection_id: connection.connection_id(),
             server,
             connection: Arc::new(Mutex::new(connection)),
             side: Arc::default(),
+            // Its own, as the caller holds it on its own.
+            held: Arc::new(AtomicBool::new(self.held.load(Ordering::SeqCst))),
             // Its own: a Cancel on this session would otherwise drop the next
             // statement of a diagram read on the first.
             graph: GraphCancel::default(),
+            statistics_expression: Arc::default(),
             ..self.clone()
         })
     }
@@ -757,6 +1064,30 @@ impl Connection {
         self.connection
             .lock()
             .map_or(true, |mut connection| connection.ping().is_err())
+    }
+
+    /// One `COM_PING` on the session. A statement holding the connection is
+    /// the session in use, so the ping is skipped, never queued behind it; a
+    /// poisoned lock is a session every later statement would fail on, as
+    /// [`Connection::is_lost`] counts it. One with no answer within
+    /// [`super::PING_WITHIN`] takes the session with it (`bounded`); on
+    /// Windows the driver exposes no socket to bound, so it waits.
+    pub fn ping(&self) -> Result<(), DbError> {
+        let mut connection = match self.connection.try_lock() {
+            Ok(connection) => connection,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(DbError {
+                    message: "The connection is closed.".into(),
+                    position: None,
+                });
+            }
+        };
+        #[cfg(unix)]
+        let pinged = bounded(&mut *connection, super::PING_WITHIN, Conn::ping);
+        #[cfg(not(unix))]
+        let pinged = connection.ping();
+        pinged.map_err(|error| query_error(&error))
     }
 
     fn dial(&self) -> Result<Option<SocketAddr>, DbError> {
@@ -854,7 +1185,7 @@ impl Connection {
         let gone = std::cell::Cell::new(false);
         let mut send = |sql: &str, sending: Sending| {
             if sending == Sending::Open {
-                return open_verified(&mut connection, sql, steps, self.engine);
+                return open_verified(self, &mut connection, sql, steps);
             }
             // A Cancel's `KILL QUERY` that lands on the `COMMIT` answers 1317
             // on a live session, while InnoDB may have committed already: as
@@ -865,10 +1196,9 @@ impl Connection {
                 if connection.ping().is_err() || connection.query_drop(sql).is_ok() {
                     return Ok(QueryResult::default());
                 }
-                return connection
-                    .reset()
-                    .map(|()| QueryResult::default())
-                    .map_err(|error| query_error(&error));
+                return self
+                    .reset_session(&mut connection)
+                    .map(|()| QueryResult::default());
             }
             if sending == Sending::Bracket && sql == "COMMIT" {
                 return match connection.query_drop(sql) {
@@ -881,7 +1211,7 @@ impl Connection {
                         // it landed stays unknown; what it left open does not
                         // stay.
                         if interrupted && connection.query_drop("ROLLBACK").is_err() {
-                            let _ = connection.reset();
+                            let _ = self.reset_session(&mut connection);
                         }
                         gone.set(interrupted || connection.ping().is_err());
                         Err(query_error(&error))
@@ -904,8 +1234,37 @@ impl Connection {
 
     /// dbdelve's own SQL. Its rows are never editable, so it does not pay for the
     /// round trip that reads a primary key.
-    fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
+    pub(super) fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
         self.run(sql, false, Fetch::default(), false)
+    }
+
+    /// Whether the server refuses `probe` for want of a privilege
+    /// ([`super::mysql_roles::DENIED_CODES`]), which is an answer, where any
+    /// other failure is an error. The code is on the driver's error alone,
+    /// so this does not go through [`Self::internal_query`].
+    pub(super) fn refuses(&self, probe: &str) -> Result<bool, DbError> {
+        let mut connection = self.connection.lock().map_err(|_| DbError {
+            message: "The connection is unavailable after an earlier internal failure.".into(),
+            position: None,
+        })?;
+        match connection.query_drop(probe) {
+            Ok(()) => Ok(false),
+            Err(::mysql::Error::MySqlError(error))
+                if super::mysql_roles::DENIED_CODES.contains(&error.code) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(query_error(&error)),
+        }
+    }
+
+    /// The server's version as its handshake gave it.
+    pub(super) fn server_version(&self) -> Result<(u16, u16, u16), DbError> {
+        let connection = self.connection.lock().map_err(|_| DbError {
+            message: "The connection is unavailable after an earlier internal failure.".into(),
+            position: None,
+        })?;
+        Ok(connection.server_version())
     }
 
     /// `ask` on the side session, opened if there is none. A failure is taken
@@ -1023,7 +1382,7 @@ impl Connection {
             let mut builder = RowBuilder::default();
             let mut sets = connection
                 .query_iter(sql)
-                .map_err(|error| query_error(&error))?;
+                .map_err(|error| first_failed(self.engine, sql, &error))?;
 
             while let Some(mut set) = sets.iter() {
                 earlier += u32::from(warned);
@@ -1212,17 +1571,53 @@ impl Connection {
         assemble_databases(&self.internal_query(DATABASES_SQL)?)
     }
 
-    pub fn catalog(&self) -> Result<Catalog, DbError> {
-        let relations = self.internal_query(
-            &RELATIONS_SQL
-                .replace("{system}", SYSTEM_SCHEMAS)
-                .replace("{tables}", TABLES)
-                .replace("{views}", VIEWS),
-        )?;
+    /// The databases the catalog draws, the server's own left out: what the
+    /// unfiltered tree shows, so a filtered catalog counts its hidden ones on
+    /// the same basis and the filter picker lists exactly these.
+    pub fn catalog_databases(&self) -> Result<super::Databases, DbError> {
+        assemble_databases(&self.internal_query(&catalog_databases_sql())?)
+    }
+
+    /// The server's databases the filter matches, or `None` for a read that is
+    /// not narrowed. Listed here, in the read's own closure, so the statement
+    /// it feeds carries only names the server just gave. It lists on whichever
+    /// connection it is called on: `routines` and `sequences` call it on the
+    /// user's connection, where they read, and `sizes` on its side session.
+    /// Those callers use only the names, never the hidden count, so the full
+    /// listing serves.
+    fn matched(&self, shown: &Shown) -> Result<Option<(Vec<String>, usize)>, DbError> {
+        if !shown.narrows_catalog() {
+            return Ok(None);
+        }
+        Ok(shown.matched_databases(&self.databases()?, self.engine))
+    }
+
+    /// The listing is [`Self::catalog_databases`], so the `left_out` returned
+    /// is on the unfiltered tree's basis.
+    pub fn catalog(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        if self.lists_lazily {
+            return self.catalog_lazily(shown);
+        }
+        let matched = if shown.narrows_catalog() {
+            shown.matched_databases(&self.catalog_databases()?, self.engine)
+        } else {
+            None
+        };
+        let names = matched.as_ref().map(|(names, _)| names.as_slice());
+        let left_out = matched.as_ref().map_or(0, |(_, left_out)| *left_out);
+        if names.is_some_and(<[String]>::is_empty) {
+            return Ok(Catalog {
+                left_out,
+                ..Catalog::default()
+            });
+        }
+        let relations = self.internal_query(&relations_sql(self.engine, names))?;
         let mut catalog = assemble_catalog(relations, QueryResult::default())?;
         let schemas = self.internal_query(&SCHEMAS_SQL.replace("{system}", SYSTEM_SCHEMAS))?;
         for name in column_of(&schemas, "schema_name")? {
-            if !catalog.schemas.iter().any(|schema| schema.name == name) {
+            // An empty database the filter left out stays out, as its tables do.
+            let hidden = names.is_some_and(|names| !names.contains(&name));
+            if !hidden && !catalog.schemas.iter().any(|schema| schema.name == name) {
                 catalog.schemas.push(Schema {
                     name,
                     relations: Vec::new(),
@@ -1231,21 +1626,91 @@ impl Connection {
                 });
             }
         }
+        catalog.left_out = left_out;
         Ok(catalog)
     }
 
-    pub fn routines(&self) -> Result<Catalog, DbError> {
-        let routines = self.internal_query(&ROUTINES_SQL.replace("{system}", SYSTEM_SCHEMAS))?;
+    /// [`Self::catalog`] on a server before 8.0: every database the tree
+    /// draws is listed, and the relations of the session's own alone are
+    /// read. The rest are [`Catalog::unread`] until their rows are opened
+    /// ([`Self::schema_relations`]).
+    ///
+    /// ponytail: an unread database offers nothing to completion, Go to Object
+    /// or the table filter's list until its row is opened. The upgrade is
+    /// reading the names alone of every database, which a server before 8.0
+    /// can answer without opening a table, and the kinds as each is opened.
+    fn catalog_lazily(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        let listed = self.catalog_databases()?;
+        let matched = shown.matched_databases(&listed, self.engine);
+        let left_out = matched.as_ref().map_or(0, |(_, left_out)| *left_out);
+        let drawn = |name: &String| {
+            matched
+                .as_ref()
+                .is_none_or(|(names, _)| names.contains(name))
+        };
+        let own = listed.current.as_ref().filter(|name| drawn(name));
+        let mut catalog = match own {
+            Some(own) => assemble_catalog(
+                self.internal_query(&schema_relations_sql(self.engine, own))?,
+                QueryResult::default(),
+            )?,
+            None => Catalog::default(),
+        };
+        for name in listed.names.iter().filter(|name| drawn(name)) {
+            if catalog.schemas.iter().any(|schema| &schema.name == name) {
+                continue;
+            }
+            if Some(name) != own {
+                catalog.unread.insert(name.clone(), None);
+            }
+            catalog.schemas.push(Schema {
+                name: name.clone(),
+                relations: Vec::new(),
+                routines: Vec::new(),
+                sequences: Vec::new(),
+            });
+        }
+        catalog.left_out = left_out;
+        Ok(catalog)
+    }
+
+    /// The relations of `schema`, a server-listed name, alone.
+    pub fn schema_relations(&self, schema: &str) -> Result<Catalog, DbError> {
+        let relations = self.internal_query(&schema_relations_sql(self.engine, schema))?;
+        let mut catalog = assemble_catalog(relations, QueryResult::default())?;
+        if catalog.schemas.is_empty() {
+            catalog.schemas.push(Schema {
+                name: schema.to_string(),
+                relations: Vec::new(),
+                routines: Vec::new(),
+                sequences: Vec::new(),
+            });
+        }
+        Ok(catalog)
+    }
+
+    pub fn routines(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        let matched = self.matched(shown)?;
+        let names = matched.as_ref().map(|(names, _)| names.as_slice());
+        if names.is_some_and(<[String]>::is_empty) {
+            return Ok(Catalog::default());
+        }
+        let routines = self.internal_query(&routines_sql(self.engine, names))?;
         assemble_catalog(QueryResult::default(), routines)
     }
 
     /// MariaDB's only: MySQL has no sequences, and a MariaDB before 10.3 answers
     /// the filter with no rows, so there is no version probe.
-    pub fn sequences(&self) -> Result<Catalog, DbError> {
+    pub fn sequences(&self, shown: &Shown) -> Result<Catalog, DbError> {
         if self.engine != Engine::MariaDb {
             return Ok(Catalog::default());
         }
-        let sequences = self.internal_query(&SEQUENCES_SQL.replace("{system}", SYSTEM_SCHEMAS))?;
+        let matched = self.matched(shown)?;
+        let names = matched.as_ref().map(|(names, _)| names.as_slice());
+        if names.is_some_and(<[String]>::is_empty) {
+            return Ok(Catalog::default());
+        }
+        let sequences = self.internal_query(&sequences_sql(self.engine, names))?;
         assemble_sequences(sequences)
     }
 
@@ -1258,12 +1723,35 @@ impl Connection {
         self.show_create("SEQUENCE", schema, name)
     }
 
-    /// On a connection of its own, as [`Self::cancel`] is, so opening every
-    /// table for its statistics never holds the mutex a user's query waits on.
-    /// The side connection is dropped on return.
-    pub fn sizes(&self) -> Result<Sizes, DbError> {
+    /// The whole read, the database listing a filter needs included, runs on a
+    /// connection of its own, as [`Self::cancel`] does, so neither listing what
+    /// to read nor opening every table for its statistics holds the mutex a
+    /// user's query waits on. The side connection is dropped on return; a
+    /// filter that matches nothing still opens it, to list there.
+    pub fn sizes(&self, shown: &Shown) -> Result<Sizes, DbError> {
+        let side = self.sizes_session()?;
+        let matched = side.matched(shown)?;
+        let names = matched.as_ref().map(|(names, _)| names.as_slice());
+        if names.is_some_and(<[String]>::is_empty) {
+            return Ok(Sizes::new());
+        }
+        assemble_sizes(side.internal_query(&sizes_sql(self.engine, names))?)
+    }
+
+    /// [`Self::sizes`] of the server-listed `schemas` alone, on the same
+    /// connection of its own.
+    pub fn sizes_of(&self, schemas: &[String]) -> Result<Sizes, DbError> {
+        if schemas.is_empty() {
+            return Ok(Sizes::new());
+        }
+        let side = self.sizes_session()?;
+        assemble_sizes(side.internal_query(&sizes_sql(self.engine, Some(schemas)))?)
+    }
+
+    /// The connection a sizes read runs on, dropped when it returns.
+    fn sizes_session(&self) -> Result<Self, DbError> {
         let connection = connect(&self.server, self.engine, self.dial()?)?;
-        let side = Self {
+        Ok(Self {
             connection_id: connection.connection_id(),
             server: self.server.clone(),
             engine: self.engine,
@@ -1272,14 +1760,12 @@ impl Connection {
             address: self.address,
             side: Arc::default(),
             graph: GraphCancel::default(),
-        };
-        assemble_sizes(
-            side.internal_query(
-                &SIZES_SQL
-                    .replace("{system}", SYSTEM_SCHEMAS)
-                    .replace("{stored}", STORED_TABLES),
-            )?,
-        )
+            statistics_expression: Arc::default(),
+            // Reads of DBDelve's own, never a statement of the user's.
+            startup: Arc::default(),
+            held: self.held.clone(),
+            lists_lazily: self.lists_lazily,
+        })
     }
 
     pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
@@ -1290,11 +1776,20 @@ impl Connection {
         ))?)
     }
 
+    fn statistics_has_expression(&self) -> bool {
+        cached_probe(&self.statistics_expression, || {
+            expression_probe(self.internal_query(STATISTICS_COLUMNS_SQL))
+        })
+    }
+
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
         let columns =
             self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
-        let indexes =
-            self.internal_query(&structure_sql(STRUCTURE_INDEXES_SQL, schema, relation))?;
+        let indexes = self.internal_query(&structure_sql(
+            &structure_indexes_sql(self.statistics_has_expression()),
+            schema,
+            relation,
+        ))?;
         let constraints = self.internal_query(&structure_sql(
             &STRUCTURE_CONSTRAINTS_SQL.replace("{columns}", CONSTRAINT_COLUMNS_SQL),
             schema,
@@ -1854,8 +2349,28 @@ fn connect_error(error: &::mysql::Error, server: &ServerConfig) -> DbError {
             server.endpoint()
         ));
     }
+    if wants_cleartext(error) {
+        return plain_error(
+            "The server asked for the password in clear text (mysql_clear_password), \
+             which DBDelve sends only over TLS. That needs a server that supports TLS, \
+             with Encryption set to Require or stricter."
+                .into(),
+        );
+    }
 
     plain_error(describe(error))
+}
+
+/// The driver refusing `mysql_clear_password`, which [`over`] allows on every
+/// encrypted attempt, so this is a plaintext one: `disable`, or `prefer`'s retry
+/// after a server that could not take TLS ([`after_prefer`]).
+fn wants_cleartext(error: &::mysql::Error) -> bool {
+    use ::mysql::DriverError::{CleartextPluginDisabled, UnknownAuthPlugin};
+    matches!(error, ::mysql::Error::DriverError(CleartextPluginDisabled))
+        || matches!(
+            error,
+            ::mysql::Error::DriverError(UnknownAuthPlugin(plugin)) if plugin == "mysql_clear_password"
+        )
 }
 
 /// The opening of a verified apply, `opening`, sent only when the session is
@@ -1869,11 +2384,12 @@ fn connect_error(error: &::mysql::Error, server: &ServerConfig) -> DbError {
 /// `COMMIT`, so no other session changes a row between its re-read and its
 /// write: a writer waits, or one side fails with a deadlock and rolls back.
 fn open_verified(
+    owner: &Connection,
     connection: &mut Conn,
     opening: &str,
     steps: &[VerifiedStep],
-    engine: Engine,
 ) -> Result<QueryResult, DbError> {
+    let engine = owner.engine;
     let autocommit: Option<i64> = connection
         .query_first("SELECT @@autocommit")
         .map_err(|error| query_error(&error))?;
@@ -1902,7 +2418,7 @@ fn open_verified(
     // The transaction is the apply's own now, so a refusal ends it.
     if let Err(error) = transactional_targets(connection, &tables, engine) {
         if connection.query_drop("ROLLBACK").is_err() {
-            let _ = connection.reset();
+            let _ = owner.reset_session(connection);
         }
         return Err(error);
     }
@@ -1963,6 +2479,39 @@ fn interrupted(error: &::mysql::Error) -> bool {
     matches!(error, ::mysql::Error::MySqlError(error) if error.code == 1317)
 }
 
+/// `ping` with `within` as the read and write bound of `socket`, which the
+/// driver offers no way to set on an open session, so it is set on the
+/// descriptor. The session's own bounds go back after; when they cannot, or
+/// the ping failed on the wire, the socket is shut, its stream being
+/// mid-packet: the next statement then finds the session lost at once rather
+/// than reading the ping's late answer as its own.
+#[cfg(unix)]
+fn bounded<S: std::os::fd::AsRawFd, T>(
+    socket: &mut S,
+    within: Duration,
+    ping: impl FnOnce(&mut S) -> Result<T, ::mysql::Error>,
+) -> Result<T, ::mysql::Error> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the descriptor stays owned by `socket`, which outlives this
+    // borrow; `ManuallyDrop` keeps it from being closed here. Only socket
+    // options are set through it, and a Unix socket takes the same ones.
+    let raw = std::mem::ManuallyDrop::new(unsafe {
+        std::net::TcpStream::from_raw_fd(socket.as_raw_fd())
+    });
+    let own = (raw.read_timeout()?, raw.write_timeout()?);
+    raw.set_read_timeout(Some(within))?;
+    raw.set_write_timeout(Some(within))?;
+    let pinged = ping(socket);
+    let restored = raw
+        .set_read_timeout(own.0)
+        .and_then(|()| raw.set_write_timeout(own.1));
+    if restored.is_err() || matches!(pinged, Err(::mysql::Error::IoError(_))) {
+        _ = raw.shutdown(std::net::Shutdown::Both);
+    }
+    restored?;
+    pinged
+}
+
 fn query_error(error: &::mysql::Error) -> DbError {
     DbError {
         message: describe(error),
@@ -1970,6 +2519,54 @@ fn query_error(error: &::mysql::Error) -> DbError {
         // point the editor at. Absent rather than guessed.
         position: None,
     }
+}
+
+/// Errors MySQL and MariaDB raise while parsing a statement, before the
+/// implicit commit at its start: a syntax error, an identifier too long or a
+/// character set unknown, and a stored program's body that cannot compile.
+/// Each was seen to leave the transaction open on both servers.
+const BEFORE_IMPLICIT_COMMIT: [u16; 10] =
+    [1059, 1064, 1103, 1115, 1193, 1308, 1313, 1327, 1331, 1415];
+
+/// A deadlock, which rolls back the whole transaction and not the statement.
+const ER_LOCK_DEADLOCK: u16 = 1213;
+
+/// `error` from the first statement of `sql`, at which the server stops the
+/// submission: nothing after it ran. Where the submission reads as ending the
+/// transaction, it says the transaction is still open where the failure is
+/// known to have come short of ending it ([`kept_open`]).
+fn first_failed(engine: Engine, sql: &str, error: &::mysql::Error) -> DbError {
+    let failed = query_error(error);
+    match error {
+        ::mysql::Error::MySqlError(server) if kept_open(engine, sql, server.code) => DbError {
+            message: format!("{}\n\n{}", failed.message, super::TRANSACTION_KEPT_OPEN),
+            position: failed.position,
+        },
+        _ => failed,
+    }
+}
+
+/// Whether a failure with `code` of the first statement of `sql`, which reads
+/// as ending the transaction, left it open. A first statement that would not
+/// end it stops the submission short of the one that would. One that would
+/// is believed to have committed unless its error is one
+/// [`BEFORE_IMPLICIT_COMMIT`] lists: most of its failures (the object is
+/// already there, a column is not, the privilege is missing) come after the
+/// commit, and reading those as open would offer to roll back committed work.
+/// A failed `COMMIT` or `ROLLBACK` ends the transaction anyway.
+fn kept_open(engine: Engine, sql: &str, code: u16) -> bool {
+    if code == ER_LOCK_DEADLOCK || crate::sql::leaves(engine, sql).transaction != Some(false) {
+        return false;
+    }
+    let first = crate::sql::Buffer::for_engine(engine, sql)
+        .statements()
+        .first()
+        .map_or(sql, |first| &sql[first.clone()]);
+    if crate::sql::ends_transaction(engine, first) {
+        return false;
+    }
+    crate::sql::leaves(engine, first).transaction != Some(false)
+        || BEFORE_IMPLICIT_COMMIT.contains(&code)
 }
 
 /// A failure lists nothing: the statement already succeeded, and a refused
@@ -2069,6 +2666,52 @@ mod tests {
         VerifiedStep,
     };
 
+    /// A socket with a peer that accepts and never writes, as a blackholed
+    /// link looks from this end.
+    #[cfg(unix)]
+    fn unanswered() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (socket, peer)
+    }
+
+    #[cfg(unix)]
+    fn read_one(socket: &mut std::net::TcpStream) -> Result<usize, ::mysql::Error> {
+        std::io::Read::read(socket, &mut [0; 1]).map_err(::mysql::Error::from)
+    }
+
+    /// A ping with no answer gives up within its bound rather than holding the
+    /// session's mutex for good, and shuts the socket, whose stream is now
+    /// mid-packet: the next statement fails at once instead of reading the
+    /// late answer as its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_ping_with_no_answer_gives_up_within_its_bound_and_shuts_the_socket() {
+        let (mut socket, _peer) = unanswered();
+        let started = Instant::now();
+        let pinged = bounded(&mut socket, Duration::from_millis(200), read_one);
+        assert!(pinged.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(read_one(&mut socket).ok(), Some(0), "the socket is shut");
+    }
+
+    /// One that is answered leaves the session's own bound as it was.
+    #[cfg(unix)]
+    #[test]
+    fn an_answered_ping_puts_the_sessions_bound_back() {
+        let (mut socket, mut peer) = unanswered();
+        std::io::Write::write_all(&mut peer, b"x").unwrap();
+        let pinged = bounded(&mut socket, Duration::from_millis(200), read_one);
+        assert_eq!(pinged.ok(), Some(1));
+        assert_eq!(socket.read_timeout().unwrap(), None);
+        assert_eq!(socket.write_timeout().unwrap(), None);
+    }
+
     /// The server the `live_` tests talk to, from `dbdelve_MYSQL_URL` or
     /// `dbdelve_MARIADB_URL`.
     fn live_config(engine: Engine) -> ServerConfig {
@@ -2091,6 +2734,58 @@ mod tests {
             engine,
         )
         .expect("connection should open")
+    }
+
+    /// A server before 8.0 lists every database and reads the relations of
+    /// the connection's own alone; another's are read when asked for, and
+    /// sizes only for the ones named. Needs `dbdelve_MYSQL56_URL` naming a
+    /// database that holds a table, on a server with another that does too.
+    #[test]
+    #[ignore = "requires a MySQL before 8.0 configured through dbdelve_MYSQL56_URL"]
+    fn live_a_server_before_8_reads_another_databases_relations_when_asked() {
+        // Seeded by hand; CI has no server before 8.0 and runs every ignored
+        // test, so an unset variable skips.
+        let Ok(url) = std::env::var("dbdelve_MYSQL56_URL") else {
+            eprintln!("skipped: dbdelve_MYSQL56_URL is not set");
+            return;
+        };
+        let config = config_from_url(&url).expect("dbdelve_MYSQL56_URL should parse");
+        let own = config.database.clone();
+        let connection = Connection::open(
+            &ServerConfig {
+                sslmode: SslMode::Disable,
+                ..config
+            },
+            Engine::MySql,
+        )
+        .expect("connection should open");
+        assert!(connection.lists_lazily);
+
+        let catalog = connection.catalog(&Shown::everything()).unwrap();
+        assert!(!catalog.unread.contains_key(&own));
+        let mine = catalog.schemas.iter().find(|schema| schema.name == own);
+        assert!(mine.is_some_and(|schema| !schema.relations.is_empty()));
+        let other = catalog
+            .unread
+            .keys()
+            .next()
+            .expect("another database is listed unread")
+            .clone();
+        assert!(catalog.unread.values().all(Option::is_none));
+        for schema in catalog.schemas.iter().filter(|schema| schema.name != own) {
+            assert!(schema.relations.is_empty(), "{}", schema.name);
+        }
+
+        let read = connection.schema_relations(&other).unwrap();
+        assert_eq!(read.schemas.len(), 1);
+        assert_eq!(read.schemas[0].name, other);
+        let mut merged = catalog.clone();
+        merged.read_relations(&other, read);
+        assert!(!merged.unread.contains_key(&other));
+        assert_eq!(merged.read_schemas().len(), 2);
+
+        let sizes = connection.sizes_of(std::slice::from_ref(&own)).unwrap();
+        assert_eq!(sizes.keys().collect::<Vec<_>>(), [&own]);
     }
 
     #[test]
@@ -2128,6 +2823,155 @@ mod tests {
         assert_eq!(matched_count(1, long), Some(1));
         assert_eq!(matched_count(0, long), None);
     }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_startup_script_holds_on_every_user_session() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let config = ServerConfig {
+                sslmode: SslMode::Disable,
+                ..live_config(engine)
+            };
+            let count = |connection: &Connection| {
+                let result = connection
+                    .query("SELECT @dbdelve_n", Fetch::default())
+                    .expect("the variable reads");
+                result.rows[0].get(0).map(str::to_string)
+            };
+            let script = || vec!["SET @dbdelve_n = COALESCE(@dbdelve_n, 0) + 1".to_string()];
+            let scripted = Connection::open(&config, engine)
+                .and_then(|connection| connection.with_startup(script()))
+                .expect("the script runs");
+            assert_eq!(count(&scripted).as_deref(), Some("1"), "{engine:?}");
+            let beside = scripted.alongside().expect("a session beside it opens");
+            assert_eq!(count(&beside).as_deref(), Some("1"), "{engine:?}");
+            let other = scripted
+                .on_database("dbdelve_archive")
+                .expect("a session opens");
+            assert_eq!(count(&other).as_deref(), Some("1"), "{engine:?}");
+            assert_eq!(count(&scripted).as_deref(), Some("1"), "{engine:?}");
+
+            let plain = Connection::open(&config, engine).expect("the connection opens");
+            assert_eq!(count(&plain), None, "{engine:?}");
+
+            let Err(error) = Connection::open(&config, engine).and_then(|connection| {
+                connection.with_startup(vec!["SELECT * FROM no_such_table".into()])
+            }) else {
+                panic!("{engine:?}: a failing script should fail the open");
+            };
+            assert!(error.message.contains("no_such_table"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_time_zone_the_server_refuses_fails_the_connect_in_one_attempt() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let with_zone = |zone: &str| ServerConfig {
+                sslmode: SslMode::Prefer,
+                time_zone: Some(zone.into()),
+                ..live_config(engine)
+            };
+            OPEN_ATTEMPTS.set(0);
+            let refused = connect(&with_zone("Nowhere/Invalid"), engine, None)
+                .err()
+                .unwrap_or_else(|| panic!("{engine:?} accepted a zone it does not know"));
+            assert!(
+                refused.message.contains("time zone"),
+                "{engine:?}: {}",
+                refused.message
+            );
+            assert_eq!(OPEN_ATTEMPTS.get(), 1, "{engine:?} retried after the zone");
+
+            // Control: a first attempt that completes TLS is one attempt, so a
+            // retry would have shown as two.
+            OPEN_ATTEMPTS.set(0);
+            connect(&with_zone("+02:00"), engine, None).expect("a valid zone connects");
+            assert_eq!(OPEN_ATTEMPTS.get(), 1, "{engine:?} did not complete TLS");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_time_zone_reaches_every_session() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let config = ServerConfig {
+                sslmode: SslMode::Disable,
+                time_zone: Some("+02:00".into()),
+                ..live_config(engine)
+            };
+            let zone = |connection: &Connection| {
+                let result = connection
+                    .query("SELECT @@session.time_zone", Fetch::default())
+                    .expect("the variable reads");
+                result.rows[0].get(0).map(str::to_string)
+            };
+            let main = Connection::open(&config, engine).expect("the connection opens");
+            assert_eq!(zone(&main).as_deref(), Some("+02:00"), "{engine:?}");
+            let beside = main.alongside().expect("a session beside it opens");
+            assert_eq!(zone(&beside).as_deref(), Some("+02:00"), "{engine:?}");
+            let other = main
+                .on_database("dbdelve_archive")
+                .expect("a session opens");
+            assert_eq!(zone(&other).as_deref(), Some("+02:00"), "{engine:?}");
+
+            // Without one the session is the server's own.
+            let bare = Connection::open(
+                &ServerConfig {
+                    time_zone: None,
+                    ..config
+                },
+                engine,
+            )
+            .expect("the connection opens");
+            assert_eq!(zone(&bare).as_deref(), Some("SYSTEM"), "{engine:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_driver_properties_reach_the_server() {
+        let properties = crate::db::Properties {
+            application_name: Some("billing app".into()),
+            connect_timeout: Some(5),
+        };
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let config = ServerConfig {
+                sslmode: SslMode::Disable,
+                properties: properties.clone(),
+                ..live_config(engine)
+            };
+            let main = Connection::open(&config, engine).expect("the connection opens");
+            let beside = main.alongside().expect("a session beside it opens");
+            if engine == Engine::MariaDb {
+                // The dev image leaves `performance_schema` off, so the attribute
+                // is not readable back; the connect and an answer are what shows
+                // the options were accepted.
+                let result = main
+                    .query("SELECT 1", Fetch::default())
+                    .expect("the session answers");
+                assert_eq!(result.rows[0].get(0), Some("1"));
+                let read = beside
+                    .query("SELECT 1", Fetch::default())
+                    .expect("the session beside answers");
+                assert_eq!(read.rows[0].get(0), Some("1"));
+                continue;
+            }
+            // The account's own view: the dev user may read it, where the table
+            // of every session needs a grant on `performance_schema`.
+            let attribute = "SELECT ATTR_VALUE FROM performance_schema.session_account_connect_attrs \
+                WHERE PROCESSLIST_ID = CONNECTION_ID() AND ATTR_NAME = 'program_name'";
+            let result = main
+                .query(attribute, Fetch::default())
+                .expect("the attribute reads");
+            assert_eq!(result.rows[0].get(0), Some("billing app"));
+            let read = beside
+                .query(attribute, Fetch::default())
+                .expect("the attribute reads beside it");
+            assert_eq!(read.rows[0].get(0), Some("billing app"));
+        }
+    }
+
     /// The compose database as the bastion sees it, by service name and the
     /// port inside the network.
     fn live_tunnelled() -> ServerConfig {
@@ -2156,6 +3000,388 @@ mod tests {
             .iter()
             .map(|column| column.data_type.as_deref())
             .collect()
+    }
+
+    const BEFORE_RELATIONS: &str = r#"
+SELECT TABLE_SCHEMA AS schema_name,
+       TABLE_NAME AS relation_name,
+       CASE
+           WHEN TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') THEN 'table'
+           WHEN TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW') THEN 'view'
+       END AS relation_kind
+FROM information_schema.TABLES
+WHERE (TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') OR TABLE_SCHEMA = DATABASE())
+  AND (TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') OR TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW'))
+ORDER BY TABLE_SCHEMA, TABLE_NAME
+"#;
+
+    const BEFORE_SIZES: &str = r#"
+SELECT TABLE_SCHEMA AS schema_name,
+       TABLE_NAME AS relation_name,
+       DATA_LENGTH + INDEX_LENGTH AS size_bytes,
+       TABLE_ROWS AS row_estimate
+FROM information_schema.TABLES
+WHERE (TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') OR TABLE_SCHEMA = DATABASE())
+  AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')
+"#;
+
+    const BEFORE_ROUTINES: &str = r#"
+SELECT routine.ROUTINE_SCHEMA AS schema_name,
+       routine.ROUTINE_NAME AS routine_name,
+       CASE routine.ROUTINE_TYPE
+           WHEN 'FUNCTION' THEN 'function'
+           WHEN 'PROCEDURE' THEN 'procedure'
+       END AS routine_kind,
+       COALESCE(argument.list, '') AS identity_arguments,
+       COALESCE(routine.DTD_IDENTIFIER, '') AS result_type,
+       LOWER(COALESCE(routine.ROUTINE_BODY, '')) AS language,
+       COALESCE(routine.ROUTINE_DEFINITION, '') AS definition
+FROM information_schema.ROUTINES AS routine
+LEFT JOIN (
+    SELECT parameter.SPECIFIC_SCHEMA AS routine_schema,
+           parameter.SPECIFIC_NAME AS specific_name,
+           GROUP_CONCAT(
+               CONCAT_WS(' ', parameter.PARAMETER_NAME, parameter.DTD_IDENTIFIER)
+               ORDER BY parameter.ORDINAL_POSITION
+               SEPARATOR ', '
+           ) AS list
+    FROM information_schema.PARAMETERS AS parameter
+    WHERE (parameter.SPECIFIC_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') OR parameter.SPECIFIC_SCHEMA = DATABASE())
+      -- Position zero is a function's return value, not an argument.
+      AND parameter.ORDINAL_POSITION > 0
+    GROUP BY parameter.SPECIFIC_SCHEMA, parameter.SPECIFIC_NAME
+) AS argument
+    ON argument.routine_schema = routine.ROUTINE_SCHEMA
+   AND argument.specific_name = routine.SPECIFIC_NAME
+WHERE (routine.ROUTINE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') OR routine.ROUTINE_SCHEMA = DATABASE())
+  AND routine.ROUTINE_TYPE IN ('FUNCTION', 'PROCEDURE')
+ORDER BY routine.ROUTINE_SCHEMA, routine.ROUTINE_NAME
+"#;
+
+    const BEFORE_SEQUENCES: &str = r#"
+SELECT TABLE_SCHEMA AS schema_name,
+       TABLE_NAME AS sequence_name
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'SEQUENCE'
+  AND TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+ORDER BY 1, 2
+"#;
+
+    #[test]
+    fn an_unfiltered_catalog_statement_is_byte_identical_to_the_one_before_the_filter() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert_eq!(relations_sql(engine, None), BEFORE_RELATIONS);
+            assert_eq!(sizes_sql(engine, None), BEFORE_SIZES);
+            assert_eq!(routines_sql(engine, None), BEFORE_ROUTINES);
+            assert_eq!(sequences_sql(engine, None), BEFORE_SEQUENCES);
+            for sql in [
+                relations_sql(engine, None),
+                sizes_sql(engine, None),
+                routines_sql(engine, None),
+                sequences_sql(engine, None),
+            ] {
+                assert!(!sql.contains("{only}"));
+            }
+        }
+    }
+
+    /// A subquery per routine rescans `PARAMETERS` for each on a server with no
+    /// data dictionary: seven seconds for 900 routines on 5.6.
+    #[test]
+    fn a_routines_parameters_are_aggregated_once_and_joined_not_read_per_routine() {
+        let names = ["app".to_string()];
+        for names in [None, Some(&names[..])] {
+            let sql = routines_sql(Engine::MySql, names);
+            assert_eq!(sql.matches("information_schema.PARAMETERS").count(), 1);
+            assert!(sql.contains("GROUP BY parameter.SPECIFIC_SCHEMA, parameter.SPECIFIC_NAME"));
+            assert!(sql.contains("LEFT JOIN ("), "{sql}");
+            let derived =
+                &sql[sql.find("LEFT JOIN (").unwrap()..sql.find(") AS argument").unwrap()];
+            assert!(
+                !derived.contains("routine."),
+                "a correlated predicate: {sql}"
+            );
+            assert!(!sql.contains('{'), "{sql}");
+            if names.is_some() {
+                assert!(sql.contains("AND parameter.SPECIFIC_SCHEMA IN ('app')"));
+                assert!(sql.contains("AND routine.ROUTINE_SCHEMA IN ('app')"));
+            }
+        }
+    }
+
+    /// Before 8.0 `TABLE_TYPE` opens a table's definition file, so a read of
+    /// every schema's relations opens every table on the server. Such a
+    /// server's relations are read one schema at a time, by equality.
+    #[test]
+    fn a_server_without_a_data_dictionary_reads_one_schemas_relations_by_equality() {
+        assert!(lists_lazily(Engine::MySql, (5, 6, 21)));
+        assert!(lists_lazily(Engine::MySql, (5, 7, 44)));
+        assert!(!lists_lazily(Engine::MySql, (8, 0, 0)));
+        assert!(!lists_lazily(Engine::MariaDb, (5, 5, 5)));
+        assert!(!lists_lazily(Engine::MariaDb, (10, 6, 0)));
+
+        let sql = schema_relations_sql(Engine::MySql, "my'db");
+        assert!(sql.contains("WHERE TABLE_SCHEMA = 'my''db'\n"), "{sql}");
+        assert!(!sql.contains("NOT IN"), "{sql}");
+        assert!(!sql.contains(" IN ('my"), "{sql}");
+        assert!(!sql.contains('{'), "{sql}");
+        // The same columns and kinds as the whole server's read.
+        let every = relations_sql(Engine::MySql, None);
+        assert_eq!(
+            sql.split("WHERE").next(),
+            every.split("WHERE").next(),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn only_the_matched_names_reach_the_statement_quoted_by_the_engine() {
+        let names = ["a'b".to_string(), "c\\d".to_string()];
+        let relations = relations_sql(Engine::MySql, Some(&names));
+        assert!(
+            relations.contains("AND TABLE_SCHEMA IN ('a''b', 'c\\\\d')"),
+            "{relations}"
+        );
+        assert!(
+            routines_sql(Engine::MySql, Some(&names)).contains("AND routine.ROUTINE_SCHEMA IN ("),
+        );
+        assert!(sizes_sql(Engine::MariaDb, Some(&names)).contains("AND TABLE_SCHEMA IN ("));
+        assert!(sequences_sql(Engine::MariaDb, Some(&names)).contains("AND TABLE_SCHEMA IN ("));
+
+        let matched = ["dbdelve_archive".to_string()];
+        for sql in [
+            relations_sql(Engine::MySql, Some(&matched)),
+            sizes_sql(Engine::MySql, Some(&matched)),
+            routines_sql(Engine::MySql, Some(&matched)),
+            sequences_sql(Engine::MariaDb, Some(&matched)),
+        ] {
+            assert!(sql.contains("'dbdelve_archive'"), "{sql}");
+            assert!(!sql.contains("dbdelve_arch*"), "{sql}");
+            assert!(!sql.contains("{only}"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_listing_a_filtered_catalog_counts_over_reads_with_the_schemas_predicate() {
+        let predicate = "WHERE SCHEMA_NAME NOT IN {system} OR SCHEMA_NAME = DATABASE()";
+        assert!(SCHEMAS_SQL.contains(predicate));
+        assert!(CATALOG_DATABASES_SQL.contains(predicate));
+        let listing = catalog_databases_sql();
+        assert_eq!(listing.matches(SYSTEM_SCHEMAS).count(), 1, "{listing}");
+        assert!(!listing.contains('{'), "{listing}");
+    }
+
+    /// The picker's list, the unfiltered tree and a filtered one count the
+    /// same databases, so a filtered total never exceeds the unfiltered one.
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_pickers_total_and_a_filtered_total_are_the_unfiltered_count() {
+        use crate::db::{Include, Levels};
+
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let connection = live_profile(engine);
+            let mut picker = connection
+                .catalog_databases(engine)
+                .expect("databases should list")
+                .names;
+            let drawn = |shown: &Shown| {
+                let mut catalog = connection.catalog(shown).expect("catalog should read");
+                catalog.merge(connection.routines(shown).expect("routines should read"));
+                catalog
+            };
+            let unfiltered = drawn(&Shown::everything());
+            let filtered = drawn(
+                &Include {
+                    databases: vec!["dbdelve_arch*".into()],
+                    ..Include::default()
+                }
+                .resolve(Levels::DatabaseIsSchema, None, None),
+            );
+
+            assert_eq!(
+                filtered.schemas.len() + filtered.left_out,
+                unfiltered.schemas.len(),
+                "{engine:?}"
+            );
+            let mut tree: Vec<_> = unfiltered.schemas.iter().map(|s| s.name.clone()).collect();
+            picker.sort();
+            tree.sort();
+            assert_eq!(picker, tree, "{engine:?}");
+            for system in ["information_schema", "mysql", "performance_schema", "sys"] {
+                assert!(!picker.iter().any(|name| name == system), "{engine:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_in_list_keeps_the_server_order_and_each_listed_spelling_once() {
+        let names = ["Zed".to_string(), "Ab".to_string(), "ab".to_string()];
+        assert!(
+            relations_sql(Engine::MySql, Some(&names)).contains("IN ('Zed', 'Ab', 'ab')"),
+            "case-sensitive servers keep both spellings"
+        );
+    }
+
+    /// One test over both servers: the filter is matched in Rust against the
+    /// server's own listing, so only a listed name reaches a statement, and a
+    /// match of nothing sends none (an empty `IN ()` is error 1064).
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_include_list_reads_only_the_listed_databases() {
+        use crate::db::{Include, Levels};
+
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let connection = live(engine);
+            let user_databases = connection
+                .catalog_databases()
+                .expect("databases should list")
+                .names
+                .len();
+            let shown = |entries: &[&str]| {
+                Include {
+                    databases: entries.iter().map(|entry| (*entry).to_string()).collect(),
+                    ..Include::default()
+                }
+                .resolve(Levels::DatabaseIsSchema, None, None)
+            };
+
+            let archive = shown(&["dbdelve_arch*"]);
+            let catalog = connection.catalog(&archive).expect("catalog should load");
+            let schema_names = catalog
+                .schemas
+                .iter()
+                .map(|schema| schema.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(schema_names, ["dbdelve_archive"], "{engine:?}");
+            assert_eq!(catalog.left_out, user_databases - 1, "{engine:?}");
+            let routines = connection.routines(&archive).expect("routines should load");
+            assert!(
+                routines
+                    .schemas
+                    .iter()
+                    .all(|schema| schema.name == "dbdelve_archive"),
+                "{engine:?}"
+            );
+            let sequences = connection
+                .sequences(&archive)
+                .expect("sequences should load");
+            assert!(
+                sequences
+                    .schemas
+                    .iter()
+                    .all(|schema| schema.name == "dbdelve_archive"),
+                "{engine:?}"
+            );
+            let sizes = connection.sizes(&archive).expect("sizes should load");
+            assert!(
+                sizes.keys().all(|schema| schema == "dbdelve_archive"),
+                "{engine:?}: {:?}",
+                sizes.keys().collect::<Vec<_>>()
+            );
+            assert!(!sizes.is_empty(), "{engine:?}");
+
+            let nothing = shown(&["no_such*"]);
+            let catalog = connection
+                .catalog(&nothing)
+                .expect("a match of nothing is an empty catalog, not error 1064");
+            assert!(catalog.schemas.is_empty(), "{engine:?}");
+            assert_eq!(catalog.left_out, user_databases, "{engine:?}");
+            assert!(
+                connection
+                    .routines(&nothing)
+                    .expect("no routines statement is sent")
+                    .schemas
+                    .is_empty()
+            );
+            assert!(
+                connection
+                    .sizes(&nothing)
+                    .expect("no sizes statement is sent")
+                    .is_empty()
+            );
+
+            let all = connection
+                .catalog(&Shown::everything())
+                .expect("catalog should load");
+            let all_names = all
+                .schemas
+                .iter()
+                .map(|schema| schema.name.as_str())
+                .collect::<Vec<_>>();
+            assert!(all_names.contains(&"dbdelve_dev"), "{engine:?}");
+            assert!(all_names.contains(&"dbdelve_archive"), "{engine:?}");
+            assert_eq!(all.left_out, 0, "{engine:?}");
+        }
+    }
+
+    /// A filter makes the sizes read list databases first; that listing must
+    /// not queue on the user's connection behind a statement holding it.
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_filtered_sizes_read_answers_while_a_statement_holds_the_users_connection() {
+        use crate::db::{Include, Levels};
+
+        /// How long the user's statement holds the connection.
+        const HELD_FOR: Duration = Duration::from_secs(10);
+        /// How long the sizes read may take; well under `HELD_FOR`.
+        const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let connection = live(engine);
+            let observer = live(engine);
+            let id = connection.connection_id;
+            let sleeper = connection.clone();
+            let holding = std::thread::spawn(move || {
+                let _ = sleeper.query(
+                    &format!("SELECT SLEEP({})", HELD_FOR.as_secs()),
+                    Fetch::default(),
+                );
+            });
+
+            // The processlist, not a fixed sleep, says the statement is running.
+            let polled = Instant::now();
+            loop {
+                let running = observer
+                    .query(
+                        &format!(
+                            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                             WHERE ID = {id} AND COMMAND = 'Query'"
+                        ),
+                        Fetch::default(),
+                    )
+                    .expect("the processlist should read");
+                if running.rows != vec![vec![Some("0".into())]] {
+                    break;
+                }
+                assert!(
+                    polled.elapsed() < Duration::from_secs(5),
+                    "{engine:?}: the user's statement never started"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            let archive = Include {
+                databases: vec!["dbdelve_arch*".into()],
+                ..Include::default()
+            }
+            .resolve(Levels::DatabaseIsSchema, None, None);
+            let started = Instant::now();
+            let sizes = connection.sizes(&archive);
+            let elapsed = started.elapsed();
+            let still_holding = !holding.is_finished();
+
+            observer
+                .query(&format!("KILL QUERY {id}"), Fetch::default())
+                .expect("the sleeping statement should be killed");
+            holding.join().expect("the sleeping statement should end");
+
+            assert!(sizes.is_ok(), "{engine:?}: {sizes:?}");
+            assert!(
+                elapsed < ANSWER_WITHIN,
+                "{engine:?}: sizes waited {elapsed:?} on the user's connection"
+            );
+            assert!(still_holding, "{engine:?}: the user's statement had ended");
+        }
     }
 
     fn probed(columns: &[(Option<&str>, Option<&str>)]) -> Vec<ProbedColumn> {
@@ -2188,15 +3414,7 @@ mod tests {
                 // contain anything a URL can encode.
                 user: "person@example.com".into(),
                 password: "pa ss".into(),
-                password_command: None,
-                sslmode: SslMode::default(),
-                root_certificate: None,
-                client_certificate: None,
-                client_key: None,
-                statement_timeout: 0,
-                ssm: None,
-                ssh: None,
-                schema: None,
+                ..ServerConfig::default()
             }
         );
         assert_eq!(
@@ -2272,28 +3490,98 @@ mod tests {
     }
 
     #[test]
-    fn only_a_password_command_over_tls_may_answer_in_cleartext() {
-        let cleartext = |command: bool, sslmode| {
-            let server = ServerConfig {
+    fn an_encrypted_attempt_never_moves_to_the_unix_socket() {
+        let prefers_socket = |tls| {
+            ::mysql::Opts::from(over(OptsBuilder::new().prefer_socket(true), tls))
+                .get_prefer_socket()
+        };
+        let tls = ssl_options(&ServerConfig {
+            sslmode: SslMode::Require,
+            ..ServerConfig::default()
+        });
+        assert!(!prefers_socket(tls));
+        assert!(prefers_socket(None));
+    }
+
+    #[test]
+    fn only_an_encrypted_attempt_may_answer_in_cleartext() {
+        let cleartext = |sslmode| {
+            let tls = ssl_options(&ServerConfig {
                 sslmode,
-                password_command: command.then(|| crate::db::PasswordCommand {
-                    command: "token".into(),
-                    expires: 0,
-                }),
                 ..ServerConfig::default()
-            };
-            let tls = ssl_options(&server);
+            });
             let opened = |tls| {
-                ::mysql::Opts::from(over(OptsBuilder::new(), &server, tls))
-                    .get_enable_cleartext_plugin()
+                ::mysql::Opts::from(over(OptsBuilder::new(), tls)).get_enable_cleartext_plugin()
             };
-            // The second is `prefer`'s plaintext fallback.
+            // The second is `prefer`'s plaintext retry.
             (opened(tls), opened(None))
         };
-        assert_eq!(cleartext(true, SslMode::Prefer), (true, false));
-        assert_eq!(cleartext(true, SslMode::VerifyFull), (true, false));
-        assert_eq!(cleartext(true, SslMode::Disable), (false, false));
-        assert_eq!(cleartext(false, SslMode::Require), (false, false));
+        assert_eq!(cleartext(SslMode::Disable), (false, false));
+        for mode in [
+            SslMode::Prefer,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
+            assert_eq!(cleartext(mode), (true, false), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_cleartext_password_says_to_require_encryption() {
+        use ::mysql::DriverError::{CleartextPluginDisabled, UnknownAuthPlugin};
+        let server = ServerConfig::default();
+        for refused in [
+            UnknownAuthPlugin("mysql_clear_password".into()),
+            CleartextPluginDisabled,
+        ] {
+            let message = connect_error(&::mysql::Error::DriverError(refused), &server).message;
+            assert!(message.contains("Encryption set to Require"), "{message}");
+        }
+        let other = UnknownAuthPlugin("auth_gssapi_client".into());
+        assert!(
+            !connect_error(&::mysql::Error::DriverError(other), &server)
+                .message
+                .contains("Encryption")
+        );
+    }
+
+    #[test]
+    fn prefer_shows_the_encrypted_error_unless_the_server_refused_tls() {
+        use ::mysql::DriverError::{TlsNotSupported, UnknownAuthPlugin};
+        let cleartext =
+            || ::mysql::Error::DriverError(UnknownAuthPlugin("mysql_clear_password".into()));
+        let denied = || {
+            ::mysql::Error::MySqlError(::mysql::MySqlError {
+                state: "28000".into(),
+                message: "Access denied".into(),
+                code: 1045,
+            })
+        };
+        let refused = || {
+            ::mysql::Error::DriverError(::mysql::DriverError::CouldNotConnect(Some((
+                "127.0.0.1".into(),
+                "refused".into(),
+                std::io::ErrorKind::ConnectionRefused,
+            ))))
+        };
+
+        assert!(matches!(
+            after_prefer(denied(), cleartext()),
+            ::mysql::Error::MySqlError(ref error) if error.code == 1045
+        ));
+        assert!(wants_cleartext(&after_prefer(
+            ::mysql::Error::DriverError(TlsNotSupported),
+            cleartext(),
+        )));
+        assert!(matches!(
+            after_prefer(denied(), refused()),
+            ::mysql::Error::MySqlError(_)
+        ));
+        assert!(matches!(
+            after_prefer(::mysql::Error::DriverError(TlsNotSupported), denied()),
+            ::mysql::Error::MySqlError(_)
+        ));
     }
 
     #[test]
@@ -2709,6 +3997,44 @@ mod tests {
     }
 
     #[test]
+    fn driver_properties_ride_the_options() {
+        let opts = |properties| -> ::mysql::Opts {
+            base_options(
+                &ServerConfig {
+                    properties,
+                    ..ServerConfig::default()
+                },
+                None,
+            )
+            .into()
+        };
+        let set = opts(crate::db::Properties {
+            application_name: Some("billing".into()),
+            connect_timeout: Some(5),
+        });
+        assert_eq!(
+            set.get_connect_attrs()
+                .and_then(|attrs| attrs.get("program_name"))
+                .map(String::as_str),
+            Some("billing")
+        );
+        assert_eq!(set.get_tcp_connect_timeout(), Some(Duration::from_secs(5)));
+        // Nothing set is as it was: the driver's own attributes, a ten-second dial.
+        let bare = opts(crate::db::Properties::default());
+        assert!(
+            bare.get_connect_attrs()
+                .is_none_or(|attrs| !attrs.contains_key("program_name")),
+            "DBDelve names no program of its own"
+        );
+        assert_eq!(
+            bare.get_tcp_connect_timeout(),
+            Some(Duration::from_secs(10))
+        );
+        // The init channel is not touched.
+        assert!(set.get_init().is_empty());
+    }
+
+    #[test]
     fn verify_full_through_a_tunnel_is_refused_before_ssh_starts() {
         let server = ServerConfig {
             host: "db.example.test".into(),
@@ -2821,6 +4147,131 @@ mod tests {
     }
 
     #[test]
+    fn index_sql_reads_the_expression_column_only_when_the_server_has_it() {
+        let with = structure_indexes_sql(true);
+        let without = structure_indexes_sql(false);
+        assert!(with.contains("COALESCE(COLUMN_NAME, EXPRESSION)"));
+        assert!(!without.contains("EXPRESSION"));
+        assert!(!with.contains("{key_name}") && !without.contains("{key_name}"));
+        assert!(!with.contains("/*!") && !without.contains("/*!"));
+    }
+
+    fn described(names: &[&str]) -> Result<QueryResult, DbError> {
+        Ok(QueryResult {
+            columns: names
+                .iter()
+                .map(|name| Column {
+                    name: (*name).into(),
+                    data_type: None,
+                })
+                .collect(),
+            ..QueryResult::default()
+        })
+    }
+
+    #[test]
+    fn expression_probe_finds_the_column_in_any_case() {
+        for name in ["EXPRESSION", "expression", "Expression"] {
+            assert_eq!(
+                expression_probe(described(&["TABLE_NAME", name])),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            expression_probe(described(&["TABLE_NAME", "COLUMN_NAME"])),
+            Some(false)
+        );
+        assert_eq!(expression_probe(described(&[])), Some(false));
+    }
+
+    #[test]
+    fn a_failed_probe_is_unknown() {
+        assert_eq!(expression_probe(Err(plain_error("down".into()))), None);
+    }
+
+    #[test]
+    fn a_failure_ahead_of_the_implicit_commit_keeps_the_transaction_open() {
+        let procedure = "CREATE PROCEDURE p() BEGIN SELEC 1; END";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert!(kept_open(engine, procedure, 1064), "{engine:?}");
+            assert!(!kept_open(engine, procedure, 1304), "{engine:?}");
+            assert!(!kept_open(engine, "CREATE TABLE t (a INT)", 1050));
+            assert!(!kept_open(engine, "ALTER TABLE t ADD COLUMN a INT", 1060));
+            assert!(!kept_open(engine, "CREATE TABLE t (a INT)", 1142));
+            // A first statement that commits nothing stops the submission
+            // before the one that would.
+            let ahead = "UPDATE t SET a = 1; CREATE TABLE u (a INT)";
+            assert!(kept_open(engine, ahead, 1146), "{engine:?}");
+            assert!(!kept_open(engine, ahead, ER_LOCK_DEADLOCK), "{engine:?}");
+            assert!(!kept_open(engine, "COMMIT", 1180), "{engine:?}");
+            assert!(!kept_open(engine, "SELEC 1", 1064), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_probe_is_asked_again_and_an_answer_is_kept() {
+        let cell = OnceLock::new();
+        assert!(!cached_probe(&cell, || None));
+        assert!(cell.get().is_none());
+        assert!(cached_probe(&cell, || Some(true)));
+        assert!(cached_probe(&cell, || panic!("answered already")));
+
+        let negative = OnceLock::new();
+        assert!(!cached_probe(&negative, || Some(false)));
+        assert!(!cached_probe(&negative, || panic!("answered already")));
+    }
+
+    #[test]
+    fn indexes_assemble_when_a_functional_key_part_has_no_column_name() {
+        let result = QueryResult {
+            columns: ["object_name", "non_unique", "column_name", "key_part"]
+                .iter()
+                .map(|name| Column {
+                    name: (*name).into(),
+                    data_type: None,
+                })
+                .collect(),
+            rows: crate::db::rows(vec![
+                vec![
+                    Some("by_lower".into()),
+                    Some("1".into()),
+                    None,
+                    Some("(expression)".into()),
+                ],
+                vec![
+                    Some("by_lower".into()),
+                    Some("1".into()),
+                    Some("id".into()),
+                    Some("id".into()),
+                ],
+            ]),
+            ..QueryResult::default()
+        };
+        let indexes = assemble_indexes(&result).unwrap();
+        assert_eq!(indexes[0].columns, ["(expression)", "id"]);
+        assert_eq!(indexes[0].definition, "INDEX (id)");
+    }
+
+    #[test]
+    fn init_carries_the_timeout_and_never_the_time_zone() {
+        // The zone is user-typed text the server may refuse, and a refused
+        // init is retried in plaintext under `prefer`.
+        let init = |time_zone: Option<&str>| -> Vec<String> {
+            let server = ServerConfig {
+                statement_timeout: 30,
+                time_zone: time_zone.map(str::to_string),
+                ..ServerConfig::default()
+            };
+            ::mysql::Opts::from(session_options(&server, Engine::MySql, None))
+                .get_init()
+                .to_vec()
+        };
+        let expected = ["SET SESSION max_execution_time = 30000"];
+        assert_eq!(init(Some("Europe/Paris")), expected);
+        assert_eq!(init(None), expected);
+    }
+
+    #[test]
     fn structure_sql_quotes_a_name_containing_a_quote() {
         assert_eq!(
             structure_sql(
@@ -2866,7 +4317,9 @@ mod tests {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
             assert!(
-                canceller.sizes().expect("sizes should load")["dbdelve_dev"]
+                canceller
+                    .sizes(&Shown::everything())
+                    .expect("sizes should load")["dbdelve_dev"]
                     .contains_key("accounts")
             );
             canceller.cancel().expect("the KILL QUERY should send");
@@ -3063,6 +4516,62 @@ mod tests {
         );
     }
 
+    fn live_a_procedure_the_server_cannot_parse_leaves_the_transaction_open(engine: Engine) {
+        let connection = live(engine);
+        connection
+            .query("CREATE TEMPORARY TABLE unparsed (n INT)", Fetch::default())
+            .unwrap();
+        connection.query("BEGIN", Fetch::default()).unwrap();
+        connection
+            .query("INSERT INTO unparsed VALUES (1)", Fetch::default())
+            .unwrap();
+        let error = connection
+            .query(
+                "CREATE PROCEDURE unparsed_p() BEGIN SELEC 1; END",
+                Fetch::default(),
+            )
+            .unwrap_err();
+        assert!(crate::db::transaction_kept_open(&error), "{error}");
+
+        // Committed, the row would outlive the rollback.
+        connection.query("ROLLBACK", Fetch::default()).unwrap();
+        let left = connection
+            .query("SELECT COUNT(*) FROM unparsed", Fetch::default())
+            .unwrap();
+        assert_eq!(left.rows, vec![vec![Some("0".to_string())]]);
+    }
+
+    fn live_a_ddl_statement_failing_after_its_implicit_commit_ends_the_transaction(engine: Engine) {
+        let connection = live(engine);
+        for statement in [
+            "DROP TABLE IF EXISTS dbdelve_test_committed",
+            "CREATE TABLE dbdelve_test_committed (n INT) ENGINE = InnoDB",
+            "BEGIN",
+            "INSERT INTO dbdelve_test_committed VALUES (1)",
+        ] {
+            connection.query(statement, Fetch::default()).unwrap();
+        }
+        let error = connection
+            .query(
+                "ALTER TABLE dbdelve_test_committed ADD COLUMN n INT",
+                Fetch::default(),
+            )
+            .unwrap_err();
+        assert!(!crate::db::transaction_kept_open(&error), "{error}");
+
+        connection.query("ROLLBACK", Fetch::default()).unwrap();
+        let left = connection
+            .query(
+                "SELECT COUNT(*) FROM dbdelve_test_committed",
+                Fetch::default(),
+            )
+            .unwrap();
+        connection
+            .query("DROP TABLE dbdelve_test_committed", Fetch::default())
+            .unwrap();
+        assert_eq!(left.rows, vec![vec![Some("1".to_string())]]);
+    }
+
     fn live_a_killed_session_is_lost_and_a_failed_statement_is_not(engine: Engine) {
         let connection = live(engine);
         assert!(connection.query("SELECT broken", Fetch::default()).is_err());
@@ -3074,6 +4583,43 @@ mod tests {
                 .is_err()
         );
         assert!(connection.is_lost());
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_keep_alive_ping_answers_and_never_waits_on_a_busy_session() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let connection = live(engine);
+            assert!(
+                connection.ping().is_ok(),
+                "{engine:?}: an idle session answers"
+            );
+
+            // A statement holds the connection for as long as it runs; the
+            // round skips that session rather than queue behind it.
+            let busy = connection.connection.lock().expect("nothing else holds it");
+            let started = Instant::now();
+            assert!(
+                connection.ping().is_ok(),
+                "{engine:?}: a busy session is skipped"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{engine:?}: and the skip does not wait"
+            );
+            drop(busy);
+
+            live(engine)
+                .query(
+                    &format!("KILL {}", connection.connection_id),
+                    Fetch::default(),
+                )
+                .expect("the kill runs");
+            assert!(
+                connection.ping().is_err(),
+                "{engine:?}: a killed session is lost"
+            );
+        }
     }
 
     fn live_a_cancel_stops_a_running_statement_without_closing_the_session(engine: Engine) {
@@ -3374,8 +4920,14 @@ mod tests {
 
     fn live_catalog_round_trip(engine: Engine) {
         let connection = live(engine);
-        let mut catalog = connection.catalog().expect("catalog should load");
-        catalog.merge(connection.routines().expect("routines should load"));
+        let mut catalog = connection
+            .catalog(&Shown::everything())
+            .expect("catalog should load");
+        catalog.merge(
+            connection
+                .routines(&Shown::everything())
+                .expect("routines should load"),
+        );
         let schema = catalog
             .schemas
             .iter()
@@ -3413,7 +4965,9 @@ mod tests {
                 .any(|schema| schema.name == "mysql" || schema.name == "sys")
         );
 
-        let sizes = connection.sizes().expect("sizes should load");
+        let sizes = connection
+            .sizes(&Shown::everything())
+            .expect("sizes should load");
         assert!(sizes["dbdelve_dev"].contains_key("accounts"));
         assert!(!sizes["dbdelve_dev"].contains_key("account_overview"));
         catalog.set_sizes(&sizes);
@@ -3440,7 +4994,9 @@ mod tests {
             engine,
         )
         .expect("connection should open");
-        let catalog = connection.catalog().expect("catalog should load");
+        let catalog = connection
+            .catalog(&Shown::everything())
+            .expect("catalog should load");
         let names = catalog
             .schemas
             .iter()
@@ -3464,7 +5020,9 @@ mod tests {
     }
 
     fn live_an_empty_database_is_listed(engine: Engine) {
-        let catalog = live(engine).catalog().expect("catalog should load");
+        let catalog = live(engine)
+            .catalog(&Shown::everything())
+            .expect("catalog should load");
         let empty = catalog
             .schemas
             .iter()
@@ -3488,9 +5046,9 @@ mod tests {
                 Fetch::default(),
             )
             .expect("the fixtures should create");
-        let catalog = connection.catalog();
-        let sequences = connection.sequences();
-        let sizes = connection.sizes();
+        let catalog = connection.catalog(&Shown::everything());
+        let sequences = connection.sequences(&Shown::everything());
+        let sizes = connection.sizes(&Shown::everything());
         let versioned = connection.query("SELECT * FROM dbdelve_test_versioned", Fetch::default());
         let sequence = connection.query("SELECT * FROM dbdelve_test_sequence", Fetch::default());
         connection
@@ -4022,7 +5580,7 @@ mod tests {
             .expect("the probe sequence should be created");
 
         let second = super::super::Connection::MySql(live(Engine::MariaDb))
-            .routines()
+            .routines(&crate::db::Shown::everything())
             .expect("the second half should read");
         let listed: Vec<_> = second
             .schemas
@@ -4086,7 +5644,7 @@ mod tests {
     fn live_mysql_lists_no_sequence_and_sends_no_sequence_statement() {
         let connection = live(Engine::MySql);
         let second = super::super::Connection::MySql(live(Engine::MySql))
-            .routines()
+            .routines(&crate::db::Shown::everything())
             .expect("the second half should read");
         assert!(
             second
@@ -4105,7 +5663,7 @@ mod tests {
         );
         assert!(connection.is_lost());
         let catalog = connection
-            .sequences()
+            .sequences(&Shown::everything())
             .expect("a MySQL connection sends no sequence statement");
         assert!(catalog.schemas.is_empty());
     }
@@ -4741,6 +6299,8 @@ mod tests {
         live_a_read_past_the_limit_is_stopped_rather_than_drained,
         live_a_read_inside_the_users_transaction_is_stopped_and_the_transaction_kept,
         live_a_killed_session_is_lost_and_a_failed_statement_is_not,
+        live_a_procedure_the_server_cannot_parse_leaves_the_transaction_open,
+        live_a_ddl_statement_failing_after_its_implicit_commit_ends_the_transaction,
         live_a_cancel_stops_a_running_statement_without_closing_the_session,
         live_a_statement_timeout_bounds_a_select_and_a_write_only_on_mariadb,
         live_only_the_modes_that_tolerate_an_unchecked_certificate_connect,

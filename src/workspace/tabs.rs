@@ -890,6 +890,27 @@ impl Workspace {
         }
     }
 
+    /// The theme on screen, or the one a preview will put back, worn again as
+    /// [`theme::user::reload`] last read it. A theme whose file went away stays
+    /// on, and nothing is saved: the pick is still the same name. Behind an
+    /// open theme list the row being previewed is read again too, since it may
+    /// be the theme that changed.
+    pub(crate) fn reinstall_user_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
+        let fresh = theme::user::current(shown).with_opacity(shown.opacity);
+        if let Some(before) = &mut self.theme_before_preview {
+            *before = fresh;
+            if let Some(palette) = self.palette.clone() {
+                palette.update(cx, |palette, cx| palette.set_unpreviewed(fresh, window, cx));
+            }
+        } else if fresh != shown {
+            // Installed rather than switched to, as a re-import is: switching
+            // would drop an opacity percent half-typed into Settings.
+            install_theme(fresh, window, cx);
+            cx.refresh_windows();
+        }
+    }
+
     /// The theme is written into dbdelve's own directory first, so picking it
     /// is the same pick a theme already listed would be.
     pub(crate) fn import_theme(
@@ -1018,6 +1039,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Drawn over the form too, and backed out of before the form is.
+        if self.form.is_some() && self.render_quit(cx).is_some() {
+            self.cancel_quit(cx);
+            return;
+        }
         // Backs out of naming a new project to the list, as its × does,
         // rather than out of everything typed into the form.
         if let Some(form) = &mut self.form
@@ -1037,13 +1063,14 @@ impl Workspace {
         // Whatever is in front, in the order it is stacked: the palette paints
         // over the stale-edit prompt, the stopped-run prompt and the run
         // prompt, which paint over the export question, which paints over the
-        // schema export, which paints over the discard-close confirmation,
-        // which paints over the delete confirmation, which paints over the
-        // import dialog, which paints over the apply review, which paints over
-        // the surface and the settings panel beside it -- so `escape` backs
-        // out of them in that order, one at a time. The palette stays first so
-        // that picking a font from inside settings closes the font list and
-        // leaves the panel it was opened from standing.
+        // auto-commit prompt, which paints over the schema export, which
+        // paints over the discard-close confirmation, which paints over the
+        // delete confirmation, which paints over the import dialog, which
+        // paints over the apply review, which paints over the surface and the
+        // settings panel beside it -- so `escape` backs out of them in that
+        // order, one at a time. The palette stays first so that picking a
+        // font from inside settings closes the font list and leaves the panel
+        // it was opened from standing.
         if self.cancel_stale_edit(cx) {
             return;
         }
@@ -1059,6 +1086,17 @@ impl Workspace {
             return;
         }
         if self.cancel_pending_export(cx) {
+            return;
+        }
+        // Gated on what is drawn, as the queue failure is: a prompt left over
+        // from a transaction that ended draws nothing, and must not eat an
+        // `escape` meant for something else.
+        if self.render_end_transaction(cx).is_some() {
+            self.cancel_auto_commit_prompt(cx);
+            return;
+        }
+        if self.render_quit(cx).is_some() {
+            self.cancel_quit(cx);
             return;
         }
         if self.cancel_forget_file(cx) {
@@ -1086,7 +1124,16 @@ impl Workspace {
         if self.close_apply_review(cx) || self.revert_active_row(window, cx) {
             return;
         }
+        if self.close_role_form(cx) {
+            return;
+        }
+        if self.close_grants_view(cx) {
+            return;
+        }
         if self.close_ddl_view(cx) {
+            return;
+        }
+        if self.close_filter_picker(cx) {
             return;
         }
         // Only from inside the panel: it sits beside the workspace rather than
@@ -1187,7 +1234,7 @@ impl Workspace {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
-            Focus::Diagram(handle) => handle.focus(window, cx),
+            Focus::Diagram(handle) | Focus::Users(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) => editor.focus_handle(cx).focus(window, cx),
             Focus::Window => return,
         }
@@ -1227,7 +1274,7 @@ impl Workspace {
             ObjectBody::Diagram { view, .. } => {
                 Some(Focus::Diagram(view.read(cx).focus_handle().clone()))
             }
-            ObjectBody::Routine(_) => None,
+            ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
         }
     }
 
@@ -1349,6 +1396,7 @@ impl Workspace {
                 unsaved: true,
             });
         }
+        self.ask_to_save(window, cx);
         cx.notify();
     }
 
