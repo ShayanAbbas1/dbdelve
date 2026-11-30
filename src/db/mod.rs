@@ -1737,6 +1737,14 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether this profile's configured login name is `root`. Used to warn in
+    /// Settings / MCP agent access that a dedicated read-only account is
+    /// recommended.
+    pub fn logs_in_as_root(&self) -> bool {
+        self.server()
+            .is_some_and(|server| server.user.eq_ignore_ascii_case("root"))
+    }
+
     /// The server half, for the callers that only have something to say when
     /// there is one — the credential fields, and the Keychain.
     pub fn server(&self) -> Option<&ServerConfig> {
@@ -2441,7 +2449,29 @@ impl Connection {
             config => Self::open(config.with_read_only_hold()),
         }?;
         connection.set_read_only(true)?;
+        connection.probe_elevated_privileges();
         Ok(connection)
+    }
+
+    /// Best-effort probe of whether the logged-in account holds `SUPER`,
+    /// `ALL PRIVILEGES`, or superuser privileges. Failures are ignored so this
+    /// never blocks opening an agent connection.
+    fn probe_elevated_privileges(&self) {
+        match self {
+            Self::MySql(connection) => connection.probe_elevated_privileges(),
+            Self::Postgres(connection) => connection.probe_elevated_privileges(),
+            _ => {}
+        }
+    }
+
+    /// Whether the last [`Self::probe_elevated_privileges`] found elevated
+    /// privileges on this connection.
+    pub fn elevated_privileges(&self) -> bool {
+        match self {
+            Self::MySql(connection) => connection.elevated_privileges(),
+            Self::Postgres(connection) => connection.elevated_privileges(),
+            _ => false,
+        }
     }
 
     /// Open the connection an approved agent write runs on. A named seam so

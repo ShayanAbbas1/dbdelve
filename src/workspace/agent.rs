@@ -67,6 +67,9 @@ pub(crate) struct AgentState {
     /// What opens an agent's connection; `None` is the real open. Tests put
     /// one here to stand in for an open that never returns.
     pub(crate) opener: Option<agent_read::Opener>,
+    /// Profiles, by id, whose live agent connection was found to hold `SUPER`,
+    /// `ALL PRIVILEGES`, or superuser privileges.
+    pub(crate) privileged_profiles: HashSet<String>,
     /// What runs an approved write; `None` is [`agent_write::open_for_write`].
     /// Tests put one here to hold a write running.
     pub(crate) write_runner: Option<agent_write::WriteRunner>,
@@ -764,16 +767,25 @@ fn saved_ai_features(plugins: &[&'static crate::db::Plugin]) -> bool {
 /// in that mode, and is left out where the gate refuses it. `read_can_block_commits`
 /// is [`db::ConnectionConfig::agent_read_can_block_commits`], read by the caller
 /// so this stays pure.
+/// Warning shown when an agent-visible profile logs in as `root` or holds
+/// `SUPER` / `ALL PRIVILEGES`. Advisory only; never blocks agent access.
+pub(crate) const PRIVILEGED_ACCOUNT_WARNING: &str = "This profile logs in as root or with elevated privileges (SUPER / ALL PRIVILEGES). \
+     Consider using a dedicated read-only account for agent access.";
+
 pub(crate) fn visibility_facts(
     engine: Engine,
     mode: Mode,
     read_can_block_commits: Option<bool>,
+    privileged_account: bool,
 ) -> Vec<String> {
     let mut facts = vec![
         format!("This connection's access level is {}.", mode.label()),
         engine.read_only_hold().to_string(),
         "Rows the agent reads leave this machine.".to_string(),
     ];
+    if privileged_account {
+        facts.push(PRIVILEGED_ACCOUNT_WARNING.to_string());
+    }
     // MongoDB and Redis have no function call to ask about, and Generic at
     // Read-only refuses one, so neither sentence is true there.
     if engine.syntax() == db::Syntax::Sql {
@@ -894,6 +906,13 @@ pub(crate) fn approval_facts(
 }
 
 impl Workspace {
+    /// Advisory warning when `profile` logs in as `root` or was observed to
+    /// hold `SUPER` / `ALL PRIVILEGES`.
+    pub(crate) fn agent_privileged_warning(&self, profile: &Profile) -> Option<&'static str> {
+        (profile.config.logs_in_as_root() || self.agent.privileged_profiles.contains(&profile.id))
+            .then_some(PRIVILEGED_ACCOUNT_WARNING)
+    }
+
     /// Put up the dialog that makes a profile visible to agents. Changes no
     /// flag: only [`Workspace::confirm_agent_visibility`] does. The index is
     /// resolved to the profile's id here, once, because the dialog outlives
@@ -2990,7 +3009,7 @@ mod tests {
     fn the_dialog_states_the_engines_hold_and_that_rows_leave_the_machine() {
         for engine in Engine::ALL {
             for mode in Mode::ALL {
-                let facts = visibility_facts(engine, mode, None);
+                let facts = visibility_facts(engine, mode, None, false);
                 assert!(facts.iter().any(|fact| fact == engine.read_only_hold()));
                 assert!(
                     facts
@@ -2998,11 +3017,14 @@ mod tests {
                         .any(|fact| fact == "Rows the agent reads leave this machine.")
                 );
                 assert!(facts.iter().any(|fact| fact.contains(mode.label())));
+                assert!(!facts.iter().any(|fact| fact == PRIVILEGED_ACCOUNT_WARNING));
                 for fact in &facts {
                     for word in ["yet", "Phase", "MCP", "try", "should", "upgrade"] {
                         assert!(!fact.contains(word), "{engine:?} {mode:?}: {fact}");
                     }
                 }
+                let warned = visibility_facts(engine, mode, None, true);
+                assert!(warned.iter().any(|fact| fact == PRIVILEGED_ACCOUNT_WARNING));
             }
         }
     }
@@ -3022,7 +3044,7 @@ mod tests {
                     AgentVerdict::Approve(..) => (Some(WAITS), RUNS),
                     AgentVerdict::Refuse(_) => (None, ""),
                 };
-                let facts = visibility_facts(engine, mode, None);
+                let facts = visibility_facts(engine, mode, None, false);
                 let count = |sentence: &str| facts.iter().filter(|fact| *fact == sentence).count();
                 match stated {
                     Some(stated) => {
@@ -3048,21 +3070,21 @@ mod tests {
                 let count = |facts: &[String], said: &str| {
                     facts.iter().filter(|fact| *fact == said).count()
                 };
-                let blocked = visibility_facts(engine, mode, Some(true));
+                let blocked = visibility_facts(engine, mode, Some(true), false);
                 assert_eq!(
                     count(&blocked, COMMIT_WAIT),
                     1,
                     "{engine:?} {mode:?}: {blocked:?}"
                 );
                 // A WAL file is still told what a journal switched back brings.
-                let wal = visibility_facts(engine, mode, Some(false));
+                let wal = visibility_facts(engine, mode, Some(false), false);
                 assert_eq!(count(&wal, COMMIT_WAIT), 0, "{engine:?} {mode:?}: {wal:?}");
                 assert_eq!(
                     count(&wal, COMMIT_WAIT_IF_JOURNALED),
                     1,
                     "{engine:?} {mode:?}: {wal:?}"
                 );
-                let free = visibility_facts(engine, mode, None);
+                let free = visibility_facts(engine, mode, None, false);
                 assert_eq!(
                     count(&free, COMMIT_WAIT),
                     0,

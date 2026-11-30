@@ -710,6 +710,25 @@ fn cell_ci<'a>(result: &'a QueryResult, row: &'a super::Row, column: &str) -> Op
     row.get(at)
 }
 
+/// Whether any `SHOW GRANTS` line grants `ALL PRIVILEGES` or `SUPER`.
+/// Inspects only the privilege list before ` ON ` so a database or table name
+/// containing `SUPER` cannot false-positive.
+fn grants_have_elevated_privileges(grants: &[&str]) -> bool {
+    grants.iter().any(|line| {
+        let upper = line.to_ascii_uppercase();
+        let Some(rest) = upper.trim_start().strip_prefix("GRANT ") else {
+            return false;
+        };
+        let Some((privs, _)) = rest.split_once(" ON ") else {
+            return false;
+        };
+        privs.split(',').any(|p| {
+            let p = p.trim();
+            p == "ALL PRIVILEGES" || p == "ALL" || p == "SUPER"
+        })
+    })
+}
+
 /// Whether `error` is MySQL's ER_WRONG_OBJECT (1347, `is not BASE TABLE`),
 /// returned when `SHOW INDEX` is asked of a view.
 fn is_not_base_table_error(error: &DbError) -> bool {
@@ -1396,6 +1415,8 @@ pub struct Connection {
     /// Connection id of an in-flight `sizes_session` so [`Self::cancel`] can
     /// `KILL QUERY` it too.
     sizes_cancel: Arc<Mutex<Option<u32>>>,
+    /// Whether the session's account holds `SUPER` or `ALL PRIVILEGES`.
+    elevated: Arc<AtomicBool>,
     /// Client-side wall-clock timeout when a statement timeout is configured
     /// on a server too old to support `max_execution_time` / `max_statement_time`.
     /// Fires [`Self::cancel`] (`KILL QUERY`) on expiry.
@@ -1436,6 +1457,7 @@ impl Connection {
                 server_version: version,
                 engines: Arc::default(),
                 sizes_cancel: Arc::default(),
+                elevated: Arc::default(),
                 client_timeout,
                 connection_id: connection.connection_id(),
                 server: server.clone(),
@@ -1563,6 +1585,27 @@ impl Connection {
         self.connection
             .lock()
             .map_or(true, |mut connection| connection.ping().is_err())
+    }
+
+    pub fn probe_elevated_privileges(&self) {
+        let grants: Vec<String> = self
+            .internal_query("SHOW GRANTS FOR CURRENT_USER()")
+            .ok()
+            .map(|result| {
+                result
+                    .rows
+                    .iter()
+                    .filter_map(|row| row.get(0).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let refs: Vec<&str> = grants.iter().map(String::as_str).collect();
+        self.elevated
+            .store(grants_have_elevated_privileges(&refs), Ordering::SeqCst);
+    }
+
+    pub fn elevated_privileges(&self) -> bool {
+        self.elevated.load(Ordering::SeqCst)
     }
 
     /// One `COM_PING` on the session. A statement holding the connection is
@@ -2513,6 +2556,7 @@ impl Connection {
             server_version: self.server_version,
             engines: self.engines.clone(),
             sizes_cancel: Arc::default(),
+            elevated: self.elevated.clone(),
             client_timeout: self.client_timeout,
         })
     }
@@ -5338,6 +5382,25 @@ ORDER BY 1, 2
         assert_eq!(stat.size, Some(24576));
         assert_eq!(stat.rows, Some(42));
         assert!(!sizes["shop"].contains_key("z_view"));
+    }
+
+    #[test]
+    fn elevated_grants_detector_flags_super_and_all_privileges_only() {
+        assert!(grants_have_elevated_privileges(&[
+            "GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION"
+        ]));
+        assert!(grants_have_elevated_privileges(&[
+            "GRANT SELECT, SUPER ON *.* TO 'ops'@'%'"
+        ]));
+        assert!(grants_have_elevated_privileges(&[
+            "GRANT ALL ON `shop`.* TO 'app'@'%'"
+        ]));
+        assert!(!grants_have_elevated_privileges(&[
+            "GRANT SELECT ON `super_db`.* TO 'readonly'@'%'"
+        ]));
+        assert!(!grants_have_elevated_privileges(&[
+            "GRANT USAGE ON *.* TO 'readonly'@'%'"
+        ]));
     }
 
     #[test]

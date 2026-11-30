@@ -18356,6 +18356,15 @@ fn a_structure_call_past_deadline_stops_its_statement_on_the_server(cx: &mut Tes
             if let Some(slot) = shop.config.password_mut() {
                 *slot = "test".into();
             }
+            let shop = workspace
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "shop")
+                .expect("Shop profile loaded");
+            assert!(
+                workspace.agent_privileged_warning(shop).is_some(),
+                "root profile should carry a privileged-account warning"
+            );
         });
 
         let (_, answers) = inject_call_with(

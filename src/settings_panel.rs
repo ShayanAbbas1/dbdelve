@@ -1251,6 +1251,7 @@ fn render_ai_connections(
             profile.config.engine().label(),
             profile.mode.label()
         );
+        let privileged_warning = workspace.agent_privileged_warning(profile);
         rows.push(
             div()
                 .flex()
@@ -1292,7 +1293,19 @@ fn render_ai_connections(
                                 .text_color(t.text_muted)
                                 .truncate()
                                 .child(subtitle),
-                        ),
+                        )
+                        .when_some(privileged_warning, |col, warning| {
+                            col.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("settings-ai-conn-warning-{index}")
+                                    })
+                                    .mt(px(2.0))
+                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                    .text_color(t.danger)
+                                    .child(warning),
+                            )
+                        }),
                 )
                 .child(
                     div()

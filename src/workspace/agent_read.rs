@@ -943,6 +943,11 @@ impl Workspace {
                 .server_versions
                 .insert(profile_id.to_string(), (lane.opened_from.clone(), version));
         }
+        if connection.elevated_privileges() {
+            self.agent
+                .privileged_profiles
+                .insert(profile_id.to_string());
+        }
         match lane.running.as_mut().filter(|running| running.id == id) {
             Some(running) => {
                 running.connection = Some(connection.clone());

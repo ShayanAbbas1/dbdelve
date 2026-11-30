@@ -1204,6 +1204,8 @@ pub struct Connection {
     /// Cancel token of a side session currently running [`Self::sizes`], so
     /// [`Self::cancel`] stops it too when an agent call's deadline passes.
     sizes_cancel: Arc<Mutex<Option<CancelToken>>>,
+    /// Whether the session's role was found to have superuser privileges.
+    elevated: Arc<AtomicBool>,
 }
 
 /// What `cell` holds, or what `probe` learns and `cell` then keeps. A failed
@@ -1414,6 +1416,7 @@ impl Connection {
             held: Arc::new(AtomicBool::new(held)),
             per_membership: Arc::default(),
             sizes_cancel: Arc::default(),
+            elevated: Arc::default(),
         })
     }
 
@@ -1567,6 +1570,25 @@ impl Connection {
         self.client
             .lock()
             .map_or(true, |client| client.client.is_closed())
+    }
+
+    pub fn probe_elevated_privileges(&self) {
+        let is_super = self
+            .internal_query("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+            .ok()
+            .and_then(|result| {
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(0))
+                    .map(str::to_string)
+            })
+            .is_some_and(|value| value == "t" || value.eq_ignore_ascii_case("true"));
+        self.elevated.store(is_super, Ordering::SeqCst);
+    }
+
+    pub fn elevated_privileges(&self) -> bool {
+        self.elevated.load(Ordering::SeqCst)
     }
 
     /// One `SELECT 1` on the session. A statement holding the client is the

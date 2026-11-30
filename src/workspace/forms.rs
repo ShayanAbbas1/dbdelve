@@ -2565,6 +2565,7 @@ impl Workspace {
             profile.config.engine(),
             profile.mode,
             self.agent_visibility_blocks_commits,
+            self.agent_privileged_warning(profile).is_some(),
         );
         let cancel_workspace = cx.entity().downgrade();
         let confirm_workspace = cancel_workspace.clone();
