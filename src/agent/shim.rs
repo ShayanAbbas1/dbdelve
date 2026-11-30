@@ -278,6 +278,10 @@ impl ServerHandler for Shim {
             analyze: args.analyze,
             query: args.query,
             routine: args.routine,
+            database: args.database,
+            tab_id: args.tab_id,
+            structure: args.structure,
+            project: args.project,
         });
         if hello.len() as u64 > wire::FRAME_LIMIT {
             return Err(ErrorData::invalid_params(
@@ -307,22 +311,27 @@ fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, Cal
     let none = JsonObject::new();
     let arguments = request.arguments.as_ref().unwrap_or(&none);
     match tool {
-        Tool::ListConnections if arguments.is_empty() => Ok((tool, None, CallArgs::default())),
-        Tool::ListConnections => Err(ErrorData::invalid_params(
-            "`list_connections` takes no arguments.",
+        Tool::ListConnections | Tool::GetWorkspaceState if arguments.is_empty() => {
+            Ok((tool, None, CallArgs::default()))
+        }
+        Tool::ListConnections | Tool::GetWorkspaceState => Err(ErrorData::invalid_params(
+            format!("`{}` takes no arguments.", tool.name()),
             None,
         )),
-        Tool::ListDatabases | Tool::ListSchemas => {
-            match (arguments.len(), arguments.get("connection")) {
-                (1, Some(serde_json::Value::String(name))) => {
-                    Ok((tool, Some(name.clone()), CallArgs::default()))
-                }
-                _ => Err(ErrorData::invalid_params(
-                    format!("`{}` takes one string argument, `connection`.", tool.name()),
-                    None,
-                )),
+        Tool::ListDatabases
+        | Tool::ListSchemas
+        | Tool::ListTabs
+        | Tool::SwitchConnection
+        | Tool::RefreshConnection
+        | Tool::DisconnectConnection => match (arguments.len(), arguments.get("connection")) {
+            (1, Some(serde_json::Value::String(name))) => {
+                Ok((tool, Some(name.clone()), CallArgs::default()))
             }
-        }
+            _ => Err(ErrorData::invalid_params(
+                format!("`{}` takes one string argument, `connection`.", tool.name()),
+                None,
+            )),
+        },
         Tool::ListTables => match (
             arguments.len(),
             arguments.get("connection"),
@@ -473,6 +482,191 @@ fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, Cal
                 None,
             )),
         },
+        Tool::ReadQueryTab | Tool::ActivateTab | Tool::CloseTab => {
+            match strings(arguments, ["connection", "tab_id"]) {
+                Some([name, tab_id]) => Ok((
+                    tool,
+                    Some(name),
+                    CallArgs {
+                        tab_id: Some(tab_id),
+                        ..CallArgs::default()
+                    },
+                )),
+                None => Err(ErrorData::invalid_params(
+                    format!(
+                        "`{}` takes two string arguments, `connection` and `tab_id`.",
+                        tool.name()
+                    ),
+                    None,
+                )),
+            }
+        }
+        Tool::OpenQueryTab => {
+            let name = match arguments.get("connection") {
+                Some(serde_json::Value::String(name)) => name.clone(),
+                _ => {
+                    return Err(ErrorData::invalid_params(
+                        "`open_query_tab` takes a string `connection` and optional strings `sql`, `database` and `schema`.",
+                        None,
+                    ));
+                }
+            };
+            let sql = optional_string(arguments, "sql")?;
+            let database = optional_string(arguments, "database")?;
+            let schema = optional_string(arguments, "schema")?;
+            let expected = 1
+                + usize::from(sql.is_some())
+                + usize::from(database.is_some())
+                + usize::from(schema.is_some());
+            if arguments.len() != expected {
+                return Err(ErrorData::invalid_params(
+                    "`open_query_tab` takes a string `connection` and optional strings `sql`, `database` and `schema`.",
+                    None,
+                ));
+            }
+            Ok((
+                tool,
+                Some(name),
+                CallArgs {
+                    sql,
+                    database,
+                    schema,
+                    ..CallArgs::default()
+                },
+            ))
+        }
+        Tool::OpenTable => {
+            let (
+                Some(serde_json::Value::String(name)),
+                Some(serde_json::Value::String(schema)),
+                Some(serde_json::Value::String(table)),
+            ) = (
+                arguments.get("connection"),
+                arguments.get("schema"),
+                arguments.get("table"),
+            )
+            else {
+                return Err(ErrorData::invalid_params(
+                    "`open_table` takes string arguments `connection`, `schema`, `table`, an optional string `database` and an optional boolean `structure`.",
+                    None,
+                ));
+            };
+            let database = optional_string(arguments, "database")?;
+            let structure = optional_bool(arguments, "structure")?;
+            let expected = 3 + usize::from(database.is_some()) + usize::from(structure.is_some());
+            if arguments.len() != expected {
+                return Err(ErrorData::invalid_params(
+                    "`open_table` takes string arguments `connection`, `schema`, `table`, an optional string `database` and an optional boolean `structure`.",
+                    None,
+                ));
+            }
+            Ok((
+                tool,
+                Some(name.clone()),
+                CallArgs {
+                    schema: Some(schema.clone()),
+                    table: Some(table.clone()),
+                    database,
+                    structure,
+                    ..CallArgs::default()
+                },
+            ))
+        }
+        Tool::OpenDiagram => {
+            let (Some(serde_json::Value::String(name)), Some(serde_json::Value::String(schema))) =
+                (arguments.get("connection"), arguments.get("schema"))
+            else {
+                return Err(ErrorData::invalid_params(
+                    "`open_diagram` takes string arguments `connection` and `schema`, and optional strings `database` and `table`.",
+                    None,
+                ));
+            };
+            let database = optional_string(arguments, "database")?;
+            let table = optional_string(arguments, "table")?;
+            let expected = 2 + usize::from(database.is_some()) + usize::from(table.is_some());
+            if arguments.len() != expected {
+                return Err(ErrorData::invalid_params(
+                    "`open_diagram` takes string arguments `connection` and `schema`, and optional strings `database` and `table`.",
+                    None,
+                ));
+            }
+            Ok((
+                tool,
+                Some(name.clone()),
+                CallArgs {
+                    schema: Some(schema.clone()),
+                    database,
+                    table,
+                    ..CallArgs::default()
+                },
+            ))
+        }
+        Tool::SwitchDatabase => match strings(arguments, ["connection", "database"]) {
+            Some([name, database]) => Ok((
+                tool,
+                Some(name),
+                CallArgs {
+                    database: Some(database),
+                    ..CallArgs::default()
+                },
+            )),
+            None => Err(ErrorData::invalid_params(
+                "`switch_database` takes two string arguments, `connection` and `database`.",
+                None,
+            )),
+        },
+        Tool::MoveConnectionToProject => {
+            let Some(serde_json::Value::String(name)) = arguments.get("connection") else {
+                return Err(ErrorData::invalid_params(
+                    "`move_connection_to_project` takes a string `connection` and an optional string `project`.",
+                    None,
+                ));
+            };
+            let project = optional_string(arguments, "project")?;
+            let expected = 1 + usize::from(project.is_some());
+            if arguments.len() != expected {
+                return Err(ErrorData::invalid_params(
+                    "`move_connection_to_project` takes a string `connection` and an optional string `project`.",
+                    None,
+                ));
+            }
+            Ok((
+                tool,
+                Some(name.clone()),
+                CallArgs {
+                    project,
+                    ..CallArgs::default()
+                },
+            ))
+        }
+    }
+}
+
+/// Optional string argument: `Ok(None)` when absent, `Ok(Some(s))` when a
+/// string, and `Err(invalid_params)` when present with another JSON type.
+#[cfg(unix)]
+fn optional_string(arguments: &JsonObject, key: &str) -> Result<Option<String>, ErrorData> {
+    match arguments.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ErrorData::invalid_params(
+            format!("`{key}` must be a string."),
+            None,
+        )),
+    }
+}
+
+/// Optional boolean argument: `Ok(None)` when absent, `Ok(Some(b))` when a
+/// boolean, and `Err(invalid_params)` when present with another JSON type.
+#[cfg(unix)]
+fn optional_bool(arguments: &JsonObject, key: &str) -> Result<Option<bool>, ErrorData> {
+    match arguments.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ErrorData::invalid_params(
+            format!("`{key}` must be a boolean."),
+            None,
+        )),
     }
 }
 
@@ -2149,6 +2343,107 @@ mod tests {
             assert_eq!(names.len(), Tool::ALL.len() - 2);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_tool_arguments_are_strictly_validated_at_the_shim() {
+        let req = |name: &str, arguments: serde_json::Value| -> CallToolRequestParams {
+            serde_json::from_value(json!({ "name": name, "arguments": arguments }))
+                .expect("CallToolRequestParams decodes")
+        };
+
+        assert!(resolve(&req("get_workspace_state", json!({}))).is_ok());
+        assert!(resolve(&req("get_workspace_state", json!({ "extra": 1 }))).is_err());
+
+        let (tool, conn, args) = resolve(&req(
+            "open_query_tab",
+            json!({ "connection": "Orders", "sql": "SELECT 1", "database": "analytics", "schema": "public" }),
+        ))
+        .expect("valid open_query_tab");
+        assert_eq!(tool, Tool::OpenQueryTab);
+        assert_eq!(conn.as_deref(), Some("Orders"));
+        assert_eq!(args.sql.as_deref(), Some("SELECT 1"));
+        assert_eq!(args.database.as_deref(), Some("analytics"));
+        assert_eq!(args.schema.as_deref(), Some("public"));
+        assert!(
+            resolve(&req(
+                "open_query_tab",
+                json!({ "connection": "Orders", "sql": 123 })
+            ))
+            .is_err()
+        );
+        assert!(
+            resolve(&req(
+                "open_query_tab",
+                json!({ "connection": "Orders", "run": true })
+            ))
+            .is_err()
+        );
+
+        let (tool, conn, args) = resolve(&req(
+            "open_table",
+            json!({ "connection": "Orders", "schema": "main", "table": "items", "structure": true }),
+        ))
+        .expect("valid open_table");
+        assert_eq!(tool, Tool::OpenTable);
+        assert_eq!(conn.as_deref(), Some("Orders"));
+        assert_eq!(args.schema.as_deref(), Some("main"));
+        assert_eq!(args.table.as_deref(), Some("items"));
+        assert_eq!(args.structure, Some(true));
+        assert!(resolve(&req(
+            "open_table",
+            json!({ "connection": "Orders", "schema": "main", "table": "items", "structure": "yes" }),
+        ))
+        .is_err());
+
+        let (tool, _, args) = resolve(&req(
+            "open_diagram",
+            json!({ "connection": "Orders", "schema": "main", "table": "items" }),
+        ))
+        .expect("valid open_diagram");
+        assert_eq!(tool, Tool::OpenDiagram);
+        assert_eq!(args.table.as_deref(), Some("items"));
+
+        for name in ["read_query_tab", "activate_tab", "close_tab"] {
+            assert!(
+                resolve(&req(
+                    name,
+                    json!({ "connection": "Orders", "tab_id": "query:0" })
+                ))
+                .is_ok()
+            );
+            assert!(resolve(&req(name, json!({ "connection": "Orders" }))).is_err());
+        }
+
+        assert!(
+            resolve(&req(
+                "switch_database",
+                json!({ "connection": "Orders", "database": "staging" }),
+            ))
+            .is_ok()
+        );
+        assert!(
+            resolve(&req(
+                "move_connection_to_project",
+                json!({ "connection": "Orders" }),
+            ))
+            .is_ok()
+        );
+        assert!(
+            resolve(&req(
+                "move_connection_to_project",
+                json!({ "connection": "Orders", "project": "Work" }),
+            ))
+            .is_ok()
+        );
+        assert!(
+            resolve(&req(
+                "move_connection_to_project",
+                json!({ "connection": "Orders", "project": 7 }),
+            ))
+            .is_err()
+        );
     }
 }
 

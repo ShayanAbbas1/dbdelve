@@ -17,6 +17,7 @@ use std::{
 };
 
 use super::agent_read::{self, AgentWork, Approved, Resolved, explain_statement};
+use super::agent_workspace::{self, PendingUiAction};
 use super::agent_write;
 use super::*;
 use crate::{
@@ -47,6 +48,9 @@ pub(crate) struct AgentState {
     /// never by their place in this list. Reads are not here: they wait for
     /// nobody, and live in their [`agent_read::Lane`].
     pub(crate) calls: Vec<PendingCall>,
+    /// Workspace-control calls ready to run that need `&mut Window`, drained
+    /// via `window_handle.update` or the next render frame.
+    pub(crate) pending_ui_actions: VecDeque<PendingUiAction>,
     /// What this window's own access action decided and no save has written
     /// yet: `true` from turning access on, `false` from the kill switch. Set
     /// by those two actions only, and cleared by the next save that writes
@@ -592,6 +596,9 @@ pub(crate) struct ToolApproval {
 /// non-`execute_sql` tool.
 pub(crate) fn tool_approval_args(tool: Tool, args: &CallArgs) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
+    if let Some(database) = &args.database {
+        rows.push(("database", database.clone()));
+    }
     if let Some(schema) = &args.schema {
         rows.push(("schema", schema.clone()));
     }
@@ -601,6 +608,9 @@ pub(crate) fn tool_approval_args(tool: Tool, args: &CallArgs) -> Vec<(&'static s
     if let Some(routine) = &args.routine {
         rows.push(("routine", routine.clone()));
     }
+    if let Some(tab_id) = &args.tab_id {
+        rows.push(("tab_id", tab_id.clone()));
+    }
     if let Some(query) = &args.query {
         rows.push(("query", query.clone()));
     }
@@ -609,6 +619,18 @@ pub(crate) fn tool_approval_args(tool: Tool, args: &CallArgs) -> Vec<(&'static s
     }
     if tool == Tool::ExplainQuery {
         rows.push(("analyze", args.analyze.unwrap_or(false).to_string()));
+    }
+    if tool == Tool::OpenTable && args.structure.is_some() {
+        rows.push(("structure", args.structure.unwrap_or(false).to_string()));
+    }
+    if tool == Tool::MoveConnectionToProject {
+        let label = args
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("(No project)");
+        rows.push(("project", label.to_string()));
     }
     rows
 }
@@ -1044,6 +1066,16 @@ impl Workspace {
         for id in waiting {
             self.finish_call(id, Status::Rejected, NO_LONGER_AVAILABLE.to_string(), cx);
         }
+        let queued: Vec<CallId> = self
+            .agent
+            .pending_ui_actions
+            .iter()
+            .filter(|action| action.profile_id == profile_id)
+            .map(|action| action.id)
+            .collect();
+        for id in queued {
+            self.finish_call(id, Status::Rejected, NO_LONGER_AVAILABLE.to_string(), cx);
+        }
         self.end_lane(profile_id, Status::Rejected, NO_LONGER_AVAILABLE, cx);
     }
 
@@ -1428,6 +1460,24 @@ impl Workspace {
                     self.finish_approval(was_in_front, cx);
                     return;
                 }
+                if tool == Tool::GetWorkspaceState {
+                    self.adopt_saved_visibility(cx);
+                    self.run_workspace_tool(
+                        id,
+                        tool,
+                        None,
+                        None,
+                        None,
+                        approval.args,
+                        reply,
+                        arrived,
+                        Some(Decision::Approved),
+                        approval.gone,
+                        cx,
+                    );
+                    self.finish_approval(was_in_front, cx);
+                    return;
+                }
                 let Some(profile_id) = profile_id else {
                     self.finish_approval(was_in_front, cx);
                     return;
@@ -1481,6 +1531,23 @@ impl Workspace {
                             engine,
                             ..CallFacts::default()
                         },
+                    );
+                    self.finish_approval(was_in_front, cx);
+                    return;
+                }
+                if agent_workspace::is_workspace_tool(tool) {
+                    self.run_workspace_tool(
+                        id,
+                        tool,
+                        Some(profile_id),
+                        Some(profile_name),
+                        Some(config),
+                        approval.args,
+                        reply,
+                        arrived,
+                        Some(Decision::Approved),
+                        approval.gone,
+                        cx,
                     );
                     self.finish_approval(was_in_front, cx);
                     return;
@@ -1929,6 +1996,15 @@ impl Workspace {
     pub(crate) fn disconnect_agents(&mut self, cx: &mut Context<Self>) {
         let pending: Vec<CallId> = self.agent.calls.iter().map(|call| call.id).collect();
         for id in pending {
+            self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
+        }
+        let queued: Vec<CallId> = self
+            .agent
+            .pending_ui_actions
+            .iter()
+            .map(|action| action.id)
+            .collect();
+        for id in queued {
             self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
         }
         let lanes: Vec<String> = self.agent.lanes.keys().cloned().collect();
@@ -2510,6 +2586,177 @@ impl Workspace {
                 let work = schema_tool_work(tool, args);
                 self.run_agent_work(id, resolved, work, reply, arrived, cx);
             }
+            Inbound::Call {
+                tool: Tool::GetWorkspaceState,
+                id,
+                reply,
+                gone,
+                ..
+            } => {
+                match self.settings.agent_policy.get(PolicyRow::GetWorkspaceState) {
+                    PolicyLevel::Deny => {
+                        self.agent_answered(
+                            id,
+                            Tool::GetWorkspaceState,
+                            None,
+                            None,
+                            &reply,
+                            Reply {
+                                status: Status::RefusedByPolicy,
+                                text: tool_denied_text(Tool::GetWorkspaceState),
+                            },
+                            CallFacts {
+                                elapsed_ms: elapsed_ms(arrived),
+                                ..CallFacts::default()
+                            },
+                        );
+                        return;
+                    }
+                    PolicyLevel::Ask => {
+                        let expiry = self.expiry_of(id, cx);
+                        self.agent.calls.push(PendingCall {
+                            id,
+                            tool: Tool::GetWorkspaceState,
+                            profile_id: None,
+                            profile_name: None,
+                            reply,
+                            arrived,
+                            approval: Approval::Tool(ToolApproval {
+                                args: CallArgs::default(),
+                                config: None,
+                                server_version: None,
+                                gone,
+                            }),
+                            _expiry: expiry,
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    PolicyLevel::Auto => {}
+                }
+                self.adopt_saved_visibility(cx);
+                self.run_workspace_tool(
+                    id,
+                    Tool::GetWorkspaceState,
+                    None,
+                    None,
+                    None,
+                    CallArgs::default(),
+                    reply,
+                    arrived,
+                    None,
+                    gone,
+                    cx,
+                );
+            }
+            Inbound::Call {
+                tool:
+                    tool @ (Tool::ListTabs
+                    | Tool::ReadQueryTab
+                    | Tool::SwitchConnection
+                    | Tool::OpenQueryTab
+                    | Tool::OpenTable
+                    | Tool::OpenDiagram
+                    | Tool::ActivateTab
+                    | Tool::CloseTab
+                    | Tool::SwitchDatabase
+                    | Tool::RefreshConnection
+                    | Tool::MoveConnectionToProject
+                    | Tool::DisconnectConnection),
+                id,
+                connection,
+                args,
+                reply,
+                gone,
+            } => {
+                let policy = self
+                    .settings
+                    .agent_policy
+                    .tool_level(tool)
+                    .unwrap_or(PolicyLevel::Ask);
+                if policy == PolicyLevel::Deny {
+                    self.agent_answered(
+                        id,
+                        tool,
+                        None,
+                        connection.as_deref(),
+                        &reply,
+                        Reply {
+                            status: Status::RefusedByPolicy,
+                            text: tool_denied_text(tool),
+                        },
+                        CallFacts {
+                            sql: args.sql,
+                            elapsed_ms: elapsed_ms(arrived),
+                            ..CallFacts::default()
+                        },
+                    );
+                    return;
+                }
+                self.adopt_saved_visibility_for_read(cx);
+                let resolved = match connection.as_deref() {
+                    Some(name) => self.agent_profile(name).map(Resolved::of),
+                    None => Err(AgentLookup::NotAvailable),
+                };
+                let resolved = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(lookup) => {
+                        self.agent_answered(
+                            id,
+                            tool,
+                            None,
+                            connection.as_deref(),
+                            &reply,
+                            Reply {
+                                status: Status::RefusedByGate,
+                                text: lookup.to_string(),
+                            },
+                            CallFacts {
+                                sql: args.sql,
+                                elapsed_ms: elapsed_ms(arrived),
+                                ..CallFacts::default()
+                            },
+                        );
+                        return;
+                    }
+                };
+                // `switch_database` never runs automatically: it resets the
+                // user's session and withdraws agent visibility.
+                let needs_approval = policy == PolicyLevel::Ask || tool == Tool::SwitchDatabase;
+                if needs_approval {
+                    let expiry = self.expiry_of(id, cx);
+                    self.agent.calls.push(PendingCall {
+                        id,
+                        tool,
+                        profile_id: Some(resolved.id),
+                        profile_name: Some(resolved.name),
+                        reply,
+                        arrived,
+                        approval: Approval::Tool(ToolApproval {
+                            args,
+                            config: Some(resolved.config),
+                            server_version: None,
+                            gone,
+                        }),
+                        _expiry: expiry,
+                    });
+                    cx.notify();
+                    return;
+                }
+                self.run_workspace_tool(
+                    id,
+                    tool,
+                    Some(resolved.id),
+                    Some(resolved.name),
+                    Some(resolved.config),
+                    args,
+                    reply,
+                    arrived,
+                    None,
+                    gone,
+                    cx,
+                );
+            }
             Inbound::Hangup { id } => {
                 self.finish_call(id, Status::Cancelled, String::new(), cx);
             }
@@ -2611,6 +2858,33 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(index) = self.agent.calls.iter().position(|call| call.id == id) else {
+            if let Some(pos) = self
+                .agent
+                .pending_ui_actions
+                .iter()
+                .position(|action| action.id == id)
+                && let Some(action) = self.agent.pending_ui_actions.remove(pos)
+            {
+                if status != Status::Cancelled {
+                    let _ = action.reply.send(Reply { status, text });
+                }
+                self.agent.record(
+                    id,
+                    action.tool,
+                    Some(action.profile_name),
+                    None,
+                    status,
+                    CallFacts {
+                        sql: action.args.sql,
+                        elapsed_ms: elapsed_ms(action.arrived),
+                        requester_gone: status == Status::Cancelled,
+                        decision: decision.or(action.decision),
+                        engine: Some(action.expected_config.engine()),
+                        ..CallFacts::default()
+                    },
+                );
+                return true;
+            }
             // A running write ends by its own result alone: a hangup is noted
             // for the audit and nothing else reaches it.
             // Only a write of this bridge: one that outlived an earlier one

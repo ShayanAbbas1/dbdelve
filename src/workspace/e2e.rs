@@ -41269,3 +41269,408 @@ fn setting_writes_to_auto_asks_confirmation_and_cancel_keeps_ask(cx: &mut TestAp
         quit(workspace, cx);
     });
 }
+
+#[cfg(unix)]
+#[gpui::test]
+fn workspace_tools_respect_visibility_boundary_and_inspect_tabs(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        // `agent_sqlite` creates profiles[0] = "Secret" (hidden, active at launch)
+        // and profiles[1] = "Orders" (agent_visible = true).
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-only\"");
+        cx.executor().allow_parking();
+
+        // 0. While the hidden "Secret" connection is active, get_workspace_state
+        //    reports active_connection = null and never discloses "Secret".
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::GetWorkspaceState,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert!(!reply.text.contains("Secret"), "{}", reply.text);
+        let initial: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert!(initial["active_connection"].is_null(), "{initial}");
+        assert_eq!(initial["connections"].as_array().map(Vec::len), Some(1));
+        assert_eq!(initial["connections"][0]["name"], "Orders");
+
+        // Switch to the visible "Orders" connection via switch_connection (Ask by default).
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::SwitchConnection,
+            Some("Orders"),
+            CallArgs::default(),
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+
+        // Put user text into the active "Orders" query tab.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_query_tab()
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value("-- private draft\nSELECT 1;".to_string(), window, cx);
+            });
+        });
+
+        // 1. Visible active connection appears in get_workspace_state (Auto by default).
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::GetWorkspaceState,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let state: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(state["active_connection"]["name"], "Orders");
+        assert_eq!(state["connections"].as_array().map(Vec::len), Some(1));
+
+        // 2. list_tabs returns metadata without leaking SQL text (Auto by default).
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListTabs,
+            Some("Orders"),
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        assert!(
+            !reply.text.contains("private draft"),
+            "list_tabs must not leak buffer SQL: {}",
+            reply.text
+        );
+        let listed: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        let tab_id = listed["tabs"][0]["tab_id"]
+            .as_str()
+            .expect("tab_id")
+            .to_string();
+        assert!(tab_id.starts_with("query:"), "{tab_id}");
+
+        // 3. read_query_tab defaults to Ask and returns buffer SQL after Approve.
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ReadQueryTab,
+            Some("Orders"),
+            CallArgs {
+                tab_id: Some(tab_id.clone()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let read: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(read["sql"], "-- private draft\nSELECT 1;");
+
+        // 4. Hiding "Orders" hides it completely from get_workspace_state.
+        workspace.update(cx, |workspace, cx| {
+            let id = workspace.profiles[1].id.clone();
+            workspace.set_agent_visible(&id, false, cx);
+        });
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::GetWorkspaceState,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let hidden_state: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert!(
+            hidden_state["active_connection"].is_null(),
+            "{hidden_state}"
+        );
+        assert_eq!(
+            hidden_state["connections"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        // Hidden connection is also refused by list_tabs.
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ListTabs,
+            Some("Orders"),
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::RefusedByGate, "{}", reply.text);
+
+        // Policy Deny refuses get_workspace_state.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::GetWorkspaceState, PolicyLevel::Deny, cx);
+        });
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::GetWorkspaceState,
+            None,
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::RefusedByPolicy, "{}", reply.text);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn workspace_tools_open_activate_close_tabs_without_touching_user_buffer(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        // profiles[1] is "Orders" (agent_visible = true).
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-only\"");
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| workspace.activate(1, cx));
+        settle(cx);
+
+        let original_sql = "-- keep my query intact\nSELECT 1;";
+        let original_tab_id = workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_query_tab()
+                .unwrap();
+            let id = format!("query:{}", tab.id);
+            let editor = tab.editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value(original_sql.to_string(), window, cx);
+            });
+            id
+        });
+
+        // 1. open_query_tab defaults to Ask, opens a NEW tab without executing,
+        //    and never overwrites the existing user buffer (Hard Rule 1).
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("Orders"),
+            CallArgs {
+                sql: Some("SELECT * FROM items LIMIT 5;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        approve_front(cx);
+        settle(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let opened: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        let new_tab_id = opened["tab_id"].as_str().expect("tab_id").to_string();
+        assert_ne!(new_tab_id, original_tab_id);
+        assert_eq!(opened["executed"], false);
+
+        // Verify original buffer is untouched and new tab has the SQL in Idle state.
+        workspace.read_with(cx, |workspace, cx| {
+            let session = &workspace.profile().unwrap().session;
+            assert_eq!(session.queries.len(), 2);
+            assert_eq!(
+                session.queries[0].editor.read(cx).value().as_str(),
+                original_sql
+            );
+            assert_eq!(
+                session.queries[1].editor.read(cx).value().as_str(),
+                "SELECT * FROM items LIMIT 5;"
+            );
+            assert!(matches!(session.queries[1].query, QueryState::Idle));
+        });
+
+        // 2. Allow Auto for remaining tab tools to test open_table, open_diagram,
+        //    activate_tab, close_tab, move_connection_to_project, disconnect_connection.
+        workspace.update(cx, |workspace, cx| {
+            for row in [
+                PolicyRow::OpenTable,
+                PolicyRow::OpenDiagram,
+                PolicyRow::ActivateTab,
+                PolicyRow::CloseTab,
+                PolicyRow::MoveConnectionToProject,
+                PolicyRow::RefreshConnection,
+                PolicyRow::DisconnectConnection,
+            ] {
+                workspace.set_agent_policy(row, PolicyLevel::Auto, cx);
+            }
+        });
+
+        // open_table (structure view, avoids live query side effects while testing open_object)
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenTable,
+            Some("Orders"),
+            CallArgs {
+                schema: Some("main".to_string()),
+                table: Some("orders".to_string()),
+                structure: Some(true),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        let table_tab: serde_json::Value = serde_json::from_str(&reply.text).expect("json");
+        assert_eq!(table_tab["kind"], "structure");
+
+        // open_diagram
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenDiagram,
+            Some("Orders"),
+            CallArgs {
+                schema: Some("main".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+
+        // activate_tab back to original query tab
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::ActivateTab,
+            Some("Orders"),
+            CallArgs {
+                tab_id: Some(original_tab_id.clone()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+
+        // close_tab closes the clean agent-created query tab
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::CloseTab,
+            Some("Orders"),
+            CallArgs {
+                tab_id: Some(new_tab_id),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profile().unwrap().session.queries.len(), 1);
+        });
+
+        // close_tab refuses to close a dirty tab
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().session.queries[0].dirty = true;
+        });
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::CloseTab,
+            Some("Orders"),
+            CallArgs {
+                tab_id: Some(original_tab_id),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::RefusedByGate, "{}", reply.text);
+
+        // move_connection_to_project creates/assigns project and clears on None
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::MoveConnectionToProject,
+            Some("Orders"),
+            CallArgs {
+                project: Some("Backend".to_string()),
+                ..Default::default()
+            },
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.group_of(&workspace.profiles[1].id),
+                Some("Backend")
+            );
+        });
+
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::MoveConnectionToProject,
+            Some("Orders"),
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.group_of(&workspace.profiles[1].id), None);
+        });
+
+        // switch_database never allows Auto (remains Ask)
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::SwitchDatabase, PolicyLevel::Auto, cx);
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace
+                    .settings
+                    .agent_policy
+                    .get(PolicyRow::SwitchDatabase),
+                PolicyLevel::Ask
+            );
+        });
+
+        // disconnect_connection cleanly disconnects and returns to welcome screen
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::DisconnectConnection,
+            Some("Orders"),
+            CallArgs::default(),
+        );
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.active.is_none());
+            assert!(matches!(workspace.profiles[1].state, ProfileState::Idle));
+        });
+
+        quit(workspace, cx);
+    });
+}

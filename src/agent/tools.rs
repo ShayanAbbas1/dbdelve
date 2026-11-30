@@ -37,11 +37,43 @@ pub(crate) enum Tool {
     /// Asks the database for the plan of one statement, without running it
     /// unless asked to measure it.
     ExplainQuery,
+    /// Inspects the workspace's active visible connection, open tabs summary
+    /// and projects containing visible connections.
+    GetWorkspaceState,
+    /// Lists the open tabs of one visible connection (metadata only).
+    ListTabs,
+    /// Reads the SQL text and status of one query tab of a visible connection.
+    ReadQueryTab,
+    /// Switches the front connection in the DBDelve window to a visible one.
+    SwitchConnection,
+    /// Opens a new untitled query tab on a visible connection, optionally
+    /// prefilled with SQL and/or bound to a database and schema.
+    OpenQueryTab,
+    /// Opens a table or view tab (data preview or structure) on a visible
+    /// connection.
+    OpenTable,
+    /// Opens a schema's ER diagram tab on a visible connection.
+    OpenDiagram,
+    /// Brings an open tab of a visible connection to the front.
+    ActivateTab,
+    /// Closes a clean tab of a visible connection; refuses unsaved or busy tabs.
+    CloseTab,
+    /// Switches a visible connection's active database (and withdraws agent
+    /// visibility until the user re-enables it).
+    SwitchDatabase,
+    /// Refreshes the schema catalog (or reconnects) a visible connection.
+    RefreshConnection,
+    /// Moves a visible connection into a named project (creating it if needed)
+    /// or removes it from its project.
+    MoveConnectionToProject,
+    /// Disconnects a visible connection cleanly; refuses if edits, import or
+    /// export are active.
+    DisconnectConnection,
 }
 
 impl Tool {
     /// Every tool, in the order the agent is shown them.
-    pub(crate) const ALL: [Tool; 13] = [
+    pub(crate) const ALL: [Tool; 26] = [
         Tool::ListConnections,
         Tool::SearchSchema,
         Tool::ListDatabases,
@@ -55,6 +87,19 @@ impl Tool {
         Tool::DescribeRoutine,
         Tool::ExecuteSql,
         Tool::ExplainQuery,
+        Tool::GetWorkspaceState,
+        Tool::ListTabs,
+        Tool::ReadQueryTab,
+        Tool::SwitchConnection,
+        Tool::OpenQueryTab,
+        Tool::OpenTable,
+        Tool::OpenDiagram,
+        Tool::ActivateTab,
+        Tool::CloseTab,
+        Tool::SwitchDatabase,
+        Tool::RefreshConnection,
+        Tool::MoveConnectionToProject,
+        Tool::DisconnectConnection,
     ];
 
     /// The name the agent calls it by: the spelling serde writes for it.
@@ -73,6 +118,19 @@ impl Tool {
             Tool::DescribeRoutine => "describe_routine",
             Tool::ExecuteSql => "execute_sql",
             Tool::ExplainQuery => "explain_query",
+            Tool::GetWorkspaceState => "get_workspace_state",
+            Tool::ListTabs => "list_tabs",
+            Tool::ReadQueryTab => "read_query_tab",
+            Tool::SwitchConnection => "switch_connection",
+            Tool::OpenQueryTab => "open_query_tab",
+            Tool::OpenTable => "open_table",
+            Tool::OpenDiagram => "open_diagram",
+            Tool::ActivateTab => "activate_tab",
+            Tool::CloseTab => "close_tab",
+            Tool::SwitchDatabase => "switch_database",
+            Tool::RefreshConnection => "refresh_connection",
+            Tool::MoveConnectionToProject => "move_connection_to_project",
+            Tool::DisconnectConnection => "disconnect_connection",
         }
     }
 
@@ -119,6 +177,45 @@ impl Tool {
             Tool::ExplainQuery => {
                 "Returns the plan the database would use for one statement of a named connection, findings first and then the plan tree. With `analyze` true it runs the statement to measure it, which only a read may do; without it nothing is run. A statement that needs the user's approval is not run by this tool."
             }
+            Tool::GetWorkspaceState => {
+                "Returns the current DBDelve workspace state scoped to agent-visible connections: the active connection (null if none or hidden), each visible connection's engine, access mode, connection state, database, project and tab count, and the projects holding visible connections."
+            }
+            Tool::ListTabs => {
+                "Lists the open tabs (query, table/view, structure, diagram, routine, users) of a named visible connection with each tab's `tab_id`, kind, title, active state, dirty flag and binding. Does not return query buffer text; use `read_query_tab` for that."
+            }
+            Tool::ReadQueryTab => {
+                "Reads the SQL text and status of one open query tab (`tab_id` from `list_tabs`) on a named visible connection. Waits for user approval by default."
+            }
+            Tool::SwitchConnection => {
+                "Brings a named visible connection to the front in the DBDelve window and connects it if idle. Waits for user approval by default."
+            }
+            Tool::OpenQueryTab => {
+                "Opens a brand-new untitled query tab on a named visible connection (optionally prefilled with `sql` and/or bound to `database` and `schema`) and brings it to the front. Never modifies an existing user buffer and never runs the SQL. Waits for user approval by default."
+            }
+            Tool::OpenTable => {
+                "Opens a table or view tab (`schema`, `table`, optional `database`, optional `structure` boolean for Structure view instead of Data preview) on a named visible connection and brings it to the front. Waits for user approval by default."
+            }
+            Tool::OpenDiagram => {
+                "Opens the ER diagram tab for `schema` (optional `database`, optional `table` to centre on) on a named visible connection and brings it to the front. Waits for user approval by default."
+            }
+            Tool::ActivateTab => {
+                "Activates an already-open tab (`tab_id` from `list_tabs`) on a named visible connection and brings that connection to the front. Waits for user approval by default."
+            }
+            Tool::CloseTab => {
+                "Closes a clean open tab (`tab_id` from `list_tabs`) on a named visible connection. Refuses if the tab has unapplied edits, unsaved file changes, or a running statement. Waits for user approval by default."
+            }
+            Tool::SwitchDatabase => {
+                "Switches a named visible connection's active database to `database`. Refuses if a transaction, unapplied edits, import or export are active. Always waits for user approval and hides the connection from agents until the user re-enables it."
+            }
+            Tool::RefreshConnection => {
+                "Refreshes the schema catalog of a named visible connection in the DBDelve UI, or reconnects it if idle or failed. Waits for user approval by default."
+            }
+            Tool::MoveConnectionToProject => {
+                "Moves a named visible connection into `project` (creating the project if needed), or out of its project when `project` is omitted or empty. Waits for user approval by default."
+            }
+            Tool::DisconnectConnection => {
+                "Disconnects a named visible connection in the DBDelve UI. Refuses if unapplied edits, an import or an export are active. Waits for user approval by default."
+            }
         }
     }
 
@@ -129,12 +226,17 @@ impl Tool {
         let mut schema = Map::new();
         schema.insert("type".to_string(), json!("object"));
         let properties = match self {
-            Tool::ListConnections => json!({}),
+            Tool::ListConnections | Tool::GetWorkspaceState => json!({}),
             Tool::SearchSchema => {
                 schema.insert("required".to_string(), json!(["connection", "query"]));
                 json!({ "connection": { "type": "string" }, "query": { "type": "string" } })
             }
-            Tool::ListDatabases | Tool::ListSchemas => {
+            Tool::ListDatabases
+            | Tool::ListSchemas
+            | Tool::ListTabs
+            | Tool::SwitchConnection
+            | Tool::RefreshConnection
+            | Tool::DisconnectConnection => {
                 schema.insert("required".to_string(), json!(["connection"]));
                 json!({ "connection": { "type": "string" } })
             }
@@ -174,6 +276,58 @@ impl Tool {
                     "connection": { "type": "string" },
                     "sql": { "type": "string" },
                     "analyze": { "type": "boolean" },
+                })
+            }
+            Tool::ReadQueryTab | Tool::ActivateTab | Tool::CloseTab => {
+                schema.insert("required".to_string(), json!(["connection", "tab_id"]));
+                json!({
+                    "connection": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                })
+            }
+            Tool::OpenQueryTab => {
+                schema.insert("required".to_string(), json!(["connection"]));
+                json!({
+                    "connection": { "type": "string" },
+                    "sql": { "type": "string" },
+                    "database": { "type": "string" },
+                    "schema": { "type": "string" },
+                })
+            }
+            Tool::OpenTable => {
+                schema.insert(
+                    "required".to_string(),
+                    json!(["connection", "schema", "table"]),
+                );
+                json!({
+                    "connection": { "type": "string" },
+                    "schema": { "type": "string" },
+                    "table": { "type": "string" },
+                    "database": { "type": "string" },
+                    "structure": { "type": "boolean" },
+                })
+            }
+            Tool::OpenDiagram => {
+                schema.insert("required".to_string(), json!(["connection", "schema"]));
+                json!({
+                    "connection": { "type": "string" },
+                    "schema": { "type": "string" },
+                    "database": { "type": "string" },
+                    "table": { "type": "string" },
+                })
+            }
+            Tool::SwitchDatabase => {
+                schema.insert("required".to_string(), json!(["connection", "database"]));
+                json!({
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                })
+            }
+            Tool::MoveConnectionToProject => {
+                schema.insert("required".to_string(), json!(["connection"]));
+                json!({
+                    "connection": { "type": "string" },
+                    "project": { "type": "string" },
                 })
             }
         };
@@ -220,8 +374,15 @@ mod tests {
             assert_eq!(schema["type"], "object");
             assert_eq!(schema["additionalProperties"], false);
         }
-        assert_eq!(Tool::ALL.len(), 13);
-        for tool in [Tool::ListDatabases, Tool::ListSchemas] {
+        assert_eq!(Tool::ALL.len(), 26);
+        for tool in [
+            Tool::ListDatabases,
+            Tool::ListSchemas,
+            Tool::ListTabs,
+            Tool::SwitchConnection,
+            Tool::RefreshConnection,
+            Tool::DisconnectConnection,
+        ] {
             assert_eq!(tool.input_schema()["required"], json!(["connection"]));
         }
         for tool in [Tool::DescribeTable, Tool::ShowDdl, Tool::ListReferences] {
@@ -265,5 +426,31 @@ mod tests {
         assert_eq!(schema["required"], json!(["connection", "sql"]));
         assert_eq!(schema["properties"]["sql"], json!({"type": "string"}));
         assert_eq!(schema["properties"]["analyze"], json!({"type": "boolean"}));
+        for tool in [Tool::ReadQueryTab, Tool::ActivateTab, Tool::CloseTab] {
+            let schema = tool.input_schema();
+            assert_eq!(schema["required"], json!(["connection", "tab_id"]));
+            assert_eq!(schema["properties"]["tab_id"], json!({"type": "string"}));
+        }
+        let schema = Tool::OpenQueryTab.input_schema();
+        assert_eq!(schema["required"], json!(["connection"]));
+        assert_eq!(schema["properties"]["sql"], json!({"type": "string"}));
+        assert_eq!(schema["properties"]["database"], json!({"type": "string"}));
+        assert_eq!(schema["properties"]["schema"], json!({"type": "string"}));
+        let schema = Tool::OpenTable.input_schema();
+        assert_eq!(schema["required"], json!(["connection", "schema", "table"]));
+        assert_eq!(schema["properties"]["database"], json!({"type": "string"}));
+        assert_eq!(
+            schema["properties"]["structure"],
+            json!({"type": "boolean"})
+        );
+        let schema = Tool::OpenDiagram.input_schema();
+        assert_eq!(schema["required"], json!(["connection", "schema"]));
+        assert_eq!(schema["properties"]["database"], json!({"type": "string"}));
+        assert_eq!(schema["properties"]["table"], json!({"type": "string"}));
+        let schema = Tool::SwitchDatabase.input_schema();
+        assert_eq!(schema["required"], json!(["connection", "database"]));
+        let schema = Tool::MoveConnectionToProject.input_schema();
+        assert_eq!(schema["required"], json!(["connection"]));
+        assert_eq!(schema["properties"]["project"], json!({"type": "string"}));
     }
 }

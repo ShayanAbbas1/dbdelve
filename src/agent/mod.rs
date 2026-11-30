@@ -133,9 +133,24 @@ pub(crate) struct CallArgs {
     pub(crate) query: Option<String>,
     /// The routine `describe_routine` was asked about, exactly as written.
     pub(crate) routine: Option<String>,
+    /// The database `open_query_tab`, `open_table`, `open_diagram` or
+    /// `switch_database` was asked about, exactly as written.
+    pub(crate) database: Option<String>,
+    /// The tab identifier (`query:<id>` or `object:<id>`) `read_query_tab`,
+    /// `activate_tab` or `close_tab` was asked about.
+    pub(crate) tab_id: Option<String>,
+    /// Whether `open_table` should open the Structure tab instead of Data.
+    pub(crate) structure: Option<bool>,
+    /// The target project name for `move_connection_to_project`, or `None` /
+    /// empty for No project.
+    pub(crate) project: Option<String>,
 }
 
 /// What a connection thread tells the window.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one message per socket event, moved straight into on_agent_message"
+)]
 pub(crate) enum Inbound {
     /// A call, with the one-slot channel its answer goes back on. Dropping the
     /// sender unsent closes the connection without writing, which is how a

@@ -1582,7 +1582,7 @@ impl Workspace {
     /// one except when a read that was under way when a filter or depth was
     /// saved comes
     /// back after the user moved on.
-    fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(id) = self.profiles.get(index).map(|profile| profile.id.clone()) else {
             return;
         };

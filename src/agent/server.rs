@@ -268,6 +268,10 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
             analyze,
             query,
             routine,
+            database,
+            tab_id,
+            structure,
+            project,
             ..
         }) => {
             drop(registered);
@@ -278,6 +282,10 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
                 analyze,
                 query,
                 routine,
+                database,
+                tab_id,
+                structure,
+                project,
             };
             call(
                 &stream,

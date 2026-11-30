@@ -6,6 +6,7 @@
 
 mod agent;
 mod agent_read;
+mod agent_workspace;
 mod agent_write;
 mod commands;
 mod diagrams;
@@ -528,6 +529,9 @@ pub(crate) struct Workspace {
     /// The window's own focus, for the moments when nothing inside it can hold
     /// any. See [`Focus::Window`].
     pub(crate) focus: FocusHandle,
+    /// Handle to the workspace's single window, so queued agent UI actions can
+    /// obtain `&mut Window` even when the window is occluded.
+    pub(crate) window_handle: gpui::AnyWindowHandle,
     /// Around the sidebar's tree, whose own handle the library keeps to
     /// itself: what tells an `escape` in the tree from one anywhere else.
     pub(crate) explorer_focus: FocusHandle,
@@ -752,6 +756,7 @@ impl Workspace {
             #[cfg(test)]
             pings: 0,
             focus: cx.focus_handle(),
+            window_handle: window.window_handle(),
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
@@ -2024,6 +2029,7 @@ impl Render for Workspace {
         self.leave_database_left_behind(window, cx);
         self.restore_objects(window, cx);
         self.resume_released(window, cx);
+        self.drain_agent_ui_actions(window, cx);
         self.sync_page_input(window, cx);
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);

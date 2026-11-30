@@ -2832,6 +2832,10 @@ impl Workspace {
             .into_iter()
             .map(|row| policy_row_el(row, true, cx))
             .collect();
+        let workspace_rows: Vec<_> = PolicyRow::WORKSPACE_TOOLS
+            .into_iter()
+            .map(|row| policy_row_el(row, false, cx))
+            .collect();
 
         Some(
             div()
@@ -2857,7 +2861,7 @@ impl Workspace {
                         .right(px(layout::SPACE_MD))
                         .w(px(380.))
                         .max_h(gpui::relative(0.92))
-                        .overflow_y_scroll()
+                        .overflow_hidden()
                         .border_1()
                         .border_color(t.border_strong)
                         .rounded(px(layout::RADIUS_CARD))
@@ -2865,7 +2869,7 @@ impl Workspace {
                         .p(px(layout::SPACE_MD))
                         .flex()
                         .flex_col()
-                        .gap(px(layout::SPACE_MD))
+                        .gap(px(layout::SPACE_SM))
                         // Stop clicks inside the card from dismissing it via
                         // the backdrop handler.
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -2873,6 +2877,7 @@ impl Workspace {
                         })
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2952,6 +2957,7 @@ impl Workspace {
                         })
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2980,145 +2986,197 @@ impl Workspace {
                                     )),
                                 ),
                         )
+                        // Scrollable middle: keeps header and footer (including
+                        // the Disconnect agents kill switch) pinned and clickable
+                        // regardless of how many tool policy rows are shown.
                         .child(
                             div()
+                                .id("agent-popover-body")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .gap(px(layout::SPACE_XS))
-                                .pt(px(layout::SPACE_XS))
-                                .border_t_1()
-                                .border_color(t.border)
+                                .gap(px(layout::SPACE_MD))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(section_label(t, "Tools"))
-                                        .child(
-                                            div()
-                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                                                .text_color(t.text_faint)
-                                                .child("Deny \u{b7} Ask first \u{b7} Auto"),
-                                        ),
-                                )
-                                .children(schema_rows)
-                                .child(
-                                    div()
-                                        .pt(px(layout::SPACE_XS))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.))
+                                        .gap(px(layout::SPACE_XS))
+                                        .pt(px(layout::SPACE_XS))
+                                        .border_t_1()
+                                        .border_color(t.border)
                                         .child(
                                             div()
-                                                .font_family(mono.clone())
-                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                                                .text_color(t.text)
-                                                .child("execute_sql"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(section_label(t, "Tools"))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text_faint)
+                                                        .child("Deny \u{b7} Ask first \u{b7} Auto"),
+                                                ),
+                                        )
+                                        .children(schema_rows)
+                                        .child(
+                                            div()
+                                                .pt(px(layout::SPACE_XS))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text)
+                                                        .child("execute_sql"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text_faint)
+                                                        .child(
+                                                            "Sorted by what each statement does. Writes \
+                                                             ask by default; Auto needs your confirmation.",
+                                                        ),
+                                                ),
+                                        )
+                                        .children(sql_rows)
+                                        .child(
+                                            div()
+                                                .pt(px(layout::SPACE_SM))
+                                                .mt(px(layout::SPACE_XS))
+                                                .border_t_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(section_label(t, "Workspace"))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text_faint)
+                                                        .child(
+                                                            "Inspect and control tabs, views and visible \
+                                                             connections. Never overwrites existing SQL buffers.",
+                                                        ),
+                                                ),
+                                        )
+                                        .children(workspace_rows),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(layout::SPACE_XS))
+                                        .pt(px(layout::SPACE_XS))
+                                        .border_t_1()
+                                        .border_color(t.border)
+                                        .child(section_label(t, "Connect an agent"))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(layout::SPACE_XS))
+                                                .p(px(layout::SEGMENT_INSET))
+                                                .rounded(px(
+                                                    layout::RADIUS_CONTROL + layout::SEGMENT_INSET,
+                                                ))
+                                                .bg(t.element_hover)
+                                                .children(crate::agent::shim::AgentClient::ALL.map(
+                                                    |choice| {
+                                                        let selector = format!(
+                                                            "popover-connect-{}",
+                                                            choice.slug()
+                                                        );
+                                                        div()
+                                                            .debug_selector(move || {
+                                                                selector.clone()
+                                                            })
+                                                            .child(
+                                                                ui::segmented_icon_choice(
+                                                                    (
+                                                                        "popover-agent-client",
+                                                                        choice as usize,
+                                                                    ),
+                                                                    choice.icon(),
+                                                                    choice.label(),
+                                                                    choice == self.agent_client,
+                                                                    true,
+                                                                    t,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |workspace, _, _, cx| {
+                                                                        workspace.set_agent_client(
+                                                                            choice, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .gap(px(layout::SPACE_SM))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px(px(layout::SPACE_SM))
+                                                        .py(px(layout::SPACE_XS))
+                                                        .rounded(px(layout::RADIUS_CONTROL))
+                                                        .bg(t.surface)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .font_family(mono)
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text)
+                                                        .child(command),
+                                                )
+                                                .child(
+                                                    button(
+                                                        "agent-popover-copy",
+                                                        "Copy",
+                                                        Tone::Quiet,
+                                                        Control::Compact,
+                                                        t,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |workspace, _, _, cx| {
+                                                            workspace.copy_agent_registration(cx);
+                                                        },
+                                                    )),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(layout::chrome(layout::TEXT_XS)))
                                                 .text_color(t.text_faint)
-                                                .child(
-                                                    "Sorted by what each statement does. Writes \
-                                                     ask by default; Auto needs your confirmation.",
-                                                ),
+                                                .child(self.agent_client.note()),
                                         ),
-                                )
-                                .children(sql_rows),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(layout::SPACE_XS))
-                                .pt(px(layout::SPACE_XS))
-                                .border_t_1()
-                                .border_color(t.border)
-                                .child(section_label(t, "Connect an agent"))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(layout::SPACE_XS))
-                                        .p(px(layout::SEGMENT_INSET))
-                                        .rounded(px(layout::RADIUS_CONTROL + layout::SEGMENT_INSET))
-                                        .bg(t.element_hover)
-                                        .children(crate::agent::shim::AgentClient::ALL.map(
-                                            |choice| {
-                                                let selector =
-                                                    format!("popover-connect-{}", choice.slug());
-                                                div()
-                                                    .debug_selector(move || selector.clone())
-                                                    .child(
-                                                        ui::segmented_icon_choice(
-                                                            (
-                                                                "popover-agent-client",
-                                                                choice as usize,
-                                                            ),
-                                                            choice.icon(),
-                                                            choice.label(),
-                                                            choice == self.agent_client,
-                                                            true,
-                                                            t,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |workspace, _, _, cx| {
-                                                                workspace
-                                                                    .set_agent_client(choice, cx);
-                                                            },
-                                                        )),
-                                                    )
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .gap(px(layout::SPACE_SM))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .px(px(layout::SPACE_SM))
-                                                .py(px(layout::SPACE_XS))
-                                                .rounded(px(layout::RADIUS_CONTROL))
-                                                .bg(t.surface)
-                                                .border_1()
-                                                .border_color(t.border)
-                                                .font_family(mono)
-                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                                                .text_color(t.text)
-                                                .child(command),
-                                        )
-                                        .child(
-                                            button(
-                                                "agent-popover-copy",
-                                                "Copy",
-                                                Tone::Quiet,
-                                                Control::Compact,
-                                                t,
-                                            )
-                                            .on_click(
-                                                cx.listener(|workspace, _, _, cx| {
-                                                    workspace.copy_agent_registration(cx);
-                                                }),
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(layout::chrome(layout::TEXT_XS)))
-                                        .text_color(t.text_faint)
-                                        .child(self.agent_client.note()),
                                 ),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3450,7 +3508,32 @@ impl Workspace {
                     None => fixed()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text)
-                        .child("Visible connections"),
+                        .child(if tool == crate::agent::tools::Tool::GetWorkspaceState {
+                            "Workspace"
+                        } else {
+                            "Visible connections"
+                        }),
+                };
+                let extra_fact = match tool {
+                    crate::agent::tools::Tool::SwitchDatabase => Some(
+                        "Switching the database resets this connection's session and hides it \
+                         from agents until you re-enable it.",
+                    ),
+                    crate::agent::tools::Tool::OpenQueryTab => Some(
+                        "Opens a new untitled query tab without modifying existing buffers or \
+                         running the SQL.",
+                    ),
+                    crate::agent::tools::Tool::ReadQueryTab => {
+                        Some("Reads the SQL text of the named open query tab.")
+                    }
+                    crate::agent::tools::Tool::CloseTab => Some(
+                        "Closes the tab only if it has no running statement, unsaved file \
+                         changes or unapplied edits.",
+                    ),
+                    crate::agent::tools::Tool::DisconnectConnection => {
+                        Some("Closes this connection's active session in DBDelve.")
+                    }
+                    _ => None,
                 };
                 let facts_div = fixed()
                     .debug_selector(|| "agent-approval-facts".into())
@@ -3459,7 +3542,8 @@ impl Workspace {
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
                     .child(format!("Tool: {}", tool.name()))
-                    .child("Held because this tool's AI Features policy is set to Ask.");
+                    .child("Held because this tool's AI Features policy is set to Ask.")
+                    .when_some(extra_fact, |col, fact| col.child(fact));
                 let arg_rows = agent::tool_approval_args(tool, &approval.args);
                 let block = div()
                     .id("agent-approval-sql")

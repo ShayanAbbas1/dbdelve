@@ -10,7 +10,7 @@ use super::tools::Tool;
 
 /// The version the first frame must carry. A frame from another one is
 /// refused rather than read as if it meant what this build's frames mean.
-pub(super) const PROTOCOL_VERSION: u32 = 3;
+pub(super) const PROTOCOL_VERSION: u32 = 4;
 
 // ponytail: a first frame is a tool name, a profile name and now an agent's
 // statement, so 64 KiB is beyond any statement worth reading back as rows; the
@@ -26,6 +26,10 @@ pub(super) const REPLY_LIMIT: u64 = 256 * 1024;
 const _: () = assert!(2 * super::result::RESULT_BUDGET as u64 + 4096 <= REPLY_LIMIT);
 
 /// The first frame of a connection.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "decoded once per socket connection and destructured immediately"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Hello {
@@ -46,6 +50,14 @@ pub(super) enum Hello {
         query: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         routine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// An agent is attached. Asks nothing, and ends when the connection does.
     Presence { v: u32 },
@@ -118,6 +130,10 @@ mod tests {
             analyze: None,
             query: None,
             routine: None,
+            database: None,
+            tab_id: None,
+            structure: None,
+            project: None,
         };
         let line = encode(&hello);
         assert!(line.ends_with('\n'));
@@ -172,7 +188,8 @@ mod tests {
             call(r#""tool":"list_connections","extra":1"#),
             r#"{"v":1,"kind":"call","tool":"list_connections"}"#.to_string(),
             r#"{"v":2,"kind":"call","tool":"list_connections"}"#.to_string(),
-            r#"{"v":4,"kind":"call","tool":"list_connections"}"#.to_string(),
+            r#"{"v":3,"kind":"call","tool":"list_connections"}"#.to_string(),
+            r#"{"v":5,"kind":"call","tool":"list_connections"}"#.to_string(),
             frame(r#""kind":"shout","tool":"list_connections""#),
             call(r#""tool":"drop_everything""#),
             String::new(),
@@ -182,8 +199,8 @@ mod tests {
         }
         assert!(decode_hello(&call(r#""tool":"list_connections""#)).is_ok());
         assert!(decode_hello(&frame(r#""kind":"presence""#)).is_ok());
-        assert!(decode_hello(r#"{"v":2,"kind":"presence"}"#).is_err());
-        assert!(decode_hello(r#"{"v":4,"kind":"presence"}"#).is_err());
+        assert!(decode_hello(r#"{"v":3,"kind":"presence"}"#).is_err());
+        assert!(decode_hello(r#"{"v":5,"kind":"presence"}"#).is_err());
         assert_eq!(
             decode_hello(&call(
                 r#""tool":"execute_sql","connection":"Orders","sql":"SELECT 1""#
@@ -198,6 +215,10 @@ mod tests {
                 analyze: None,
                 query: None,
                 routine: None,
+                database: None,
+                tab_id: None,
+                structure: None,
+                project: None,
             })
         );
 
