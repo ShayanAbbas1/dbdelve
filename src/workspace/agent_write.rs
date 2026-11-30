@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::agent::{AuditVerdict, CallFacts, Decision, INVALID_INDEX, audited_error, elapsed_ms};
-use super::agent_read::{AGENT_ROWS, OPEN_FAILED, audited_open_error, scrubbed, table_of};
+use super::agent_read::{AGENT_ROWS, audited_open_error, open_failed_text, scrubbed, table_of};
 use super::*;
 use crate::{
     agent::{CallId, Reply, Status, result, tools::Tool},
@@ -340,7 +340,7 @@ impl Workspace {
         let (status, text, error) = match wrote {
             Wrote::NotOpened { hidden, error } => (
                 Status::Failed,
-                OPEN_FAILED.to_string(),
+                open_failed_text(&error.message, &hidden),
                 Some(audited_open_error(&error.message, &hidden)),
             ),
             Wrote::Done {

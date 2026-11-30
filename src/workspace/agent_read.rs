@@ -88,11 +88,24 @@ pub(crate) fn agent_config(config: &ConnectionConfig) -> ConnectionConfig {
         .with_statement_timeout(agent_timeout(config.statement_timeout()))
 }
 
-/// Said when the agent's connection could not be made. Names nothing about
-/// where the database is: the reason is the server's and may carry a host, a
-/// user or a path.
+/// Opening sentence when the agent's connection could not be made. Followed by
+/// the scrubbed server reason ([`open_failed_text`]) so errors such as an
+/// unknown system variable reach the agent without leaking host, user, path
+/// or password.
 pub(crate) const OPEN_FAILED: &str =
     "DBDelve could not open the agent's connection to this database.";
+
+/// Agent-facing text for a failed connection open: [`OPEN_FAILED`] plus the
+/// scrubbed, loggable server reason when non-empty.
+pub(super) fn open_failed_text(message: &str, hidden: &[String]) -> String {
+    let reason = scrubbed(crate::db::loggable_error(message), hidden);
+    let reason = reason.trim();
+    if reason.is_empty() {
+        OPEN_FAILED.to_string()
+    } else {
+        format!("{OPEN_FAILED} {reason}")
+    }
+}
 
 // ponytail: Claude Code trims an error result past about 11,000 characters, so
 // a statement's error is cut well before that. The upgrade is a setting.
@@ -940,11 +953,9 @@ impl Workspace {
                 // What the open's error must not name, as the config the lane
                 // opened from says; the keychain's password is not in that
                 // config, and was scrubbed where it was put in (`open_error`).
-                ended.error = Some(audited_open_error(
-                    &error.message,
-                    &lane.opened_from.identifying_text(),
-                ));
-                (Status::Failed, OPEN_FAILED.to_string())
+                let hidden = lane.opened_from.identifying_text();
+                ended.error = Some(audited_open_error(&error.message, &hidden));
+                (Status::Failed, open_failed_text(&error.message, &hidden))
             }
             Ran::Done {
                 connection,
@@ -2887,5 +2898,31 @@ mod tests {
             "{}",
             &text[text.len() - 60..]
         );
+    }
+
+    #[test]
+    fn open_failed_text_surfaces_scrubbed_reason_without_secrets() {
+        let hidden = vec![
+            "db.internal".to_string(),
+            "alice".to_string(),
+            "hunter2".to_string(),
+        ];
+        let text = open_failed_text(
+            "ERROR 1193 on db.internal for alice with hunter2: Unknown system variable 'max_execution_time'",
+            &hidden,
+        );
+        assert!(text.starts_with(OPEN_FAILED), "{text}");
+        assert!(
+            text.contains("Unknown system variable 'max_execution_time'"),
+            "{text}"
+        );
+        for secret in &hidden {
+            assert!(!text.contains(secret), "{secret} leaked in {text}");
+        }
+        assert_eq!(open_failed_text("", &hidden), OPEN_FAILED);
+
+        let pw_cmd = open_failed_text("The password command failed: hunter2", &[]);
+        assert!(pw_cmd.starts_with(OPEN_FAILED), "{pw_cmd}");
+        assert!(!pw_cmd.contains("hunter2"), "{pw_cmd}");
     }
 }

@@ -15023,7 +15023,12 @@ fn agent_audit_keeps_no_row_value_or_host_from_a_failed_write(cx: &mut TestAppCo
                 },
             })
         });
-        assert_eq!(answer, super::agent_read::OPEN_FAILED);
+        assert!(
+            answer.starts_with(super::agent_read::OPEN_FAILED),
+            "{answer}"
+        );
+        assert!(answer.contains("could not reach [hidden]"), "{answer}");
+        assert!(!answer.contains("db.internal"), "{answer}");
         let kept = "could not reach [hidden] as …";
         assert_eq!(logged.as_deref(), Some(kept));
         let outcome = audit_of(id).pop().expect("the outcome was written");
@@ -15040,7 +15045,11 @@ fn agent_audit_keeps_no_row_value_or_host_from_a_failed_write(cx: &mut TestAppCo
                 },
             })
         });
-        assert_eq!(answer, super::agent_read::OPEN_FAILED);
+        assert!(
+            answer.starts_with(super::agent_read::OPEN_FAILED),
+            "{answer}"
+        );
+        assert!(!answer.contains("hunter2"), "{answer}");
         let kept = super::agent_read::audited_open_error(
             "The password command failed: hunter2-leaked",
             &[],
@@ -16772,7 +16781,16 @@ fn a_connection_that_will_not_open_answers_a_fixed_sentence(cx: &mut TestAppCont
         });
         let reply = reply.expect("the call answered");
         assert_eq!(reply.status, Status::Failed);
-        assert_eq!(reply.text, super::agent_read::OPEN_FAILED);
+        assert!(
+            reply.text.starts_with(super::agent_read::OPEN_FAILED),
+            "{}",
+            reply.text
+        );
+        assert!(
+            !names_whole(&reply.text, &database.display().to_string()),
+            "{}",
+            reply.text
+        );
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.agent.lanes.is_empty());
         });
@@ -16829,7 +16847,16 @@ fn a_failed_call_audits_the_servers_words_without_the_path(cx: &mut TestAppConte
         std::fs::create_dir(&database).expect("a directory takes its place");
         let reply = read(cx, "SELECT 1");
         assert_eq!(reply.status, Status::Failed);
-        assert_eq!(reply.text, super::agent_read::OPEN_FAILED);
+        assert!(
+            reply.text.starts_with(super::agent_read::OPEN_FAILED),
+            "{}",
+            reply.text
+        );
+        assert!(
+            !names_whole(&reply.text, &database.display().to_string()),
+            "{}",
+            reply.text
+        );
         let log = agent_log(&workspace, cx);
         let opened = log[0]
             .error
@@ -16844,8 +16871,8 @@ fn a_failed_call_audits_the_servers_words_without_the_path(cx: &mut TestAppConte
             assert_eq!(entry.status, Status::Failed);
         }
         assert!(
-            !reply.text.contains(opened),
-            "the open error reached the agent: {}",
+            reply.text.len() > super::agent_read::OPEN_FAILED.len(),
+            "the scrubbed open reason should reach the agent: {}",
             reply.text
         );
         quit(workspace, cx);
