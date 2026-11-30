@@ -5373,9 +5373,10 @@ impl ResultGrid {
                     grid.set_active(row_ix, col_ix);
                     grid.focus = Some(handle);
                     // Picked cells are painted one by one, and the library's
-                    // row would paint the whole row over them.
+                    // row would paint the whole row over them. Its event still
+                    // has to come: it is what stages an input the move closed.
                     if grid.picks_cells() {
-                        cx.notify();
+                        table.clear_selection(cx);
                         return;
                     }
                     grid.pointer_row = Some(row_ix);

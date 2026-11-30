@@ -21827,6 +21827,54 @@ fn a_cell_being_typed_in_is_kept_when_its_row_is_clicked_away_from_in_row_mode(
     });
 }
 
+/// A right click on a picked cell moves the ring off the row being typed in,
+/// so it leaves that row as a left click would.
+#[gpui::test]
+fn a_right_click_on_a_picked_cell_leaves_the_row_being_typed_in(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        let cell = |row: usize, col: usize, cx: &mut VisualTestContext| {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let gutter: &'static str = format!("row-number-{row}").leak();
+            let x = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center()
+                .x;
+            let y = cx
+                .debug_bounds(gutter)
+                .expect("the row is drawn")
+                .center()
+                .y;
+            gpui::point(x, y)
+        };
+        let picked = cell(2, 2, cx);
+        cx.simulate_click(picked, gpui::Modifiers::default());
+        let typed = cell(0, 1, cx);
+        cx.simulate_click(typed, gpui::Modifiers::secondary_key());
+        settle(cx);
+        assert_eq!(ring_of(&grid, cx), Some((0, 1)));
+        cx.dispatch_action(crate::actions::EditCell);
+        settle(cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("robin");
+        settle(cx);
+
+        cx.simulate_mouse_down(picked, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(picked, gpui::MouseButton::Right, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(ring_of(&grid, cx), Some((2, 2)));
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        cx.simulate_keystrokes("escape");
+        quit(workspace, cx);
+    });
+}
+
 /// An input left untouched stages nothing when it closes, even when the cell
 /// under it changed since it opened, as a Row send landing changes it: its
 /// text is the old value, which was never typed.
