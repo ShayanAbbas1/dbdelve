@@ -1302,12 +1302,15 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   flattening and stops one character past the limit. The cost follows the
   number of cells drawn, not their size.
 - **A grid selection is rows, or cells and columns for a copy.** The gutter
-  picks whole rows. A cmd-click (Ctrl elsewhere) on a cell adds or removes
-  that cell. A shift-click adds the rectangle from the anchor. The same
-  clicks on a header pick whole columns, and a plain header click still
-  sorts. The library holds one row or column at a time, so the grid keeps
-  the set (`selected_cells`, `selected_cols`, by result index, carried in
-  `GridSelection`).
+  picks whole rows, and a cmd-click (Ctrl elsewhere) or shift-click on a cell
+  then toggles or extends those rows, as the gutter would. Otherwise a
+  cmd-click on a cell adds or removes that cell, and a shift-click adds the
+  rectangle from the anchor. The same clicks on a header pick whole columns,
+  and a plain header click still sorts. The library holds one row or column
+  at a time, so the grid keeps the set (`cell_picks`, `selected_cols`, by
+  result index, carried in `GridSelection`). A pick is one click's row range
+  under its columns, never an entry per cell, so a rectangle down half a
+  million rows is one entry.
 
   A copy (`cmd+c`, Copy Rows As) takes the values where the covered rows and
   columns cross (`ResultGrid::covered`). The rows are each row with a picked
@@ -1316,6 +1319,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   whole, because an `INSERT` that names some columns fails on a `NOT NULL`
   column without a default. The grid paints the same cells that a copy
   takes (`ResultGrid::cell_picked`), including the crossings nobody clicked.
+  So a cell inside a rectangle cannot leave alone: a cmd-click there takes
+  its row out of the rectangle (`ResultGrid::unpick`).
 
   The rows of picked cells are the row selection, so Delete row and marks
   act on the rows the gutter tints. Picked columns pick no row. While cells

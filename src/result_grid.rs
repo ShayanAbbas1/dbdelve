@@ -185,11 +185,19 @@ pub struct GridSelection {
     anchor: Option<usize>,
     from_gutter: bool,
     row: Option<usize>,
-    cells: std::collections::BTreeSet<(usize, usize)>,
+    cells: Vec<CellPick>,
     columns: std::collections::BTreeSet<usize>,
     cell_anchor: Option<(usize, usize)>,
     column_anchor: Option<usize>,
     emptied: bool,
+}
+
+/// Cells picked by one click, as indices into `result.rows` and `columns`:
+/// `rows` under each of `cols`.
+#[derive(Clone, Debug, PartialEq)]
+struct CellPick {
+    rows: std::ops::RangeInclusive<usize>,
+    cols: Vec<usize>,
 }
 
 /// The columns a grid hides and pins, and the binary ones it parses, by name,
@@ -531,14 +539,14 @@ pub struct ResultGrid {
     /// Whether the gutter made the row selection. A click on a cell selects
     /// its row too, and `cmd+c` there means the cell.
     rows_from_gutter: bool,
-    /// The cells picked one by one or as a rectangle, as `(row, column)` into
-    /// `result.rows` and `columns`. Their rows are `selected_rows` too, which
-    /// every row action reads, so a cell selection changes what a copy cuts
-    /// to and nothing else ([`Self::covered`]).
-    selected_cells: std::collections::BTreeSet<(usize, usize)>,
-    /// The columns `selected_cells` are in, kept beside them: every drawn cell
-    /// asks whether it is covered on every frame, and asking the cells for
-    /// their columns each time would walk all of them.
+    /// The cells picked, one click each: a cell alone or a shift-click's
+    /// rectangle, never one entry per cell, so a rectangle down a whole
+    /// result costs what one cell does. Their rows are `selected_rows` too,
+    /// which every row action reads, so a cell selection changes what a copy
+    /// cuts to and nothing else ([`Self::covered`]).
+    cell_picks: Vec<CellPick>,
+    /// The columns `cell_picks` are in, kept beside them: every drawn cell
+    /// asks whether it is covered on every frame.
     cell_cols: std::collections::BTreeSet<usize>,
     /// The whole columns picked from the header, by index into `columns`. A
     /// column selection selects no row: it is for copying.
@@ -793,7 +801,7 @@ impl ResultGrid {
             selected_rows: std::collections::BTreeSet::new(),
             row_selection_anchor: None,
             rows_from_gutter: false,
-            selected_cells: std::collections::BTreeSet::new(),
+            cell_picks: Vec::new(),
             cell_cols: std::collections::BTreeSet::new(),
             selected_cols: std::collections::BTreeSet::new(),
             cell_anchor: None,
@@ -1556,60 +1564,160 @@ impl ResultGrid {
     /// rows the cells are in become the row selection, so a row action acts
     /// on the rows the user sees picked.
     ///
+    /// A cell inside a rectangle cannot leave alone, since every cell where a
+    /// picked row meets a picked column is copied, so a toggle there takes
+    /// its row out of the rectangle instead. Rows the gutter picked stay
+    /// rows: a modified click there toggles or extends them, as it did
+    /// before cells could be picked.
+    ///
     /// Moves the ring itself, after reading it: a modified click with nothing
-    /// picked starts from the cell the ring is on, or from the rows the gutter
-    /// picked, so it adds to what the user already had rather than starting
-    /// over.
+    /// picked starts from the cell the ring is on, so it adds to what the
+    /// user already had rather than starting over.
     fn click_cell(&mut self, row: usize, col: usize, shift: bool, toggle: bool) {
+        if (shift || toggle) && self.rows_from_gutter {
+            self.set_active(row, col);
+            self.click_row(row, shift, toggle);
+            self.rows_from_gutter = true;
+            return;
+        }
         self.selected_cols.clear();
         self.column_anchor = None;
-        if (shift || toggle) && self.selected_cells.is_empty() {
-            match self.rows_from_gutter {
-                true => {
-                    let picked: Vec<_> = self
-                        .selected_rows
-                        .iter()
-                        .flat_map(|&row| self.view.iter().map(move |&col| (row, col)))
-                        .collect();
-                    self.selected_cells.extend(picked);
-                }
-                false => self.selected_cells.extend(self.active),
+        if !toggle || self.cell_picks.is_empty() {
+            self.cell_picks.clear();
+            self.cell_cols.clear();
+            self.selected_rows.clear();
+            if shift || toggle {
+                self.cell_anchor = self.cell_anchor.or(self.active);
             }
-            self.cell_anchor = self.cell_anchor.or(self.active);
+            // Not a ring a toggle emptied: it is on the cell the user took out.
+            if toggle
+                && !self.emptied
+                && let Some((row, col)) = self.active
+            {
+                self.pick(row..=row, vec![col]);
+            }
         }
+        let ring = self.active;
+        let mut removed = false;
         if shift {
             let (from_row, from_col) = *self.cell_anchor.get_or_insert((row, col));
-            if !toggle {
-                self.selected_cells.clear();
-            }
             let cols = self.view_span(from_col, col);
-            for row in from_row.min(row)..=from_row.max(row) {
-                self.selected_cells
-                    .extend(cols.iter().map(|&col| (row, col)));
-            }
+            self.pick(from_row.min(row)..=from_row.max(row), cols);
         } else {
-            if !toggle {
-                self.selected_cells.clear();
-            }
-            if !(toggle && self.selected_cells.remove(&(row, col))) {
-                self.selected_cells.insert((row, col));
+            removed = toggle && self.unpick(row, col);
+            if !removed {
+                self.pick(row..=row, vec![col]);
             }
             self.cell_anchor = Some((row, col));
         }
         self.rows_from_gutter = false;
-        self.selected_rows = self.selected_cells.iter().map(|&(row, _)| row).collect();
-        self.cell_cols = self.selected_cells.iter().map(|&(_, col)| col).collect();
         self.row_selection_anchor = self.cell_anchor.map(|(row, _)| row);
-        // A toggle that took the cell out leaves the ring on one still picked,
+        if !removed {
+            self.set_active(row, col);
+            return;
+        }
+        // The ring stays on a cell still picked, or goes to the nearest one,
         // so a copy of one cell is a copy of what is shown picked.
-        let ring = match self.selected_cells.contains(&(row, col)) {
-            true => Some((row, col)),
-            false => self.selected_cells.last().copied(),
-        };
-        match ring {
+        match ring
+            .filter(|&(row, col)| self.covers(row, col))
+            .or_else(|| self.nearest_picked(ring.unwrap_or((row, col))))
+        {
             Some((row, col)) => self.set_active(row, col),
             None => self.emptied = true,
         }
+    }
+
+    fn pick(&mut self, rows: std::ops::RangeInclusive<usize>, cols: Vec<usize>) {
+        self.selected_rows.extend(rows.clone());
+        self.cell_cols.extend(cols.iter().copied());
+        self.cell_picks.push(CellPick { rows, cols });
+    }
+
+    /// Takes the cell at `row`, `col` out of every pick holding it: a pick of
+    /// one row loses the column, a taller one the row. Where the cell is still
+    /// covered after that, a row of another pick crossing a column of this
+    /// one, the picks of one row lose the row too, or the toggle would change
+    /// nothing the user can see. `false` when no pick holds it.
+    fn unpick(&mut self, row: usize, col: usize) -> bool {
+        let picks = self.cell_picks.clone();
+        if !self.take_out(row, col, false) {
+            return false;
+        }
+        if self.covers(row, col) {
+            self.cell_picks = picks;
+            self.take_out(row, col, true);
+        }
+        true
+    }
+
+    fn take_out(&mut self, row: usize, col: usize, by_row: bool) -> bool {
+        let mut found = false;
+        for pick in std::mem::take(&mut self.cell_picks) {
+            if !(pick.rows.contains(&row) && pick.cols.contains(&col)) {
+                self.cell_picks.push(pick);
+                continue;
+            }
+            found = true;
+            let (top, bottom) = (*pick.rows.start(), *pick.rows.end());
+            if top == bottom && !by_row {
+                let cols: Vec<usize> = pick.cols.into_iter().filter(|&c| c != col).collect();
+                if !cols.is_empty() {
+                    self.cell_picks.push(CellPick { cols, ..pick });
+                }
+                continue;
+            }
+            if top < row {
+                self.cell_picks.push(CellPick {
+                    rows: top..=row - 1,
+                    cols: pick.cols.clone(),
+                });
+            }
+            if row < bottom {
+                self.cell_picks.push(CellPick {
+                    rows: row + 1..=bottom,
+                    cols: pick.cols,
+                });
+            }
+        }
+        match self.cell_picks.iter().any(|pick| pick.rows.contains(&row)) {
+            true => self.selected_rows.insert(row),
+            false => self.selected_rows.remove(&row),
+        };
+        self.cell_cols = self
+            .cell_picks
+            .iter()
+            .flat_map(|pick| pick.cols.iter().copied())
+            .collect();
+        found
+    }
+
+    /// The drawn cell still picked nearest `row`, `col`: in its column, else in
+    /// its row, else the first.
+    fn nearest_picked(&self, (row, col): (usize, usize)) -> Option<(usize, usize)> {
+        if self.cell_cols.contains(&col) && self.position_of(col).is_some() {
+            let above = self.selected_rows.range(..row).next_back();
+            let below = self.selected_rows.range(row..).next();
+            let nearest = match (above, below) {
+                (Some(&above), Some(&below)) => match row - above <= below - row {
+                    true => above,
+                    false => below,
+                },
+                (above, below) => *above.or(below)?,
+            };
+            return Some((nearest, col));
+        }
+        let mut drawn = self
+            .view
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| self.cell_cols.contains(col));
+        if self.selected_rows.contains(&row) {
+            let at = self.position_of(col).unwrap_or(0);
+            let (_, &col) = drawn.min_by_key(|(position, _)| position.abs_diff(at))?;
+            return Some((row, col));
+        }
+        let (_, &col) = drawn.next()?;
+        Some((*self.selected_rows.first()?, col))
     }
 
     /// A cmd-click (Ctrl elsewhere) or shift-click on a column's header, the
@@ -1620,7 +1728,7 @@ impl ResultGrid {
         self.selected_rows.clear();
         self.row_selection_anchor = None;
         self.rows_from_gutter = false;
-        self.selected_cells.clear();
+        self.cell_picks.clear();
         self.cell_cols.clear();
         self.cell_anchor = None;
         if shift {
@@ -1681,16 +1789,22 @@ impl ResultGrid {
     /// cuts to them ([`Self::covered`]) and they are painted one by one. One
     /// cell is the ring's, which is a row selection as it always was.
     fn picks_cells(&self) -> bool {
-        self.selected_cells.len() > 1 || !self.selected_cols.is_empty()
+        !self.selected_cols.is_empty()
+            || (!self.cell_picks.is_empty()
+                && (self.selected_rows.len() > 1 || self.cell_cols.len() > 1))
     }
 
     /// Whether a cell is in what a copy takes ([`Self::covered`]), so what is
     /// painted picked is exactly what is copied: a cell nobody clicked is
     /// covered where a picked cell's row meets another picked cell's column.
     fn cell_picked(&self, row: usize, col: usize) -> bool {
-        self.picks_cells()
-            && (self.selected_cols.contains(&col)
-                || (self.cell_cols.contains(&col) && self.selected_rows.contains(&row)))
+        self.picks_cells() && self.covers(row, col)
+    }
+
+    /// [`Self::cell_picked`] for one cell picked too.
+    fn covers(&self, row: usize, col: usize) -> bool {
+        self.selected_cols.contains(&col)
+            || (self.cell_cols.contains(&col) && self.selected_rows.contains(&row))
     }
 
     /// The rows and the columns a cell or column selection covers, each in
@@ -1706,12 +1820,9 @@ impl ResultGrid {
         }
         let rows = match self.selected_cols.is_empty() {
             true => self
-                .selected_cells
-                .iter()
-                .map(|&(row, _)| row)
-                .filter(|&row| row < self.fetched_rows())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
+                .selected_rows
+                .range(..self.fetched_rows())
+                .copied()
                 .collect(),
             false => (0..self.fetched_rows()).collect(),
         };
@@ -1760,7 +1871,7 @@ impl ResultGrid {
             anchor: self.row_selection_anchor,
             from_gutter: self.rows_from_gutter,
             row: self.selected_row,
-            cells: self.selected_cells.clone(),
+            cells: self.cell_picks.clone(),
             columns: self.selected_cols.clone(),
             cell_anchor: self.cell_anchor,
             column_anchor: self.column_anchor,
@@ -1781,8 +1892,10 @@ impl ResultGrid {
             && selection
                 .cells
                 .iter()
-                .chain(&selection.cell_anchor)
-                .all(|&(row, col)| row < rows && col < columns)
+                .all(|pick| *pick.rows.end() < rows && pick.cols.iter().all(|&col| col < columns))
+            && selection
+                .cell_anchor
+                .is_none_or(|(row, col)| row < rows && col < columns)
             && selection
                 .columns
                 .iter()
@@ -1800,8 +1913,12 @@ impl ResultGrid {
         self.row_selection_anchor = selection.anchor;
         self.rows_from_gutter = selection.from_gutter;
         self.selected_row = selection.row;
-        self.selected_cells = selection.cells;
-        self.cell_cols = self.selected_cells.iter().map(|&(_, col)| col).collect();
+        self.cell_cols = selection
+            .cells
+            .iter()
+            .flat_map(|pick| pick.cols.iter().copied())
+            .collect();
+        self.cell_picks = selection.cells;
         self.selected_cols = selection.columns;
         self.cell_anchor = selection.cell_anchor;
         self.column_anchor = selection.column_anchor;
@@ -1820,7 +1937,7 @@ impl ResultGrid {
     }
 
     fn clear_cell_selection(&mut self) {
-        self.selected_cells.clear();
+        self.cell_picks.clear();
         self.cell_cols.clear();
         self.selected_cols.clear();
         self.cell_anchor = None;
@@ -2458,9 +2575,12 @@ impl ResultGrid {
 
     /// How many rows "Copy Rows As" copies, for its label.
     pub fn copied_row_count(&self) -> usize {
-        match self.covered() {
-            Some((rows, _)) => rows.len(),
-            None => self.selected_row_indices().len(),
+        if !self.picks_cells() {
+            return self.selected_row_indices().len();
+        }
+        match self.selected_cols.is_empty() {
+            true => self.selected_rows.range(..self.fetched_rows()).count(),
+            false => self.fetched_rows(),
         }
     }
 
@@ -9066,14 +9186,95 @@ mod tests {
         assert_eq!(grid.covered(), Some((vec![0, 1, 2], vec![1])));
     }
 
-    /// A modified click after the gutter picked rows adds to those rows, whole.
+    /// A modified click after the gutter picked rows adds to those rows, whole,
+    /// and takes a row out or extends them as a click in the gutter would.
     #[test]
     fn a_toggled_cell_adds_to_rows_the_gutter_picked() {
         let mut grid = people_grid();
         grid.click_row(0, false, false);
         grid.rows_from_gutter = true;
         grid.click_cell(2, 1, false, true);
-        assert_eq!(grid.covered(), Some((vec![0, 2], vec![0, 1, 2, 3])));
+        assert_eq!(grid.covered(), None);
+        assert_eq!(grid.selected_row_indices(), vec![0, 2]);
+        assert_eq!(
+            copied_text(&grid).as_deref(),
+            Some("id0\tname0\temail0\tat0\nid2\tname2\temail2\tat2")
+        );
+
+        grid.click_cell(0, 3, false, true);
+        assert_eq!(grid.selected_row_indices(), vec![2]);
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("id\tname\temail\tcreated_at\nid2\tname2\temail2\tat2\n")
+        );
+
+        grid.click_cell(3, 0, true, false);
+        assert_eq!(grid.covered(), None);
+        assert_eq!(grid.selected_row_indices(), vec![0, 1, 2, 3]);
+    }
+
+    /// A shift-click down a long result is one rectangle, not a cell per row
+    /// and column, and a toggle inside it splits it rather than walking it.
+    #[test]
+    fn a_rectangle_is_kept_as_one_pick_however_many_cells_it_covers() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: ["a", "b", "c", "d"].map(column).to_vec(),
+                rows: rows((0..10_000).map(|_| vec![Some("x".into()); 4]).collect()),
+                ..QueryResult::default()
+            },
+            Mode::ReadWrite,
+        );
+        grid.click_cell(0, 0, false, false);
+        grid.click_cell(9_999, 3, true, false);
+        assert_eq!(grid.cell_picks.len(), 1);
+        assert_eq!(grid.copied_row_count(), 10_000);
+
+        grid.click_cell(5_000, 2, false, true);
+        assert_eq!(grid.cell_picks.len(), 2);
+        assert_eq!(grid.copied_row_count(), 9_999);
+        assert!(!grid.cell_picked(5_000, 0) && grid.cell_picked(5_001, 0));
+
+        let mut fresh = ResultGrid::new(grid.result.clone(), Mode::ReadWrite);
+        assert!(fresh.select(grid.selection()));
+        assert_eq!(fresh.cell_picks, grid.cell_picks);
+        assert_eq!(fresh.covered(), grid.covered());
+    }
+
+    /// Inside a rectangle a cell cannot leave alone, so a toggle takes its
+    /// row out; the ring stays on a cell still picked, or goes to the
+    /// nearest one, in its column first.
+    #[test]
+    fn a_toggle_inside_a_rectangle_takes_its_row_out() {
+        let mut grid = people_grid();
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(3, 2, true, false);
+        assert_eq!(grid.active(), Some((3, 2)));
+
+        grid.click_cell(2, 1, false, true);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 3], vec![1, 2])));
+        assert!(!grid.cell_picked(2, 1) && !grid.cell_picked(2, 2));
+        assert_eq!(grid.active(), Some((3, 2)), "still picked, so it stays");
+
+        grid.click_cell(3, 1, false, true);
+        assert_eq!(grid.covered(), Some((vec![0, 1], vec![1, 2])));
+        assert_eq!(grid.active(), Some((1, 2)), "the nearest in its column");
+        assert_eq!(
+            copied_text(&grid).as_deref(),
+            Some("name0\temail0\nname1\temail1")
+        );
+    }
+
+    /// A one-row rectangle loses just the cell toggled, and the ring goes to
+    /// the nearest cell left in its row.
+    #[test]
+    fn a_toggle_in_a_one_row_rectangle_takes_the_cell_out() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 0, false, false);
+        grid.click_cell(1, 3, true, false);
+        grid.click_cell(1, 3, false, true);
+        assert_eq!(grid.covered(), Some((vec![1], vec![0, 1, 2])));
+        assert_eq!(grid.active(), Some((1, 2)));
     }
 
     #[test]
