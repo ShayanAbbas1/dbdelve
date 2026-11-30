@@ -1319,8 +1319,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   whole, because an `INSERT` that names some columns fails on a `NOT NULL`
   column without a default. The grid paints the same cells that a copy
   takes (`ResultGrid::cell_picked`), including the crossings nobody clicked.
-  So a cell inside a rectangle cannot leave alone: a cmd-click there takes
-  its row out of the rectangle (`ResultGrid::unpick`).
+  So a cmd-click on a painted cell always takes it out, and where that cell
+  would still be covered (inside a rectangle, or a crossing), its row goes
+  with it (`ResultGrid::unpick`).
 
   The rows of picked cells are the row selection, so Delete row and marks
   act on the rows the gutter tints. Picked columns pick no row. While cells

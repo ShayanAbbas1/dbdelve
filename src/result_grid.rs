@@ -1564,9 +1564,9 @@ impl ResultGrid {
     /// rows the cells are in become the row selection, so a row action acts
     /// on the rows the user sees picked.
     ///
-    /// A cell inside a rectangle cannot leave alone, since every cell where a
-    /// picked row meets a picked column is copied, so a toggle there takes
-    /// its row out of the rectangle instead. Rows the gutter picked stay
+    /// A toggle on a painted cell takes it out, never adds it, and a cell
+    /// still covered where a picked row meets a picked column takes its row
+    /// out with it ([`Self::unpick`]). Rows the gutter picked stay
     /// rows: a modified click there toggles or extends them, as it did
     /// before cells could be picked.
     ///
@@ -1606,9 +1606,10 @@ impl ResultGrid {
             let cols = self.view_span(from_col, col);
             self.pick(from_row.min(row)..=from_row.max(row), cols);
         } else {
-            removed = toggle && self.unpick(row, col);
-            if !removed {
-                self.pick(row..=row, vec![col]);
+            removed = toggle && self.covers(row, col);
+            match removed {
+                true => self.unpick(row, col),
+                false => self.pick(row..=row, vec![col]),
             }
             self.cell_anchor = Some((row, col));
         }
@@ -1635,33 +1636,32 @@ impl ResultGrid {
         self.cell_picks.push(CellPick { rows, cols });
     }
 
-    /// Takes the cell at `row`, `col` out of every pick holding it: a pick of
-    /// one row loses the column, a taller one the row. Where the cell is still
-    /// covered after that, a row of another pick crossing a column of this
-    /// one, the picks of one row lose the row too, or the toggle would change
-    /// nothing the user can see. `false` when no pick holds it.
-    fn unpick(&mut self, row: usize, col: usize) -> bool {
+    /// Uncovers the cell at `row`, `col`: every pick holding it loses it, a
+    /// pick of one row the column and a taller one the row. Where the cell
+    /// is still covered after that, by a row of one pick crossing a column of
+    /// another, every pick holding its row loses the row instead, or the
+    /// toggle would change nothing the user can see.
+    fn unpick(&mut self, row: usize, col: usize) {
         let picks = self.cell_picks.clone();
-        if !self.take_out(row, col, false) {
-            return false;
-        }
+        self.take_out(row, Some(col));
         if self.covers(row, col) {
             self.cell_picks = picks;
-            self.take_out(row, col, true);
+            self.take_out(row, None);
         }
-        true
     }
 
-    fn take_out(&mut self, row: usize, col: usize, by_row: bool) -> bool {
-        let mut found = false;
+    /// Takes `row` out of every pick holding it, or with `col`, the one cell
+    /// out of every pick holding that.
+    fn take_out(&mut self, row: usize, col: Option<usize>) {
         for pick in std::mem::take(&mut self.cell_picks) {
-            if !(pick.rows.contains(&row) && pick.cols.contains(&col)) {
+            if !(pick.rows.contains(&row) && col.is_none_or(|col| pick.cols.contains(&col))) {
                 self.cell_picks.push(pick);
                 continue;
             }
-            found = true;
             let (top, bottom) = (*pick.rows.start(), *pick.rows.end());
-            if top == bottom && !by_row {
+            if let Some(col) = col
+                && top == bottom
+            {
                 let cols: Vec<usize> = pick.cols.into_iter().filter(|&c| c != col).collect();
                 if !cols.is_empty() {
                     self.cell_picks.push(CellPick { cols, ..pick });
@@ -1690,7 +1690,6 @@ impl ResultGrid {
             .iter()
             .flat_map(|pick| pick.cols.iter().copied())
             .collect();
-        found
     }
 
     /// The drawn cell still picked nearest `row`, `col`: in its column, else in
@@ -9293,6 +9292,39 @@ mod tests {
             copied_text(&grid).as_deref(),
             Some("name0\temail0\nname1\temail1")
         );
+    }
+
+    /// A cmd-click on a crossing nobody clicked takes its row out rather than
+    /// adding a pick that changes nothing painted.
+    #[test]
+    fn a_cmd_click_on_a_crossing_takes_its_row_out() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 1, false, false);
+        grid.click_cell(3, 3, false, true);
+        assert!(grid.cell_picked(1, 3));
+        grid.click_cell(1, 3, false, true);
+        assert!(!grid.covers(1, 3) && !grid.covers(1, 1));
+        assert_eq!(grid.selected_row_indices(), vec![3]);
+        assert_eq!(grid.active(), Some((3, 3)));
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("at3")
+        );
+    }
+
+    /// A cell in one rectangle whose row another rectangle also covers
+    /// leaves with its row, from both.
+    #[test]
+    fn a_cmd_click_where_rectangles_overlap_takes_the_row_from_both() {
+        let mut grid = people_grid();
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(2, 2, true, false);
+        grid.click_cell(1, 3, false, true);
+        grid.click_cell(3, 3, true, true);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![1, 2, 3])));
+        grid.click_cell(1, 1, false, true);
+        assert!(!grid.cell_picked(1, 1));
+        assert_eq!(grid.covered(), Some((vec![0, 2, 3], vec![1, 2, 3])));
     }
 
     /// A one-row rectangle loses just the cell toggled, and the ring goes to
