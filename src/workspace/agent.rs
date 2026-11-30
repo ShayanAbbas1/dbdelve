@@ -790,6 +790,11 @@ fn saved_ai_features(plugins: &[&'static crate::db::Plugin]) -> bool {
         .unwrap_or(false)
 }
 
+/// Warning shown when an agent-visible profile logs in as `root` or holds
+/// `SUPER` / `ALL PRIVILEGES`. Advisory only; never blocks agent access.
+pub(crate) const PRIVILEGED_ACCOUNT_WARNING: &str = "This profile logs in as root or with elevated privileges (SUPER / ALL PRIVILEGES). \
+     Consider using a dedicated read-only account for agent access.";
+
 /// What the visibility dialog tells the owner about this engine and mode, one
 /// entry per sentence. A pure function of the two, so opening the dialog asks
 /// no server anything: the hold is what the engine is built to do while the
@@ -798,11 +803,6 @@ fn saved_ai_features(plugins: &[&'static crate::db::Plugin]) -> bool {
 /// in that mode, and is left out where the gate refuses it. `read_can_block_commits`
 /// is [`db::ConnectionConfig::agent_read_can_block_commits`], read by the caller
 /// so this stays pure.
-/// Warning shown when an agent-visible profile logs in as `root` or holds
-/// `SUPER` / `ALL PRIVILEGES`. Advisory only; never blocks agent access.
-pub(crate) const PRIVILEGED_ACCOUNT_WARNING: &str = "This profile logs in as root or with elevated privileges (SUPER / ALL PRIVILEGES). \
-     Consider using a dedicated read-only account for agent access.";
-
 pub(crate) fn visibility_facts(
     engine: Engine,
     mode: Mode,
