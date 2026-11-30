@@ -1566,7 +1566,8 @@ impl ResultGrid {
     ///
     /// A toggle on a painted cell takes it out, never adds it, and a cell
     /// still covered where a picked row meets a picked column takes its row
-    /// out with it ([`Self::unpick`]). Rows the gutter picked stay
+    /// out with it ([`Self::unpick`]). Picked whole columns are dropped first,
+    /// so under them a toggle starts a cell pick from the ring instead. Rows the gutter picked stay
     /// rows: a modified click there toggles or extends them, as it did
     /// before cells could be picked.
     ///
