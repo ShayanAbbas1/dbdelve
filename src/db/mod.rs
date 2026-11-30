@@ -141,6 +141,19 @@ impl CancelToken {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Mark the run cancelled so any step that has not started yet drops itself
+    /// unsent.
+    pub fn ask(&self) {
+        if let Ok(mut running) = self.0.lock() {
+            running.asked = true;
+        }
+    }
+
+    /// Whether a cancel has been asked for this run.
+    pub fn is_asked(&self) -> bool {
+        self.0.lock().is_ok_and(|running| running.asked)
+    }
+
     /// Mark the run cancelled and `send` to the connections it is running on,
     /// each still held by its statement until `send` returns; `None` for a run
     /// on the profile's own.
@@ -3004,6 +3017,166 @@ impl Connection {
             Self::External(connection) => connection.catalog(),
         }?;
         Ok(shown.narrow_catalog(catalog))
+    }
+
+    /// [`Self::catalog`] that drops unsent if `cancel` has been asked and
+    /// registers in-flight server work with `cancel` where the engine needs it.
+    pub fn catalog_cancellable(
+        &self,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        let catalog = match self {
+            Self::Postgres(connection) => connection.catalog(),
+            Self::MySql(connection) => connection.catalog_cancellable(shown, cancel),
+            Self::SqlServer(connection) => connection.catalog_cancellable(cancel),
+            Self::Sqlite(connection) => connection.catalog(),
+            Self::Turso(connection) => connection.catalog(),
+            Self::DuckDb(connection) => connection.catalog(),
+            Self::Snowflake(connection) => connection.catalog_cancellable(cancel),
+            Self::ClickHouse(connection) => connection.catalog_cancellable(shown, cancel),
+            Self::MongoDb(connection) => connection.catalog_cancellable(cancel),
+            Self::Redis(connection) => connection.catalog(),
+            Self::External(connection) => connection.catalog(),
+        }?;
+        Ok(shown.narrow_catalog(catalog))
+    }
+
+    /// [`Self::routines`] that honours `cancel`.
+    pub fn routines_cancellable(
+        &self,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        let routines = match self {
+            Self::Postgres(connection) => {
+                with_sequences(Engine::Postgres, connection.routines(), || {
+                    if cancel.is_asked() {
+                        return Err(plain_error(CANCELLED_UNSENT.into()));
+                    }
+                    connection.sequences()
+                })
+            }
+            Self::MySql(connection) => with_sequences(
+                connection.engine(),
+                connection.routines_cancellable(shown, cancel),
+                || connection.sequences_cancellable(shown, cancel),
+            ),
+            Self::SqlServer(connection) => with_sequences(
+                Engine::SqlServer,
+                connection.routines_cancellable(cancel),
+                || connection.sequences_cancellable(cancel),
+            ),
+            Self::Sqlite(connection) => connection.routines(),
+            Self::Turso(connection) => connection.routines(),
+            Self::DuckDb(connection) => {
+                with_sequences(Engine::DuckDb, connection.routines(), || {
+                    if cancel.is_asked() {
+                        return Err(plain_error(CANCELLED_UNSENT.into()));
+                    }
+                    connection.sequences()
+                })
+            }
+            Self::Snowflake(connection) => with_sequences(
+                Engine::Snowflake,
+                connection.routines_cancellable(cancel),
+                || connection.sequences_cancellable(cancel),
+            ),
+            Self::ClickHouse(_) => Ok(Catalog::default()),
+            Self::MongoDb(connection) => connection.routines(),
+            Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
+        }?;
+        Ok(shown.narrow_routines(routines))
+    }
+
+    /// [`Self::sizes`] for one schema on engines that can scope sizes to a
+    /// schema (MySQL/MariaDB), or all schemas elsewhere, honouring `cancel`.
+    pub fn sizes_for_schema_cancellable(
+        &self,
+        schema: &str,
+        cancel: &CancelToken,
+    ) -> Result<Sizes, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        match self {
+            Self::Postgres(connection) => connection.sizes(),
+            Self::MySql(connection) => {
+                connection.sizes_of_cancellable(&[schema.to_string()], cancel)
+            }
+            Self::MongoDb(connection) => connection.sizes_cancellable(cancel),
+            Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::Redis(_)
+            | Self::External(_) => Ok(Sizes::new()),
+        }
+    }
+
+    /// [`Self::structure`] that honours `cancel`.
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        match self {
+            Self::Postgres(connection) => {
+                connection.structure_cancellable(schema, relation, cancel)
+            }
+            Self::MySql(connection) => connection.structure_cancellable(schema, relation, cancel),
+            Self::SqlServer(connection) => {
+                connection.structure_cancellable(schema, relation, cancel)
+            }
+            Self::Sqlite(connection) => connection.structure(schema, relation),
+            Self::Turso(connection) => connection.structure(schema, relation),
+            Self::DuckDb(connection) => connection.structure(schema, relation),
+            Self::Snowflake(connection) => {
+                connection.structure_cancellable(schema, relation, cancel)
+            }
+            Self::ClickHouse(connection) => {
+                connection.structure_cancellable(schema, relation, cancel)
+            }
+            Self::MongoDb(connection) => connection.structure_cancellable(schema, relation, cancel),
+            Self::Redis(connection) => connection.structure(schema, relation),
+            Self::External(connection) => connection.structure(schema, relation),
+        }
+    }
+
+    /// [`Self::schema_graph`] that honours `cancel`.
+    pub fn schema_graph_cancellable(
+        &self,
+        schema: &str,
+        cancel: &CancelToken,
+    ) -> Result<SchemaGraph, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(CANCELLED_UNSENT.into()));
+        }
+        match self {
+            Self::Postgres(connection) => connection.schema_graph(schema),
+            Self::MySql(connection) => connection.schema_graph_cancellable(schema, cancel),
+            Self::SqlServer(connection) => connection.schema_graph_cancellable(schema, cancel),
+            Self::Sqlite(connection) => connection.schema_graph(schema),
+            Self::Turso(connection) => connection.schema_graph(schema),
+            Self::DuckDb(connection) => connection.schema_graph(schema),
+            Self::Snowflake(connection) => connection.schema_graph_cancellable(schema, cancel),
+            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
+                "This engine declares no foreign keys to draw.".into(),
+            )),
+            Self::External(connection) => connection.schema_graph(schema),
+        }
     }
 
     /// The stored functions and procedures, and the sequences of an engine

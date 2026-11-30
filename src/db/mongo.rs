@@ -1376,6 +1376,17 @@ impl Connection {
     /// bookkeeping (`system.views`, a time-series collection's
     /// `system.buckets.…`), which an ordinary user cannot read.
     pub fn catalog(&self) -> Result<Catalog, DbError> {
+        self.catalog_with(None)
+    }
+
+    pub fn catalog_cancellable(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
+        self.catalog_with(Some(cancel))
+    }
+
+    fn catalog_with(&self, cancel: Option<&CancelToken>) -> Result<Catalog, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         if self.database.is_empty() {
             return Ok(Catalog::default());
         }
@@ -1413,6 +1424,17 @@ impl Connection {
     /// ponytail: one `$collStats` per collection, one after another. Fine for
     /// hundreds; run them concurrently if a database of thousands is slow.
     pub fn sizes(&self) -> Result<Sizes, DbError> {
+        self.sizes_with(None)
+    }
+
+    pub fn sizes_cancellable(&self, cancel: &CancelToken) -> Result<Sizes, DbError> {
+        self.sizes_with(Some(cancel))
+    }
+
+    fn sizes_with(&self, cancel: Option<&CancelToken>) -> Result<Sizes, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         if self.database.is_empty() {
             return Ok(Sizes::new());
         }
@@ -1427,6 +1449,9 @@ impl Connection {
         let sizes = self.call(async {
             let mut sizes = std::collections::HashMap::new();
             for name in tables {
+                if cancel.is_some_and(CancelToken::is_asked) {
+                    return Err(mongodb::error::Error::custom(super::CANCELLED_UNSENT));
+                }
                 let collection = database.collection::<Document>(&name);
                 let stats = async {
                     collection
@@ -1460,8 +1485,32 @@ impl Connection {
     /// keeps unique, so it is the primary key `Structure::row_key` reads; a
     /// view's `_id` is whatever its pipeline made it, and keys nothing.
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, Some(cancel))
+    }
+
+    fn structure_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Structure, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         let database = self.client().database(schema);
         let listed = self.listed(&database, schema, relation)?;
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         let collection = database.collection::<Document>(relation);
         let sample: Vec<Document> = self.call(async {
             collection

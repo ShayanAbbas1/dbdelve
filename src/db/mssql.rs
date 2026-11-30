@@ -1309,6 +1309,26 @@ impl Connection {
         self.run(sql, Origin::Internal, Fetch::default(), false)
     }
 
+    /// [`Self::internal_query`] that registers with Cancel and drops unsent if
+    /// `cancel` has already been asked, for agent metadata calls whose deadline
+    /// must stop the server statement.
+    fn internal_query_cancellable(
+        &self,
+        sql: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        let held = || !cancel.is_asked();
+        self.run(
+            sql,
+            Origin::Internal,
+            Fetch {
+                held: Some(&held),
+                ..Fetch::default()
+            },
+            true,
+        )
+    }
+
     /// `cancellable` is apart from `origin` because only the bookkeeping Cancel
     /// reads depends on it: what runs around the statement is the origin's.
     fn run(
@@ -1713,6 +1733,13 @@ impl Connection {
         assemble_catalog(self.internal_query(RELATIONS_SQL)?, QueryResult::default())
     }
 
+    pub fn catalog_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            self.internal_query_cancellable(RELATIONS_SQL, cancel)?,
+            QueryResult::default(),
+        )
+    }
+
     pub fn routines(&self) -> Result<Catalog, DbError> {
         assemble_catalog(
             QueryResult::default(),
@@ -1720,8 +1747,22 @@ impl Connection {
         )
     }
 
+    pub fn routines_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            QueryResult::default(),
+            self.internal_query_cancellable(
+                &ROUTINES_SQL.replace("{type}", &type_sql(false)),
+                cancel,
+            )?,
+        )
+    }
+
     pub fn sequences(&self) -> Result<Catalog, DbError> {
         assemble_sequences(self.internal_query(SEQUENCES_SQL)?)
+    }
+
+    pub fn sequences_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_sequences(self.internal_query_cancellable(SEQUENCES_SQL, cancel)?)
     }
 
     /// `CREATE SEQUENCE` for `schema.name`, composed from `sys.sequences`.
@@ -1756,7 +1797,16 @@ impl Connection {
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        self.structure_for(schema, relation, false)
+        self.structure_for(schema, relation, false, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_for(schema, relation, false, Some(cancel))
     }
 
     /// Cancel stops it only on a connection of its own ([`Self::alongside`]):
@@ -1764,18 +1814,35 @@ impl Connection {
     /// profile's connection it is a catalog load like any other. There it
     /// stops it between its statements too, where nothing is running to stop.
     pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schema, None)
+    }
+
+    pub fn schema_graph_cancellable(
+        &self,
+        schema: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schema, Some(cancel))
+    }
+
+    fn schema_graph_with(
+        &self,
+        schema: &str,
+        cancel: Option<&super::CancelToken>,
+    ) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
             let query = |template: &str| {
+                let check = || held() && cancel.is_none_or(|c| !c.is_asked());
                 self.run(
                     &template
                         .replace("{type}", &type_sql(false))
                         .replace("{schema}", &Engine::SqlServer.quote_literal(schema)),
                     Origin::Internal,
                     Fetch {
-                        held: Some(held),
+                        held: Some(&check),
                         ..Fetch::default()
                     },
-                    self.alongside,
+                    self.alongside || cancel.is_some(),
                 )
             };
             let columns = query(GRAPH_COLUMNS_SQL)?;
@@ -1785,21 +1852,31 @@ impl Connection {
         })
     }
 
-    fn structure_for(&self, schema: &str, relation: &str, ddl: bool) -> Result<Structure, DbError> {
+    fn structure_for(
+        &self,
+        schema: &str,
+        relation: &str,
+        ddl: bool,
+        cancel: Option<&super::CancelToken>,
+    ) -> Result<Structure, DbError> {
         let types = type_sql(ddl);
         let (column, ddl) = match ddl {
             true => ("QUOTENAME(c.name, '\"')", "1"),
             false => ("c.name", "0"),
         };
         let query = |template: &str| {
-            self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 &template
                     .replace("{type}", &types)
                     .replace("{column}", column)
                     .replace("{ddl}", ddl),
                 schema,
                 relation,
-            ))
+            );
+            match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel),
+                None => self.internal_query(&sql),
+            }
         };
         let columns = query(STRUCTURE_COLUMNS_SQL)?;
         let indexes = query(STRUCTURE_INDEXES_SQL)?;
@@ -1906,7 +1983,7 @@ impl Connection {
                 .ok_or_else(|| plain_error(format!("{name} has no definition to show.")));
         }
 
-        let structure = self.structure_for(schema, relation, true)?;
+        let structure = self.structure_for(schema, relation, true, None)?;
         // Every SQL Server table has a column, so none means no such table.
         if structure.columns.is_empty() {
             return Err(plain_error(format!("{schema} has no relation {relation}.")));

@@ -754,12 +754,18 @@ impl Connection {
     }
 
     fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
-        self.request(
-            sql,
-            Kind::Internal,
-            &CancelToken::default(),
-            Fetch::default(),
-        )
+        self.internal_query_cancellable(sql, &CancelToken::default())
+    }
+
+    fn internal_query_cancellable(
+        &self,
+        sql: &str,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        if cancel.is_asked() {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
+        self.request(sql, Kind::Internal, cancel, Fetch::default())
     }
 
     /// A session of its own, and the profile's hold with it.
@@ -799,8 +805,21 @@ impl Connection {
     /// of nothing sends no statement on any engine, though ClickHouse would
     /// accept an empty `IN`.
     pub fn catalog(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        self.catalog_cancellable(shown, &CancelToken::default())
+    }
+
+    pub fn catalog_cancellable(
+        &self,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
         let matched = if shown.narrows_catalog() {
-            shown.matched_databases(&self.catalog_databases()?, Engine::ClickHouse)
+            shown.matched_databases(
+                &assemble_databases(
+                    &self.internal_query_cancellable(CATALOG_DATABASES_SQL, cancel)?,
+                )?,
+                Engine::ClickHouse,
+            )
         } else {
             None
         };
@@ -812,7 +831,7 @@ impl Connection {
                 ..Catalog::default()
             });
         }
-        let relations = self.internal_query(&relations_sql(names))?;
+        let relations = self.internal_query_cancellable(&relations_sql(names), cancel)?;
         Ok(Catalog {
             left_out,
             ..assemble_catalog(relations, QueryResult::default())?
@@ -830,12 +849,27 @@ impl Connection {
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        let columns =
-            self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
-        let indexes =
-            self.internal_query(&structure_sql(STRUCTURE_INDEXES_SQL, schema, relation))?;
-        let constraints =
-            self.internal_query(&structure_sql(STRUCTURE_CONSTRAINTS_SQL, schema, relation))?;
+        self.structure_cancellable(schema, relation, &CancelToken::default())
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        let columns = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation),
+            cancel,
+        )?;
+        let indexes = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_INDEXES_SQL, schema, relation),
+            cancel,
+        )?;
+        let constraints = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_CONSTRAINTS_SQL, schema, relation),
+            cancel,
+        )?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
         for index in &mut structure.indexes {
             index.columns = index

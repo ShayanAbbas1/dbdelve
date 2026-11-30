@@ -61,6 +61,24 @@ pub(crate) const CALL_DEADLINE: Duration = Duration::from_secs(60);
 /// a test holds the two together, since a constant cannot be built from one.
 const DEADLINE_PASSED: &str = "The call did not finish within 60 seconds.";
 
+/// Appended to [`DEADLINE_PASSED`] when a running statement was stopped on the
+/// server before reporting.
+const STATEMENT_STOPPED: &str = "The statement was stopped on the server.";
+
+/// Appended to [`DEADLINE_PASSED`] when stopping the running statement failed.
+const STATEMENT_NOT_STOPPED: &str = "DBDelve could not stop the statement on the server.";
+
+/// Agent-facing deadline text once `cancel` has finished.
+fn deadline_text(text: String, cancelled: Result<(), DbError>) -> String {
+    if text != DEADLINE_PASSED {
+        return text;
+    }
+    match cancelled {
+        Ok(()) => format!("{DEADLINE_PASSED} {STATEMENT_STOPPED}"),
+        Err(_) => format!("{DEADLINE_PASSED} {STATEMENT_NOT_STOPPED}"),
+    }
+}
+
 /// What opens the agent's connection to a profile and says what an error from
 /// it must not name. `None` in [`AgentState::opener`](super::agent::AgentState::opener)
 /// is [`open_agent`]; a test puts one here that never returns.
@@ -1089,9 +1107,31 @@ impl Workspace {
         // hidden profile rejects it.
         facts.requester_gone = status == Status::Cancelled;
         if let Some((connection, cancel)) = stop {
+            cancel.ask();
             // A thread of its own: the pool may be full of the very statements
-            // this stops.
-            spawn_cancel(cx.background_executor(), move || connection.cancel(&cancel)).detach();
+            // this stops. Wait for the cancel to finish before answering the
+            // agent so the server-side statement is actually stopped and the
+            // error can report whether stopping it succeeded.
+            cx.spawn(async move |workspace, cx| {
+                let cancelled =
+                    spawn_cancel(cx.background_executor(), move || connection.cancel(&cancel))
+                        .await;
+                let text = deadline_text(text, cancelled);
+                if status != Status::Cancelled {
+                    // The caller may have hung up, and then nobody reads this.
+                    let _ = reply.send(Reply { status, text });
+                }
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace
+                        .agent
+                        .record(id, tool, Some(name), None, status, facts);
+                    workspace.start_next(&profile_id, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return true;
         }
         if status != Status::Cancelled {
             // The caller may have hung up, and then nobody reads this.
@@ -1121,6 +1161,7 @@ impl Workspace {
             && let Some(connection) = running.connection.clone()
         {
             let cancel = running.cancel.clone();
+            cancel.ask();
             spawn_cancel(cx.background_executor(), move || connection.cancel(&cancel)).detach();
         }
         let ended = running
@@ -1234,6 +1275,7 @@ fn run_work(
             hidden,
             schema.as_deref(),
             engine.agent_catalog_note(),
+            cancel,
         ),
         AgentWork::Explain { statement } => {
             explain_on(connection, hidden, &statement, cancel, engine)
@@ -1244,9 +1286,10 @@ fn run_work(
             &schema,
             &table,
             engine.agent_catalog_note(),
+            cancel,
         ),
         AgentWork::Search { query } => {
-            let listed = search(&connection, &query, engine.agent_catalog_note());
+            let listed = search(&connection, &query, engine.agent_catalog_note(), cancel);
             Ran::Listed {
                 connection,
                 hidden,
@@ -1254,7 +1297,7 @@ fn run_work(
             }
         }
         AgentWork::Relationships { schema } => {
-            let listed = relationships(&connection, &schema, engine);
+            let listed = relationships(&connection, &schema, engine, cancel);
             Ran::Listed {
                 connection,
                 hidden,
@@ -1262,7 +1305,7 @@ fn run_work(
             }
         }
         AgentWork::Routines { schema, routine } => {
-            let listed = routines(&connection, &schema, routine.as_deref());
+            let listed = routines(&connection, &schema, routine.as_deref(), cancel);
             Ran::Listed {
                 connection,
                 hidden,
@@ -1332,8 +1375,9 @@ fn list_on(
     hidden: Vec<String>,
     schema: Option<&str>,
     note: Option<&str>,
+    cancel: &CancelToken,
 ) -> Ran {
-    let listed = list(&connection, schema, note);
+    let listed = list(&connection, schema, note, cancel);
     Ran::Listed {
         connection,
         hidden,
@@ -1345,8 +1389,9 @@ fn list(
     connection: &Connection,
     schema: Option<&str>,
     note: Option<&str>,
+    cancel: &CancelToken,
 ) -> Result<Option<Listing>, DbError> {
-    let mut catalog = connection.catalog(&crate::db::Shown::everything())?;
+    let mut catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel)?;
     let Some(schema) = schema else {
         let rows = catalog.schemas.len();
         let (text, shown) = schemas_text(&catalog, note);
@@ -1363,7 +1408,7 @@ fn list(
     };
     // The estimate is optional, and the query behind it can need privileges
     // the catalog does not, so a failure here leaves the rows `null`.
-    if let Ok(sizes) = connection.sizes(&crate::db::Shown::everything()) {
+    if let Ok(sizes) = connection.sizes_for_schema_cancellable(schema, cancel) {
         catalog.set_sizes(&sizes);
     }
     Ok(tables_text(&catalog, schema, note).map(|(text, shown)| Listing::shown(text, shown, rows)))
@@ -1376,12 +1421,13 @@ fn describe_on(
     schema: &str,
     table: &str,
     note: Option<&str>,
+    cancel: &CancelToken,
 ) -> Ran {
     let listed = connection
-        .catalog(&crate::db::Shown::everything())
+        .catalog_cancellable(&crate::db::Shown::everything(), cancel)
         .and_then(|catalog| {
             describe(&catalog, schema, table, note, |s, t| {
-                connection.structure(s, t)
+                connection.structure_cancellable(s, t, cancel)
             })
         });
     Ran::Listed {
@@ -1437,11 +1483,12 @@ fn search(
     connection: &Connection,
     query: &str,
     note: Option<&str>,
+    cancel: &CancelToken,
 ) -> Result<Option<Listing>, DbError> {
-    let mut catalog = connection.catalog(&crate::db::Shown::everything())?;
+    let mut catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel)?;
     // The routines can need privileges the catalog does not, and a server that
     // refuses them still has its relations to search.
-    if let Ok(routines) = connection.routines(&crate::db::Shown::everything()) {
+    if let Ok(routines) = connection.routines_cancellable(&crate::db::Shown::everything(), cancel) {
         catalog.merge(routines);
     }
     let found = catalog.by_name().into_iter().flat_map(|(_, schema)| {
@@ -1505,9 +1552,10 @@ fn relationships(
     connection: &Connection,
     schema: &str,
     engine: Engine,
+    cancel: &CancelToken,
 ) -> Result<Option<Listing>, DbError> {
     if !connection
-        .catalog(&crate::db::Shown::everything())?
+        .catalog_cancellable(&crate::db::Shown::everything(), cancel)?
         .schemas
         .iter()
         .any(|held| held.name == schema)
@@ -1522,7 +1570,7 @@ fn relationships(
             0,
         )));
     }
-    let graph = connection.schema_graph(schema)?;
+    let graph = connection.schema_graph_cancellable(schema, cancel)?;
     let names = |table: u32, columns: &[u32]| -> Option<String> {
         let table = graph.tables.get(table as usize)?;
         let names = columns
@@ -1587,14 +1635,15 @@ fn routines(
     connection: &Connection,
     schema: &str,
     routine: Option<&str>,
+    cancel: &CancelToken,
 ) -> Result<Option<Listing>, DbError> {
-    let catalog = connection.routines(&crate::db::Shown::everything())?;
+    let catalog = connection.routines_cancellable(&crate::db::Shown::everything(), cancel)?;
     // The routines catalog holds only the schemas that have some, so one with
     // none is told apart from one that is not there by the relations catalog.
     let held = match catalog.schemas.iter().find(|held| held.name == schema) {
         Some(held) => held.routines.iter().collect::<Vec<_>>(),
         None if connection
-            .catalog(&crate::db::Shown::everything())?
+            .catalog_cancellable(&crate::db::Shown::everything(), cancel)?
             .schemas
             .iter()
             .any(|held| held.name == schema) =>
@@ -2753,7 +2802,8 @@ mod tests {
     #[test]
     fn a_search_finds_names_across_the_catalog_best_first() {
         let (connection, dir) = agent_sqlite("search", SHOP);
-        let listing = search(&connection, "ordr", None)
+        let cancel = CancelToken::default();
+        let listing = search(&connection, "ordr", None, &cancel)
             .expect("the catalog is read")
             .expect("a search always answers");
         assert_eq!(listing.rows, (3, Total::Exact(3)), "{}", listing.text);
@@ -2768,12 +2818,15 @@ mod tests {
         // The shortest of equal matches is first.
         assert!(text.find("\"orders\"") < text.find("order_items"), "{text}");
         // A qualified name finds the relation; nothing found is zero rows.
-        let qualified = search(&connection, "main.customers", None)
+        let qualified = search(&connection, "main.customers", None, &cancel)
             .unwrap()
             .unwrap();
         assert!(qualified.text.contains(r#"["main","customers","table"]"#));
         assert_eq!(
-            search(&connection, "zzz", None).unwrap().unwrap().rows,
+            search(&connection, "zzz", None, &cancel)
+                .unwrap()
+                .unwrap()
+                .rows,
             (0, Total::Exact(0))
         );
         drop(connection);
@@ -2786,7 +2839,7 @@ mod tests {
             .map(|at| format!("CREATE TABLE orders_{at} (id INTEGER);"))
             .collect();
         let (connection, dir) = agent_sqlite("search-capped", &tables);
-        let listing = search(&connection, "orders", None)
+        let listing = search(&connection, "orders", None, &CancelToken::default())
             .expect("the catalog is read")
             .expect("a search always answers");
         assert_eq!(
@@ -2802,7 +2855,8 @@ mod tests {
     #[test]
     fn a_schemas_foreign_keys_are_listed_with_both_ends() {
         let (connection, dir) = agent_sqlite("relationships", SHOP);
-        let listing = relationships(&connection, "main", Engine::Sqlite)
+        let cancel = CancelToken::default();
+        let listing = relationships(&connection, "main", Engine::Sqlite, &cancel)
             .expect("the graph is read")
             .expect("the schema is there");
         assert_eq!(listing.rows, (1, Total::Exact(1)), "{}", listing.text);
@@ -2817,7 +2871,7 @@ mod tests {
         );
         assert!(listing.text.contains("foreign_keys:"), "{}", listing.text);
         assert!(
-            relationships(&connection, "nope", Engine::Sqlite)
+            relationships(&connection, "nope", Engine::Sqlite, &cancel)
                 .unwrap()
                 .is_none()
         );
@@ -2828,12 +2882,21 @@ mod tests {
     #[test]
     fn a_schema_without_routines_lists_none_and_an_unknown_one_is_not_there() {
         let (connection, dir) = agent_sqlite("routines", SHOP);
-        let listing = routines(&connection, "main", None)
+        let cancel = CancelToken::default();
+        let listing = routines(&connection, "main", None, &cancel)
             .expect("the routines are read")
             .expect("the schema is there");
         assert_eq!(listing.rows, (0, Total::Exact(0)));
-        assert!(routines(&connection, "main", Some("f")).unwrap().is_none());
-        assert!(routines(&connection, "nope", None).unwrap().is_none());
+        assert!(
+            routines(&connection, "main", Some("f"), &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            routines(&connection, "nope", None, &cancel)
+                .unwrap()
+                .is_none()
+        );
         drop(connection);
         std::fs::remove_dir_all(&dir).expect("the directory goes");
     }

@@ -1201,6 +1201,9 @@ pub struct Connection {
     /// on). Fixed for the server's life, so the role reads probe it once; the
     /// password probe is not kept, as `SET ROLE` changes what the session may read.
     per_membership: Arc<OnceLock<bool>>,
+    /// Cancel token of a side session currently running [`Self::sizes`], so
+    /// [`Self::cancel`] stops it too when an agent call's deadline passes.
+    sizes_cancel: Arc<Mutex<Option<CancelToken>>>,
 }
 
 /// What `cell` holds, or what `probe` learns and `cell` then keeps. A failed
@@ -1410,6 +1413,7 @@ impl Connection {
             after_startup_search_path,
             held: Arc::new(AtomicBool::new(held)),
             per_membership: Arc::default(),
+            sizes_cancel: Arc::default(),
         })
     }
 
@@ -1613,6 +1617,15 @@ impl Connection {
     /// eventually returned is the only account dbdelve gives of that.
     pub fn cancel(&self) -> Result<(), DbError> {
         self.graph.ask();
+        let side = self.sizes_cancel.lock().ok().and_then(|slot| slot.clone());
+        let main = self.send_cancel(&self.cancel);
+        if let Some(side) = side {
+            let _ = self.send_cancel(&side);
+        }
+        main
+    }
+
+    fn send_cancel(&self, token: &CancelToken) -> Result<(), DbError> {
         if let Route::Tunnel(tunnel) = &self.route {
             tunnel.dial()?;
         }
@@ -1632,10 +1645,10 @@ impl Connection {
                         plain_error(format!("Could not ask the server to cancel: {error}"))
                     })?
                 };
-                runtime.block_on(self.cancel.cancel_query_raw(stream, NoTls))
+                runtime.block_on(token.cancel_query_raw(stream, NoTls))
             }
-            (_, None) => runtime.block_on(self.cancel.cancel_query(NoTls)),
-            (_, Some(connector)) => runtime.block_on(self.cancel.cancel_query(connector.clone())),
+            (_, None) => runtime.block_on(token.cancel_query(NoTls)),
+            (_, Some(connector)) => runtime.block_on(token.cancel_query(connector.clone())),
         }
         .map_err(|error| DbError {
             message: format!("Could not ask the server to cancel: {error}"),
@@ -2120,7 +2133,15 @@ impl Connection {
     /// waiting on a relation's lock never holds the mutex a user's query waits
     /// on. The side connection is dropped on return.
     pub fn sizes(&self) -> Result<Sizes, DbError> {
-        assemble_sizes(self.side_session()?.internal_query(SIZES_SQL)?)
+        let side = self.side_session()?;
+        if let Ok(mut slot) = self.sizes_cancel.lock() {
+            *slot = Some(side.cancel.clone());
+        }
+        let result = assemble_sizes(side.internal_query(SIZES_SQL)?);
+        if let Ok(mut slot) = self.sizes_cancel.lock() {
+            *slot = None;
+        }
+        result
     }
 
     /// A session of its own, built from this connection's config, so it
@@ -2144,14 +2165,34 @@ impl Connection {
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        let columns =
-            self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
-        let indexes =
-            self.internal_query(&structure_sql(STRUCTURE_INDEXES_SQL, schema, relation))?;
-        let constraints =
-            self.internal_query(&structure_sql(STRUCTURE_CONSTRAINTS_SQL, schema, relation))?;
-        let keys =
-            self.internal_query(&structure_sql(STRUCTURE_FOREIGN_KEYS_SQL, schema, relation))?;
+        self.structure_with(schema, relation, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, Some(cancel))
+    }
+
+    fn structure_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&super::CancelToken>,
+    ) -> Result<Structure, DbError> {
+        let run = |template| {
+            if cancel.is_some_and(super::CancelToken::is_asked) {
+                return Err(plain_error(super::CANCELLED_UNSENT.into()));
+            }
+            self.internal_query(&structure_sql(template, schema, relation))
+        };
+        let columns = run(STRUCTURE_COLUMNS_SQL)?;
+        let indexes = run(STRUCTURE_INDEXES_SQL)?;
+        let constraints = run(STRUCTURE_CONSTRAINTS_SQL)?;
+        let keys = run(STRUCTURE_FOREIGN_KEYS_SQL)?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)

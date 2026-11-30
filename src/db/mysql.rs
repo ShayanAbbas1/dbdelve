@@ -30,10 +30,10 @@ use ::mysql::{Conn, OptsBuilder, SslOpts, Value};
 
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
-    ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, Fetch, GraphCancel,
-    Index, IndexKind, QueryResult, Reference, RowBuilder, RowMatch, Schema, SchemaGraph, Sending,
-    ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure, VerifiedStep,
-    assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
+    ApplyOutcome, ApplyStage, CancelToken, Catalog, Column, DbError, EditTarget, Engine, Fetch,
+    GraphCancel, Index, IndexKind, QueryResult, Reference, RowBuilder, RowMatch, Schema,
+    SchemaGraph, Sending, ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure,
+    VerifiedStep, assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
     optional_cell, plain_error, required_cell,
 };
@@ -941,6 +941,9 @@ pub struct Connection {
     /// unread ([`super::Catalog::unread`]). MariaDB is never: its catalog read
     /// is left as it was.
     lists_lazily: bool,
+    /// Connection id of an in-flight `sizes_session` so [`Self::cancel`] can
+    /// `KILL QUERY` it too.
+    sizes_cancel: Arc<Mutex<Option<u32>>>,
 }
 
 /// The profile's startup statements on `connection`, in the order written.
@@ -969,6 +972,7 @@ impl Connection {
             let lists_lazily = lists_lazily(engine, connection.server_version());
             Ok(Self {
                 lists_lazily,
+                sizes_cancel: Arc::default(),
                 connection_id: connection.connection_id(),
                 server: server.clone(),
                 engine,
@@ -1052,6 +1056,7 @@ impl Connection {
             connection: Arc::new(Mutex::new(connection)),
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
+            sizes_cancel: Arc::default(),
             ..self.clone()
         })
     }
@@ -1081,6 +1086,7 @@ impl Connection {
             // statement of a diagram read on the first.
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
+            sizes_cancel: Arc::default(),
             ..self.clone()
         })
     }
@@ -1139,12 +1145,17 @@ impl Connection {
         let (mut connection, _) = open(server, self.engine, dial, false, |dial| {
             cancel_options(server, self.engine, dial)
         })?;
-        connection
+        let side_id = self.sizes_cancel.lock().ok().and_then(|slot| *slot);
+        let main = connection
             .query_drop(format!("KILL QUERY {}", self.connection_id))
             .map_err(|error| DbError {
                 message: format!("Could not ask the server to cancel: {error}"),
                 position: None,
-            })
+            });
+        if let Some(side_id) = side_id {
+            let _ = connection.query_drop(format!("KILL QUERY {side_id}"));
+        }
+        main
     }
 
     /// Run one statement verbatim, keeping what `fetch` asks for of its rows;
@@ -1263,6 +1274,17 @@ impl Connection {
     /// dbdelve's own SQL. Its rows are never editable, so it does not pay for the
     /// round trip that reads a primary key.
     pub(super) fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
+        self.run(sql, false, Fetch::default(), false)
+    }
+
+    fn internal_query_cancellable(
+        &self,
+        sql: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryResult, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         self.run(sql, false, Fetch::default(), false)
     }
 
@@ -1624,11 +1646,32 @@ impl Connection {
     /// The listing is [`Self::catalog_databases`], so the `left_out` returned
     /// is on the unfiltered tree's basis.
     pub fn catalog(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        self.catalog_with(shown, None)
+    }
+
+    pub fn catalog_cancellable(
+        &self,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
+        self.catalog_with(shown, Some(cancel))
+    }
+
+    fn catalog_with(
+        &self,
+        shown: &Shown,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Catalog, DbError> {
         if self.lists_lazily {
-            return self.catalog_lazily(shown);
+            return self.catalog_lazily(shown, cancel);
         }
         let matched = if shown.narrows_catalog() {
-            shown.matched_databases(&self.catalog_databases()?, self.engine)
+            shown.matched_databases(
+                &assemble_databases(
+                    &self.internal_query_cancellable(&catalog_databases_sql(), cancel)?,
+                )?,
+                self.engine,
+            )
         } else {
             None
         };
@@ -1640,9 +1683,11 @@ impl Connection {
                 ..Catalog::default()
             });
         }
-        let relations = self.internal_query(&relations_sql(self.engine, names))?;
+        let relations =
+            self.internal_query_cancellable(&relations_sql(self.engine, names), cancel)?;
         let mut catalog = assemble_catalog(relations, QueryResult::default())?;
-        let schemas = self.internal_query(&SCHEMAS_SQL.replace("{system}", SYSTEM_SCHEMAS))?;
+        let schemas = self
+            .internal_query_cancellable(&SCHEMAS_SQL.replace("{system}", SYSTEM_SCHEMAS), cancel)?;
         for name in column_of(&schemas, "schema_name")? {
             // An empty database the filter left out stays out, as its tables do.
             let hidden = names.is_some_and(|names| !names.contains(&name));
@@ -1668,8 +1713,14 @@ impl Connection {
     /// or the table filter's list until its row is opened. The upgrade is
     /// reading the names alone of every database, which a server before 8.0
     /// can answer without opening a table, and the kinds as each is opened.
-    fn catalog_lazily(&self, shown: &Shown) -> Result<Catalog, DbError> {
-        let listed = self.catalog_databases()?;
+    fn catalog_lazily(
+        &self,
+        shown: &Shown,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Catalog, DbError> {
+        let listed = assemble_databases(
+            &self.internal_query_cancellable(&catalog_databases_sql(), cancel)?,
+        )?;
         let matched = shown.matched_databases(&listed, self.engine);
         let left_out = matched.as_ref().map_or(0, |(_, left_out)| *left_out);
         let drawn = |name: &String| {
@@ -1680,7 +1731,7 @@ impl Connection {
         let own = listed.current.as_ref().filter(|name| drawn(name));
         let mut catalog = match own {
             Some(own) => assemble_catalog(
-                self.internal_query(&schema_relations_sql(self.engine, own))?,
+                self.internal_query_cancellable(&schema_relations_sql(self.engine, own), cancel)?,
                 QueryResult::default(),
             )?,
             None => Catalog::default(),
@@ -1719,18 +1770,51 @@ impl Connection {
     }
 
     pub fn routines(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        self.routines_with(shown, None)
+    }
+
+    pub fn routines_cancellable(
+        &self,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
+        self.routines_with(shown, Some(cancel))
+    }
+
+    fn routines_with(
+        &self,
+        shown: &Shown,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Catalog, DbError> {
         let matched = self.matched(shown)?;
         let names = matched.as_ref().map(|(names, _)| names.as_slice());
         if names.is_some_and(<[String]>::is_empty) {
             return Ok(Catalog::default());
         }
-        let routines = self.internal_query(&routines_sql(self.engine, names))?;
+        let routines =
+            self.internal_query_cancellable(&routines_sql(self.engine, names), cancel)?;
         assemble_catalog(QueryResult::default(), routines)
     }
 
     /// MariaDB's only: MySQL has no sequences, and a MariaDB before 10.3 answers
     /// the filter with no rows, so there is no version probe.
     pub fn sequences(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        self.sequences_with(shown, None)
+    }
+
+    pub fn sequences_cancellable(
+        &self,
+        shown: &Shown,
+        cancel: &CancelToken,
+    ) -> Result<Catalog, DbError> {
+        self.sequences_with(shown, Some(cancel))
+    }
+
+    fn sequences_with(
+        &self,
+        shown: &Shown,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Catalog, DbError> {
         if self.engine != Engine::MariaDb {
             return Ok(Catalog::default());
         }
@@ -1739,7 +1823,8 @@ impl Connection {
         if names.is_some_and(<[String]>::is_empty) {
             return Ok(Catalog::default());
         }
-        let sequences = self.internal_query(&sequences_sql(self.engine, names))?;
+        let sequences =
+            self.internal_query_cancellable(&sequences_sql(self.engine, names), cancel)?;
         assemble_sequences(sequences)
     }
 
@@ -1759,6 +1844,7 @@ impl Connection {
     /// filter that matches nothing still opens it, to list there.
     pub fn sizes(&self, shown: &Shown) -> Result<Sizes, DbError> {
         let side = self.sizes_session()?;
+        let _guard = self.track_sizes_cancel(side.connection_id);
         let matched = side.matched(shown)?;
         let names = matched.as_ref().map(|(names, _)| names.as_slice());
         if names.is_some_and(<[String]>::is_empty) {
@@ -1770,11 +1856,48 @@ impl Connection {
     /// [`Self::sizes`] of the server-listed `schemas` alone, on the same
     /// connection of its own.
     pub fn sizes_of(&self, schemas: &[String]) -> Result<Sizes, DbError> {
+        self.sizes_of_with(schemas, None)
+    }
+
+    pub fn sizes_of_cancellable(
+        &self,
+        schemas: &[String],
+        cancel: &CancelToken,
+    ) -> Result<Sizes, DbError> {
+        self.sizes_of_with(schemas, Some(cancel))
+    }
+
+    fn sizes_of_with(
+        &self,
+        schemas: &[String],
+        cancel: Option<&CancelToken>,
+    ) -> Result<Sizes, DbError> {
         if schemas.is_empty() {
             return Ok(Sizes::new());
         }
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         let side = self.sizes_session()?;
-        assemble_sizes(side.internal_query(&sizes_sql(self.engine, Some(schemas)))?)
+        let _guard = self.track_sizes_cancel(side.connection_id);
+        assemble_sizes(
+            side.internal_query_cancellable(&sizes_sql(self.engine, Some(schemas)), cancel)?,
+        )
+    }
+
+    fn track_sizes_cancel(&self, connection_id: u32) -> impl Drop + '_ {
+        struct Guard<'a>(&'a Mutex<Option<u32>>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut slot) = self.0.lock() {
+                    *slot = None;
+                }
+            }
+        }
+        if let Ok(mut slot) = self.sizes_cancel.lock() {
+            *slot = Some(connection_id);
+        }
+        Guard(&self.sizes_cancel)
     }
 
     /// The connection a sizes read runs on, dropped when it returns.
@@ -1794,6 +1917,7 @@ impl Connection {
             startup: Arc::default(),
             held: self.held.clone(),
             lists_lazily: self.lists_lazily,
+            sizes_cancel: Arc::default(),
         })
     }
 
@@ -1812,22 +1936,51 @@ impl Connection {
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        let columns =
-            self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
-        let indexes = self.internal_query(&structure_sql(
-            &structure_indexes_sql(self.statistics_has_expression()),
-            schema,
-            relation,
-        ))?;
-        let constraints = self.internal_query(&structure_sql(
-            &STRUCTURE_CONSTRAINTS_SQL.replace("{columns}", CONSTRAINT_COLUMNS_SQL),
-            schema,
-            relation,
-        ))?;
-        let keys =
-            self.internal_query(&structure_sql(STRUCTURE_FOREIGN_KEYS_SQL, schema, relation))?;
+        self.structure_with(schema, relation, None)
+    }
 
-        let mut structure = assemble_structure(columns, QueryResult::default(), constraints)?;
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, Some(cancel))
+    }
+
+    fn structure_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Structure, DbError> {
+        let columns_result = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation),
+            cancel,
+        )?;
+        let indexes = self.internal_query_cancellable(
+            &structure_sql(
+                &structure_indexes_sql(self.statistics_has_expression()),
+                schema,
+                relation,
+            ),
+            cancel,
+        )?;
+        let constraints = self.internal_query_cancellable(
+            &structure_sql(
+                &STRUCTURE_CONSTRAINTS_SQL.replace("{columns}", CONSTRAINT_COLUMNS_SQL),
+                schema,
+                relation,
+            ),
+            cancel,
+        )?;
+        let keys = self.internal_query_cancellable(
+            &structure_sql(STRUCTURE_FOREIGN_KEYS_SQL, schema, relation),
+            cancel,
+        )?;
+
+        let mut structure =
+            assemble_structure(columns_result, QueryResult::default(), constraints)?;
         structure.indexes = assemble_indexes(&indexes)?;
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
@@ -1837,10 +1990,27 @@ impl Connection {
     /// a `KILL QUERY` that reaches the session while it is idle between them
     /// stops nothing, and would let the rest run.
     pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schema, None)
+    }
+
+    pub fn schema_graph_cancellable(
+        &self,
+        schema: &str,
+        cancel: &CancelToken,
+    ) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schema, Some(cancel))
+    }
+
+    fn schema_graph_with(
+        &self,
+        schema: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
             let query = |template| {
+                let check = || held() && cancel.is_none_or(|c| !c.is_asked());
                 let held = Fetch {
-                    held: Some(held),
+                    held: Some(&check),
                     ..Fetch::default()
                 };
                 self.run(&graph_sql(template, schema), false, held, false)
