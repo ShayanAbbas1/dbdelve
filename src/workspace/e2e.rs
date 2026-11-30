@@ -12508,14 +12508,16 @@ fn hanging_up_withdraws_the_approval(cx: &mut TestAppContext) {
         ));
 
         // Stopping the bridge leaves a pending call to the window, which
-        // drops it: its caller sees the connection end with no answer.
+        // drops it: its caller sees the connection end with no answer. The
+        // timeout goes on first: macOS refuses `SO_RCVTIMEO` with EINVAL on
+        // a socket whose peer has already closed.
+        second
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("the timeout is set");
         workspace.update(cx, |workspace, _| {
             workspace.agent.bridge.take();
             workspace.agent.calls.clear();
         });
-        second
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("the timeout is set");
         let mut rest = Vec::new();
         second.read_to_end(&mut rest).expect("the connection ends");
         assert!(rest.is_empty());
