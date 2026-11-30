@@ -1574,7 +1574,9 @@ impl ResultGrid {
     /// picked starts from the cell the ring is on, so it adds to what the
     /// user already had rather than starting over.
     fn click_cell(&mut self, row: usize, col: usize, shift: bool, toggle: bool) {
-        if (shift || toggle) && self.rows_from_gutter {
+        // Not once the gutter took its last row out: a cmd-click then starts
+        // picking cells, as it would with nothing picked.
+        if (shift || toggle) && self.rows_from_gutter && !self.selected_rows.is_empty() {
             self.set_active(row, col);
             self.click_row(row, shift, toggle);
             self.rows_from_gutter = true;
@@ -2667,6 +2669,7 @@ impl ResultGrid {
             self.row_selection_anchor = Some(row);
         } else if self.selected_rows.is_empty() {
             self.row_selection_anchor = None;
+            self.rows_from_gutter = false;
         }
         self.clear_cell_selection();
         self.set_active(row, col);
@@ -9220,6 +9223,24 @@ mod tests {
         grid.click_cell(3, 0, true, false);
         assert_eq!(grid.covered(), None);
         assert_eq!(grid.selected_row_indices(), vec![0, 1, 2, 3]);
+    }
+
+    /// Once the gutter has taken its last row out, a cmd-click on a cell
+    /// picks that cell, not its row.
+    #[test]
+    fn a_cmd_click_after_the_gutter_emptied_picks_the_cell() {
+        let mut grid = people_grid();
+        grid.click_row(3, false, false);
+        grid.rows_from_gutter = true;
+        grid.click_row(3, false, true);
+        grid.rows_from_gutter = true;
+        grid.click_cell(1, 2, false, true);
+        assert!(!grid.rows_from_gutter);
+        assert_eq!(grid.selected_row_indices(), vec![1]);
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("email1")
+        );
     }
 
     /// A shift-click down a long result is one rectangle, not a cell per row
