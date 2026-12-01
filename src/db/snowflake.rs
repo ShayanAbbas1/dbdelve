@@ -692,9 +692,17 @@ impl Connection {
     /// No session means no current database to ask the server for: it is the
     /// one every request names.
     pub fn databases(&self) -> Result<Databases, DbError> {
+        self.databases_with(None)
+    }
+
+    pub fn databases_cancellable(&self, cancel: &CancelToken) -> Result<Databases, DbError> {
+        self.databases_with(Some(cancel))
+    }
+
+    fn databases_with(&self, cancel: Option<&CancelToken>) -> Result<Databases, DbError> {
         Ok(Databases {
             current: Some(self.config.stored_database()),
-            ..assemble_databases(&self.internal_query("SHOW DATABASES")?)?
+            ..assemble_databases(&self.internal_query_with("SHOW DATABASES", cancel)?)?
         })
     }
 
@@ -873,6 +881,18 @@ impl Connection {
         self.submit(sql, Cancellable::No, Fetch::default(), None)
     }
 
+    fn internal_query_with(
+        &self,
+        sql: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryResult, DbError> {
+        let cancellable = match cancel {
+            Some(cancel) => Cancellable::Yes(cancel),
+            None => Cancellable::No,
+        };
+        self.submit(sql, cancellable, Fetch::default(), None)
+    }
+
     fn submit(
         &self,
         sql: &str,
@@ -899,7 +919,11 @@ impl Connection {
             Cancellable::Yes(_) => self.url("?async=true"),
             Cancellable::No => self.url(""),
         };
-        let (status, accepted) = self.exchange(&url, Some(&body))?;
+        // A submit with no answer may still have reached the server, which
+        // cannot be told from one that did not: the outcome is not known.
+        let (status, accepted) = self
+            .exchange(&url, Some(&body))
+            .map_err(|error| super::lost_reply(&error.message))?;
         let mut answer = reply(&host, status, &accepted)?;
         let handle = accepted["statementHandle"].as_str().unwrap_or_default();
         // Nothing to cancel once the statement is over, and a synchronous
@@ -941,10 +965,13 @@ impl Connection {
         let mut pause = Duration::from_millis(100);
         while answer == Reply::Running {
             let (status, body) = match self.fetch(&self.url(&format!("/{handle}"))) {
+                // The statement is the server's by now and the poll lost track
+                // of it, so whether it ran is not known.
                 Ok((status, body)) if transient(status) => {
-                    return Err(self.abandon(&handle, refusal(&host, status, &body)));
+                    let lost = super::lost_reply(&refusal(&host, status, &body).message);
+                    return Err(self.abandon(&handle, lost));
                 }
-                Err(error) => return Err(self.abandon(&handle, error)),
+                Err(error) => return Err(self.abandon(&handle, super::lost_reply(&error.message))),
                 Ok(polled) => polled,
             };
             answer = reply(&host, status, &body)?;
@@ -1075,7 +1102,18 @@ impl Connection {
     /// Structure tab. That is the price of the idiomatic catalog, and it is
     /// the server's message the user sees when there is no warehouse to run.
     pub fn catalog(&self) -> Result<Catalog, DbError> {
-        assemble_catalog(self.internal_query(RELATIONS_SQL)?, QueryResult::default())
+        self.catalog_with(None)
+    }
+
+    pub fn catalog_cancellable(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
+        self.catalog_with(Some(cancel))
+    }
+
+    fn catalog_with(&self, cancel: Option<&CancelToken>) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            self.internal_query_with(RELATIONS_SQL, cancel)?,
+            QueryResult::default(),
+        )
     }
 
     /// The slow half here, and by a distance: `INFORMATION_SCHEMA.FUNCTIONS`
@@ -1084,8 +1122,16 @@ impl Connection {
     /// asked for on its own so the explorer does not wait on it, and the two
     /// views are asked separately so it costs the slower rather than both.
     pub fn routines(&self) -> Result<Catalog, DbError> {
+        self.routines_with(None)
+    }
+
+    pub fn routines_cancellable(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
+        self.routines_with(Some(cancel))
+    }
+
+    fn routines_with(&self, cancel: Option<&CancelToken>) -> Result<Catalog, DbError> {
         let [functions, procedures] =
-            self.at_once([FUNCTIONS_SQL.into(), PROCEDURES_SQL.into()])?;
+            self.at_once_with([FUNCTIONS_SQL.into(), PROCEDURES_SQL.into()], cancel)?;
         assemble_catalog(
             QueryResult::default(),
             strip_signature_parens(appended(functions, procedures)?),
@@ -1101,7 +1147,29 @@ impl Connection {
         assemble_sequences(self.internal_query(SEQUENCES_SQL)?)
     }
 
+    pub fn sequences_cancellable(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
+        assemble_sequences(self.internal_query_with(SEQUENCES_SQL, Some(cancel))?)
+    }
+
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, Some(cancel))
+    }
+
+    fn structure_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Structure, DbError> {
         // `INFORMATION_SCHEMA` names a constraint and its type but has no view
         // of the columns in it, so the keys come from `SHOW`.
         //
@@ -1117,17 +1185,15 @@ impl Connection {
         // one written without it.
         let database = self.config.stored_database();
         let within = Engine::Snowflake.qualified(&database, schema);
-        let [columns, primary, unique, imported] = self.at_once([
-            super::structure_sql(
-                Engine::Snowflake,
-                &COLUMNS_SQL.replace("{type}", TYPE_SQL),
-                schema,
-                relation,
-            ),
-            format!("SHOW PRIMARY KEYS IN SCHEMA {within}"),
-            format!("SHOW UNIQUE KEYS IN SCHEMA {within}"),
-            format!("SHOW IMPORTED KEYS IN SCHEMA {within}"),
-        ])?;
+        let [columns, primary, unique, imported] = self.at_once_with(
+            [
+                structure_sql(&COLUMNS_SQL.replace("{type}", TYPE_SQL), schema, relation),
+                format!("SHOW PRIMARY KEYS IN SCHEMA {within}"),
+                format!("SHOW UNIQUE KEYS IN SCHEMA {within}"),
+                format!("SHOW IMPORTED KEYS IN SCHEMA {within}"),
+            ],
+            cancel,
+        )?;
 
         let mut structure =
             assemble_structure(columns, QueryResult::default(), QueryResult::default())?;
@@ -1176,16 +1242,35 @@ impl Connection {
     /// `Cancel` reaches only a statement that registered a handle, and the
     /// catalog's do not.
     pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schema, None)
+    }
+
+    pub fn schema_graph_cancellable(
+        &self,
+        schema: &str,
+        cancel: &CancelToken,
+    ) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schema, Some(cancel))
+    }
+
+    fn schema_graph_with(
+        &self,
+        schema: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<SchemaGraph, DbError> {
         let database = self.config.stored_database();
         let within = Engine::Snowflake.qualified(&database, schema);
-        let [columns, primary, unique, imported] = self.at_once([
-            GRAPH_COLUMNS_SQL
-                .replace("{type}", TYPE_SQL)
-                .replace("{schema}", &Engine::Snowflake.quote_literal(schema)),
-            format!("SHOW PRIMARY KEYS IN SCHEMA {within}"),
-            format!("SHOW UNIQUE KEYS IN SCHEMA {within}"),
-            format!("SHOW IMPORTED KEYS IN SCHEMA {within}"),
-        ])?;
+        let [columns, primary, unique, imported] = self.at_once_with(
+            [
+                GRAPH_COLUMNS_SQL
+                    .replace("{type}", TYPE_SQL)
+                    .replace("{schema}", &Engine::Snowflake.quote_literal(schema)),
+                format!("SHOW PRIMARY KEYS IN SCHEMA {within}"),
+                format!("SHOW UNIQUE KEYS IN SCHEMA {within}"),
+                format!("SHOW IMPORTED KEYS IN SCHEMA {within}"),
+            ],
+            cancel,
+        )?;
 
         let same_columns = [
             ("table_name", "table_name"),
@@ -1222,6 +1307,26 @@ impl Connection {
     /// Named from the database down, like a `SHOW`, so the answer does not
     /// hang on which database the request's field resolves a schema in.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
+        self.ddl_with(schema, relation, kind, None)
+    }
+
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: &CancelToken,
+    ) -> Result<String, DbError> {
+        self.ddl_with(schema, relation, kind, Some(cancel))
+    }
+
+    fn ddl_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, DbError> {
         let kind = match kind {
             RelationKind::View | RelationKind::MaterializedView => "VIEW",
             RelationKind::Table
@@ -1229,7 +1334,7 @@ impl Connection {
             | RelationKind::ForeignTable
             | RelationKind::Dictionary => "TABLE",
         };
-        self.get_ddl(kind, schema, relation)
+        self.get_ddl(kind, schema, relation, cancel)
     }
 
     /// `GET_DDL('SEQUENCE', ..)`, named from the database down like
@@ -1238,20 +1343,29 @@ impl Connection {
     /// `live_a_sequences_ddl_comes_from_get_ddl` advances the counter first to
     /// settle it.
     pub fn sequence_ddl(&self, schema: &str, name: &str) -> Result<String, DbError> {
-        self.get_ddl("SEQUENCE", schema, name)
+        self.get_ddl("SEQUENCE", schema, name, None)
     }
 
     /// `kind` is one of `GET_DDL`'s object types, a fixed word and not a name.
-    fn get_ddl(&self, kind: &str, schema: &str, name: &str) -> Result<String, DbError> {
+    fn get_ddl(
+        &self,
+        kind: &str,
+        schema: &str,
+        name: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, DbError> {
         let name = format!(
             "{}.{}",
             Engine::Snowflake.qualified(&self.config.stored_database(), schema),
             Engine::Snowflake.quote_identifier(name)
         );
-        let result = self.internal_query(&format!(
-            "SELECT GET_DDL('{kind}', {})",
-            Engine::Snowflake.quote_literal(&name)
-        ))?;
+        let result = self.internal_query_with(
+            &format!(
+                "SELECT GET_DDL('{kind}', {})",
+                Engine::Snowflake.quote_literal(&name)
+            ),
+            cancel,
+        )?;
         result
             .rows
             .first()
@@ -1269,9 +1383,10 @@ impl Connection {
     ///
     /// The first error wins, and by position rather than by whichever thread
     /// failed first, so the same broken catalog always reports the same way.
-    fn at_once<const N: usize>(
+    fn at_once_with<const N: usize>(
         &self,
         statements: [String; N],
+        cancel: Option<&CancelToken>,
     ) -> Result<[QueryResult; N], DbError> {
         let mut results: [Result<QueryResult, DbError>; N] =
             std::array::from_fn(|_| Ok(QueryResult::default()));
@@ -1279,7 +1394,7 @@ impl Connection {
             let mut threads = Vec::with_capacity(N);
             for sql in &statements {
                 let connection = self.clone();
-                threads.push(scope.spawn(move || connection.internal_query(sql)));
+                threads.push(scope.spawn(move || connection.internal_query_with(sql, cancel)));
             }
             for (slot, thread) in results.iter_mut().zip(threads) {
                 *slot = thread.join().unwrap_or_else(|_| {
@@ -1380,6 +1495,15 @@ fn appended(mut first: QueryResult, second: QueryResult) -> Result<QueryResult, 
     }
     first.rows.extend(second.rows);
     Ok(first)
+}
+
+/// A relation name is user data and can contain a quote.
+fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
+    super::fill_placeholders(
+        template,
+        &Engine::Snowflake.quote_literal(schema),
+        &Engine::Snowflake.quote_literal(relation),
+    )
 }
 
 /// The type is spelled the way a result column's is, lower case with its
@@ -1579,6 +1703,18 @@ pub(crate) mod mock;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_schema_named_like_a_placeholder_is_not_substituted_into() {
+        assert_eq!(
+            structure_sql(
+                "WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {relation}",
+                "{relation}",
+                "a'b",
+            ),
+            "WHERE TABLE_SCHEMA = '{relation}' AND TABLE_NAME = 'a''b'"
+        );
+    }
 
     /// Throwaway keys that protect nothing, generated for these tests with
     /// `openssl genpkey -algorithm RSA`.
