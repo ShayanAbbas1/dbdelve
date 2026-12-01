@@ -6488,6 +6488,132 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
         assert_eq!(shown(cx), (Some(1), true));
         assert!(!editor_has_keyboard(&workspace, cx));
 
+        click_selector(cx, "json-results");
+        cx.dispatch_action(crate::actions::PreviousResult);
+        settle(cx);
+        assert_eq!(shown(cx), (Some(0), true));
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2) });
+        cx.simulate_input(
+            "select printf('%020000d', 0) as note union all select 'second' union all select 'capped'",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(grid_has_keyboard(&workspace, cx));
+        assert!(cx.debug_bounds("json-last-chunk").is_none());
+        let over = cx.debug_bounds("json-row-scroll").unwrap().center();
+        for _ in 0..48 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: over,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-600.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+            if cx.debug_bounds("json-last-chunk").is_some() {
+                break;
+            }
+        }
+        assert!(cx.debug_bounds("json-last-chunk").is_some());
+
+        let copied = |cx: &mut VisualTestContext| {
+            click_selector(cx, "copy-json-row");
+            let text = cx.read_from_clipboard().unwrap().text().unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let long_note = "0".repeat(20_000);
+        assert_eq!(copied(cx)["note"].as_str(), Some(long_note.as_str()));
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        grid.update(cx, |table, cx| {
+            table.delegate_mut().write_sent(
+                0,
+                &[(0, crate::result_grid::NewValue::Value("written".into()))],
+            );
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-only-chunk").is_some());
+        assert_eq!(copied(cx)["note"], "written");
+        grid.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .apply_rendered(vec![(0, 0, "written".into(), long_note)]);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-only-chunk").is_none());
+        click_selector(cx, "json-next-row");
+        click_selector(cx, "json-next-row");
+        assert_eq!(copied(cx)["note"], "second");
+
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(grid_has_keyboard(&workspace, cx));
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert!(grid_has_keyboard(&workspace, cx));
+        assert_eq!(history_sql(&workspace, cx), history);
+
+        cx.simulate_keystrokes("secondary-k r secondary-a");
+        cx.simulate_input("select 1 as note where 0");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert_eq!(copied(cx), serde_json::json!([]));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        let history = history_sql(&workspace, cx);
+        stage(
+            &grid,
+            cx,
+            0,
+            1,
+            crate::result_grid::NewValue::Value("robin".into()),
+        );
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert_eq!(pending_of(&grid, cx), 1);
+
+        focus_grid(&grid, cx);
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        new_row_directly(&workspace, cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.insert_form.is_none()
+        }));
+        click_selector(cx, "table-results");
+        assert_eq!(history_sql(&workspace, cx), history);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren")
+        );
         quit(workspace, cx);
     });
 }

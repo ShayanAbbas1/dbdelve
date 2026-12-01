@@ -2291,13 +2291,71 @@ impl Session {
         }
     }
 
+    pub(crate) fn json_results(&self) -> Option<&crate::views::JsonResults> {
+        match self.active_object() {
+            Some(tab) => match &tab.body {
+                ObjectBody::Relation { json_results, .. } => json_results.as_ref(),
+                _ => None,
+            },
+            None => self.active_query_tab()?.json_results.as_ref(),
+        }
+    }
+
+    pub(crate) fn json_results_mut(&mut self) -> Option<&mut Option<crate::views::JsonResults>> {
+        match self.active {
+            Tab::Query(id) => Some(&mut self.query_tab_mut(id)?.json_results),
+            Tab::Object(id) => match &mut self.objects.iter_mut().find(|tab| tab.id == id)?.body {
+                ObjectBody::Relation { json_results, .. } => Some(json_results),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn can_show_json_results(&self, cx: &App) -> bool {
+        use crate::views::JsonResults;
+
+        let editing = match self.active_object() {
+            Some(tab) => match &tab.body {
+                ObjectBody::Relation {
+                    row_panel_editing,
+                    row_panel_folded,
+                    ..
+                } => *row_panel_editing && !*row_panel_folded,
+                _ => return false,
+            },
+            None => {
+                let Some(tab) = self.active_query_tab() else {
+                    return false;
+                };
+                if tab.results_hidden || tab.plan_shown().is_some() || tab.messages_shown() {
+                    return false;
+                }
+                tab.row_panel_editing && !tab.row_panel_folded
+            }
+        };
+        let form = self
+            .insert_form
+            .as_ref()
+            .filter(|form| form.tab == self.active);
+        self.active_query()
+            .zip(self.active_results())
+            .is_some_and(|(query, results)| {
+                let grid = results.read(cx).delegate();
+                JsonResults::available(query, grid) && !JsonResults::blocked(grid, editing, form)
+            })
+    }
+
+    pub(crate) fn shows_json_results(&self, cx: &App) -> bool {
+        self.json_results().is_some() && self.can_show_json_results(cx)
+    }
+
     /// What a new row of the rows in front of the active query tab is
     /// inserted into, a queue's earlier result included. Nothing while the
     /// tab shows its plan, which stands in for those rows, nor on a `target`
     /// that takes no inserts: the grid's `edit` was set by whichever driver
     /// read its rows, and the profile may have moved to another since.
     pub(crate) fn query_insert_target(&self, target: Target, cx: &App) -> Option<InsertTarget> {
-        if !target.takes_inserts(RelationKind::Table) {
+        if self.shows_json_results(cx) || !target.takes_inserts(RelationKind::Table) {
             return None;
         }
         self.active_query_tab()
@@ -3518,6 +3576,8 @@ pub(crate) struct QueryTab {
     /// height. Per tab, like the row panel's fold, and not persisted. A run
     /// that has something to read clears it ([`reveals_results`]).
     pub(crate) results_hidden: bool,
+    /// The result pane's JSON view, for this open tab only.
+    pub(crate) json_results: Option<crate::views::JsonResults>,
     /// Whether this tab's row-inspector panel is folded away. Per tab, like
     /// the panel itself (see `RowPanel`), and not persisted.
     pub(crate) row_panel_folded: bool,
@@ -4199,6 +4259,7 @@ impl QueryTab {
             showing_plan: false,
             showing_messages: false,
             results_hidden: false,
+            json_results: None,
             row_panel_folded: false,
             row_panel_editing: false,
             row_panel_filter: Default::default(),
@@ -4548,6 +4609,7 @@ pub(crate) enum ObjectBody {
         structure: StructureState,
         results: Entity<TableState<ResultGrid>>,
         query: QueryState,
+        json_results: Option<crate::views::JsonResults>,
         /// The `ORDER BY` the header clicks have built up. dbdelve owns this
         /// statement, so sorting regenerates it rather than editing text.
         sort: Vec<SortKey>,

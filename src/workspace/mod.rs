@@ -2428,7 +2428,11 @@ impl Render for Workspace {
         let import_menu = profile
             .session
             .active_object()
-            .filter(|tab| !has_pending && tab.takes_imports(profile.config.target()))
+            .filter(|tab| {
+                !has_pending
+                    && !profile.session.shows_json_results(cx)
+                    && tab.takes_imports(profile.config.target())
+            })
             .and_then(|tab| match &tab.body {
                 ObjectBody::Relation { results, .. } => Some(results.focus_handle(cx)),
                 _ => None,

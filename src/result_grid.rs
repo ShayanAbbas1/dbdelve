@@ -366,8 +366,8 @@ pub struct ResultGrid {
     /// Which rows sit at which index: new with every grid and every reorder,
     /// so whatever holds a row by its index can tell it now names another.
     rows_id: u64,
-    /// Bumped whenever [`Self::replace_row`] swaps a row's cells in place,
-    /// which leaves `rows_id` as it was.
+    /// Bumped when fetched values or their types change in place, which leaves
+    /// `rows_id` as it was.
     replaced: u64,
     columns: Vec<Column>,
     /// Per column, how it came by its width.
@@ -933,6 +933,7 @@ impl ResultGrid {
     pub fn set_column_types(&mut self, columns: Vec<db::Column>) {
         self.numeric = numeric_columns(self.engine, &columns);
         self.result.columns = columns;
+        self.replaced += 1;
         self.refit_from_the_top();
     }
 
@@ -953,6 +954,7 @@ impl ResultGrid {
                 .collect();
             if !edits.is_empty() {
                 row.replace(&edits);
+                self.replaced += 1;
             }
         }
         self.refit_from_the_top();
@@ -2034,6 +2036,10 @@ impl ResultGrid {
         self.rows_id
     }
 
+    pub(crate) fn fetched_revision(&self) -> (u64, u64) {
+        (self.rows_id, self.replaced)
+    }
+
     pub fn sort_in_memory(&mut self, keys: Vec<(usize, bool)>) {
         let order = self.client_order(&keys);
         let mut moved_to = vec![0; order.len()];
@@ -3089,8 +3095,11 @@ impl ResultGrid {
             .iter()
             .map(|(col, text)| (*col, text.as_deref()))
             .collect();
-        if let Some(held) = self.result.rows.get_mut(row) {
+        if !edits.is_empty()
+            && let Some(held) = self.result.rows.get_mut(row)
+        {
             held.replace(&edits);
+            self.replaced += 1;
         }
     }
 

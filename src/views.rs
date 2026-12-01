@@ -7,13 +7,14 @@
 //! `render_main_content` is the only way in. Everything else is a part of the
 //! surface it assembles, which is why the rest of the module is private.
 
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
     Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledText, Window, div, list,
+    prelude::FluentBuilder, px,
 };
 use gpui_base::{
     SelectableText,
@@ -395,6 +396,7 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
+            tab.json_results.as_ref(),
             tab.row_panel_folded,
             tab.row_panel_editing,
             &tab.row_panel_split,
@@ -907,6 +909,7 @@ fn render_object(
         query,
         filters,
         next_join,
+        json_results,
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
@@ -916,7 +919,14 @@ fn render_object(
         return render_routine(tab, &scope, cx);
     };
 
-    let takes_inserts = tab.takes_inserts(target);
+    let takes_inserts = tab.takes_inserts(target)
+        && !(json_results.is_some()
+            && JsonResults::available(query, results.read(cx).delegate())
+            && !JsonResults::blocked(
+                results.read(cx).delegate(),
+                *row_panel_editing && !*row_panel_folded,
+                form,
+            ));
     let controls = relation_controls(false, takes_inserts, cx).into_any_element();
     div()
         .size_full()
@@ -936,6 +946,7 @@ fn render_object(
             query,
             results,
             None,
+            json_results.as_ref(),
             *row_panel_folded,
             *row_panel_editing,
             row_panel_split,
@@ -1451,6 +1462,7 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    json: Option<&JsonResults>,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -1458,6 +1470,267 @@ fn render_results(
     form: Option<&InsertForm>,
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
+    import_invite: Option<String>,
+    scope: &str,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid = results.read(cx).delegate();
+    let available =
+        !query_tab.is_some_and(QueryTab::messages_shown) && JsonResults::available(query, grid);
+    let blocked = JsonResults::blocked(grid, editing && !folded, form);
+    let json = json.filter(|_| available && !blocked);
+    let switch = available.then(|| {
+        control_row().border_b_1().border_color(t.border).children(
+            [
+                ("table-results", "Table", false),
+                ("json-results", "JSON", true),
+            ]
+            .map(|(id, label, show)| {
+                choice_button(id, label, json.is_some() == show, t, cx)
+                    .accessibility_label(format!("Show results as {label}"))
+                    .debug_selector(move || id.into())
+                    .disabled(show && blocked)
+                    .when(show && blocked, |button| {
+                        button.tooltip("Finish editing before opening JSON")
+                    })
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        workspace.show_json_results(show, window, cx);
+                    }))
+            }),
+        )
+    });
+    let (switch, content) = match (json, switch) {
+        (Some(json), Some(switch)) => (None, render_json_results(results, json, switch, cx)),
+        (_, switch) => (
+            switch,
+            render_result_body(
+                engine,
+                disconnected,
+                query,
+                results,
+                query_tab,
+                folded,
+                editing,
+                split,
+                row_panel,
+                form,
+                import_invite,
+                scope,
+                cx,
+            ),
+        ),
+    };
+    div()
+        .size_full()
+        .min_h_0()
+        .bg(t.data_glass())
+        .flex()
+        .flex_col()
+        .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
+        .children(switch)
+        .child(div().flex_1().min_h_0().child(content))
+        .into_any_element()
+}
+
+pub(crate) struct JsonResults {
+    pub(crate) row: usize,
+    text: RefCell<Option<JsonRowText>>,
+}
+
+#[derive(Clone)]
+struct JsonRowText {
+    revision: (u64, u64),
+    row: usize,
+    chunks: Rc<[SharedString]>,
+    scroll: ListState,
+}
+
+impl JsonResults {
+    pub(crate) fn new(row: usize) -> Self {
+        Self {
+            row,
+            text: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn available(query: &QueryState, grid: &ResultGrid) -> bool {
+        matches!(query, QueryState::Complete { .. }) && grid.has_json_rows()
+    }
+
+    pub(crate) fn blocked(grid: &ResultGrid, editing: bool, form: Option<&InsertForm>) -> bool {
+        (editing && grid.selected_row().is_some())
+            || form.is_some()
+            || grid.has_pending()
+            || grid.input_open()
+            || grid.sending_row().is_some()
+    }
+
+    pub(crate) fn visible_row(&self, count: usize) -> usize {
+        self.row.min(count.saturating_sub(1))
+    }
+
+    fn text(&self, grid: &ResultGrid, row: usize) -> JsonRowText {
+        let revision = grid.fetched_revision();
+        let mut cache = self.text.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && (cached.revision, cached.row) == (revision, row)
+        {
+            return cached.clone();
+        }
+        let formatted = grid.json_row(row).unwrap_or_else(|| "[]".into());
+        // Keep even a single long JSON string within a bounded layout item.
+        const CHUNK_BYTES: usize = 1024;
+        let mut chunks = Vec::new();
+        let mut remaining = formatted.as_str();
+        while remaining.len() > CHUNK_BYTES {
+            let limit = remaining.floor_char_boundary(CHUNK_BYTES);
+            let end = remaining[..limit].rfind('\n').map_or(limit, |at| at + 1);
+            let (chunk, rest) = remaining.split_at(end);
+            chunks.push(SharedString::from(
+                chunk.strip_suffix('\n').unwrap_or(chunk),
+            ));
+            remaining = rest;
+        }
+        chunks.push(SharedString::from(remaining));
+        let text = JsonRowText {
+            revision,
+            row,
+            scroll: ListState::new(chunks.len(), ListAlignment::Top, px(200.)),
+            chunks: chunks.into(),
+        };
+        *cache = Some(text.clone());
+        text
+    }
+}
+
+fn render_json_results(
+    results: &Entity<TableState<ResultGrid>>,
+    json: &JsonResults,
+    controls: Div,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid = results.read(cx).delegate();
+    let count = grid.fetched_rows();
+    let row = json.visible_row(count);
+    let JsonRowText { chunks, scroll, .. } = json.text(grid, row);
+    let focus = results.focus_handle(cx);
+    let code_focus = focus.clone();
+    let copied = results.clone();
+    let step = |id: &'static str, glyph, label: &'static str, offset, disabled| {
+        icon_button(id, glyph, Tone::Quiet, Control::Compact, t)
+            .accessibility_label(label)
+            .debug_selector(move || id.into())
+            .tooltip(label)
+            .disabled(disabled)
+            .on_click(cx.listener(move |workspace, _, window, cx| {
+                workspace.step_json_result(offset, window, cx);
+            }))
+    };
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .track_focus(&focus)
+        .debug_selector(|| "json-result-pane".into())
+        .child(
+            controls
+                .child(div().flex_1())
+                .child(step(
+                    "json-previous-row",
+                    icon::CHEVRON_LEFT,
+                    "Previous row",
+                    -1,
+                    row == 0,
+                ))
+                .child(
+                    div()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text_muted)
+                        .child(if count == 0 {
+                            "No rows".into()
+                        } else {
+                            format!(
+                                "Row {} of {}",
+                                group_thousands(row as u64 + 1),
+                                group_thousands(count as u64)
+                            )
+                        }),
+                )
+                .child(step(
+                    "json-next-row",
+                    icon::CHEVRON_RIGHT,
+                    "Next row",
+                    1,
+                    row + 1 >= count,
+                ))
+                .child(
+                    button(
+                        "copy-json-row",
+                        "Copy JSON",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .accessibility_label("Copy JSON")
+                    .debug_selector(|| "copy-json-row".into())
+                    .on_click(move |_, window, cx| {
+                        let text = copied
+                            .read(cx)
+                            .delegate()
+                            .json_row(row)
+                            .unwrap_or_else(|| "[]".into());
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        focus.focus(window, cx);
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .id("json-row")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .font_family(fonts(cx).editor.clone())
+                .text_size(px(layout::grid(layout::BODY_FONT_SIZE)))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    code_focus.focus(window, cx)
+                })
+                .debug_selector(|| "json-row-scroll".into())
+                .child(
+                    list(scroll, move |index, _, _| {
+                        let marker = match chunks.len() {
+                            1 => "json-only-chunk",
+                            count if index + 1 == count => "json-last-chunk",
+                            _ => "json-chunk",
+                        };
+                        div()
+                            .id(("json-chunk", index))
+                            .debug_selector(move || marker.into())
+                            .child(SelectableText::new("json-text", chunks[index].clone()))
+                            .into_any_element()
+                    })
+                    .size_full()
+                    .p(px(layout::SPACE_LG)),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_result_body(
+    engine: Engine,
+    disconnected: bool,
+    query: &QueryState,
+    results: &Entity<TableState<ResultGrid>>,
+    query_tab: Option<&QueryTab>,
+    folded: bool,
+    editing: bool,
+    split: &Entity<ResizableState>,
+    row_panel: &RowPanel,
+    form: Option<&InsertForm>,
     import_invite: Option<String>,
     scope: &str,
     cx: &mut Context<Workspace>,
@@ -1818,7 +2091,7 @@ fn render_results(
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
-    let content = match panel {
+    match panel {
         None => body.child(content),
         // Folded, the panel keeps a strip of the edge rather than
         // vanishing: a selected row with nowhere to bring its
@@ -1837,16 +2110,6 @@ fn render_results(
                         .child(panel),
                 ),
         ),
-    };
-
-    let pane = div().size_full().min_h_0().bg(t.data_glass());
-    match query_tab.and_then(|tab| result_switcher(tab, cx)) {
-        None => pane.child(content),
-        Some(switcher) => pane
-            .flex()
-            .flex_col()
-            .child(switcher)
-            .child(div().flex_1().min_h_0().child(content)),
     }
     .into_any_element()
 }
@@ -2028,8 +2291,18 @@ fn result_chip(
         )
         .child(label.to_string())
         .children(readout.map(|readout| div().text_color(tint).child(readout)))
-        .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+            let focused_json = workspace.profile().is_some_and(|profile| {
+                let session = &profile.session;
+                session.shows_json_results(cx)
+                    && session.active_results().is_some_and(|results| {
+                        results.focus_handle(cx).contains_focused(window, cx)
+                    })
+            });
             workspace.show_queued_result(Tab::Query(id), index, cx);
+            if focused_json {
+                workspace.focus_shown_result(window, cx);
+            }
         }))
         .into_any_element()
 }
@@ -3221,6 +3494,9 @@ pub(crate) fn render_edit_mode(
     profile: &Profile,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
+    if profile.session.shows_json_results(cx) {
+        return None;
+    }
     let t = *theme(cx);
     let target = profile.config.target();
     view_edit_mode(profile).map(|mode| {

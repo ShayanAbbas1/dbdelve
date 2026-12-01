@@ -50,12 +50,13 @@ impl Workspace {
     /// with the cells about what is editable.
     pub(crate) fn has_editable_cell(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
-            profile.session.active_results().is_some_and(|results| {
-                let grid = results.read(cx);
-                grid.delegate()
-                    .active()
-                    .is_some_and(|(row, col)| grid.delegate().editable(row, col))
-            })
+            !profile.session.shows_json_results(cx)
+                && profile.session.active_results().is_some_and(|results| {
+                    let grid = results.read(cx);
+                    grid.delegate()
+                        .active()
+                        .is_some_and(|(row, col)| grid.delegate().editable(row, col))
+                })
         })
     }
 
@@ -68,6 +69,9 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return 0;
         };
+        if profile.session.shows_json_results(cx) {
+            return 0;
+        }
         let target = profile.config.target();
         let tab = profile.session.active;
         let Some(results) = profile.session.active_results() else {
@@ -93,6 +97,9 @@ impl Workspace {
     /// [`Workspace::nameable_rows`] is.
     pub(crate) fn has_markable_row(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
+            if profile.session.shows_json_results(cx) {
+                return false;
+            }
             let tab = profile.session.active;
             profile.session.active_results().is_some_and(|results| {
                 markable_row(
@@ -110,10 +117,11 @@ impl Workspace {
     /// header-only CSV is a truthful answer to it.
     pub(crate) fn has_active_cell(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
-            profile
-                .session
-                .active_results()
-                .is_some_and(|results| results.read(cx).delegate().active().is_some())
+            !profile.session.shows_json_results(cx)
+                && profile
+                    .session
+                    .active_results()
+                    .is_some_and(|results| results.read(cx).delegate().active().is_some())
         })
     }
 
@@ -1201,17 +1209,11 @@ impl Workspace {
         }
         // A chord pressed in the grid it just swapped out would leave the
         // keyboard on a grid no longer on screen, with no dispatch path.
-        if in_grid && let Some(crate::session::Focus::Grid(grid)) = self.front_grid(cx) {
-            grid.update(cx, |table, cx| {
-                crate::result_grid::take_keyboard(table, window, cx)
-            });
-            if let Some(profile) = self.profile_mut() {
-                profile.session.editor_needs_focus = false;
-            }
-            cx.notify();
-            return;
+        if in_grid {
+            self.focus_shown_result(window, cx);
+        } else {
+            self.refocus_front();
         }
-        self.refocus_front();
     }
 
     /// The Messages chip, and back off it to the result it stood in for.
@@ -1411,6 +1413,7 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        let leaving_json = showing && profile.session.shows_json_results(cx);
         let Tab::Query(id) = profile.session.active else {
             return;
         };
@@ -1438,6 +1441,9 @@ impl Workspace {
                 .insert_form
                 .take_if(|form| form.tab == Tab::Query(id));
             profile.session.drop_apply_review_of(Tab::Query(id));
+        }
+        if leaving_json {
+            profile.session.editor_needs_focus = true;
         }
         cx.notify();
     }

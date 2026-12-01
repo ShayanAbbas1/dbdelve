@@ -37,6 +37,13 @@ impl Workspace {
         if self.import_covers() {
             return;
         }
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.shows_json_results(cx))
+        {
+            self.note("Switch to Table to add a row.".into(), cx);
+            return;
+        }
         // Does not route through `editable`: an insert has no existing row to
         // check a column of, so the mode is asked outright -- but not on a
         // structure tab, which has no row to add and only needs pointing back.
@@ -1433,6 +1440,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.shows_json_results(cx))
+        {
+            return;
+        }
         // Does not route through `editable`: `row_key` answers "can this row be
         // named" and is true regardless of mode or engine, so both are asked
         // outright.
