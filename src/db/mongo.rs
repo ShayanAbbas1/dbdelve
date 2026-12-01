@@ -2853,7 +2853,18 @@ fn cell(value: &Bson) -> Cell {
             (subtype, _) => format!("BinData({subtype}, '{}')", STANDARD.encode(&binary.bytes)),
         },
         Bson::Timestamp(at) => format!("Timestamp({{ t: {}, i: {} }})", at.time, at.increment),
-        Bson::RegularExpression(regex) => regex_literal(&regex.pattern, &regex.options),
+        Bson::RegularExpression(regex) => {
+            let literal = format!("/{}/{}", regex.pattern, regex.options);
+            // Adding an escape to fit between slashes would change the stored pattern.
+            match mql::coerce(&literal, Some("regex")) {
+                Ok(Value::Regex { pattern, flags })
+                    if pattern == regex.pattern && flags == regex.options =>
+                {
+                    literal
+                }
+                _ => typed_json(value).to_string(),
+            }
+        }
         Bson::JavaScriptCode(code) => format!("Code({})", single_quoted(code)),
         Bson::MinKey => "MinKey()".into(),
         Bson::MaxKey => "MaxKey()".into(),
@@ -2909,24 +2920,6 @@ fn iso_date(date: DateTime) -> String {
         .ok()
         .and_then(|at| at.format(ISO).ok())
         .unwrap_or_else(|| Bson::DateTime(date).into_relaxed_extjson().to_string())
-}
-
-/// A regex as its literal: a `/` in the pattern escaped, as JavaScript's own
-/// `source` escapes it, and an empty one as the `(?:)` it prints.
-fn regex_literal(pattern: &str, options: &str) -> String {
-    let mut source = String::with_capacity(pattern.len());
-    let mut escaped = false;
-    for c in pattern.chars() {
-        if c == '/' && !escaped {
-            source.push('\\');
-        }
-        escaped = c == '\\' && !escaped;
-        source.push(c);
-    }
-    if source.is_empty() {
-        source.push_str("(?:)");
-    }
-    format!("/{source}/{options}")
 }
 
 /// A JavaScript single-quoted string.
@@ -3558,6 +3551,19 @@ mod tests {
             unreachable!()
         };
         bson(&call.args[0].value).unwrap()
+    }
+
+    #[test]
+    fn displayed_regex_patterns_read_back_without_an_extra_escape() {
+        for pattern in ["", "a/b", r"a\/b"] {
+            let regex = Bson::RegularExpression(Regex {
+                pattern: pattern.into(),
+                options: "i".into(),
+            });
+            let shown = cell(&regex).unwrap();
+            let value = mql::coerce(&shown, Some("regex")).unwrap();
+            assert_eq!(bson(&value).unwrap(), regex);
+        }
     }
 
     #[test]
