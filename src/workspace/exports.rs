@@ -987,6 +987,12 @@ fn unless_cancelled<T: Send + 'static>(
     progress: &ExportProgress,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>, Ended> {
+    // Work cancelled before it starts is never started: a thread given up on
+    // at once can outlive the process's last test and still be inside a
+    // driver (DuckDB's C++) while that driver's statics are torn down.
+    if progress.cancelled.load(Ordering::Relaxed) {
+        return Err(Ended::Cancelled);
+    }
     let (answered, answer) = mpsc::channel();
     std::thread::spawn(move || _ = answered.send(work()));
     while !progress.cancelled.load(Ordering::Relaxed) {
