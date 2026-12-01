@@ -1301,6 +1301,36 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   streaming pass reproduces the old split/trim/drop-empty/join-with-space
   flattening and stops one character past the limit. The cost follows the
   number of cells drawn, not their size.
+- **A grid selection is rows, or cells and columns for a copy.** The gutter
+  picks whole rows, and a cmd-click (Ctrl elsewhere) or shift-click on a cell
+  then toggles or extends those rows, as the gutter would. Otherwise a
+  cmd-click on a cell adds or removes that cell, and a shift-click adds the
+  rectangle from the anchor. The same clicks on a header pick whole columns,
+  and a plain header click still sorts. The library holds one row or column
+  at a time, so the grid keeps the set (`cell_picks`, `selected_cols`, by
+  result index, carried in `GridSelection`). A pick is one click's row range
+  under its columns, never an entry per cell, so a rectangle down half a
+  million rows is one entry.
+
+  A copy (`cmd+c`, Copy Rows As) takes the values where the covered rows and
+  columns cross (`ResultGrid::covered`). The rows are each row with a picked
+  cell, or every row once a column is picked. The columns are each shown
+  column with a picked cell or picked whole. INSERT SQL keeps its rows
+  whole, because an `INSERT` that names some columns fails on a `NOT NULL`
+  column without a default. The grid paints the same cells that a copy
+  takes (`ResultGrid::cell_picked`), including the crossings nobody clicked.
+  So a cmd-click on a painted cell takes it out, and where that cell would
+  still be covered (inside a rectangle, or a crossing), its row goes with it
+  (`ResultGrid::unpick`). Under picked columns a cmd-click starts a cell pick
+  instead: the columns drop, and the ring's cell and the clicked one remain.
+
+  The rows of picked cells are the row selection, so Delete row and marks
+  act on the rows the gutter tints. Picked columns pick no row. While cells
+  are picked, the library holds no row, because its highlight paints the
+  whole row. So `up`, `down` and the page keys first get the ring's row
+  (`result_grid::ring_to_library`) and step from it. `left`, `right` and
+  `tab` drop the picks and leave the ring's row selected, as `up` and `down`
+  do; rows the gutter picked stay picked.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's
