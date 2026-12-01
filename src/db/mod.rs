@@ -996,6 +996,44 @@ impl Engine {
         self.spec().syntax
     }
 
+    /// An empty document cursor has no fields from which to infer columns.
+    pub(crate) fn has_json_rows(self, result: &QueryResult) -> bool {
+        self == Self::MongoDb || !result.columns.is_empty() || !result.rows.is_empty()
+    }
+
+    /// A fetched value in the JSON result view. Only its reported type can turn
+    /// text into JSON: a string containing `[1]` still names a string.
+    pub(crate) fn json_cell<'a>(self, text: &'a str, tag: Option<&str>) -> JsonCell<'a> {
+        let Some(tag) = tag else {
+            return JsonCell::Text(text);
+        };
+        if self == Self::MongoDb {
+            return mongo::json_cell(text, tag).map_or(JsonCell::Text(text), JsonCell::Value);
+        }
+        let name = self.spec().unwrapped_type(tag);
+        let boolean = matches!(name.as_str(), "bool" | "boolean")
+            || (self == Self::SqlServer && name == "bit");
+        if boolean {
+            match text.to_ascii_lowercase().as_str() {
+                "t" | "true" | "1" => return JsonCell::Value(true.into()),
+                "f" | "false" | "0" => return JsonCell::Value(false.into()),
+                _ => {}
+            }
+        }
+        // Keep SQL JSON verbatim, including repeated keys, and decimals beyond
+        // the range of a JSON number read through f64.
+        let number = text
+            .trim_start()
+            .starts_with(|c: char| c == '-' || c.is_ascii_digit())
+            && self.is_numeric_type(&name);
+        if (matches!(name.as_str(), "json" | "jsonb") || number)
+            && let Ok(raw) = serde_json::from_str(text)
+        {
+            return JsonCell::Raw(raw);
+        }
+        JsonCell::Text(text)
+    }
+
     /// A database the server keeps for itself, listed after the user's own.
     pub fn is_system_database(self, name: &str) -> bool {
         self.spec().system_databases.contains(&name)
@@ -3215,6 +3253,14 @@ pub fn cell_type(name: &str) -> Option<&'static str> {
 /// A cell value, already formatted by the server. `None` is SQL NULL, which is
 /// distinct from an empty string and must stay distinguishable in the grid.
 pub type Cell = Option<String>;
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum JsonCell<'a> {
+    Text(&'a str),
+    Raw(&'a serde_json::value::RawValue),
+    Value(serde_json::Value),
+}
 
 /// A row's cells, packed: every value's text in one buffer, and where each
 /// ends. A `Vec<Cell>` spends a 24-byte header and a heap block of its own on

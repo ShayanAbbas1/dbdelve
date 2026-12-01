@@ -2878,6 +2878,21 @@ fn cell(value: &Bson) -> Cell {
     })
 }
 
+/// Containers and legacy BSON types already have Extended JSON cell text.
+pub(super) fn json_cell(text: &str, tag: &str) -> Option<serde_json::Value> {
+    if tag == "string" {
+        return None;
+    }
+    if text.starts_with(['{', '[']) {
+        return serde_json::from_str(text).ok();
+    }
+    let value = mql::coerce(text, Some(tag)).ok()?;
+    match value {
+        Value::ObjectId(None) => None,
+        value => Some(typed_json(&bson(&value).ok()?)),
+    }
+}
+
 /// Relaxed Extended JSON, except that a long and a whole double keep their
 /// canonical wrappers. Relaxed spells both as a bare number, which reads back
 /// -- by Extended JSON's rules and the shell's alike -- as an int, so editing

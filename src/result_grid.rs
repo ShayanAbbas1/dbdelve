@@ -1852,6 +1852,30 @@ impl ResultGrid {
             == Some(&db::MISSING)
     }
 
+    pub(crate) fn has_json_rows(&self) -> bool {
+        self.engine.has_json_rows(&self.result)
+    }
+
+    /// The fetched row in the grid's current order, including hidden columns.
+    pub(crate) fn json_row(&self, row: usize) -> Option<String> {
+        let values = self.result.rows.get(row)?;
+        let fields = export::json_keys(&self.result.columns)
+            .into_iter()
+            .zip(values.iter())
+            .enumerate()
+            .filter(|(col, _)| !self.missing(row, *col))
+            .map(|(col, (key, value))| {
+                (
+                    key,
+                    value.map(|text| self.engine.json_cell(text, self.cell_type(row, col))),
+                )
+            });
+        let mut json = Vec::new();
+        serde::Serializer::collect_map(&mut serde_json::Serializer::pretty(&mut json), fields)
+            .expect("writing to memory never fails");
+        Some(String::from_utf8(json).expect("JSON is UTF-8"))
+    }
+
     /// Every column of one row, named, typed where the type is known, and
     /// carrying the value itself rather than the string the column had room
     /// for -- the staged one where the cell has an edit pending, as the grid
@@ -5271,6 +5295,81 @@ mod tests {
             name: name.into(),
             data_type: Some(data_type.into()),
         }
+    }
+
+    #[test]
+    fn an_empty_document_cursor_still_has_a_json_result() {
+        let grid = ResultGrid::new(QueryResult::default(), Mode::ReadOnly);
+        assert!(!grid.has_json_rows());
+        assert!(grid.with_engine(db::Engine::MongoDb).has_json_rows());
+    }
+
+    #[test]
+    fn json_rows_keep_each_documents_types_and_skip_absent_fields() {
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: ["_id", "payload", "extra"].map(column).into(),
+                rows: vec![
+                    db::Row::new([
+                        Some("0123456789abcdef01234567"),
+                        Some(r#"{"a":[1,true]}"#),
+                        None,
+                    ])
+                    .unwrap(),
+                    db::Row::new([Some("7"), Some(r#"{"a":[1,true]}"#), None]).unwrap(),
+                ],
+                cell_types: vec![
+                    vec!["objectId", "object", db::MISSING],
+                    vec!["long", "string", "null"],
+                ],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let read =
+            |row| serde_json::from_str::<serde_json::Value>(&grid.json_row(row).unwrap()).unwrap();
+        assert_eq!(
+            read(0),
+            serde_json::json!({
+                "_id": {"$oid": "0123456789abcdef01234567"}, "payload": {"a": [1, true]}
+            })
+        );
+        assert_eq!(
+            read(1),
+            serde_json::json!({
+                "_id": {"$numberLong":"7"}, "payload": r#"{"a":[1,true]}"#, "extra": null
+            })
+        );
+        assert!(grid.json_row(2).is_none());
+    }
+
+    #[test]
+    fn json_rows_keep_sql_column_order_duplicate_names_and_exact_numbers() {
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![
+                    typed("v", "numeric"),
+                    typed("v", "JSONB"),
+                    typed("v_2", "text"),
+                ],
+                rows: vec![
+                    db::Row::new([
+                        Some("123456789012345678901234567890.50"),
+                        Some(r#"{"n":1.50,"n":2}"#),
+                        Some("[1.50]"),
+                    ])
+                    .unwrap(),
+                ],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::Postgres);
+        assert_eq!(
+            grid.json_row(0).unwrap(),
+            "{\n  \"v\": 123456789012345678901234567890.50,\n  \"v_3\": {\"n\":1.50,\"n\":2},\n  \"v_2\": \"[1.50]\"\n}"
+        );
     }
 
     #[test]
