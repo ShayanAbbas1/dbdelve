@@ -156,7 +156,7 @@ fn unbracketed(host: &str) -> &str {
 }
 
 /// Why `host` cannot be asked of a proxy, if it cannot.
-fn target_error(host: &str, port: u16) -> Option<String> {
+pub(crate) fn target_error(host: &str, port: u16) -> Option<String> {
     if host.is_empty()
         || host.starts_with('/')
         || host

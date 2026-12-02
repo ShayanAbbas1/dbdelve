@@ -19,7 +19,7 @@ use crate::{
         ConnectionConfig, Driver, Engine, ExternalConfig, Fields, MongoConfig, PasswordCommand,
         Plugin, PostgresConfig, Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode,
         SsmTunnel, Target, check_time_zone, odbc_string,
-        proxy::{Proxy, ProxyKind},
+        proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
     session::{Behaviour, Depth, MAX_IDLE_TIMEOUT, MAX_KEEP_ALIVE, MIN_KEEP_ALIVE, Profile},
@@ -1217,10 +1217,21 @@ impl ConnectionForm {
         if server.ssm.is_some() && (server.host.starts_with('/') || server.port == Some(0)) {
             return Err("SSM requires a TCP host and a nonzero database port.".into());
         }
-        match self.target().ssh_socket_error(&server) {
-            Some(error) => Err(error),
-            None => Ok(server),
+        if let Some(error) = self.target().ssh_socket_error(&server) {
+            return Err(error);
         }
+        if server.proxy.is_some()
+            && let Some(error) = proxy::target_error(
+                &server.host,
+                server
+                    .port
+                    .or(self.engine.default_port())
+                    .unwrap_or_default(),
+            )
+        {
+            return Err(error);
+        }
+        Ok(server)
     }
 }
 

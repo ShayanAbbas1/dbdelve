@@ -306,7 +306,9 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
   and a proxy rather than picking one. SSH through a proxy is
   `~/.ssh/config`'s `ProxyCommand` (`nc -X 5 -x proxy:1080 %h %p`), which the
   system `ssh` already reads. A Postgres `/` Host is refused through a proxy
-  (`ssh_socket_error`): the socket bridge is SSH's.
+  (`ssh_socket_error`): the socket bridge is SSH's. On every engine the form
+  refuses at Save and Test the socket or host list connect would
+  (`proxy::target_error`), as it does for SSM.
 - **The TLS refusals are the tunnels'**, each message naming "a proxy"
   (`ServerConfig::transport`): MySQL and Redis refuse `verify-full`, MongoDB
   refuses `verify-ca`, `verify-full`, a seed list and an SRV name; Postgres,

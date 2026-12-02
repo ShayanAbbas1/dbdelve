@@ -13730,6 +13730,45 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn the_form_refuses_what_a_proxy_cannot_reach(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let config = ConnectionConfig::MySql(crate::db::ServerConfig {
+            host: "db.internal".into(),
+            user: "reader".into(),
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "proxy.example.test".into(),
+                port: 1080,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Proxied".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let form = ConnectionForm::editing(profile, window, cx);
+            assert!(form.config(cx).is_ok());
+            let refused = "A proxy reaches one TCP host and port: a Unix socket or a list of \
+                           hosts cannot be reached through it.";
+            for host in ["/tmp/mysql.sock", "db1.internal,db2.internal"] {
+                form.host
+                    .update(cx, |input, cx| input.set_value(host, window, cx));
+                assert_eq!(form.config(cx).unwrap_err(), refused, "{host}");
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
 /// Turning the proxy off with the keyboard in its password takes that row
 /// away, so the keyboard goes to Password rather than nowhere.
 #[gpui::test]
