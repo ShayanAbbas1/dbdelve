@@ -85,8 +85,8 @@ InterSystems IRIS, Microsoft Access and more. See
   ![The theme picker, with themes imported from Zed and VS Code and the import commands below them](assets/screenshots/themes.png)
 
 - **Bring your connections with you.** Import every saved connection,
-  passwords, SSH and proxy settings included, from DBeaver, or TablePlus on
-  macOS.
+  passwords and SSH settings included, from DBeaver or TablePlus on macOS,
+  and DBeaver's SOCKS proxy too.
 - **Organize your connections into projects,** and jump to any of them from
   the palette, or disconnect back to a home screen that lists them all.
 

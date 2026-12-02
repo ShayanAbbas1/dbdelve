@@ -295,10 +295,10 @@ curves, and hover states are instant. These things move:
   clock and curve (`Part::Form`, read off `ConnectionForm::opened`), over the
   same contours, which fade in only when the welcome surface was not already
   showing them (`ConnectionForm::backdrop_shown`). It stops asking for frames
-  at `form_entrance_ms`, and `reduce_motion` skips it. Its SSH, AWS SSM and
-  Proxy rows settle in once over 220ms when that transport is picked under
-  Tunnel (`revealed`, keyed `ssh-reveal`, `ssm-reveal` or `proxy-reveal` and
-  the row, so switching transports replays the entrance). Neither repeats.
+  at `form_entrance_ms`, and `reduce_motion` skips it. Its tunnel rows (SSH,
+  AWS SSM, Proxy) settle in once over 220ms when a transport is picked
+  (`revealed`, keyed by transport and row, so switching transports replays
+  the entrance). Neither repeats.
 
 Anything else that moves needs raising first, and a second repeating animation
 means building the shared throttled clock and moving both onto it.

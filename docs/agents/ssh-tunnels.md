@@ -285,10 +285,8 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
 
 - **A loopback forwarder, not a stream handed to each driver.** The proxy
   listens on `127.0.0.1:0` and relays each accepted socket through the proxy,
-  so every engine that already dials `Tunnel::dial` (Postgres, MySQL, SQL
-  Server, Redis, MongoDB, ClickHouse, an ODBC string through its rewrite)
-  takes it with no driver work, and every TLS-name decision above holds
-  unchanged. Per-driver streams would mean a connector per driver, and the
+  so every engine that already dials `Tunnel::dial` takes it with no driver
+  work, and every TLS-name decision above holds unchanged. Per-driver streams would mean a connector per driver, and the
   ODBC bridge, in another process, has none to give.
 - **The database's name goes to the proxy unresolved** (SOCKS5 address type
   3, or the IP type for a literal; CONNECT's `host:port`, IPv6 bracketed). The
@@ -299,7 +297,8 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
   RFC 1929 username and password offered only when a user is set, and
   CONNECT with Basic. Each is a page of code, where a crate would be another
   pin to audit for what it resolves locally and how it times out. Every SOCKS reply code
-  and HTTP status is said by name. Bytes after CONNECT's header belong to the
+  is said in words; an HTTP status by its number, except the 407 and 401 of
+  a login. Bytes after CONNECT's header belong to the
   database and are forwarded, not dropped; a header ended by bare LFs is
   accepted, as RFC 9112 lets a recipient.
 - **One way in per profile.** `tunnel::selected` refuses any two of SSH, SSM
@@ -363,8 +362,8 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
   edit that drops the proxy or its user deletes it, once `profiles.toml` is
   written (`drops_saved_proxy_password`); only a proxy with a user can have
   one, so no other edit touches the Keychain, which on Linux without a
-  Secret Service fails even a delete of nothing. A delete that fails is not
-  retried by a later save. On macOS the vault is written as version 2 only
+  Secret Service fails even a delete of nothing. A delete that fails, or is
+  skipped because that write failed, is not retried by a later save. On macOS the vault is written as version 2 only
   while it holds a proxy password: a version 1 build refuses an unknown
   field, and with it every password in the vault, so a downgrade costs
   nothing until a proxy password exists, and then says why. Deleting the

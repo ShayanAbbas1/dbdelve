@@ -118,15 +118,12 @@ pick it up.
 ## Proxies, for the live_proxy_ tests
 
 The SOCKS5 proxy is the bastion itself: `proxy::live_socks5` runs
-`ssh -F $dbdelve_SSH_CONFIG -N -D 127.0.0.1:<free port> dbdelve-bastion`,
-waits for the port, and kills ssh on drop, so it needs nothing beyond what the
-`live_ssh_*` tests do. The HTTP proxy is compose's `http-proxy`, tinyproxy
-built from `dev/proxy/` on alpine with its config baked in, on 58888, behind
-Basic credentials `dbdelve`/`dbdelve`: `dbdelve_HTTP_PROXY_URL` is
-`http://dbdelve:dbdelve@127.0.0.1:58888`. tinyproxy allows `CONNECT` to 443
-and 563 alone unless told otherwise, so its config allows exactly 5432, the
-port the tests reach `postgres` on; a test through it to another engine adds
-that engine's port there. Both proxies reach the databases by service name,
+`ssh -N -D` to a free port, so it needs nothing beyond what the `live_ssh_*`
+tests do. The HTTP proxy is compose's `http-proxy`, tinyproxy built from
+`dev/proxy/` behind Basic credentials, reached through
+`dbdelve_HTTP_PROXY_URL`. Without a `ConnectPort` line tinyproxy allows every
+port, so its config allows exactly 5432, the port the tests reach `postgres`
+on; a test through it to another engine adds that engine's port there. Both proxies reach the databases by service name,
 which this machine cannot resolve, so the tests also prove the name is sent
 unresolved. `cargo test live_proxy_ -- --ignored` runs them with the stack up
 and `dev/ssh/setup.sh` run.
