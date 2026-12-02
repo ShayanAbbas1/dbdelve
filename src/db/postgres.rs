@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -19,12 +20,13 @@ use crate::tls;
 use super::ssh::{self, Bridged, SocketBridge};
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
-    ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, Feed, Fetch,
-    GraphCancel, QueryResult, Reference, RelationKind, Row, RowBuilder, RowMatch, SchemaGraph,
-    Sending, ServerConfig, Sizes, Stopped, Structure, VerifiedStep, assemble_catalog,
-    assemble_databases, assemble_foreign_keys, assemble_references, assemble_schema_graph,
-    assemble_sequences, assemble_sizes, assemble_structure, create_table, non_utf8_error,
-    optional_cell, plain_error, required_cell, terminated,
+    ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, ExportDdl, Feed, Fetch,
+    GraphCancel, Properties, QueryResult, Reference, RelationKind, Row, RowBuilder, RowMatch,
+    SchemaGraph, Sending, Sequences, ServerConfig, Sizes, Stopped, Structure, VerifiedStep,
+    assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
+    assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, create_table,
+    non_utf8_error, optional_cell, plain_error, required_cell, split_foreign_keys, terminated,
+    time_zone_statement,
 };
 
 mod pgpass;
@@ -672,6 +674,8 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             ssm: None,
             ssh: None,
             schema: None,
+            time_zone: None,
+            properties: Properties::default(),
         },
         service,
     })
@@ -701,7 +705,19 @@ fn connection_string(server: &ServerConfig) -> String {
     // Without this the driver waits out the OS SYN retry budget, so a host
     // that resolves but drops packets pins the UI in "Connecting…" for
     // minutes with no cancel.
-    parts.push(format!("connect_timeout={CONNECT_TIMEOUT_SECONDS}"));
+    // The profile's own number replaces it, never adds a second key.
+    parts.push(format!(
+        "connect_timeout={}",
+        server
+            .properties
+            .connect_timeout
+            .map_or(CONNECT_TIMEOUT_SECONDS, u64::from)
+    ));
+    // Shown in `pg_stat_activity` for the session. Never in `options`, which
+    // carries the statement timeout.
+    if let Some(name) = &server.properties.application_name {
+        parts.push(format!("application_name={}", quote(name)));
+    }
     if server.statement_timeout > 0 {
         // A session default set once, here, rather than a `SET` prepended to
         // the user's submission -- see `ServerConfig::statement_timeout`. It
@@ -751,15 +767,33 @@ fn set_search_path_sql(schema: Option<&str>) -> String {
     )
 }
 
+/// The profile's startup statements on `client`, in the order written, rows
+/// discarded. The first error stops the rest.
+fn replay(client: &mut Client, startup: &[String]) -> Result<(), DbError> {
+    let Client { client, driver, .. } = client;
+    startup.iter().try_for_each(|statement| {
+        driver
+            .block_on(client.simple_query(statement))
+            .and_then(|done| done)
+            .map(|_| ())
+            .map_err(|error| query_error(&error, statement))
+    })
+}
+
 /// A `SET` after connecting rather than a startup option: PgBouncer and other
 /// poolers refuse a connection that sends `options` at all.
 fn set_search_path(client: &mut Client, schema: Option<&str>) -> Result<(), DbError> {
-    let set = set_search_path_sql(schema);
+    apply_search_path(client, &set_search_path_sql(schema))
+}
+
+/// Sends `set`, a guarded `set_config` of the `search_path`, and refuses when
+/// the guard answered no row: a transaction is open and the path is another.
+fn apply_search_path(client: &mut Client, set: &str) -> Result<(), DbError> {
     let Client { client, driver, .. } = client;
     let messages = driver
-        .block_on(client.simple_query(&set))
+        .block_on(client.simple_query(set))
         .and_then(|done| done)
-        .map_err(|error| query_error(&error, &set))?;
+        .map_err(|error| query_error(&error, set))?;
     match messages
         .iter()
         .any(|message| matches!(message, SimpleQueryMessage::Row(_)))
@@ -771,6 +805,47 @@ fn set_search_path(client: &mut Client, schema: Option<&str>) -> Result<(), DbEr
     }
 }
 
+/// What puts a session back on the `search_path` a bound run with no schema
+/// expects: the one it held once its startup script ran. The captured text is
+/// the server's own stored value, which it already accepted, so it is set back
+/// verbatim. Guarded as [`set_search_path_sql`] is: inside a transaction block
+/// it sets nothing and answers only when the path is already the one it would
+/// set.
+fn put_back_search_path_sql(path: &str) -> String {
+    let path = path.replace('\\', r"\\").replace('\'', "''");
+    format!(
+        "SELECT CASE WHEN outside THEN pg_catalog.set_config('search_path', path, false) END \
+         FROM (SELECT E'{path}' AS path, \
+         pg_catalog.transaction_timestamp() = pg_catalog.statement_timestamp() AS outside) \
+         AS wanted WHERE outside OR pg_catalog.current_setting('search_path') = path"
+    )
+}
+
+/// The session back on the `search_path` a bound run with no schema expects:
+/// the one it held after its startup script ran, or its own default where it
+/// ran none.
+fn put_back_search_path(client: &mut Client, after_startup: Option<&str>) -> Result<(), DbError> {
+    match after_startup {
+        None => set_search_path(client, None),
+        Some(path) => apply_search_path(client, &put_back_search_path_sql(path)),
+    }
+}
+
+/// The `search_path` `client` holds now, for putting a session back on what a
+/// startup script left. A failed read fails the open like the script's own
+/// error: a connect never promises a `search_path` it cannot put back.
+fn read_search_path(client: &mut Client) -> Result<Option<String>, DbError> {
+    let read = "SELECT pg_catalog.current_setting('search_path')";
+    let Client { client, driver, .. } = client;
+    let messages = driver
+        .block_on(client.simple_query(read))
+        .and_then(|done| done)
+        .map_err(|error| query_error(&error, read))?;
+    Ok(messages.into_iter().find_map(|message| match message {
+        SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+        _ => None,
+    }))
+}
 /// The server's own name, which TLS verifies, dialled at the tunnel's address
 /// through `hostaddr`, which the certificate check never sees.
 /// An empty `dbname` would have the server pick the user's name, often a
@@ -1048,6 +1123,36 @@ pub struct Connection {
     server: Arc<Mutex<ServerConfig>>,
     /// A Cancel for this session's schema graph read ([`Self::schema_graph`]).
     graph: GraphCancel,
+    /// The statements the profile's gated startup script came to, replayed in
+    /// [`Self::connect`] on every session opened for the user. Empty until
+    /// [`Self::with_startup`] sets it.
+    startup: Arc<[String]>,
+    /// The `search_path` this session held once its startup script ran on it.
+    /// A bound run that picks no schema puts the session back on it. `None`
+    /// where no script ran, and `RESET` does the job there.
+    after_startup_search_path: Option<String>,
+    /// Whether the profile holds this connection to reads
+    /// ([`super::Connection::set_read_only`]): every session opened for it
+    /// from here on takes the hold before the startup script replays, so the
+    /// script never runs unheld. Shared with the sessions opened beside it.
+    held: Arc<AtomicBool>,
+    /// Whether the server keeps an inherit option per membership (Postgres 16
+    /// on). Fixed for the server's life, so the role reads probe it once; the
+    /// password probe is not kept, as `SET ROLE` changes what the session may read.
+    per_membership: Arc<OnceLock<bool>>,
+}
+
+/// What `cell` holds, or what `probe` learns and `cell` then keeps. A failed
+/// probe keeps nothing, so the next read asks again.
+fn cached_once(
+    cell: &OnceLock<bool>,
+    probe: impl FnOnce() -> Result<bool, DbError>,
+) -> Result<bool, DbError> {
+    if let Some(known) = cell.get() {
+        return Ok(*known);
+    }
+    let learned = probe()?;
+    Ok(*cell.get_or_init(|| learned))
 }
 
 #[derive(Clone)]
@@ -1068,10 +1173,15 @@ impl Connection {
         match &server.ssh {
             Some(ssh) if server.host.starts_with('/') => {
                 let bridge = SocketBridge::new(ssh, &socket_path(server))?;
-                Self::connect(server, Route::Socket(Arc::new(bridge)))
+                Self::connect(server, Route::Socket(Arc::new(bridge)), &[], false)
             }
             _ => tunnelled(server, DEFAULT_PORT, |tunnel| {
-                Self::connect(server, tunnel.map_or(Route::Direct, Route::Tunnel))
+                Self::connect(
+                    server,
+                    tunnel.map_or(Route::Direct, Route::Tunnel),
+                    &[],
+                    false,
+                )
             }),
         }
     }
@@ -1087,11 +1197,35 @@ impl Connection {
         std::thread::spawn(move || this.aside(Duration::ZERO, |_| Some(())));
     }
 
-    fn connect(server: &ServerConfig, route: Route) -> Result<Self, DbError> {
-        server.forgetting_on_failure(Engine::Postgres, Self::sign_in(server, route))
+    /// A session at `server`, `held` to reads before `startup` replays.
+    fn connect(
+        server: &ServerConfig,
+        route: Route,
+        startup: &[String],
+        held: bool,
+    ) -> Result<Self, DbError> {
+        server.forgetting_on_failure(
+            Engine::Postgres,
+            Self::sign_in(server, route, startup, held),
+        )
     }
 
-    fn sign_in(server: &ServerConfig, route: Route) -> Result<Self, DbError> {
+    /// What [`super::Connection::set_read_only`] just set on this session,
+    /// for the sessions opened from here on to take too.
+    pub(super) fn remember_hold(&self, read_only: bool) {
+        self.held.store(read_only, Ordering::SeqCst);
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    fn sign_in(
+        server: &ServerConfig,
+        route: Route,
+        startup: &[String],
+        held: bool,
+    ) -> Result<Self, DbError> {
         let connector = tls::connector(server.sslmode, server.root_certificate.as_deref())
             .map_err(|message| DbError {
                 message,
@@ -1173,9 +1307,29 @@ impl Connection {
                 });
         let pid = row.as_ref().and_then(|row| row.get(0)?.parse().ok());
         let current_schema = row.and_then(|row| row.get(1).map(str::to_string));
+        // Before the pick and the script, so a zone the script sets wins. A
+        // `SET` after connecting, not a startup option, as the pick is.
+        if let Some(statement) = server
+            .time_zone
+            .as_deref()
+            .and_then(|zone| time_zone_statement(Engine::Postgres, zone))
+        {
+            replay(&mut client, &[statement])?;
+        }
         if let Some(schema) = &server.schema {
             set_search_path(&mut client, Some(schema))?;
         }
+        // Before the script: a function call the gate reads as a read is one
+        // only because the hold stops its writes.
+        if held && let Some(hold) = super::read_only_statement(Engine::Postgres, true) {
+            replay(&mut client, &[hold.to_string()])?;
+        }
+        // After the schema pick, so a `search_path` the script sets wins.
+        replay(&mut client, startup)?;
+        let after_startup_search_path = match startup.is_empty() {
+            true => None,
+            false => read_search_path(&mut client)?,
+        };
 
         Ok(Self {
             cancel: client.client.cancel_token(),
@@ -1188,7 +1342,33 @@ impl Connection {
             route,
             server: Arc::new(Mutex::new(server.clone())),
             graph: GraphCancel::default(),
+            startup: startup.into(),
+            after_startup_search_path,
+            held: Arc::new(AtomicBool::new(held)),
+            per_membership: Arc::default(),
         })
+    }
+
+    /// Runs `statements` now on this session and keeps them for every session
+    /// this connection opens from here on. The first error stops the rest.
+    pub fn with_startup(mut self, statements: Vec<String>) -> Result<Self, DbError> {
+        let mut client = self.client.lock().map_err(|_| DbError {
+            message: "The connection is unavailable after an earlier internal failure.".into(),
+            position: None,
+        })?;
+        replay(&mut client, &statements)?;
+        let after_startup = match statements.is_empty() {
+            true => None,
+            false => read_search_path(&mut client)?,
+        };
+        drop(client);
+        self.after_startup_search_path = after_startup;
+        self.startup = statements.into();
+        // One opened before the script was known has not run it.
+        if let Ok(mut side) = self.side.lock() {
+            *side = None;
+        }
+        Ok(self)
     }
 
     fn server(&self) -> ServerConfig {
@@ -1246,8 +1426,26 @@ impl Connection {
         Ok(Self {
             side: self.side.clone(),
             server: self.server.clone(),
-            ..Self::connect(&self.server(), self.route.clone())?
+            held: self.held.clone(),
+            ..Self::connect(
+                &self.server(),
+                self.route.clone(),
+                &self.startup,
+                self.held(),
+            )?
         })
+    }
+
+    /// [`Self::alongside`] with an empty `search_path`, for reading text meant
+    /// to run on another session. The catalog's functions (`format_type`,
+    /// `pg_get_expr`, `pg_get_constraintdef`, `pg_get_indexdef`) name a schema
+    /// only where the path does not reach it, and the path here would start
+    /// with the profile's schema; empty, every name they write is qualified,
+    /// as pg_dump reads them.
+    pub fn alongside_unpathed(&self) -> Result<Self, DbError> {
+        let own = self.alongside()?;
+        own.internal_query("SELECT pg_catalog.set_config('search_path', '', false)")?;
+        Ok(own)
     }
 
     /// A session on `database`, for the (connection, database) pair: a new
@@ -1266,7 +1464,29 @@ impl Connection {
                 ..self.server()
             },
             self.route.clone(),
+            &self.startup,
+            self.held(),
         )
+    }
+
+    /// This side session with its bound back after the startup script ran on
+    /// it: the script is the user's text and may `SET statement_timeout` away
+    /// the 2 seconds the connection string gave it, which bounds every
+    /// describe and size read on it. In the same milliseconds the startup
+    /// option sends.
+    fn with_side_bound(self) -> Result<Self, DbError> {
+        if !self.startup.is_empty() {
+            let bound = format!(
+                "SET statement_timeout = {}",
+                u64::from(SIDE_TIMEOUT_SECONDS) * 1_000
+            );
+            let mut client = self.client.lock().map_err(|_| DbError {
+                message: "The connection is unavailable after an earlier internal failure.".into(),
+                position: None,
+            })?;
+            replay(&mut client, &[bound])?;
+        }
+        Ok(self)
     }
 
     /// A poisoned mutex counts: every later statement would fail on it too.
@@ -1274,6 +1494,47 @@ impl Connection {
         self.client
             .lock()
             .map_or(true, |client| client.client.is_closed())
+    }
+
+    /// One `SELECT 1` on the session. A statement holding the client is the
+    /// session in use, so the ping is skipped, never queued behind it; a
+    /// poisoned lock is a session every later statement would fail on, as
+    /// [`Connection::is_lost`] counts it. `idle` is asked once the session is
+    /// held, and a `false` skips it too: a `BEGIN` that landed since the
+    /// round was set has a transaction open, whose snapshot a ping would take.
+    /// One with no answer within [`super::PING_WITHIN`] closes the
+    /// connection before letting go of it, so the next statement finds it
+    /// lost rather than waiting behind the ping on a socket gone quiet.
+    pub fn ping(&self, idle: &dyn Fn() -> bool) -> Result<(), DbError> {
+        let mut client = match self.client.try_lock() {
+            Ok(client) => client,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(plain_error("The connection is closed.".into()));
+            }
+        };
+        if !idle() {
+            return Ok(());
+        }
+        let ping = "SELECT 1";
+        let Client { client, driver, .. } = &mut *client;
+        // The timer is made inside the runtime, which has the clock it reads.
+        let answered = driver.block_on(async {
+            tokio::time::timeout(super::PING_WITHIN, client.simple_query(ping)).await
+        });
+        match answered {
+            Ok(Ok(done)) => done.map(|_| ()).map_err(|error| query_error(&error, ping)),
+            Ok(Err(_)) => {
+                // Dropping the connection closes the client with it.
+                driver.connection = None;
+                Err(plain_error(format!(
+                    "The server did not answer a keep-alive within {} seconds, so the \
+                     connection was closed.",
+                    super::PING_WITHIN.as_secs()
+                )))
+            }
+            Err(error) => Err(query_error(&error, ping)),
+        }
     }
 
     /// Cancellation is advisory and racy by the driver's own admission: the
@@ -1324,8 +1585,9 @@ impl Connection {
     }
 
     /// [`Self::query`] for a tab bound to this session's database: `schema`
-    /// goes first on the `search_path`, or the session's own default is put
-    /// back where the tab binds none, before the statement and under the lock
+    /// goes first on the `search_path`, or the session is put back on the one
+    /// it held after its startup script ran (its own default where it ran
+    /// none) where the tab binds none, before the statement and under the lock
     /// that runs it. A statement of another tab, or one of the user's own,
     /// may have moved it since, and two tabs bound to different schemas of one
     /// database share this session, so applying and running as two
@@ -1550,8 +1812,15 @@ impl Connection {
             position: None,
         })?;
         let held = fetch.hold()?;
-        if let Some(schema) = bound {
-            set_search_path(&mut client, schema).map_err(super::unplaced)?;
+        match bound {
+            Some(Some(schema)) => {
+                set_search_path(&mut client, Some(schema)).map_err(super::unplaced)?
+            }
+            Some(None) => {
+                put_back_search_path(&mut client, self.after_startup_search_path.as_deref())
+                    .map_err(super::unplaced)?
+            }
+            None => {}
         }
         let (mut result, commands) = self.ran(&mut client, sql, typed, fetch, bound)?;
 
@@ -1652,7 +1921,9 @@ impl Connection {
                 statement_timeout: SIDE_TIMEOUT_SECONDS,
                 ..self.server()
             };
-            *side = Self::connect(&server, self.route.clone()).ok();
+            *side = Self::connect(&server, self.route.clone(), &self.startup, self.held())
+                .and_then(|side| side.with_side_bound())
+                .ok();
         }
         ask(side.as_ref()?)
     }
@@ -1780,7 +2051,12 @@ impl Connection {
     /// waiting on a relation's lock never holds the mutex a user's query waits
     /// on. The side connection is dropped on return.
     pub fn sizes(&self) -> Result<Sizes, DbError> {
-        let side = Self::connect(&self.server(), self.route.clone())?;
+        let side = Self::connect(
+            &self.server(),
+            self.route.clone(),
+            &self.startup,
+            self.held(),
+        )?;
         assemble_sizes(side.internal_query(SIZES_SQL)?)
     }
 
@@ -1825,6 +2101,82 @@ impl Connection {
         })
     }
 
+    /// Whether the connection may read passwords (`pg_authid`), and whether
+    /// the server keeps an inherit option per membership (Postgres 16 on).
+    fn role_catalog(&self) -> Result<(bool, bool), DbError> {
+        let probe = self.internal_query(
+            "SELECT CASE WHEN pg_catalog.has_table_privilege('pg_catalog.pg_authid', 'SELECT')
+                 THEN 'y' ELSE 'n' END AS passwords,
+                 CASE WHEN pg_catalog.current_setting('server_version_num')::int >= 160000
+                 THEN 'y' ELSE 'n' END AS per_membership",
+        )?;
+        let row = probe.rows.first().cloned().unwrap_or_default();
+        let per_membership = required_cell(&probe, &row, "per_membership")? == "y";
+        _ = self.per_membership.set(per_membership);
+        Ok((
+            required_cell(&probe, &row, "passwords")? == "y",
+            per_membership,
+        ))
+    }
+
+    /// [`Self::role_catalog`]'s second answer, asked of the server once.
+    fn per_membership(&self) -> Result<bool, DbError> {
+        cached_once(&self.per_membership, || Ok(self.role_catalog()?.1))
+    }
+
+    pub fn roles(&self) -> Result<super::roles::Roles, DbError> {
+        use super::roles::{assemble_roles, memberships_sql, roles_sql};
+        let (passwords, per_membership) = self.role_catalog()?;
+        let roles = self.internal_query(&roles_sql(passwords))?;
+        let memberships = self.internal_query(&memberships_sql(per_membership))?;
+        assemble_roles(&roles, &memberships)
+    }
+
+    pub fn object_grants(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Result<super::roles::ObjectGrants, DbError> {
+        use super::roles::{RELATION_GRANTS_SQL, assemble_grants};
+        let grants = self.internal_query(&structure_sql(RELATION_GRANTS_SQL, schema, name))?;
+        assemble_grants(&grants, self.roles()?)
+    }
+
+    pub fn role_reach(&self, name: &str) -> Result<super::roles::Reach, DbError> {
+        use super::roles::{assemble_reach, owns_sql, reach_sql};
+        let per_membership = self.per_membership()?;
+        let reach = self.internal_query(&reach_sql(name, per_membership))?;
+        let owns = self.internal_query(&owns_sql(name, per_membership))?;
+        assemble_reach(&reach, &owns)
+    }
+
+    pub fn role_grants(&self, name: &str) -> Result<super::roles::RoleGrants, DbError> {
+        use super::roles::{assemble_role_grants, owns_sql, role_grants_sql, schema_access_sql};
+        let per_membership = self.per_membership()?;
+        let held = self.internal_query(&role_grants_sql(name, per_membership))?;
+        let schemas = self.internal_query(&schema_access_sql(name, per_membership))?;
+        let owns = self.internal_query(&owns_sql(name, per_membership))?;
+        assemble_role_grants(&held, &schemas, &owns)
+    }
+
+    /// What the role `name` holds on every database of the server.
+    pub fn role_access(&self, name: &str) -> Result<super::roles::RoleAccess, DbError> {
+        use super::roles::{assemble_role_access, database_access_sql};
+        let per_membership = self.per_membership()?;
+        assemble_role_access(&self.internal_query(&database_access_sql(name, per_membership))?)
+    }
+
+    pub fn role_reports(
+        &self,
+        roles: &super::roles::Roles,
+    ) -> Result<super::roles::Reports, DbError> {
+        use super::roles::{PUBLIC_GRANTS_SQL, SESSIONS_SQL, UNUSED_ROLES_SQL, assemble_reports};
+        let public = self.internal_query(PUBLIC_GRANTS_SQL)?;
+        let unused = self.internal_query(UNUSED_ROLES_SQL)?;
+        let sessions = self.internal_query(SESSIONS_SQL)?;
+        assemble_reports(roles, &public, &unused, &sessions)
+    }
+
     /// A view's options are its `WITH (…)`, its check option among them.
     ///
     /// ponytail: a partition is written as a table of its own, without its
@@ -1834,6 +2186,327 @@ impl Connection {
     /// populated. `relpartbound`, `attfdwoptions`, `pg_get_serial_sequence`
     /// and `relispopulated` are where each is.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
+        Ok(self.render_ddl(schema, relation, kind, false)?.create)
+    }
+
+    /// A table's DDL with its foreign keys left to statements of their own.
+    ///
+    /// A table in an inheritance is refused: its DDL writes no `INHERITS` or
+    /// `PARTITION OF`, so a child would come back on its own, and a parent's
+    /// rows are read without `ONLY`, so they hold every child's too, which a
+    /// file holding the children as well writes twice. The partitions of a
+    /// partitioned table in the schema never reach here; a partition whose
+    /// parent is in another schema, and old-style inheritance, do.
+    ///
+    /// ponytail: refused rather than written. The upgrade is `INHERITS` (or
+    /// `PARTITION OF … FOR VALUES` from `relpartbound`) in the DDL and `ONLY`
+    /// on a parent's rows.
+    pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
+        let name = Engine::Postgres.qualified(schema, relation);
+        let family = self.internal_query(&format!(
+            "SELECT
+                 (SELECT pg_catalog.string_agg(
+                      parent_namespace.nspname || '.' || parent.relname, ', '
+                      ORDER BY parent_namespace.nspname, parent.relname)
+                  FROM pg_catalog.pg_inherits AS inheritance
+                  JOIN pg_catalog.pg_class AS parent ON parent.oid = inheritance.inhparent
+                  JOIN pg_catalog.pg_namespace AS parent_namespace
+                      ON parent_namespace.oid = parent.relnamespace
+                  WHERE inheritance.inhrelid = {0}::regclass) AS parents,
+                 (SELECT pg_catalog.string_agg(
+                      child_namespace.nspname || '.' || child.relname, ', '
+                      ORDER BY child_namespace.nspname, child.relname)
+                  FROM pg_catalog.pg_inherits AS inheritance
+                  JOIN pg_catalog.pg_class AS child ON child.oid = inheritance.inhrelid
+                  JOIN pg_catalog.pg_namespace AS child_namespace
+                      ON child_namespace.oid = child.relnamespace
+                  WHERE inheritance.inhparent = {0}::regclass) AS children",
+            Engine::Postgres.quote_literal(&name)
+        ))?;
+        let row = family.rows.first().cloned().unwrap_or_default();
+        if let Some(parents) = optional_cell(&family, &row, "parents") {
+            return Err(plain_error(format!(
+                "it inherits from {parents}, which an export does not write yet."
+            )));
+        }
+        if let Some(children) = optional_cell(&family, &row, "children") {
+            return Err(plain_error(format!(
+                "{children} inherit from it, which an export does not write yet."
+            )));
+        }
+        self.render_ddl(schema, relation, RelationKind::Table, true)
+    }
+
+    /// The sequences columns of `tables` own, as the statements that bring
+    /// them back: created before the tables whose defaults name them, set
+    /// where they stood after the rows are in.
+    ///
+    /// A sequence of the schema their defaults name that none of them owns
+    /// (one shared, or one an unexported table owns) is created and set too,
+    /// owned by nothing: its owner is not in the file. One in another schema
+    /// is that schema's to bring back.
+    ///
+    /// ponytail: a default naming an exported identity column's sequence is
+    /// refused. The upgrade is pg_dump's: the column's identity added after
+    /// the tables with `ADD GENERATED … (SEQUENCE NAME …)`, ahead of the
+    /// tables whose defaults name it.
+    pub fn export_sequences(&self, schema: &str, tables: &[String]) -> Result<Sequences, DbError> {
+        let mut sequences = Sequences::default();
+        if tables.is_empty() {
+            return Ok(sequences);
+        }
+        let names: Vec<String> = tables
+            .iter()
+            .map(|table| Engine::Postgres.quote_literal(table))
+            .collect();
+        // Not `pg_sequences`, which reads where every sequence in the database
+        // stands, so one dropped by another session meanwhile fails the read.
+        // `owned` is each sequence a column of `tables` owns, as `serial` or
+        // as an identity; `named` is each other sequence of the schema their
+        // defaults name.
+        let tables_sql = format!(
+            "table_namespace.nspname = {} AND table_class.relname IN ({})",
+            Engine::Postgres.quote_literal(schema),
+            names.join(", ")
+        );
+        // An identity column's sequence is created by its table's `CREATE`,
+        // under a name of the server's choosing and only once that table is,
+        // so a default naming it would replay against no such sequence.
+        let borrowed = self.internal_query(&format!(
+            "SELECT table_class.relname || '.' || attribute.attname AS borrower,
+                 sequence_class.relname AS sequence_name,
+                 owner_class.relname || '.' || owner_attribute.attname AS owner
+             FROM pg_catalog.pg_depend AS dependency
+             JOIN pg_catalog.pg_attrdef AS attribute_default
+                 ON attribute_default.oid = dependency.objid
+             JOIN pg_catalog.pg_class AS table_class
+                 ON table_class.oid = attribute_default.adrelid
+             JOIN pg_catalog.pg_namespace AS table_namespace
+                 ON table_namespace.oid = table_class.relnamespace
+             JOIN pg_catalog.pg_attribute AS attribute
+                 ON attribute.attrelid = table_class.oid
+                 AND attribute.attnum = attribute_default.adnum
+             JOIN pg_catalog.pg_class AS sequence_class
+                 ON sequence_class.oid = dependency.refobjid AND sequence_class.relkind = 'S'
+             JOIN pg_catalog.pg_depend AS identity
+                 ON identity.objid = sequence_class.oid AND identity.deptype = 'i'
+                 AND identity.classid = 'pg_catalog.pg_class'::regclass
+                 AND identity.refclassid = 'pg_catalog.pg_class'::regclass
+             JOIN pg_catalog.pg_class AS owner_class ON owner_class.oid = identity.refobjid
+             JOIN pg_catalog.pg_attribute AS owner_attribute
+                 ON owner_attribute.attrelid = owner_class.oid
+                 AND owner_attribute.attnum = identity.refobjsubid
+             WHERE dependency.classid = 'pg_catalog.pg_attrdef'::regclass
+                 AND dependency.refclassid = 'pg_catalog.pg_class'::regclass
+                 AND {tables_sql}
+                 AND owner_class.relnamespace = table_namespace.oid
+                 AND owner_class.relname IN ({})
+             ORDER BY 1",
+            names.join(", ")
+        ))?;
+        if let Some(row) = borrowed.rows.first() {
+            let cell = |name: &str| required_cell(&borrowed, row, name);
+            return Err(plain_error(format!(
+                "the default of {} takes its values from {}, the sequence of the identity \
+                 column {}, which the file cannot name: its table's CREATE makes it under a \
+                 name of its own. Export one of the two tables without the other.",
+                cell("borrower")?,
+                cell("sequence_name")?,
+                cell("owner")?
+            )));
+        }
+        let result = self.internal_query(&format!(
+            "WITH owned AS (
+                 SELECT dependency.objid AS sequence_oid,
+                     table_class.relname AS table_name,
+                     attribute.attname AS column_name,
+                     attribute.attnum AS position,
+                     dependency.deptype::text AS owner_kind
+                 FROM pg_catalog.pg_depend AS dependency
+                 JOIN pg_catalog.pg_class AS table_class
+                     ON table_class.oid = dependency.refobjid
+                 JOIN pg_catalog.pg_namespace AS table_namespace
+                     ON table_namespace.oid = table_class.relnamespace
+                 JOIN pg_catalog.pg_attribute AS attribute
+                     ON attribute.attrelid = table_class.oid
+                     AND attribute.attnum = dependency.refobjsubid
+                 WHERE dependency.classid = 'pg_catalog.pg_class'::regclass
+                     AND dependency.refclassid = 'pg_catalog.pg_class'::regclass
+                     AND dependency.deptype IN ('a', 'i')
+                     AND {tables_sql}
+             ), named AS (
+                 SELECT DISTINCT dependency.refobjid AS sequence_oid,
+                     NULL::name AS table_name,
+                     NULL::name AS column_name,
+                     NULL::int2 AS position,
+                     'n' AS owner_kind
+                 FROM pg_catalog.pg_depend AS dependency
+                 JOIN pg_catalog.pg_attrdef AS attribute_default
+                     ON attribute_default.oid = dependency.objid
+                 JOIN pg_catalog.pg_class AS table_class
+                     ON table_class.oid = attribute_default.adrelid
+                 JOIN pg_catalog.pg_namespace AS table_namespace
+                     ON table_namespace.oid = table_class.relnamespace
+                 WHERE dependency.classid = 'pg_catalog.pg_attrdef'::regclass
+                     AND dependency.refclassid = 'pg_catalog.pg_class'::regclass
+                     AND {tables_sql}
+                     AND dependency.refobjid NOT IN (SELECT sequence_oid FROM owned)
+                     AND dependency.refobjid IN (
+                         SELECT oid FROM pg_catalog.pg_class
+                         WHERE relnamespace = table_namespace.oid
+                     )
+             )
+             SELECT sequence_namespace.nspname AS sequence_schema,
+                 sequence_class.relname AS sequence_name,
+                 wanted.table_name,
+                 wanted.column_name,
+                 wanted.owner_kind,
+                 pg_catalog.format_type(sequence.seqtypid, NULL) AS data_type,
+                 sequence.seqstart::text AS start_value,
+                 sequence.seqmin::text AS min_value,
+                 sequence.seqmax::text AS max_value,
+                 sequence.seqincrement::text AS increment_by,
+                 sequence.seqcycle::text AS cycle,
+                 sequence.seqcache::text AS cache_size,
+                 CASE WHEN access.readable
+                     THEN pg_catalog.pg_sequence_last_value(sequence_class.oid)::text
+                 END AS last_value,
+                 access.readable::text AS readable,
+                 pg_catalog.has_sequence_privilege(sequence_class.oid, 'SELECT')::text
+                     AS selectable
+             FROM (SELECT * FROM owned UNION ALL SELECT * FROM named) AS wanted
+             JOIN pg_catalog.pg_class AS sequence_class
+                 ON sequence_class.oid = wanted.sequence_oid AND sequence_class.relkind = 'S'
+             JOIN pg_catalog.pg_namespace AS sequence_namespace
+                 ON sequence_namespace.oid = sequence_class.relnamespace
+             JOIN pg_catalog.pg_sequence AS sequence ON sequence.seqrelid = sequence_class.oid
+             CROSS JOIN LATERAL (
+                 SELECT pg_catalog.has_sequence_privilege(sequence_class.oid, 'SELECT, USAGE')
+                     AS readable
+             ) AS access
+             ORDER BY wanted.table_name NULLS LAST, wanted.position,
+                 sequence_namespace.nspname, sequence_class.relname"
+        ))?;
+        for row in &result.rows {
+            let cell = |name: &str| required_cell(&result, row, name);
+            let sequence =
+                Engine::Postgres.qualified(cell("sequence_schema")?, cell("sequence_name")?);
+            let kind = cell("owner_kind")?;
+            // `last_value` is NULL for a role that may not read the sequence,
+            // and for one whose next value is not yet taken: never used, or
+            // set by `setval(…, false)`. Only the sequence itself says where
+            // the second stands.
+            let set = match optional_cell(&result, row, "last_value") {
+                Some(last) => Some((last.to_string(), "true".to_string())),
+                None if cell("selectable")? == "true" => {
+                    let state = self.internal_query(&format!(
+                        "SELECT last_value::text AS last_value, is_called::text AS is_called \
+                         FROM {sequence}"
+                    ))?;
+                    let row = state
+                        .rows
+                        .first()
+                        .ok_or_else(|| plain_error(format!("{sequence} has no state to read.")))?;
+                    Some((
+                        required_cell(&state, row, "last_value")?.to_string(),
+                        required_cell(&state, row, "is_called")?.to_string(),
+                    ))
+                }
+                None => {
+                    sequences.unreadable.push(sequence.clone());
+                    None
+                }
+            };
+            // The definition and the value are read apart, the value from the
+            // sequence as it stands now: an `ALTER SEQUENCE` and a `setval`
+            // committed in between pair the old bounds with a value only the
+            // new ones allow, which a replay refuses.
+            if let Some((last, _)) = &set
+                && outside_bounds(last, cell("min_value")?, cell("max_value")?)
+            {
+                return Err(plain_error(format!(
+                    "{sequence} was changed while it was read: it stands at {last}, \
+                     outside the bounds read with it. Export it again."
+                )));
+            }
+            let set = set.map(|(last, called)| format!("{last}, {called}"));
+            // A sequence an identity column owns is created by its table, and
+            // a `named` one by no table at all.
+            let column_of = || -> Result<(String, String), DbError> {
+                Ok((
+                    Engine::Postgres.qualified(schema, cell("table_name")?),
+                    Engine::Postgres.quote_identifier(cell("column_name")?),
+                ))
+            };
+            if kind != "i" {
+                sequences.before_tables.push(format!(
+                    "CREATE SEQUENCE {sequence} AS {} INCREMENT BY {} MINVALUE {} MAXVALUE {} \
+                     START WITH {} CACHE {} {};",
+                    cell("data_type")?,
+                    cell("increment_by")?,
+                    cell("min_value")?,
+                    cell("max_value")?,
+                    cell("start_value")?,
+                    cell("cache_size")?,
+                    if cell("cycle")? == "true" {
+                        "CYCLE"
+                    } else {
+                        "NO CYCLE"
+                    },
+                ));
+                if kind == "a" {
+                    let (table, column) = column_of()?;
+                    sequences.owned_by.push(format!(
+                        "ALTER SEQUENCE {sequence} OWNED BY {table}.{column};"
+                    ));
+                }
+                if let Some(set) = set {
+                    sequences.values.push(format!(
+                        "SELECT pg_catalog.setval({}, {set});",
+                        Engine::Postgres.quote_literal(&sequence)
+                    ));
+                }
+            } else {
+                let (table, column) = column_of()?;
+                let start = cell("start_value")?;
+                // The table's `GENERATED … AS IDENTITY` names none of its
+                // sequence's options, so the column is given them as they were.
+                // The new sequence stands at the default start, which a
+                // descending one's bounds refuse, so it restarts in the same
+                // statement.
+                sequences.identity.push(format!(
+                    "ALTER TABLE {table} ALTER COLUMN {column} SET INCREMENT BY {} \
+                     SET MINVALUE {} SET MAXVALUE {} SET START WITH {start} RESTART WITH {start} \
+                     SET CACHE {} SET {};",
+                    cell("increment_by")?,
+                    cell("min_value")?,
+                    cell("max_value")?,
+                    cell("cache_size")?,
+                    if cell("cycle")? == "true" {
+                        "CYCLE"
+                    } else {
+                        "NO CYCLE"
+                    },
+                ));
+                if let Some(set) = set {
+                    sequences.values.push(format!(
+                        "SELECT pg_catalog.setval(pg_catalog.pg_get_serial_sequence({}, {}), {set});",
+                        Engine::Postgres.quote_literal(&table),
+                        Engine::Postgres.quote_literal(cell("column_name")?),
+                    ));
+                }
+            }
+        }
+        Ok(sequences)
+    }
+
+    fn render_ddl(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        keys_apart: bool,
+    ) -> Result<ExportDdl, DbError> {
         let name = Engine::Postgres.qualified(schema, relation);
         let view = match kind {
             RelationKind::View => Some("VIEW"),
@@ -1867,10 +2540,17 @@ impl Connection {
                     statements.push(terminated(required_cell(&indexes, row, "definition")?));
                 }
             }
-            return Ok(statements.join("\n"));
+            return Ok(ExportDdl {
+                create: statements.join("\n"),
+                foreign_keys: Vec::new(),
+            });
         }
 
         let structure = self.structure(schema, relation)?;
+        let (structure, foreign_keys) = match keys_apart {
+            true => split_foreign_keys(Engine::Postgres, schema, relation, &structure),
+            false => (structure, Vec::new()),
+        };
         let storage = self.internal_query(&structure_sql(TABLE_STORAGE_SQL, schema, relation))?;
         if storage.rows.is_empty() {
             return Err(plain_error(format!("{schema} has no relation {relation}.")));
@@ -1910,13 +2590,17 @@ impl Connection {
             (Some(key), None) => ("TABLE", format!(" PARTITION BY {key}")),
             (None, None) => ("TABLE", String::new()),
         };
-        Ok(create_table(
+        let create = create_table(
             Engine::Postgres,
             &format!("CREATE {head} {name}"),
             &structure,
             &tail,
             |index| index.definition.clone(),
-        ))
+        );
+        Ok(ExportDdl {
+            create,
+            foreign_keys,
+        })
     }
 }
 
@@ -2256,8 +2940,23 @@ fn schema_sql(template: &str, schema: &str) -> String {
 }
 
 /// A relation name is user data and can contain a quote.
+/// Whether a sequence's `value` lies outside its `minimum` and `maximum`, all
+/// as the server prints them. Text that does not read as a bigint is taken as
+/// inside: the server's, not this check's, to refuse.
+fn outside_bounds(value: &str, minimum: &str, maximum: &str) -> bool {
+    match (
+        value.parse::<i64>(),
+        minimum.parse::<i64>(),
+        maximum.parse::<i64>(),
+    ) {
+        (Ok(value), Ok(minimum), Ok(maximum)) => value < minimum || value > maximum,
+        _ => false,
+    }
+}
+
+/// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
-    super::structure_sql(super::Engine::Postgres, template, schema, relation)
+    super::structure_sql_quoted(template, schema, relation, super::postgres_literal)
 }
 
 /// What `pg_sequences` says of a sequence's definition, each as text.
@@ -2643,6 +3342,24 @@ fn io_source(error: &tokio_postgres::Error) -> Option<&std::io::Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_probe_that_succeeded_is_not_asked_again_but_a_failed_one_is() {
+        let cell = OnceLock::new();
+        let asked = std::cell::Cell::new(0);
+        let failing = || {
+            asked.set(asked.get() + 1);
+            Err(plain_error("down".into()))
+        };
+        assert!(cached_once(&cell, failing).is_err());
+        let learn = || {
+            asked.set(asked.get() + 1);
+            Ok(true)
+        };
+        assert!(cached_once(&cell, learn).unwrap());
+        assert!(cached_once(&cell, learn).unwrap());
+        assert_eq!(asked.get(), 2);
+    }
+
     use super::*;
     use crate::db::{
         ApplyOutcome, CancelToken, Drift, FetchedCell, ForeignKey, IndexKind, RelationKind,
@@ -2663,6 +3380,8 @@ mod tests {
             ssm: None,
             ssh: None,
             schema: None,
+            time_zone: None,
+            properties: Properties::default(),
         }
     }
 
@@ -2706,7 +3425,221 @@ mod tests {
             ssm: None,
             ssh: None,
             schema: None,
+            time_zone: None,
+            properties: Properties::default(),
         }
+    }
+
+    /// A counter the script bumps, so a session that ran it twice reads 2.
+    const STARTUP_COUNT: &str = "SELECT current_setting('dbdelve.n', true)";
+
+    fn startup_script() -> Vec<String> {
+        vec![
+            "SELECT set_config('dbdelve.n', \
+             (COALESCE(NULLIF(current_setting('dbdelve.n', true), ''), '0')::int + 1)::text, false)"
+                .into(),
+            "SET search_path TO pg_catalog".into(),
+        ]
+    }
+
+    fn cell(connection: &Connection, sql: &str) -> Option<String> {
+        let result = connection
+            .query(sql, Fetch::default())
+            .expect("the statement runs");
+        result.rows[0].get(0).map(str::to_string)
+    }
+
+    #[test]
+    fn a_bound_run_with_no_schema_puts_back_the_search_path_the_script_left() {
+        assert!(put_back_search_path_sql("pg_catalog").contains("E'pg_catalog' AS path"));
+        // Neither character may end the `E''` literal early.
+        assert!(
+            put_back_search_path_sql(r#""it's", "a\b""#).contains(r#"E'"it''s", "a\\b"' AS path"#)
+        );
+        // Guarded as a schema switch is: nothing is set inside a transaction
+        // block, where only a path already in place answers.
+        assert!(put_back_search_path_sql("x").contains("WHERE outside OR"));
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_startup_script_holds_on_every_user_session() {
+        let scripted = Connection::open(&live_config())
+            .and_then(|connection| connection.with_startup(startup_script()))
+            .expect("the script runs");
+        assert_eq!(cell(&scripted, STARTUP_COUNT).as_deref(), Some("1"));
+        let beside = scripted.alongside().expect("a session beside it opens");
+        assert_eq!(cell(&beside, STARTUP_COUNT).as_deref(), Some("1"));
+        assert_eq!(
+            cell(&beside, "SHOW search_path").as_deref(),
+            Some("pg_catalog")
+        );
+        let database = scripted.current_database().to_string();
+        let other = scripted.on_database(&database).expect("a session opens");
+        assert_eq!(cell(&other, STARTUP_COUNT).as_deref(), Some("1"));
+        // A bound tab that picks no schema keeps the script's `search_path`; one
+        // that picks a schema overrides it, and the next no-schema run is back.
+        let bound = |connection: &Connection, schema: Option<&str>| {
+            let result = connection
+                .query_bound(schema, "SHOW search_path", Fetch::default())
+                .expect("the bound run works");
+            result.rows[0].get(0).map(str::to_string)
+        };
+        assert_eq!(bound(&other, None).as_deref(), Some("pg_catalog"));
+        assert_eq!(
+            bound(&other, Some("public")).as_deref(),
+            Some("\"public\", \"$user\", public")
+        );
+        assert_eq!(bound(&other, None).as_deref(), Some("pg_catalog"));
+        assert_eq!(cell(&other, STARTUP_COUNT).as_deref(), Some("1"));
+        let unscripted = Connection::open(&live_config())
+            .and_then(|connection| connection.on_database(&database))
+            .expect("a session opens");
+        assert_eq!(
+            bound(&unscripted, None).as_deref(),
+            Some("\"$user\", public")
+        );
+        let side = scripted
+            .aside(Duration::from_secs(10), |side| {
+                Some(cell(side, STARTUP_COUNT))
+            })
+            .expect("the side session opens");
+        assert_eq!(side.as_deref(), Some("1"));
+        let sizes = Connection::connect(
+            &scripted.server(),
+            scripted.route.clone(),
+            &scripted.startup,
+            false,
+        )
+        .expect("a session opens");
+        assert_eq!(cell(&sizes, STARTUP_COUNT).as_deref(), Some("1"));
+        // A reused session is not replayed again.
+        assert_eq!(cell(&scripted, STARTUP_COUNT).as_deref(), Some("1"));
+
+        // The schema is picked first, so the script's own `search_path` wins.
+        let picked = ServerConfig {
+            schema: Some("public".into()),
+            ..live_config()
+        };
+        let scripted = Connection::open(&picked)
+            .and_then(|connection| connection.with_startup(startup_script()))
+            .expect("the script runs");
+        assert_eq!(
+            cell(&scripted, "SHOW search_path").as_deref(),
+            Some("pg_catalog")
+        );
+        let beside = scripted.alongside().expect("a session beside it opens");
+        assert_eq!(
+            cell(&beside, "SHOW search_path").as_deref(),
+            Some("pg_catalog")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_time_zone_reaches_every_session() {
+        let paris = ServerConfig {
+            time_zone: Some("Europe/Paris".into()),
+            ..live_config()
+        };
+        let main = Connection::open(&paris).expect("the connection opens");
+        let zone = |connection: &Connection| cell(connection, "SHOW timezone");
+        assert_eq!(zone(&main).as_deref(), Some("Europe/Paris"));
+        let beside = main.alongside().expect("a session beside it opens");
+        assert_eq!(zone(&beside).as_deref(), Some("Europe/Paris"));
+        let database = main.current_database().to_string();
+        let other = main.on_database(&database).expect("a session opens");
+        assert_eq!(zone(&other).as_deref(), Some("Europe/Paris"));
+        let side = main
+            .aside(Duration::from_secs(10), |side| Some(zone(side)))
+            .expect("the side session opens");
+        assert_eq!(side.as_deref(), Some("Europe/Paris"));
+
+        // Set before the script, so the script's own zone wins.
+        let scripted = Connection::open(&paris)
+            .and_then(|connection| connection.with_startup(vec!["SET TIME ZONE 'UTC'".into()]))
+            .expect("the script runs");
+        assert_eq!(zone(&scripted).as_deref(), Some("UTC"));
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_driver_properties_reach_the_server() {
+        let config = ServerConfig {
+            properties: Properties {
+                application_name: Some("o'brien app".to_string()),
+                connect_timeout: Some(5),
+            },
+            ..live_config()
+        };
+        let main = Connection::open(&config).expect("the connection opens");
+        assert_eq!(
+            cell(&main, "SHOW application_name").as_deref(),
+            Some("o'brien app")
+        );
+        let beside = main.alongside().expect("a session beside it opens");
+        assert_eq!(
+            cell(&beside, "SHOW application_name").as_deref(),
+            Some("o'brien app")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_keep_alive_ping_answers_and_never_waits_on_a_busy_session() {
+        let connection = Connection::open(&live_config()).expect("the connection opens");
+        assert!(connection.ping(&|| true).is_ok(), "an idle session answers");
+
+        // A statement holds the client for as long as it runs; the round
+        // skips that session rather than queue behind it.
+        let busy = connection.client.lock().expect("nothing else holds it");
+        let started = Instant::now();
+        assert!(
+            connection.ping(&|| true).is_ok(),
+            "a busy session is skipped"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "and the skip does not wait"
+        );
+        drop(busy);
+
+        let pid = cell(&connection, "SELECT pg_backend_pid()").expect("the pid is read");
+        Connection::open(&live_config())
+            .expect("a second connection opens")
+            .query(
+                &format!("SELECT pg_terminate_backend({pid})"),
+                Fetch::default(),
+            )
+            .expect("the terminate runs");
+        assert!(
+            connection.ping(&|| false).is_ok(),
+            "a session a transaction was opened on since is sent nothing"
+        );
+        assert!(
+            connection.ping(&|| true).is_err(),
+            "a terminated session is lost"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_script_cannot_lift_the_side_sessions_bound() {
+        let scripted = Connection::open(&live_config())
+            .and_then(|connection| {
+                connection.with_startup(vec!["SET statement_timeout = 0".into()])
+            })
+            .expect("the script runs");
+        assert_eq!(
+            cell(&scripted, "SHOW statement_timeout").as_deref(),
+            Some("0")
+        );
+        let side = scripted
+            .aside(Duration::from_secs(10), |side| {
+                Some(cell(side, "SHOW statement_timeout"))
+            })
+            .expect("the side session opens");
+        assert_eq!(side.as_deref(), Some("2s"));
     }
 
     #[test]
@@ -2730,6 +3663,15 @@ mod tests {
             ..parts
         };
         assert!(compose_sequence("s", "n", &parts).ends_with(" NO CYCLE;"));
+    }
+
+    #[test]
+    fn a_sequence_value_is_checked_against_the_bounds_read_with_it() {
+        assert!(!outside_bounds("5", "1", "10"));
+        assert!(!outside_bounds("-5", "-9223372036854775808", "-1"));
+        assert!(outside_bounds("50", "1", "10"));
+        assert!(outside_bounds("0", "1", "10"));
+        assert!(!outside_bounds("not a number", "1", "10"));
     }
 
     #[test]
@@ -2872,6 +3814,40 @@ mod tests {
     }
 
     #[test]
+    fn stored_driver_properties_reach_the_connection_string() {
+        let config = ServerConfig {
+            properties: Properties {
+                application_name: Some("o'brien app".to_string()),
+                connect_timeout: Some(5),
+            },
+            ..config()
+        };
+        let string = connection_string(&config);
+        assert!(
+            string.contains(&format!("application_name={}", quote("o'brien app"))),
+            "{string}"
+        );
+        assert!(string.contains("connect_timeout=5"), "{string}");
+        assert!(!string.contains("connect_timeout=10"), "{string}");
+        assert_eq!(string.matches("connect_timeout=").count(), 1, "{string}");
+        // The hold's channel is the `options` parameter, and no property rides it.
+        assert!(!string.contains("options="), "{string}");
+    }
+
+    #[test]
+    fn no_driver_property_leaves_the_connection_string_as_it_was() {
+        let config = ServerConfig {
+            properties: Properties::default(),
+            ..config()
+        };
+        assert_eq!(
+            connection_string(&config),
+            "host='db.example.test' dbname='dbdelve_test' user='someone' port=8432 \
+             sslmode=prefer connect_timeout=10"
+        );
+    }
+
+    #[test]
     fn statement_timeout_rides_in_as_a_startup_option_in_milliseconds() {
         let config = ServerConfig {
             statement_timeout: 30,
@@ -2978,6 +3954,164 @@ mod tests {
 
     #[test]
     #[ignore = "requires the compose databases"]
+    fn live_roles_grants_and_reach_read_what_the_server_holds() {
+        let plain = Connection::open(&live_config()).expect("connection should open");
+        let reset = "DROP SCHEMA IF EXISTS dbdelve_roles_probe CASCADE; \
+                     DROP ROLE IF EXISTS dbdelve_probe_ana; \
+                     DROP ROLE IF EXISTS dbdelve_probe_new; \
+                     DROP ROLE IF EXISTS dbdelve_probe_team";
+        plain
+            .query(reset, Fetch::default())
+            .expect("an earlier run's roles should drop");
+        plain
+            .query(
+                "CREATE SCHEMA dbdelve_roles_probe; \
+                 CREATE TABLE dbdelve_roles_probe.orders (id int); \
+                 CREATE ROLE dbdelve_probe_team NOLOGIN; \
+                 CREATE ROLE dbdelve_probe_ana LOGIN CONNECTION LIMIT 5 \
+                     VALID UNTIL '2000-01-01' IN ROLE dbdelve_probe_team; \
+                 GRANT SELECT ON dbdelve_roles_probe.orders TO dbdelve_probe_team; \
+                 GRANT INSERT ON dbdelve_roles_probe.orders TO PUBLIC; \
+                 GRANT USAGE ON SCHEMA dbdelve_roles_probe TO dbdelve_probe_team",
+                Fetch::default(),
+            )
+            .expect("the probe roles should be created");
+
+        let roles = plain.roles().expect("roles should read");
+        let grants = plain
+            .object_grants("dbdelve_roles_probe", "orders")
+            .expect("grants should read");
+        let reach = plain
+            .role_reach("dbdelve_probe_ana")
+            .expect("reach should read");
+        let held = plain
+            .role_grants("dbdelve_probe_ana")
+            .expect("a role's grants should read");
+        let reports = plain.role_reports(&roles).expect("reports should read");
+
+        // What the Users and roles tab writes, as the server takes it.
+        use super::super::roles::{
+            NewRole, RoleEdit, create_role, edit_role, reset_password, set_login,
+        };
+        let created = create_role(&NewRole {
+            name: "dbdelve_probe_new".into(),
+            login: true,
+            password: Some("first".into()),
+            connection_limit: Some(2),
+            password_expires: Some("2030-01-01".into()),
+            member_of: vec!["dbdelve_probe_team".into()],
+        });
+        // Each through the gate the tab passes it through, as it would run.
+        let gated = |sql: &str| {
+            assert!(
+                crate::sql::is_generated_role_change(Engine::Postgres, sql),
+                "the gate refuses {sql}"
+            );
+        };
+        gated(&created);
+        plain
+            .query(&created, Fetch::default())
+            .expect("the role should be created");
+        let made = plain.roles().expect("roles should read");
+        let before = made
+            .role("dbdelve_probe_new")
+            .expect("it is listed")
+            .clone();
+        let edited = edit_role(
+            &before,
+            &RoleEdit {
+                name: before.name.clone(),
+                connection_limit: Some(3),
+                password_expires: None,
+            },
+        )
+        .expect("something changed");
+        for statement in [
+            edited,
+            reset_password("dbdelve_probe_new", "second"),
+            set_login("dbdelve_probe_new", false),
+        ] {
+            gated(&statement);
+            plain
+                .query(&statement, Fetch::default())
+                .expect("the change should run");
+        }
+        let after = plain.roles().expect("roles should read");
+
+        plain
+            .query(reset, Fetch::default())
+            .expect("the probe roles should drop");
+
+        assert_eq!(before.connection_limit, Some(2));
+        assert_eq!(made.member_of("dbdelve_probe_new"), ["dbdelve_probe_team"]);
+        let changed = after.role("dbdelve_probe_new").expect("it is listed");
+        assert_eq!(changed.connection_limit, Some(3));
+        assert_eq!(changed.password_expires, None);
+        assert!(
+            changed.deactivated(),
+            "a login turned off keeps its password"
+        );
+
+        let ana = roles.role("dbdelve_probe_ana").expect("ana is listed");
+        assert!(ana.login && ana.expired);
+        assert_eq!(ana.connection_limit, Some(5));
+        assert_eq!(ana.password_expires.as_deref(), Some("2000-01-01"));
+        assert_eq!(roles.member_of("dbdelve_probe_ana"), ["dbdelve_probe_team"]);
+        assert!(!roles.roles.iter().any(|role| role.name.starts_with("pg_")));
+
+        // Seven before Postgres 17, which adds MAINTAIN.
+        assert!(grants.privileges.len() >= 7);
+        let held_by = |grantee: Option<&str>| -> Vec<&str> {
+            (grants.grants.iter())
+                .filter(|grant| grant.grantee.as_deref() == grantee)
+                .map(|grant| grant.privilege.as_str())
+                .collect()
+        };
+        assert_eq!(held_by(Some("dbdelve_probe_team")), ["SELECT"]);
+        assert_eq!(held_by(None), ["INSERT"]);
+        assert!(!held_by(Some(grants.owner.as_str())).is_empty());
+
+        // SELECT through the team; INSERT through PUBLIC, which every role
+        // holds.
+        let probe: Vec<_> = (reach.entries.iter())
+            .filter(|entry| entry.schema == "dbdelve_roles_probe")
+            .map(|entry| {
+                (
+                    entry.privilege.as_str(),
+                    entry.relations,
+                    entry.through.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            probe,
+            [
+                ("INSERT", 1, vec!["PUBLIC".to_string()]),
+                ("SELECT", 1, vec!["dbdelve_probe_team".to_string()]),
+            ]
+        );
+        let held: Vec<_> = (held.held.iter())
+            .filter(|grant| grant.schema == "dbdelve_roles_probe")
+            .map(|grant| (grant.privilege.as_str(), grant.through.as_deref()))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                ("INSERT", Some("PUBLIC")),
+                ("SELECT", Some("dbdelve_probe_team"))
+            ]
+        );
+
+        assert!(reports.expired.contains(&"dbdelve_probe_ana".to_string()));
+        assert!(
+            (reports.public_grants.as_ref())
+                .is_some_and(|grants| grants.contains(&"dbdelve_roles_probe.orders".to_string()))
+        );
+        assert_eq!(reports.idle, None, "Postgres records no logins");
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
     fn live_a_sequence_is_listed_in_its_own_kind() {
         let plain = Connection::open(&live_config()).expect("connection should open");
         plain
@@ -2995,7 +4129,7 @@ mod tests {
             .expect("the probe sequence should be created");
 
         let second = super::super::Connection::Postgres(plain)
-            .routines()
+            .routines(&crate::db::Shown::everything())
             .expect("the second half should read");
         let listed: Vec<_> = second
             .schemas
@@ -3220,6 +4354,259 @@ mod tests {
             shown(&connection).as_deref(),
             Some(r#""Other","$user",public"#)
         );
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_reach_counts_columns_and_sequences_in_the_schemas_a_role_may_use() {
+        let plain = Connection::open(&live_config()).expect("connection should open");
+        let reset = "DROP SCHEMA IF EXISTS dbdelve_reach_probe CASCADE; \
+                     DROP SCHEMA IF EXISTS dbdelve_reach_hidden CASCADE; \
+                     DROP ROLE IF EXISTS dbdelve_probe_reach; \
+                     DROP ROLE IF EXISTS dbdelve_probe_owner; \
+                     DROP ROLE IF EXISTS dbdelve_probe_policy; \
+                     DROP ROLE IF EXISTS dbdelve_probe_idle";
+        plain
+            .query(reset, Fetch::default())
+            .expect("an earlier run's probe should drop");
+        plain
+            .query(
+                "CREATE ROLE dbdelve_probe_reach NOLOGIN; \
+                 CREATE ROLE dbdelve_probe_owner NOLOGIN; \
+                 CREATE SCHEMA dbdelve_reach_probe; \
+                 CREATE SCHEMA dbdelve_reach_hidden; \
+                 CREATE TABLE dbdelve_reach_probe.users (id int, email text); \
+                 CREATE SEQUENCE dbdelve_reach_probe.ids; \
+                 CREATE TABLE dbdelve_reach_hidden.secrets (id int); \
+                 ALTER TABLE dbdelve_reach_hidden.secrets OWNER TO dbdelve_probe_owner; \
+                 GRANT USAGE ON SCHEMA dbdelve_reach_probe TO dbdelve_probe_reach; \
+                 GRANT SELECT (email) ON dbdelve_reach_probe.users TO dbdelve_probe_reach; \
+                 GRANT USAGE ON SEQUENCE dbdelve_reach_probe.ids TO dbdelve_probe_reach; \
+                 GRANT SELECT ON dbdelve_reach_hidden.secrets TO dbdelve_probe_reach; \
+                 CREATE ROLE dbdelve_probe_policy NOLOGIN; \
+                 CREATE ROLE dbdelve_probe_idle NOLOGIN; \
+                 CREATE POLICY only_policy ON dbdelve_reach_probe.users \
+                     TO dbdelve_probe_policy USING (true)",
+                Fetch::default(),
+            )
+            .expect("the probe should be created");
+
+        let reach = plain.role_reach("dbdelve_probe_reach");
+        let owner = plain.role_grants("dbdelve_probe_owner");
+        let me = live_config().user;
+        let mine = plain.role_grants(&me);
+        let unused = plain
+            .roles()
+            .and_then(|roles| plain.role_reports(&roles))
+            .map(|reports| reports.unused_roles);
+        plain
+            .query(reset, Fetch::default())
+            .expect("the probe should drop");
+
+        // A role a policy names is used, though it holds no grant.
+        let unused = unused.expect("the reports should read");
+        assert!(unused.contains(&"dbdelve_probe_idle".to_string()));
+        assert!(!unused.contains(&"dbdelve_probe_policy".to_string()));
+
+        let reach = reach.expect("reach should read");
+        let entries: Vec<_> = (reach.entries.iter())
+            .filter(|entry| entry.schema.starts_with("dbdelve_reach_"))
+            .map(|entry| {
+                (
+                    entry.schema.as_str(),
+                    entry.privilege.as_str(),
+                    entry.relations,
+                )
+            })
+            .collect();
+        // The grant in a schema it may not use reaches nothing.
+        assert_eq!(
+            entries,
+            [
+                ("dbdelve_reach_probe", "SELECT (columns)", 1),
+                ("dbdelve_reach_probe", "USAGE", 1),
+            ]
+        );
+        let owner = owner.expect("an owner's grants should read");
+        // Its own relation is left out of what it holds, and counted.
+        assert!(
+            !(owner.held.iter()).any(|held| held.schema.starts_with("dbdelve_reach_")),
+            "{:?}",
+            owner.held
+        );
+        assert_eq!(owner.beyond.owns, 1);
+        assert!(!owner.beyond.superuser);
+        // The compose login is the server's superuser.
+        assert!(mine.expect("grants should read").beyond.superuser);
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_role_change_apart_is_not_held_by_the_users_open_transaction() {
+        let connection =
+            crate::db::Connection::open(crate::db::ConnectionConfig::Postgres(PostgresConfig {
+                server: live_config(),
+                service: None,
+            }))
+            .expect("connection should open");
+        let drop = "DROP ROLE IF EXISTS dbdelve_probe_apart";
+        connection
+            .query(drop, &CancelToken::default(), Fetch::default())
+            .expect("an earlier run's role should drop");
+        connection
+            .query("BEGIN", &CancelToken::default(), Fetch::default())
+            .expect("the user's transaction opens");
+
+        let made = connection.generated_apart(
+            "CREATE ROLE dbdelve_probe_apart NOLOGIN;",
+            &CancelToken::alongside(),
+        );
+        connection
+            .query("ROLLBACK", &CancelToken::default(), Fetch::default())
+            .expect("the user's transaction rolls back");
+        let listed = connection
+            .apart()
+            .and_then(|side| side.roles())
+            .map(|roles| roles.role("dbdelve_probe_apart").is_some());
+        connection
+            .query(drop, &CancelToken::default(), Fetch::default())
+            .expect("the probe role should drop");
+
+        made.expect("the change runs on a session of its own");
+        assert_eq!(listed, Ok(true), "the user's rollback did not undo it");
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_roles_access_is_read_in_every_database_with_public_roles_and_closed_schemas() {
+        use super::super::roles::Source;
+        let plain = Connection::open(&live_config()).expect("connection should open");
+        let reset = "DROP DATABASE IF EXISTS dbdelve_probe_gdb; \
+                     DROP ROLE IF EXISTS dbdelve_probe_gana; \
+                     DROP ROLE IF EXISTS dbdelve_probe_gteam";
+        let run = |connection: &Connection, sql: &str| {
+            connection
+                .query(sql, Fetch::default())
+                .unwrap_or_else(|error| panic!("{sql}: {}", error.message));
+        };
+        // One statement each: CREATE DATABASE refuses to run with others.
+        for statement in reset.split(';') {
+            run(&plain, statement);
+        }
+        run(&plain, "CREATE ROLE dbdelve_probe_gteam NOLOGIN");
+        run(
+            &plain,
+            "CREATE ROLE dbdelve_probe_gana LOGIN IN ROLE dbdelve_probe_gteam",
+        );
+        run(&plain, "CREATE DATABASE dbdelve_probe_gdb");
+        // CONNECT is taken from PUBLIC there and given to the team only.
+        run(
+            &plain,
+            "REVOKE CONNECT ON DATABASE dbdelve_probe_gdb FROM PUBLIC",
+        );
+        run(
+            &plain,
+            "GRANT CONNECT ON DATABASE dbdelve_probe_gdb TO dbdelve_probe_gteam",
+        );
+        let second = Connection::open(&ServerConfig {
+            database: "dbdelve_probe_gdb".into(),
+            ..live_config()
+        })
+        .expect("the second database should open");
+        run(
+            &second,
+            "CREATE SCHEMA s_open; CREATE SCHEMA s_closed; \
+             CREATE TABLE s_open.shared (id int); CREATE TABLE s_closed.hidden (id int); \
+             GRANT USAGE ON SCHEMA s_open TO PUBLIC; \
+             GRANT SELECT ON s_open.shared TO PUBLIC; \
+             GRANT SELECT ON s_open.shared TO dbdelve_probe_gteam; \
+             GRANT SELECT ON s_closed.hidden TO dbdelve_probe_gana",
+        );
+
+        let access = plain.role_access("dbdelve_probe_gana");
+        let held = second.role_grants("dbdelve_probe_gana");
+        drop(second);
+        for statement in reset.split(';') {
+            run(&plain, statement);
+        }
+
+        let access = access.expect("the access should read");
+        let found = |name: &str| access.databases.iter().find(|db| db.name == name);
+        let own = found(&live_config().database).expect("the connected database is listed");
+        assert!(
+            own.connects(),
+            "PUBLIC's default CONNECT reaches every role"
+        );
+        assert_eq!(own.rights[0].sources, [Source::Public]);
+        let gdb = found("dbdelve_probe_gdb").expect("the second database is listed");
+        let connect = (gdb.rights.iter())
+            .find(|right| right.privilege == "CONNECT")
+            .expect("it connects through its team");
+        assert_eq!(connect.sources, [Source::Via("dbdelve_probe_gteam".into())]);
+
+        let held = held.expect("the second database's grants should read");
+        assert_eq!(held.database, "dbdelve_probe_gdb");
+        let schema = |name: &str| held.schemas.iter().find(|schema| schema.name == name);
+        assert!(schema("s_open").is_some_and(|schema| schema.usable()));
+        assert!(schema("s_closed").is_some_and(|schema| !schema.usable()));
+        let grant = |relation: &str| {
+            (held.held.iter())
+                .filter(|grant| grant.relation == relation)
+                .map(|grant| (grant.through.as_deref(), grant.usable))
+                .collect::<Vec<_>>()
+        };
+        let mut shared = grant("shared");
+        shared.sort_unstable();
+        assert_eq!(
+            shared,
+            [(Some("PUBLIC"), true), (Some("dbdelve_probe_gteam"), true)],
+            "a grant to PUBLIC and one to the team, in a schema it can use"
+        );
+        assert_eq!(
+            grant("hidden"),
+            [(None, false)],
+            "a direct grant in a schema it holds no USAGE on"
+        );
+    }
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_name_with_a_backslash_reads_as_itself_with_standard_conforming_strings_off() {
+        let plain = Connection::open(&live_config()).expect("connection should open");
+        let role = r"dbdelve_probe_q\' OR pg_catalog.pg_sleep(0) IS NULL --";
+        let reset = format!(
+            "DROP SCHEMA IF EXISTS dbdelve_scs_probe CASCADE; DROP ROLE IF EXISTS {}",
+            Engine::Postgres.quote_identifier(role)
+        );
+        plain
+            .query(&reset, Fetch::default())
+            .expect("an earlier run's probe should drop");
+        plain
+            .query(
+                &format!(
+                    "CREATE SCHEMA dbdelve_scs_probe; \
+                     CREATE TABLE dbdelve_scs_probe.\"odd\\'t\" (id int); \
+                     CREATE ROLE {}; \
+                     SET standard_conforming_strings = off",
+                    Engine::Postgres.quote_identifier(role)
+                ),
+                Fetch::default(),
+            )
+            .expect("the probe should be created");
+
+        let reach = plain.role_reach(role);
+        let held = plain.role_grants(role);
+        let grants = plain.object_grants("dbdelve_scs_probe", r"odd\'t");
+
+        plain
+            .query(
+                &format!("SET standard_conforming_strings = on; {reset}"),
+                Fetch::default(),
+            )
+            .expect("the probe should drop");
+        reach.expect("the name is read whole, not run");
+        held.expect("the name is read whole, not run");
+        let grants = grants.expect("the relation is found by its own name");
+        assert!(!grants.privileges.is_empty());
     }
 
     #[test]
@@ -3480,6 +4867,8 @@ mod tests {
                     ssm: None,
                     ssh: None,
                     schema: None,
+                    time_zone: None,
+                    properties: Properties::default(),
                 },
                 service: None,
             }
@@ -3770,6 +5159,15 @@ mod tests {
             sql,
             "WHERE namespace.nspname = 'public' AND class.relname = 'odd''name'"
         );
+    }
+
+    #[test]
+    fn structure_sql_reads_alike_whatever_standard_conforming_strings_is() {
+        // With the setting off, a plain literal's backslash would escape the
+        // quote after it and end the name early.
+        let sql = structure_sql("x = {relation}", "public", r"x\' OR public.pwn() --");
+
+        assert_eq!(sql, r"x = E'x\\'' OR public.pwn() --'");
     }
 
     #[test]
@@ -5959,6 +7357,220 @@ mod tests {
                 .all(|reference| reference.referenced_column != "number"),
             "a composite key names no single column: {references:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a local Postgres server configured through PG*"]
+    fn live_export_ddl_adds_foreign_keys_after_the_rows() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let setup = |sql: &str| {
+            connection
+                .query(sql, Fetch::default())
+                .expect("the fixture statements should run");
+        };
+        setup(
+            "DROP TABLE IF EXISTS dbdelve_test_export_child; \
+             DROP TABLE IF EXISTS dbdelve_test_export_parent; \
+             CREATE TABLE dbdelve_test_export_parent (id bigint PRIMARY KEY); \
+             CREATE TABLE dbdelve_test_export_child (id bigint PRIMARY KEY, parent_id bigint, \
+                 CONSTRAINT dbdelve_test_export_fk FOREIGN KEY (parent_id) \
+                     REFERENCES dbdelve_test_export_parent (id))",
+        );
+        let exported = connection.export_ddl("public", "dbdelve_test_export_child");
+        setup("DROP TABLE dbdelve_test_export_child; DROP TABLE dbdelve_test_export_parent");
+        let exported = exported.expect("the table's DDL should load");
+
+        assert!(
+            !exported.create.contains("FOREIGN KEY"),
+            "{}",
+            exported.create
+        );
+        assert_eq!(
+            exported.foreign_keys.len(),
+            1,
+            "{:?}",
+            exported.foreign_keys
+        );
+        assert!(exported.foreign_keys[0].starts_with(
+            "ALTER TABLE \"public\".\"dbdelve_test_export_child\" \
+             ADD CONSTRAINT \"dbdelve_test_export_fk\" FOREIGN KEY"
+        ));
+        setup("CREATE TABLE dbdelve_test_export_parent (id bigint PRIMARY KEY)");
+        let replayed = connection.query(
+            &format!("{}\n{}", exported.create, exported.foreign_keys.join("\n")),
+            Fetch::default(),
+        );
+        setup(
+            "DROP TABLE IF EXISTS dbdelve_test_export_child; DROP TABLE dbdelve_test_export_parent",
+        );
+        replayed.expect("the table and its key should run on the server");
+    }
+
+    #[test]
+    #[ignore = "requires a local Postgres server configured through PG*"]
+    fn live_sequences_bring_serial_and_identity_back_to_where_they_were() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let setup = |sql: &str| {
+            connection
+                .query(sql, Fetch::default())
+                .expect("the fixture statements should run");
+        };
+        let drop = "DROP TABLE IF EXISTS dbdelve_test_seq_serial; \
+                    DROP TABLE IF EXISTS dbdelve_test_seq_identity";
+        setup(drop);
+        setup(
+            "CREATE TABLE dbdelve_test_seq_serial (id serial PRIMARY KEY); \
+             CREATE TABLE dbdelve_test_seq_identity (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY); \
+             INSERT INTO dbdelve_test_seq_serial DEFAULT VALUES; \
+             INSERT INTO dbdelve_test_seq_serial DEFAULT VALUES; \
+             INSERT INTO dbdelve_test_seq_serial DEFAULT VALUES; \
+             INSERT INTO dbdelve_test_seq_identity DEFAULT VALUES; \
+             INSERT INTO dbdelve_test_seq_identity DEFAULT VALUES; \
+             INSERT INTO dbdelve_test_seq_identity DEFAULT VALUES",
+        );
+        let tables = [
+            "dbdelve_test_seq_serial".to_string(),
+            "dbdelve_test_seq_identity".to_string(),
+        ];
+        let sequences = connection.export_sequences("public", &tables);
+        setup(drop);
+        let sequences = sequences.expect("the sequences should load");
+
+        assert_eq!(
+            sequences.before_tables.len(),
+            1,
+            "{:?}",
+            sequences.before_tables
+        );
+        assert!(sequences.before_tables[0].starts_with(
+            "CREATE SEQUENCE \"public\".\"dbdelve_test_seq_serial_id_seq\" AS integer INCREMENT BY 1"
+        ));
+        assert_eq!(sequences.identity.len(), 1, "{:?}", sequences.identity);
+        assert!(sequences.identity[0].starts_with(
+            "ALTER TABLE \"public\".\"dbdelve_test_seq_identity\" ALTER COLUMN \"id\" SET INCREMENT BY 1"
+        ));
+        // Each `setval` carries the 3 the rows reached.
+        assert_eq!(sequences.values.len(), 2, "{:?}", sequences.values);
+        assert!(
+            sequences
+                .values
+                .iter()
+                .all(|sql| sql.contains(", 3, true);"))
+        );
+        assert_eq!(
+            sequences.owned_by,
+            vec![
+                "ALTER SEQUENCE \"public\".\"dbdelve_test_seq_serial_id_seq\" \
+                 OWNED BY \"public\".\"dbdelve_test_seq_serial\".\"id\";"
+                    .to_string()
+            ]
+        );
+
+        // The proof is the server: replay it into emptied tables and the next
+        // value carries on after the rows that were there.
+        setup(&sequences.before_tables.join("\n"));
+        setup(
+            "CREATE TABLE dbdelve_test_seq_serial (id integer PRIMARY KEY DEFAULT \
+                 nextval('public.dbdelve_test_seq_serial_id_seq')); \
+             CREATE TABLE dbdelve_test_seq_identity (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+        );
+        setup(&sequences.values.join("\n"));
+        setup(&sequences.owned_by.join("\n"));
+        let next = |table: &str| {
+            connection
+                .query(
+                    &format!("INSERT INTO {table} DEFAULT VALUES RETURNING id"),
+                    Fetch::default(),
+                )
+                .map(|result| {
+                    result
+                        .rows
+                        .first()
+                        .and_then(|row| row.get(0).map(str::to_string))
+                })
+        };
+        let serial = next("dbdelve_test_seq_serial");
+        let identity = next("dbdelve_test_seq_identity");
+        setup(drop);
+        assert_eq!(serial.expect("serial inserts"), Some("4".to_string()));
+        assert_eq!(identity.expect("identity inserts"), Some("4".to_string()));
+    }
+
+    #[test]
+    #[ignore = "needs the dev Postgres"]
+    fn live_a_sequence_whose_next_value_is_not_taken_is_set_where_it_stands() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let setup = |sql: &str| {
+            connection
+                .query(sql, Fetch::default())
+                .expect("the fixture statements should run");
+        };
+        // The catalog shows both a NULL `last_value`: one never used, and one
+        // `setval(…, false)` put at 50 for its next value.
+        setup(
+            "DROP TABLE IF EXISTS dbdelve_test_seq_unused; \
+             DROP TABLE IF EXISTS dbdelve_test_seq_reset; \
+             CREATE TABLE dbdelve_test_seq_unused (id serial PRIMARY KEY); \
+             CREATE TABLE dbdelve_test_seq_reset (id serial PRIMARY KEY); \
+             SELECT setval('dbdelve_test_seq_reset_id_seq', 50, false)",
+        );
+        let sequences = connection.export_sequences(
+            "public",
+            &[
+                "dbdelve_test_seq_reset".to_string(),
+                "dbdelve_test_seq_unused".to_string(),
+            ],
+        );
+        setup("DROP TABLE dbdelve_test_seq_unused; DROP TABLE dbdelve_test_seq_reset");
+        let sequences = sequences.expect("the sequences should load");
+
+        assert_eq!(sequences.values.len(), 2, "{:?}", sequences.values);
+        assert!(
+            sequences.values[0].ends_with(", 50, false);"),
+            "{:?}",
+            sequences.values
+        );
+        assert!(
+            sequences.values[1].ends_with(", 1, false);"),
+            "{:?}",
+            sequences.values
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the dev Postgres"]
+    fn live_an_unreadable_sequence_is_named_not_set_to_start() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let setup = |sql: &str| {
+            connection
+                .query(sql, Fetch::default())
+                .expect("the fixture statements should run");
+        };
+        // `GRANT SELECT ON ALL TABLES` leaves the sequences out, so a role
+        // granted that reads every row and no sequence: the catalog shows it a
+        // NULL `last_value`, as it does a sequence never used.
+        setup(
+            "DROP TABLE IF EXISTS dbdelve_test_seq_hidden; \
+             DROP ROLE IF EXISTS dbdelve_test_no_sequences; \
+             CREATE ROLE dbdelve_test_no_sequences; \
+             CREATE TABLE dbdelve_test_seq_hidden (id serial PRIMARY KEY); \
+             INSERT INTO dbdelve_test_seq_hidden DEFAULT VALUES; \
+             GRANT SELECT ON dbdelve_test_seq_hidden TO dbdelve_test_no_sequences; \
+             SET ROLE dbdelve_test_no_sequences",
+        );
+        let sequences =
+            connection.export_sequences("public", &["dbdelve_test_seq_hidden".to_string()]);
+        setup(
+            "RESET ROLE; DROP TABLE dbdelve_test_seq_hidden; \
+             DROP ROLE dbdelve_test_no_sequences",
+        );
+        let sequences = sequences.expect("the sequences should load");
+
+        assert_eq!(
+            sequences.unreadable,
+            vec!["\"public\".\"dbdelve_test_seq_hidden_id_seq\"".to_string()]
+        );
+        assert!(sequences.values.is_empty(), "{:?}", sequences.values);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use super::*;
 use crate::actions::StepPastEdge;
 use crate::db::{StepKind, VerifiedStep};
-use crate::result_grid::DraftRow;
+use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
     APPLY_IN_TRANSACTION, AfterEdits, ReviewSlot, StaleEdit, StaleResume, Verification,
     insert_placeholder, refreshing,
@@ -84,7 +84,8 @@ impl Workspace {
                     } => (structure, results),
                     ObjectBody::Structure { .. }
                     | ObjectBody::Routine(_)
-                    | ObjectBody::Diagram { .. } => return,
+                    | ObjectBody::Diagram { .. }
+                    | ObjectBody::Users { .. } => return,
                 };
                 if !tab.takes_inserts(self.target()) {
                     self.note("This view takes no inserts.".into(), cx);
@@ -368,6 +369,8 @@ impl Workspace {
                 edits: false,
                 verify,
                 ran_on: None,
+                joining: false,
+                grants: None,
             });
         }
         cx.notify();
@@ -1416,12 +1419,14 @@ impl Workspace {
         self.note(action.reason.clone(), cx);
     }
 
-    /// Generate the one-row `DELETE` and show it. **Nothing runs here** — Run in
-    /// the review panel is the ask (`AGENTS.md` rule 1, spec §5).
+    /// Generate the active row's `DELETE`, or one per row where several are
+    /// selected ([`Workspace::delete_rows`]), and show it. **Nothing runs
+    /// here** — Run in the review panel is the ask (`AGENTS.md` rule 1, spec §5).
     ///
     /// Deliberately not on a keybinding, for the reason [`Workspace::apply_edits`]
     /// is not: a destructive write one fat finger from a navigation key is a
-    /// write nobody asked for. The palette row is how it is reached.
+    /// write nobody asked for. The palette row and the grid's row menu are how
+    /// it is reached.
     pub(crate) fn delete_row(
         &mut self,
         _: &DeleteRow,
@@ -1459,12 +1464,11 @@ impl Workspace {
             self.note("Close the new row form before deleting a row.".into(), cx);
             return;
         }
+        let deletes = queries::row_deletes(target, tab, profile.session.edit_mode(tab));
         // In a Draft view of a table whose rows are written back, Delete row
         // marks the rows in the grid, where the mark is part of the draft and
-        // `apply_edits` writes it. Every other view reviews the one `DELETE`.
-        if matches!(tab, Tab::Object(_))
-            && profile.session.edit_mode(tab) == EditMode::Draft
-            && target.keeps_edits()
+        // `apply_edits` writes it. Every other view reviews its `DELETE`s.
+        if deletes == RowDeletes::Marks
             && let Some(results) = profile.session.active_results().cloned()
             && results.read(cx).delegate().insert_target().is_some()
         {
@@ -1476,7 +1480,7 @@ impl Workspace {
         // destroy rows -- bar an engine that takes them there
         // (`Target::edits_query_rows`), where the delete is reviewed as a
         // relation's is and the buffer is left be.
-        if !matches!(tab, Tab::Object(_)) && !target.edits_query_rows() {
+        if deletes == RowDeletes::Not {
             self.note(
                 "Deleting a row is offered on a table's rows, not on a query's results.".into(),
                 cx,
@@ -1490,20 +1494,41 @@ impl Workspace {
             return;
         }
         let grid = results.read(cx);
-        let unnameable = grid.delegate().read_only_reason().map_or_else(
-            || {
-                "dbdelve cannot name this row by its primary key, so it will not delete it."
-                    .to_string()
-            },
-            str::to_string,
-        );
-        let key = grid.delegate().active().and_then(|(row, _)| {
-            Some((
-                row,
-                grid.delegate().row_key(row)?,
-                grid.delegate().row_types(row),
-            ))
-        });
+        let unnameable = grid
+            .delegate()
+            .read_only_reason()
+            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
+        // The rows the selection says, as the row menu reads them: the active
+        // cell's row only where no row has been picked.
+        let rows = grid.delegate().selected_row_indices();
+        let row = match (rows.as_slice(), deletes) {
+            ([], _) => {
+                self.note("Select the row to delete.".into(), cx);
+                return;
+            }
+            ([row], _) => *row,
+            (_, RowDeletes::Selected) => {
+                self.delete_rows(tab, &results, &rows, unnameable, window, cx);
+                return;
+            }
+            (_, RowDeletes::One) => {
+                self.note(
+                    "Select one row to delete it: this connection deletes one row at a time."
+                        .into(),
+                    cx,
+                );
+                return;
+            }
+            // A Draft view with no edit target, whose rows cannot be named.
+            (_, RowDeletes::Marks | RowDeletes::Not) => {
+                self.note(unnameable, cx);
+                return;
+            }
+        };
+        let key = grid
+            .delegate()
+            .row_key(row)
+            .map(|key| (row, key, grid.delegate().row_types(row)));
         let Some((row, (schema, table, keys, null_keys), types)) = key else {
             self.note(unnameable, cx);
             return;
@@ -1577,6 +1602,102 @@ impl Workspace {
                 edits: false,
                 verify,
                 ran_on: None,
+                joining: false,
+                grants: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Delete row over several selected rows in a Classic or Row view: one
+    /// `DELETE` per row, each naming its own key, written, gated and verified
+    /// as a draft's marked rows are (`sql::draft_batch`,
+    /// `sql::draft_deletes_match`), so they run in its `BEGIN`/`COMMIT` and
+    /// each re-read must count one. Shown in a review; nothing runs here.
+    ///
+    /// All or nothing: a row that cannot be named refuses the whole delete,
+    /// since the rest would be a subset of what was asked.
+    fn delete_rows(
+        &mut self,
+        tab: Tab,
+        results: &Entity<gpui_component::table::TableState<ResultGrid>>,
+        rows: &[usize],
+        unnameable: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine();
+        let target = self.target();
+        let (deletes, keys, relation) = {
+            let grid = results.read(cx).delegate();
+            (
+                grid.deletes_of(rows),
+                grid.key_columns(),
+                grid.insert_target(),
+            )
+        };
+        let (Some(deletes), Some((schema, table, _))) = (deletes, relation) else {
+            self.note(unnameable, cx);
+            return;
+        };
+        if !self.confirm_stale(StaleResume::Delete, cx) {
+            return;
+        }
+        let batch = match sql::draft_batch(engine, &deletes, &[], &[]) {
+            Ok(batch) => batch,
+            Err(message) => {
+                self.note(message, cx);
+                return;
+            }
+        };
+        // Failing either check is dbdelve disagreeing with itself, a bug in
+        // dbdelve rather than a user error, so it is said and not run.
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if !sql::is_generated_write_on(engine, &batch)
+            || sql::draft_deletes_match(engine, &batch, &keys, &schema, &table) != Some(rows.len())
+        {
+            self.note(
+                "dbdelve refused to run a statement it wrote itself: it is not one DELETE of \
+                 each selected row by its primary key."
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        let verify = if target.verifies_applies() {
+            let order = rows.iter().copied().map(DraftRow::Marked).collect();
+            match verification_of(
+                engine,
+                results.read(cx).delegate(),
+                &batch,
+                false,
+                order,
+                false,
+            ) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if !self.review_slot_free(tab, false, window, cx) {
+            return;
+        }
+        if let Some(profile) = self.profile_mut() {
+            profile.session.apply_review = Some(ApplyReview {
+                tab,
+                title: "Delete rows",
+                notes: target.review_notes(&batch),
+                sql: batch,
+                error: None,
+                edits: false,
+                verify,
+                ran_on: None,
+                joining: false,
+                grants: None,
             });
         }
         cx.notify();
@@ -1602,13 +1723,11 @@ impl Workspace {
         if !self.confirm_stale(StaleResume::Delete, cx) {
             return;
         }
-        let unnameable = results.read(cx).delegate().read_only_reason().map_or_else(
-            || {
-                "dbdelve cannot name this row by its primary key, so it will not delete it."
-                    .to_string()
-            },
-            str::to_string,
-        );
+        let unnameable = results
+            .read(cx)
+            .delegate()
+            .read_only_reason()
+            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
         let marked = results.update(cx, |table, cx| {
             let grid = table.delegate_mut();
             let rows = grid.selected_draft_rows();
@@ -1970,10 +2089,11 @@ impl Workspace {
             .and_then(|profile| profile.session.edit_mode_mut(tab))
         {
             *slot = mode;
+            let deletes = queries::row_deletes(self.target(), tab, mode);
             results.update(cx, |table, cx| {
-                table
-                    .delegate_mut()
-                    .set_row_washes(mode != EditMode::Classic);
+                let grid = table.delegate_mut();
+                grid.set_row_washes(mode != EditMode::Classic);
+                grid.set_row_deletes(deletes);
                 table.refresh(cx);
             });
             self.clear_draft_refusal();
@@ -2511,7 +2631,18 @@ impl Workspace {
         let pending = results.read(cx).delegate().pending_updates();
         // Nothing partial runs: a batch missing one of its rows is not the
         // change the user made.
-        let batch = match update_batch(self.engine(), &pending) {
+        // Inside the user's open transaction the edit joins it, as a single
+        // row's does, rather than bracketing itself and ending it: the one on
+        // the session the edit runs on, which for a bound tab is not the
+        // profile's own.
+        let joining = self
+            .profile()
+            .is_some_and(|profile| profile.transaction_open_for(tab));
+        let written = match joining {
+            true => sql::update_batch_joining(self.engine(), &pending),
+            false => update_batch(self.engine(), &pending),
+        };
+        let batch = match written {
             Ok(batch) => batch,
             Err(message) => {
                 self.note(message, cx);
@@ -2576,6 +2707,8 @@ impl Workspace {
                         edits: true,
                         verify,
                         ran_on: None,
+                        joining,
+                        grants: None,
                     });
                     cx.notify();
                 }
@@ -2672,6 +2805,8 @@ impl Workspace {
                 edits: true,
                 verify,
                 ran_on: None,
+                joining: false,
+                grants: None,
             });
             cx.notify();
         }
@@ -2724,6 +2859,12 @@ impl Workspace {
         let Some(review) = &profile.session.apply_review else {
             return;
         };
+        // Grant changes run batch by batch on sessions of their own, not
+        // through the tab the review is drawn over.
+        if review.grants.is_some() {
+            self.run_grant_review(cx);
+            return;
+        }
         let (tab, sql) = (review.tab, review.sql.clone());
         // Cloned, never taken: a refusal leaves the review open and the next
         // Run reads the rows again.
@@ -2731,6 +2872,12 @@ impl Workspace {
         // Without the refresh the grid would show the UPDATE's empty result set
         // and the user would watch their table vanish.
         let refresh = match tab {
+            Tab::Object(id)
+                if (profile.session.objects.iter())
+                    .any(|tab| tab.id == id && matches!(tab.body, ObjectBody::Users { .. })) =>
+            {
+                Refresh::Roles
+            }
             Tab::Object(id) => Refresh::Relation { id, verify },
             Tab::Query(id) => match profile
                 .session
@@ -2771,6 +2918,9 @@ impl Workspace {
         };
         if !profile.session.apply_review_covers(profile.session.active) {
             return false;
+        }
+        if (profile.session.apply_review.as_ref()).is_some_and(|review| review.grants.is_some()) {
+            return self.close_grant_review(cx);
         }
         // While its batch runs, Cancel and Esc stop it first, and close the
         // review only once a cancel is out or a reconnect has moved the
@@ -2822,7 +2972,7 @@ impl Workspace {
     ///
     /// Asked last, once the creator has nothing left of its own to refuse:
     /// a creator that would have refused anyway must not move the user.
-    fn review_slot_free(
+    pub(super) fn review_slot_free(
         &mut self,
         from: Tab,
         replaces_own: bool,
@@ -3015,6 +3165,10 @@ fn names_rows_by_every_column(grid: &ResultGrid) -> bool {
         .is_some_and(|edit| matches!(edit.row_match, db::RowMatch::EveryColumn { .. }))
 }
 
+/// Why Delete row refuses a row its grid gives no other reason for.
+const UNNAMEABLE: &str =
+    "dbdelve cannot name this row by its primary key, so it will not delete it.";
+
 /// The sentence for a draft whose statements cannot be paired with its rows.
 const UNPAIRED: &str = "dbdelve refused to run a statement it wrote itself: the draft and its statements do not match.";
 
@@ -3033,8 +3187,21 @@ pub(super) fn verification(
     batch: &str,
     read_back: bool,
 ) -> Result<Verification, String> {
+    verification_of(engine, grid, batch, read_back, grid.draft_order(), true)
+}
+
+/// [`verification`] against `order`, the row each statement was written for,
+/// where that is not the draft's own: Delete row over several selected rows,
+/// which leaves no draft (`leaves_draft`).
+fn verification_of(
+    engine: Engine,
+    grid: &ResultGrid,
+    batch: &str,
+    read_back: bool,
+    order: Vec<DraftRow>,
+    leaves_draft: bool,
+) -> Result<Verification, String> {
     let statements = sql::generated_writes(engine, batch).ok_or(UNPAIRED)?;
-    let order = grid.draft_order();
     let identities = grid.identities_of(order.clone());
     if statements.len() != order.len() || identities.len() != order.len() {
         return Err(UNPAIRED.into());
@@ -3075,6 +3242,7 @@ pub(super) fn verification(
         steps,
         rows,
         identities,
+        leaves_draft,
     })
 }
 
@@ -3130,6 +3298,7 @@ fn lone_verification(
         }],
         rows: vec![label],
         identities: Vec::new(),
+        leaves_draft: false,
     })
 }
 

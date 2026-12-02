@@ -57,8 +57,8 @@ use crate::{
         routine_name,
     },
     sidebar::{
-        ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, node_actions,
-        selection_header,
+        ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, connection_row,
+        count_label, node_actions, scoped_row, selection_header,
     },
     sql,
     store::{HistoryEntry, StoredProject},
@@ -139,6 +139,13 @@ impl Scope {
     }
 }
 
+/// What a pick in the schema list does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaPick {
+    Activate,
+    Export,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// The palette proper, narrowed to one scope.
@@ -157,8 +164,10 @@ pub enum Mode {
     ImportTheme(user::Source, Option<Appearance>),
     /// The databases on the active profile's server, as last fetched.
     Database,
-    /// The schemas in the active profile's catalog, to pick the active one.
-    Schema,
+    /// The schemas in the active profile's catalog, for what the pick is for.
+    /// One mode with the purpose in it, as [`Mode::Font`] has its slot: the
+    /// list is the same list, and only the row's destination differs.
+    Schema(SchemaPick),
     /// The columns of the grid in front, to jump to one of them.
     Columns,
     /// The row limits the tab in front's menu offers, and a number of one's
@@ -222,7 +231,8 @@ impl Mode {
             Mode::Theme(Some(Appearance::Dark)) => "Pick a dark theme…",
             Mode::ImportTheme(..) => "Import a theme…",
             Mode::Database => "Switch database…",
-            Mode::Schema => "Switch schema…",
+            Mode::Schema(SchemaPick::Activate) => "Switch schema…",
+            Mode::Schema(SchemaPick::Export) => "Export a schema…",
             Mode::Columns => "Go to a column…",
             Mode::RowLimit => "Set the row limit…",
             Mode::Engine => "Pick an engine…",
@@ -253,7 +263,7 @@ impl Mode {
             Mode::Theme(Some(side)) => side.theme_label(),
             Mode::ImportTheme(..) => "Import theme",
             Mode::Database => "Databases",
-            Mode::Schema => "Schemas",
+            Mode::Schema(_) => "Schemas",
             Mode::Columns => "Columns",
             Mode::RowLimit => "Row limit",
             Mode::Engine => "Engines",
@@ -299,12 +309,18 @@ impl Mode {
 pub enum Command {
     OpenObject(ExplorerTarget),
     /// A schema's ER diagram, by name, showing the neighbourhood of `centre`
-    /// where one is named.
+    /// where one is named. The schema is `database`'s, the connection's own
+    /// where none is named.
     ShowDiagram {
+        database: Option<String>,
         schema: String,
         centre: Option<String>,
     },
     OpenQuery(String),
+    /// A file of the connection's Files group, by its path.
+    OpenFile(std::path::PathBuf),
+    /// Pick a folder and move every saved query into it.
+    MoveSavedQueries,
     SetTarget(crate::db::Target),
     OpenScratch,
     NewQuery,
@@ -318,7 +334,7 @@ pub enum Command {
     /// Flip the results pane between the rows and the plan.
     ShowPlan(bool),
     SaveQuery,
-    RenameQuery,
+    SaveQueryAs,
     /// Put the palette back up over the saved queries, to delete one.
     PickQueryToDelete,
     /// Ask before deleting this saved query, in the dialog the sidebar's
@@ -429,10 +445,20 @@ pub enum Command {
     ImportTheme(user::Source, usize, Option<Appearance>),
     /// Fetch the server's databases and put the palette back up over them.
     SelectDatabase,
+    /// Open the filter picker over the front connection's databases.
+    FilterDatabases,
+    /// Open the filter picker over the tables of the schema the front
+    /// connection is in.
+    FilterTables,
     SetDatabase(String),
     /// Put the palette back up over the catalog's schemas.
     SelectSchema,
     SetSchema(String),
+    /// Put the palette back up over the catalog's schemas, to export one.
+    PickSchemaToExport,
+    /// The schema, and the database the list was of where the connections
+    /// tree names one, so a switch that landed meanwhile is refused.
+    ExportSchema(Option<String>, String),
     /// Put the palette back up over the font list for this slot.
     PickFont(FontSlot),
     SetFont(FontSlot, String),
@@ -1251,7 +1277,7 @@ impl Palette {
             (Mode::Search(_), Some(profile)) => search_items(workspace, profile, cx),
             (Mode::Font(slot), _) => font_items(slot, cx),
             (Mode::Database, Some(profile)) => database_items(profile),
-            (Mode::Schema, Some(profile)) => schema_items(profile),
+            (Mode::Schema(pick), Some(profile)) => schema_items(profile, pick),
             (Mode::Columns, Some(profile)) => column_items(profile, cx),
             (Mode::RowLimit, Some(profile)) => row_limit_items(&profile.session),
             (Mode::Search(_), None) => welcome_items(workspace),
@@ -1543,6 +1569,15 @@ impl Palette {
             .collect()
     }
 
+    /// Each row's label with the hint drawn at its end, empty where it has none.
+    #[cfg(test)]
+    pub fn labels_with_hints(&self) -> Vec<(&str, &str)> {
+        self.items
+            .iter()
+            .map(|item| (item.label.as_str(), item.hint.as_ref()))
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn history(&self) -> HistoryView {
         self.history
@@ -1663,7 +1698,9 @@ impl Palette {
             _ => None,
         };
         let previewed = match command {
-            Some(Command::SetTheme(_, candidate)) => Some(**candidate),
+            Some(Command::SetTheme(side, candidate)) => Some(user::current(**candidate))
+                .filter(|candidate| on_side(*side, candidate))
+                .or(Some(unpreviewed)),
             Some(Command::ImportTheme(source, index, _)) => source.theme(*index),
             _ => Some(unpreviewed),
         };
@@ -2354,17 +2391,32 @@ fn search_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item>
     items
 }
 
-/// The scratch buffer and every saved query.
+/// The scratch buffer, every file the sidebar's Files group lists, and every
+/// saved query.
 fn query_items(profile: &Profile) -> Vec<Item> {
     let saved = saved_query_icon(profile.config.engine().syntax());
     let scratch = Item::new("Scratch query", icon::SCRATCH_QUERY, Command::OpenScratch)
         .hint("scratch")
         .scope(Scope::Queries);
+    let listed = profile.listed_files();
+    let labels = crate::explorer::file_labels(&listed);
+    let files = listed.into_iter().zip(labels).map(|(path, label)| {
+        let detail = path.display().to_string();
+        Item::new(label, saved, Command::OpenFile(path))
+            .detail(detail)
+            .hint("file")
+            .scope(Scope::Queries)
+    });
     std::iter::once(scratch)
+        .chain(files)
         .chain(profile.session.saved_queries.iter().map(|name| {
-            Item::new(name.clone(), saved, Command::OpenQuery(name.clone()))
-                .hint("query")
-                .scope(Scope::Queries)
+            Item::new(
+                crate::explorer::query_file_name(name),
+                saved,
+                Command::OpenQuery(name.clone()),
+            )
+            .hint("query")
+            .scope(Scope::Queries)
         }))
         .collect()
 }
@@ -2377,12 +2429,15 @@ fn delete_query_items(profile: &Profile) -> Vec<Item> {
         .saved_queries
         .iter()
         .map(|name| {
-            Item::new(name.clone(), saved, Command::DeleteQuery(name.clone())).hint(
-                match profile.session.tab_holding(name) {
-                    Some(_) => "open",
-                    None => "query",
-                },
+            Item::new(
+                crate::explorer::query_file_name(name),
+                saved,
+                Command::DeleteQuery(name.clone()),
             )
+            .hint(match profile.session.tab_holding(name) {
+                Some(_) => "open",
+                None => "query",
+            })
         })
         .collect()
 }
@@ -3320,34 +3375,51 @@ pub(crate) fn active_engine_row(workspace: &Workspace) -> Option<usize> {
 }
 
 /// Where [`schema_items`] lists the active schema, for the palette to open on.
-pub(crate) fn active_schema_row(profile: &Profile) -> Option<usize> {
-    schema_items(profile)
+pub(crate) fn active_schema_row(profile: &Profile, pick: SchemaPick) -> Option<usize> {
+    schema_items(profile, pick)
         .iter()
         .position(|item| item.hint.as_ref() == "active")
 }
 
 /// The catalog's schemas by name, the active one marked as the current
 /// database is.
-fn schema_items(profile: &Profile) -> Vec<Item> {
+fn schema_items(profile: &Profile, pick: SchemaPick) -> Vec<Item> {
     let CatalogState::Loaded(catalog, _) = &profile.catalog else {
         return Vec::new();
     };
-    let active = profile.active_schema();
-    catalog
+    let names = catalog
         .by_name()
         .into_iter()
-        .map(|(_, schema)| {
-            let hint = if active == Some(schema.name.as_str()) {
+        .map(|(_, schema)| &schema.name);
+    let database = profile.listed_database();
+    schema_items_from(
+        names,
+        profile.schema_in().as_deref(),
+        database.as_deref(),
+        pick,
+    )
+}
+
+fn schema_items_from<'a>(
+    names: impl Iterator<Item = &'a String>,
+    active: Option<&str>,
+    database: Option<&str>,
+    pick: SchemaPick,
+) -> Vec<Item> {
+    names
+        .map(|name| {
+            let hint = if active == Some(name.as_str()) {
                 "active"
             } else {
                 ""
             };
-            Item::new(
-                schema.name.clone(),
-                icon::SCHEMA,
-                Command::SetSchema(schema.name.clone()),
-            )
-            .hint(hint)
+            let command = match pick {
+                SchemaPick::Activate => Command::SetSchema(name.clone()),
+                SchemaPick::Export => {
+                    Command::ExportSchema(database.map(str::to_string), name.clone())
+                }
+            };
+            Item::new(name.clone(), icon::SCHEMA, command).hint(hint)
         })
         .collect()
 }
@@ -3357,7 +3429,7 @@ fn schema_items(profile: &Profile) -> Vec<Item> {
 /// bar while its rows are not loading.
 pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option<usize>)> {
     if let Some(tab) = session.active_query_tab() {
-        return (!session.naming).then_some((LimitTarget::Query(tab.id), tab.row_limit));
+        return Some((LimitTarget::Query(tab.id), tab.row_limit));
     }
     let tab = session.active_object()?;
     match &tab.body {
@@ -3427,10 +3499,24 @@ fn welcome_items(workspace: &Workspace) -> Vec<Item> {
     let mut items = starting_items(workspace);
     items.extend(appearance_items(overrides));
     items.extend(workspace.update.iter().flat_map(update_items));
+    items.extend(move_queries_item(workspace));
     if !workspace.profiles.is_empty() || !workspace.unavailable.is_empty() {
         items.extend(connection_items(workspace));
     }
     items
+}
+
+/// Every connection's, since the move takes them all, so it needs none in
+/// front.
+fn move_queries_item(workspace: &Workspace) -> Option<Item> {
+    workspace.has_saved_queries().then(|| {
+        command(
+            "Move saved queries to a folder…",
+            icon::FOLDER,
+            Command::MoveSavedQueries,
+            QUERY,
+        )
+    })
 }
 
 /// The update's rows, as its pill offers them.
@@ -3661,11 +3747,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         "new_query",
     )];
     if profile.config.engine().syntax() == Syntax::Sql {
-        items.push(command(
-            "Open SQL file…",
-            icon::SCRATCH_QUERY,
-            Command::OpenSqlFiles,
-            QUERY,
+        items.push(bound(
+            command(
+                "Open SQL file…",
+                icon::SCRATCH_QUERY,
+                Command::OpenSqlFiles,
+                QUERY,
+            ),
+            "open_sql_files",
         ));
     }
 
@@ -3712,19 +3801,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 "copy_plan",
             ));
         }
-        if session.open_query().is_some() {
-            items.push(command(
-                "Rename query…",
-                icon::RENAME,
-                Command::RenameQuery,
-                QUERY,
-            ));
-        } else {
-            items.push(bound(
-                command("Save query…", icon::SAVE, Command::SaveQuery, QUERY),
-                "rename_query_tab",
-            ));
-        }
+        items.push(bound(
+            command("Save", icon::SAVE, Command::SaveQuery, QUERY),
+            "save_query",
+        ));
+        items.push(bound(
+            command("Save as…", icon::SAVE, Command::SaveQueryAs, QUERY),
+            "save_query_as",
+        ));
     }
 
     // Where the status bar offers its Cancel: a run in flight, or a count.
@@ -3743,6 +3827,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "cancel_query",
         ));
     }
+
+    items.extend(move_queries_item(workspace));
 
     // Not gated on a query tab: a saved query need not be open to be deleted.
     if !session.saved_queries.is_empty() {
@@ -3777,7 +3863,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 ROWS,
             ));
         }
-        if profile.config.target().edits_query_rows() && workspace.has_nameable_row(cx) {
+        if profile.config.target().edits_query_rows() && workspace.nameable_rows(cx) == 1 {
             items.push(command(
                 "Delete row…",
                 icon::DELETE,
@@ -3962,13 +4048,15 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     Command::DeleteRow,
                     ROWS,
                 ));
-            } else if workspace.has_nameable_row(cx) {
-                items.push(command(
-                    "Delete row…",
-                    icon::DELETE,
-                    Command::DeleteRow,
-                    ROWS,
-                ));
+            } else {
+                let label = match workspace.nameable_rows(cx) {
+                    0 => None,
+                    1 => Some("Delete row…".to_string()),
+                    n => Some(format!("Delete {n} rows…")),
+                };
+                if let Some(label) = label {
+                    items.push(command(&label, icon::DELETE, Command::DeleteRow, ROWS));
+                }
             }
         }
         if let Some(ObjectKind::Relation(kind)) = tab.kind
@@ -3985,6 +4073,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 &format!("Show {} in diagram", tab.name),
                 icon::DIAGRAM,
                 Command::ShowDiagram {
+                    database: tab.database.clone(),
                     schema: tab.schema.clone(),
                     centre: Some(tab.name.clone()),
                 },
@@ -4047,21 +4136,32 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 }),
         );
     } else if let Some(node) = workspace.selected_node(cx)
-        && let Some(target) = workspace
+        && let Some((target, filterable)) = workspace
             .profiles
             .iter()
             .find(|found| found.id == node.profile)
-            .map(|found| found.config.target())
+            .map(|found| (found.config.target(), found.offers_filter()))
     {
         items.extend(
             node_actions(node.kind, &node.name, target)
                 .into_iter()
+                // The profile's own `Filter databases…` runs the same
+                // command where the node is the profile in front: listed
+                // once, as that one, which carries the count.
+                .filter(|action| match action {
+                    NodeAction::FilterDatabases => filterable && node.profile != profile.id,
+                    NodeAction::FilterTables => workspace.table_scope_of(&node).is_some(),
+                    _ => true,
+                })
                 .map(|action| {
                     let icon = match action {
                         NodeAction::NewQueryHere => icon::PLUS,
                         NodeAction::CopyName(_) => icon::COPY,
                         NodeAction::ShowDdl => icon::STRUCTURE,
+                        NodeAction::ShowGrants => icon::SHIELD,
                         NodeAction::Refresh => icon::REFRESH,
+                        NodeAction::FilterDatabases => icon::DATABASE,
+                        NodeAction::FilterTables => icon::TABLE,
                     };
                     command(
                         action.label(),
@@ -4223,7 +4323,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         && let Some((row, col)) = grid.active()
         && let Some(name) = grid.columns().get(col).map(|column| column.name.clone())
     {
-        let rows = match grid.selected_row_indices().len() {
+        let rows = match grid.copied_row_count() {
             0 | 1 => "row",
             _ => "rows",
         };
@@ -4563,11 +4663,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         items.extend(
             Workspace::diagram_schemas(profile)
                 .into_iter()
-                .map(|schema| {
+                .map(|(database, schema)| {
+                    let label = match &database {
+                        Some(database) => format!("Show diagram of {schema} in {database}"),
+                        None => format!("Show diagram of {schema}"),
+                    };
                     command(
-                        &format!("Show diagram of {schema}"),
+                        &label,
                         icon::DIAGRAM,
                         Command::ShowDiagram {
+                            database,
                             schema,
                             centre: None,
                         },
@@ -4576,11 +4681,73 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 }),
         );
     }
+    // Offered where there are databases to choose between, and omitted rather
+    // than disabled where there are none.
+    if profile.offers_filter() {
+        // The count the tree draws, from what it already holds: simple mode
+        // has no count slot and shows none.
+        let row = connection_row(&profile.id);
+        let counted = (workspace.view_mode() == ViewMode::Complex)
+            .then(|| {
+                let shown = workspace.connections.counts.get(&row)?;
+                let total = workspace.connections.totals.get(&row)?;
+                Some(count_label(*shown, Some(*total)))
+            })
+            .flatten();
+        let item = command(
+            "Filter databases…",
+            icon::DATABASE,
+            Command::FilterDatabases,
+            CONNECTION,
+        );
+        items.push(match counted {
+            Some(count) => item.hint(count),
+            None => item,
+        });
+    }
+    if let Some(scope) = workspace.front_table_scope() {
+        // The schema row's count, as the tree draws it.
+        // Under the database row only where the shape has schemas inside a
+        // database.
+        let under = (profile.config.target().levels() == crate::db::Levels::DatabaseThenSchema)
+            .then_some(scope.database.as_deref())
+            .flatten();
+        let row = scoped_row(
+            &profile.id,
+            under,
+            &crate::explorer::schema_row(&scope.schema),
+        );
+        let counted = (workspace.view_mode() == ViewMode::Complex)
+            .then(|| {
+                let shown = workspace.connections.counts.get(&row)?;
+                let total = workspace.connections.totals.get(&row)?;
+                Some(count_label(*shown, Some(*total)))
+            })
+            .flatten();
+        let item = command(
+            "Filter tables…",
+            icon::TABLE,
+            Command::FilterTables,
+            CONNECTION,
+        );
+        items.push(match counted {
+            Some(count) => item.hint(count),
+            None => item,
+        });
+    }
     if profile.config.target().picks_schema() {
         items.push(command(
             "Select schema…",
             icon::PROJECT,
             Command::SelectSchema,
+            CONNECTION,
+        ));
+    }
+    if profile.config.target().exports_schema().is_some() {
+        items.push(command(
+            "Export Schema as SQL…",
+            icon::SAVE,
+            Command::PickSchemaToExport,
             CONNECTION,
         ));
     }
@@ -5389,7 +5556,21 @@ mod tests {
                 == Some(Mode::Confirm(Target::Unavailable(0)))
         );
         assert!(open(Mode::Confirm(Target::Connection(0)), true).is_none());
-        assert!(open(Mode::Schema, true).is_none());
+        assert!(open(Mode::Schema(SchemaPick::Activate), true).is_none());
+    }
+
+    #[test]
+    fn the_schema_list_exports_or_activates_as_it_was_opened_for() {
+        let names = ["main".to_string(), "sales".to_string()];
+        let rows = |pick| schema_items_from(names.iter(), Some("sales"), Some("shop"), pick);
+        let exporting = rows(SchemaPick::Export);
+        assert!(matches!(
+            &exporting[1].command,
+            Command::ExportSchema(Some(database), name) if database == "shop" && name == "sales"
+        ));
+        assert_eq!(exporting[1].hint.as_ref(), "active");
+        let activating = rows(SchemaPick::Activate);
+        assert!(matches!(&activating[0].command, Command::SetSchema(name) if name == "main"));
     }
 
     #[test]
@@ -5525,7 +5706,8 @@ mod tests {
             assert!(open(mode) == Some(mode));
         }
         for mode in [
-            Mode::Schema,
+            Mode::Schema(SchemaPick::Activate),
+            Mode::Schema(SchemaPick::Export),
             Mode::Database,
             Mode::Columns,
             Mode::DeleteQuery,

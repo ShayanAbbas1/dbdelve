@@ -10,14 +10,18 @@ use gpui_component::table::TableState;
 use crate::db::{
     ApplyOutcome, ApplyStage, Drift, Feed, Fetch, QueryResult, Row, StepKind, Stopped,
 };
-use crate::result_grid::{ColumnView, ColumnWidth, StepRow};
+use crate::result_grid::{ColumnView, ColumnWidth, RowDeletes, StepRow};
 
 use super::*;
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, Binding, Bound, Finished, Lane, PendingDelete,
-    PendingDiscard, PendingRun, QueryRename, Queue, Resume, Routed, Step, TabKey, Verification,
-    next_step, query_name_refusal, reveals_results,
+    APPLY_IN_TRANSACTION, AfterEdits, Binding, Bound, Finished, JOINING_ENDED_REFUSAL, Lane,
+    PendingDelete, PendingDiscard, PendingRun, QueryRename, Queue, Resume, Routed, Step, TabKey,
+    Verification, next_step, query_name_refusal, reveals_results,
 };
+
+/// What a `COMMIT` over a failed transaction says it did instead.
+pub(crate) const COMMIT_ROLLED_BACK: &str =
+    "The transaction had failed, so the server rolled it back: nothing in it was committed.";
 
 impl Workspace {
     /// Edits sitting in the visible grid, waiting to be written back. Read off
@@ -55,25 +59,38 @@ impl Workspace {
         })
     }
 
-    /// Whether the row the ring is on can be named by its primary key, which is
-    /// the whole of what makes it deletable. Read off the grid for the reason
+    /// How many rows Delete row would review: the rows selected, when every
+    /// one can be named by its primary key, which is the whole of what makes
+    /// it deletable, and 0 otherwise, or where several are selected and only
+    /// one is deleted at a time. Read off the grid for the reason
     /// [`Workspace::has_editable_cell`] is.
-    pub(crate) fn has_nameable_row(&self, cx: &App) -> bool {
-        self.profile().is_some_and(|profile| {
-            profile.config.target().edits_rows()
-                && profile.session.active_results().is_some_and(|results| {
-                    let grid = results.read(cx);
-                    grid.delegate()
-                        .active()
-                        .is_some_and(|(row, _)| grid.delegate().row_key(row).is_some())
-                })
-        })
+    pub(crate) fn nameable_rows(&self, cx: &App) -> usize {
+        let Some(profile) = self.profile() else {
+            return 0;
+        };
+        let target = profile.config.target();
+        let tab = profile.session.active;
+        let Some(results) = profile.session.active_results() else {
+            return 0;
+        };
+        let grid = results.read(cx).delegate();
+        let rows = grid.selected_row_indices();
+        let several = match row_deletes(target, tab, profile.session.edit_mode(tab)) {
+            RowDeletes::Not => return 0,
+            RowDeletes::Selected => true,
+            RowDeletes::One | RowDeletes::Marks => false,
+        };
+        match (rows.len(), several) {
+            (2.., false) => 0,
+            _ if rows.iter().all(|&row| grid.row_key(row).is_some()) => rows.len(),
+            _ => 0,
+        }
     }
 
     /// Whether the selection of a Draft view of a table holds a row that Delete
     /// row can mark: an added row, which it removes, or a row named by its
     /// primary key. Read off the grid for the reason
-    /// [`Workspace::has_nameable_row`] is.
+    /// [`Workspace::nameable_rows`] is.
     pub(crate) fn has_markable_row(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
             let tab = profile.session.active;
@@ -390,7 +407,7 @@ impl Workspace {
             // keystroke on is what lets that one have it.
             if matches!(
                 profile.session.active_object().map(|tab| &tab.body),
-                Some(ObjectBody::Diagram { .. })
+                Some(ObjectBody::Diagram { .. } | ObjectBody::Users { .. })
             ) {
                 cx.propagate();
                 return;
@@ -1444,165 +1461,6 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn save_query(
-        &mut self,
-        _: &SaveQuery,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.import_covers() {
-            return;
-        }
-        // No buffer in front is nothing to save, and a name asked for anyway
-        // would have nowhere to go when it is given.
-        if self
-            .profile()
-            .and_then(|profile| profile.session.active_query_tab())
-            .is_none()
-        {
-            return;
-        }
-        // Only a buffer with nowhere to go has to ask for a name.
-        if self.named() {
-            match self.persist_buffer(cx) {
-                Ok(()) => self.note("Saved query.".into(), cx),
-                Err(message) => self.note(message, cx),
-            }
-            return;
-        }
-        self.ask_for_name(String::new(), window, cx);
-    }
-
-    /// Whether the visible buffer already has a name — which is what makes the
-    /// difference between saving it and renaming it. A relation's tab never
-    /// does: it holds SQL dbdelve wrote, not a file the user opened.
-    pub(crate) fn named(&self) -> bool {
-        self.profile().is_some_and(|profile| {
-            matches!(profile.session.active, Tab::Query(_))
-                && profile.session.open_query().is_some()
-        })
-    }
-
-    pub(crate) fn rename_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self
-            .profile()
-            .and_then(|profile| profile.session.open_query().map(str::to_string))
-        else {
-            return;
-        };
-        // Prefilled with its own name, unlike a save: the point of a rename is
-        // to edit the name that is already there.
-        self.ask_for_name(name, window, cx);
-    }
-
-    pub(crate) fn ask_for_name(
-        &mut self,
-        prefill: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
-        profile.session.naming = true;
-        profile.session.save_name_needs_focus = true;
-        profile.session.notice = None;
-        let save_name = profile.session.save_name.clone();
-        save_name.update(cx, |input, cx| input.set_value(prefill, window, cx));
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(profile) = self.profile() else {
-            return;
-        };
-        let name = profile
-            .session
-            .save_name
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let id = profile.id.clone();
-        let tab = profile.session.active;
-        let Some(editor) = profile.session.editor(tab) else {
-            return;
-        };
-        // The name the buffer is leaving behind, if it had one. Present only
-        // for a rename, since saving a query that already has a name never
-        // asks.
-        let previous = match tab {
-            Tab::Query(id) => profile
-                .session
-                .query_tab(id)
-                .and_then(|tab| tab.open_query.clone()),
-            Tab::Object(_) => None,
-        };
-        if let Some(message) =
-            query_name_refusal(&name, previous.as_deref(), &profile.session.saved_queries)
-        {
-            self.note(message, cx);
-            return;
-        }
-
-        let sql = editor.read(cx).value().to_string();
-        if let Err(message) = store::save_query_as(&id, previous.as_deref(), &name, &sql) {
-            self.note(message, cx);
-            return;
-        }
-        let scratch_error = match tab {
-            Tab::Query(tab) => store::delete_scratch(&id, tab).err(),
-            Tab::Object(_) => None,
-        };
-        let chip = match (tab, &previous) {
-            (Tab::Query(_), Some(previous)) => Some(TabKey::Saved(previous.clone())),
-            (Tab::Query(id), None) => Some(TabKey::Unsaved(id)),
-            (Tab::Object(_), _) => None,
-        };
-
-        if let Some(profile) = self.profile_mut() {
-            // Before the tab takes its new name: the chip's old key is only in
-            // the strip until then.
-            if let Some(from) = chip {
-                profile.session.rekey(&from, TabKey::Saved(name.clone()));
-            }
-            profile.session.naming = false;
-            if let Some(previous) = &previous {
-                profile.shortcuts.rename_query(previous, &name);
-            }
-        }
-        if previous.is_some() {
-            self.remember_profiles(cx);
-        }
-        self.reload_saved_queries(cx);
-        // Naming a relation's buffer is how it stops being a relation's buffer:
-        // it leaves the object world entirely and becomes a saved query, which
-        // is the only place a name means anything.
-        match tab {
-            Tab::Object(object) => {
-                self.close_object(object, window, cx);
-                self.open_saved_query(name.clone(), window, cx);
-            }
-            Tab::Query(id) => {
-                if let Some(profile) = self.profile_mut() {
-                    if let Some(tab) = profile.session.query_tab_mut(id) {
-                        tab.open_query = Some(name.clone());
-                    }
-                    profile.session.editor_needs_focus = true;
-                }
-                // The library was rebuilt above while the tab was still a
-                // scratch, with no row to select.
-                self.select_front_row(cx);
-            }
-        }
-        self.note(
-            scratch_error.unwrap_or_else(|| format!("Saved {name}.")),
-            cx,
-        );
-        self.remember_profiles(cx);
-        cx.notify();
-    }
-
     /// A new empty buffer, beside the ones already open.
     ///
     /// It used to clear the buffer in front, which is why a dirty scratch was
@@ -1629,36 +1487,28 @@ impl Workspace {
         };
         let id = profile.session.next_query_id;
         profile.session.next_query_id += 1;
-        profile.session.naming = false;
         profile.session.notice = None;
         let profile_id = profile.id.clone();
 
-        let (tab, _) = QueryTab::restore(
+        let mut tab = QueryTab::new(
             &profile_id,
-            &store::StoredQueryTab {
-                id,
-                name: None,
-                active: true,
-                queued_results: 0,
-                database: None,
-                schema: None,
-            },
+            id,
+            String::new(),
+            None,
             self.engine(),
             Sorting::new(self.settings.client_sort),
             self.settings.row_limit,
             window,
             cx,
         );
+        tab.binding = binding;
         let Some(profile) = self.profile_mut() else {
             return;
         };
-        let profile_id = profile.id.clone();
-        let mut tab = tab;
-        tab.binding = binding;
         profile.session.queries.push(tab);
         // Placed at the end of the strip rather than left for `strip_order`'s
-        // default, which groups every unsaved buffer ahead of the saved
-        // queries and objects regardless of when each was opened.
+        // default, which groups every untitled buffer ahead of the file tabs
+        // and objects regardless of when each was opened.
         profile.session.place_last(TabKey::Unsaved(id));
         // ponytail: a bound tab completes from the profile's own catalog, not
         // its database's; the upgrade is a provider per (profile, database)
@@ -1667,29 +1517,13 @@ impl Workspace {
         self.activate_tab(Tab::Query(id), window, cx);
     }
 
-    /// Close a query tab. An unsaved buffer's scratch file goes with it: an
-    /// unnamed buffer is its text, and closing one is discarding both. A saved
-    /// query's text is written to its file first and the file stays, so the
-    /// query is still in the sidebar; a write that fails keeps the tab open.
+    /// Close a query tab, and its scratch file with it: an untitled buffer is
+    /// its text, and closing one is discarding both. A file tab's file stays
+    /// as it was last saved; `ask_before_close` asked about its unsaved text.
     pub(crate) fn close_buffer(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(profile) = self.profile() else {
-            return;
-        };
-        let Some(tab) = profile.session.query_tab(id) else {
-            return;
-        };
-        if let Some(name) = &tab.open_query {
-            let sql = tab.editor.read(cx).value().to_string();
-            if let Err(message) = store::write_query(&profile.id, name, &sql) {
-                self.note(message, cx);
-                return;
-            }
-        }
         self.remove_query_tab(id, window, cx);
     }
 
-    /// Take a query tab out of the strip, its text written or not: closing
-    /// writes it first, deleting its query does not.
     fn remove_query_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.profile_mut() else {
             return;
@@ -1697,21 +1531,29 @@ impl Workspace {
         let Some(position) = profile.session.queries.iter().position(|tab| tab.id == id) else {
             return;
         };
-        let saved = profile.session.queries[position].open_query.is_some();
         self.stop_run(Tab::Query(id), cx);
         let Some(profile) = self.profile_mut() else {
             return;
         };
         let in_front = (profile.session.active == Tab::Query(id))
             .then(|| profile.session.fallback(Tab::Query(id)));
-        profile.session.queries.remove(position);
+        let closed = profile.session.queries.remove(position);
         profile.session.forget(Tab::Query(id));
+        // A file removed from the list while open stayed listed by its tab.
+        let unlisted = closed
+            .file
+            .as_ref()
+            .is_some_and(|file| !profile.listed_files().contains(&file.path));
+        let scratch_unread = closed.scratch_unread;
         let profile_id = profile.id.clone();
         if let Some(fallback) = in_front {
             self.front_after_close(fallback, window, cx);
         }
+        if unlisted {
+            self.refresh_query_library(&profile_id, cx);
+        }
 
-        if !saved && let Err(message) = store::delete_scratch(&profile_id, id) {
+        if !scratch_unread && let Err(message) = store::delete_scratch(&profile_id, id) {
             self.note(message, cx);
         }
         // The tab is gone, so its snapshot has nothing left to come back to --
@@ -1722,73 +1564,34 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Bring a saved query up: its own tab if one is already open, a new one
-    /// otherwise. It never lands on top of a buffer someone is writing in.
+    /// Bring a saved query up in a file tab on its file where it is: its own
+    /// tab if one is already open, a new one otherwise. It never lands on top
+    /// of a buffer someone is writing in.
     pub(crate) fn open_saved_query(
         &mut self,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self
-            .profile()
-            .and_then(|profile| profile.session.tab_holding(&name))
-        {
-            self.activate_tab(Tab::Query(id), window, cx);
-            return;
-        }
-        if let Err(message) = self.persist_buffer(cx) {
-            self.note(message, cx);
-            return;
-        }
-        let Some(profile) = self.profile_mut() else {
+        let Some(profile) = self.profile() else {
             return;
         };
-        let profile_id = profile.id.clone();
+        let path = profile.session.saved_query_path(&name);
+        if self.bring_up_file(&path, window, cx) {
+            return;
+        }
         // Read before the tab is built, so a query whose file has gone since
         // the strip was drawn says so instead of opening an empty buffer.
-        match store::read_query(&profile_id, &name) {
-            Ok(Some(_)) => {}
+        match crate::sql_file::read(&path) {
+            Ok(Some(read)) => {
+                self.open_file_tab(path, read, window, cx);
+            }
             Ok(None) => {
-                profile.session.notice = Some(format!("{name} no longer exists."));
+                self.note(format!("{name} no longer exists."), cx);
                 self.reload_saved_queries(cx);
-                return;
             }
-            Err(message) => {
-                profile.session.notice = Some(message);
-                cx.notify();
-                return;
-            }
+            Err(message) => self.note(message, cx),
         }
-
-        let id = profile.session.next_query_id;
-        profile.session.next_query_id += 1;
-        profile.session.notice = None;
-
-        let (tab, notice) = QueryTab::restore(
-            &profile_id,
-            &store::StoredQueryTab {
-                id,
-                name: Some(name.clone()),
-                active: true,
-                queued_results: 0,
-                database: None,
-                schema: None,
-            },
-            self.engine(),
-            Sorting::new(self.settings.client_sort),
-            self.settings.row_limit,
-            window,
-            cx,
-        );
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
-        profile.session.queries.push(tab);
-        profile.session.notice = notice;
-        profile.session.place_last(TabKey::Saved(name));
-        self.install_completions(&profile_id, cx);
-        self.activate_tab(Tab::Query(id), window, cx);
     }
 
     /// A statement out of the history, back in the buffer.
@@ -1867,7 +1670,7 @@ impl Workspace {
         self.run_query(&RunQuery, window, cx);
     }
 
-    /// The first unsaved buffer, or a new one when every open tab has a name.
+    /// The first untitled buffer, or a new one when every open tab is a file's.
     ///
     /// It used to swap the scratch file into the single editor, which is what
     /// made "New Query" a place rather than a tab.
@@ -1877,7 +1680,7 @@ impl Workspace {
                 .session
                 .queries
                 .iter()
-                .find(|tab| tab.open_query.is_none())
+                .find(|tab| tab.file.is_none())
                 .map(|tab| tab.id)
         });
         match unsaved {
@@ -1955,9 +1758,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Rename the query the sidebar's field is over to what it holds, through
-    /// the same checks and store call as the tab's own rename, so a tab
-    /// holding it follows the new name.
+    /// Rename the query the sidebar's field is over to what it holds. A tab
+    /// bound to it follows it to its new path, its unsaved text still unsaved:
+    /// only Save writes a file tab's text.
     pub(crate) fn commit_query_rename(&mut self, cx: &mut Context<Self>) {
         let Some(profile) = self.profile() else {
             return;
@@ -1978,20 +1781,22 @@ impl Workspace {
             return;
         }
         let id = profile.id.clone();
-        let holder = profile.session.tab_holding(&previous);
-        let refused = query_name_refusal(&typed, Some(&previous), &profile.session.saved_queries);
-        // An open tab's text is the query's, written or not: renaming it is
-        // what the tab's own rename would write.
-        let sql = match refused {
+        let from = profile.session.saved_query_path(&previous);
+        // A tab can stay bound to a query deleted on disk, which the list no
+        // longer names: moving another onto its path would put two tabs on
+        // one file. The tab on the query itself may keep it, for a rename
+        // that only changes case.
+        let held = self.tab_on_file(&profile.session.saved_query_path(&typed));
+        let refused = query_name_refusal(&typed, Some(&previous), &profile.session.saved_queries)
+            .or_else(|| {
+                (held.is_some() && held != self.tab_on_file(&from))
+                    .then(|| format!("{typed} is open in another tab."))
+            });
+        let renamed = match refused {
             Some(message) => Err(message),
-            None => match holder.and_then(|tab| profile.session.query_tab(tab)) {
-                Some(tab) => Ok(tab.editor.read(cx).value().to_string()),
-                None => store::read_query(&id, &previous)
-                    .and_then(|sql| sql.ok_or_else(|| format!("{previous} no longer exists."))),
-            },
+            None => store::rename_saved_query(&id, &previous, &typed),
         };
-        let written = sql.and_then(|sql| store::save_query_as(&id, Some(&previous), &typed, &sql));
-        match written {
+        match renamed {
             Ok(()) => {}
             Err(message) => {
                 if let Some(rename) = self
@@ -2004,16 +1809,32 @@ impl Workspace {
                 return;
             }
         }
-        if let Some(profile) = self.profile_mut() {
-            if let Some(holder) = holder {
-                profile.session.rekey(
-                    &TabKey::Saved(previous.clone()),
-                    TabKey::Saved(typed.clone()),
-                );
-                if let Some(tab) = profile.session.query_tab_mut(holder) {
-                    tab.open_query = Some(typed.clone());
-                }
+        // The tab on it may be on any connection: one tab per file across
+        // the app. Resolved once the file has moved, so a query that is a link
+        // resolves to the file it leads to, and a tab on that stays put.
+        if let Some((index, holder)) = self.tab_on_file(&from)
+            && let Some(renamed_to) = self
+                .profile()
+                .map(|profile| profile.session.saved_query_path(&typed))
+        {
+            let session = &mut self.profiles[index].session;
+            // Before the tab moves: the chip's old key is only in the strip
+            // until then.
+            session.rekey(&TabKey::File(from), TabKey::File(renamed_to.clone()));
+            if let Some(file) = session
+                .query_tab_mut(holder)
+                .and_then(|tab| tab.file.as_mut())
+            {
+                file.path = renamed_to;
             }
+            // The front's list is rebuilt below; another lists the file by
+            // its tab, under the old path until it is rebuilt too.
+            if self.active != Some(index) {
+                let holder_profile = self.profiles[index].id.clone();
+                self.refresh_query_library(&holder_profile, cx);
+            }
+        }
+        if let Some(profile) = self.profile_mut() {
             profile.session.notice = Some(format!("Renamed {previous} to {typed}."));
             profile.shortcuts.rename_query(&previous, &typed);
         }
@@ -2071,61 +1892,91 @@ impl Workspace {
             return;
         };
         profile.session.pending_delete = None;
-        let holder = profile.session.tab_holding(&name).map(Tab::Query);
+        let owner = profile.id.clone();
+        let deleted = profile.session.deleted_with(&name);
+        let holder = deleted
+            .and_then(|path| self.bring_up_holder(&path, window, cx))
+            .map(Tab::Query);
         if let Some(tab) = holder.filter(|tab| self.would_lose_on_close(*tab, cx)) {
             if let Some(profile) = self.profile_mut() {
                 profile.session.pending_discard = Some(PendingDiscard {
                     tab,
                     then: AfterEdits::Close {
-                        deleting: Some(name),
+                        deleting: Some((owner, name)),
                     },
                     row: None,
                     also: Vec::new(),
+                    unsaved: false,
                 });
             }
             cx.notify();
             return;
         }
-        self.delete_saved_query_now(name, window, cx);
+        self.delete_saved_query_now(owner, name, window, cx);
         self.refocus_front();
     }
 
-    /// The delete itself, once nothing is left to ask.
+    /// The tab bound to `path`, on whichever connection, with that connection
+    /// brought to the front: a tab is closed, and asked about, only there.
+    fn bring_up_holder(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let (index, id) = self.tab_on_file(path)?;
+        if self.active != Some(index) {
+            self.activate_chip(index, Tab::Query(id), window, cx);
+        }
+        (self.active == Some(index)).then_some(id)
+    }
+
+    /// The delete of `owner`'s query `name` itself, once nothing is left to
+    /// ask.
     pub(crate) fn delete_saved_query_now(
         &mut self,
+        owner: String,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.profile() else {
+        let Some(profile) = self.profiles.iter().find(|profile| profile.id == owner) else {
             return;
         };
-        let id = profile.id.clone();
-        let holder = profile.session.tab_holding(&name);
-        if let Err(message) = store::delete_query(&id, &name) {
+        let deleted = profile.session.deleted_with(&name);
+        let holder = deleted.and_then(|path| self.bring_up_holder(&path, window, cx));
+        if let Err(message) = store::delete_query(&owner, &name) {
             self.note(message, cx);
             return;
         }
         if let Some(holder) = holder {
             self.remove_query_tab(holder, window, cx);
         }
-        if let Some(profile) = self.profile_mut() {
-            profile.session.notice = Some(format!("Deleted {name}."));
+        self.note(
+            format!("Deleted {}.", crate::explorer::query_file_name(&name)),
+            cx,
+        );
+        if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == owner) {
             profile.shortcuts.forget_query(&name);
         }
-        self.reload_saved_queries(cx);
+        self.reload_queries_of(&owner, cx);
         self.remember_profiles(cx);
     }
 
     /// Read the profile in front's query files again, for a list that changed
     /// on disk, and redraw the sidebar that lists them.
     pub(crate) fn reload_saved_queries(&mut self, cx: &mut Context<Self>) {
-        let Some(profile) = self.profile_mut() else {
+        if let Some(id) = self.profile().map(|profile| profile.id.clone()) {
+            self.reload_queries_of(&id, cx);
+        }
+    }
+
+    pub(super) fn reload_queries_of(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
             return;
         };
-        let id = profile.id.clone();
-        profile.session.saved_queries = store::saved_queries(&id);
-        self.refresh_query_library(&id, cx);
+        profile.session.saved_queries = store::saved_queries(id);
+        self.refresh_query_library(id, cx);
         cx.notify();
     }
 
@@ -2206,6 +2057,25 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // An idle-closed profile stays in front with its tabs (the idle
+        // timer), so its next run is its reconnect: parked until the connect
+        // lands, where `run_waiting_files` hands it back to `execute_sql` and
+        // the mode gate judges it then. An explain, a refresh or an edit's
+        // read-back is not the user pressing Run and goes on to fail as it
+        // does with no connection.
+        if let (Some(index), Tab::Query(query), None, None, false) =
+            (self.active, tab, &refresh, &explain, keep_rows)
+            && self
+                .profiles
+                .get(index)
+                .is_some_and(|profile| matches!(profile.state, ProfileState::Idle))
+        {
+            let id = self.profiles[index].id.clone();
+            self.runs_on_connect.push((id, query, sql));
+            self.begin_connect(index, cx);
+            return;
+        }
+
         let verdict = sql::classify(self.engine(), &sql);
         let stopped = self
             .profile()
@@ -2333,6 +2203,11 @@ impl Workspace {
             .as_ref()
             .filter(|_| refusal_applies)
             .and_then(|binding| profile.bound_write_refusal(binding));
+        // A role change runs on a session of its own (`generated_apart`):
+        // roles are the server's, and on the shared session a transaction
+        // open there, or one a `BEGIN` of another tab opens before the change
+        // takes the session, would hold it, and its rollback undo it.
+        let role_change = matches!(refresh, Some(Refresh::Roles));
         // A write dbdelve generated for the grid: an Apply edits batch, an
         // Insert, a Delete row or a Row send.
         let edit = matches!(
@@ -2391,6 +2266,25 @@ impl Workspace {
             })
             .or_else(|| {
                 unverified.then(|| "dbdelve refused to send an edit it could not verify.".into())
+            })
+            // An unverified edit on the connection's own session: not sent
+            // when its own brackets would end the user's open transaction.
+            .or_else(|| {
+                (edit && binding.is_none())
+                    .then(|| profile.own_write_refusal(&sql))
+                    .flatten()
+            })
+            // The opposite case: a batch written to join the user's open
+            // transaction, unbracketed, after that transaction has ended.
+            .or_else(|| {
+                (edit
+                    && profile
+                        .session
+                        .apply_review
+                        .as_ref()
+                        .is_some_and(|review| review.covers(tab) && review.joining)
+                    && !profile.transaction_open_for(tab))
+                .then(|| JOINING_ENDED_REFUSAL.to_string())
             });
         // An edit sent to a transactional SQL engine leaves the grid and the
         // draft where they are until the server answers, so a refusal or a
@@ -2404,6 +2298,13 @@ impl Workspace {
         // Whether a failed apply of this target has written the statements before
         // the one that failed (`Target::ordered_edits`).
         let ordered = target.ordered_edits();
+        // A relation's Delete row over selected rows holds no draft for what
+        // an ordered apply wrote before it stopped to leave, so the rows are
+        // read again instead, or the deleted ones would stay on screen.
+        let rereads_part_way = matches!(refresh, Some(Refresh::Relation { .. }))
+            && verification
+                .as_ref()
+                .is_some_and(|verify| !verify.leaves_draft);
         // Whether the batch is the grid's staged cells: Apply edits, from its
         // review or appended to a query tab's buffer. An Insert or a Delete
         // row sends none of them, and a relation tab's send without a review
@@ -2435,6 +2336,40 @@ impl Workspace {
         // results race into the grid with the older one landing last.
         if matches!(state, QueryState::Running { .. }) {
             self.drop_parked(tab, refresh);
+            return;
+        }
+        // Everything an object tab runs is dbdelve's, and a query tab runs
+        // dbdelve's statement only when an edit is applied from its grid, the
+        // one run that carries a refresh -- bar a `Return`, which the user's
+        // own statement carries.
+        let generated = matches!(tab, Tab::Object(_))
+            || refresh
+                .as_ref()
+                .is_some_and(|refresh| !matches!(refresh, Refresh::Return));
+        // One tab's statement that opens or ends the transaction on the
+        // profile's own session waits for another's to land: each runs in a
+        // job of its own, racing for the session, so the server may run them
+        // in either order, and the open flag is read off the order they went.
+        if !generated
+            && binding.is_none()
+            && lane.is_none()
+            && explain.is_none()
+            && profile
+                .transaction_in_flight
+                .is_some_and(|other| other != tab)
+            && sql::leaves(engine, &sql).transaction.is_some()
+        {
+            profile.session.tab_notice = Some((
+                tab,
+                "The statement was not run: a statement opening or ending the transaction is \
+                 still running in another tab."
+                    .into(),
+            ));
+            self.drop_parked(tab, refresh);
+            // A queue's statement: the rest of the selection is not sent past
+            // it, and what already ran stays on the strip.
+            self.stop_queue_on(tab, cx);
+            cx.notify();
             return;
         }
 
@@ -2473,7 +2408,7 @@ impl Workspace {
         // Cancel stops what that session is running only while it is running
         // this tab's statement (`Connection::query_bound`).
         let cancel = match (&lane, &binding) {
-            (None, None) => CancelToken::default(),
+            (None, None) if !role_change => CancelToken::default(),
             _ => CancelToken::alongside(),
         };
         let started = std::time::Instant::now();
@@ -2674,14 +2609,6 @@ impl Workspace {
             let ran = statement.as_ref().or(explained.as_ref());
             tab.ran_from = tab.sent_from.take().filter(|(_, sent)| Some(sent) == ran);
         }
-        // Everything an object tab runs is dbdelve's, and a query tab runs
-        // dbdelve's statement only when an edit is applied from its grid, the
-        // one run that carries a refresh -- bar a `Return`, which the user's
-        // own statement carries.
-        let generated = matches!(tab, Tab::Object(_))
-            || refresh
-                .as_ref()
-                .is_some_and(|refresh| !matches!(refresh, Refresh::Return));
         // Recorded on the way out rather than on the way back: the history is
         // what the user ran, and a statement that failed is exactly the one
         // worth getting back. Only the buffer's — a relation's preview is SQL
@@ -2707,20 +2634,89 @@ impl Workspace {
             }
             _ => None,
         };
+        // The user's own work, whichever profile the run belongs to: the one
+        // thing besides a catalog read that keeps an idle timeout away.
+        self.mark_activity(&id, cx);
         // Marked on the way out, like the history: a statement that failed
-        // part way may still have opened a transaction.
+        // part way may still have opened a transaction. One that ends the open
+        // transaction is marked once it lands instead (`Profile::end_landed`),
+        // as `Bound::leave` marks a bound session's: a Cancel can drop it
+        // unsent, and until then a role change or an edit is still refused
+        // inside the transaction it may not have ended.
+        let mut ending = None;
+        // When this submission set the transaction state as it went: what
+        // Manual's `BEGIN` takes back if a Cancel drops it unsent.
+        let mut published = None;
         // Not a bound tab's: what it leaves is left on the session of its
         // database, which is not the profile's own.
         if !generated
             && binding.is_none()
             && let Some(profile) = self.issued_to(&id, generation)
         {
-            let leaves = sql::leaves(engine, explained.as_deref().unwrap_or(&sql));
-            if let Some(open) = leaves.transaction {
-                profile.in_transaction = open;
+            let text = explained.as_deref().unwrap_or(&sql);
+            let mut leaves = sql::leaves(engine, text);
+            // Read as a bound session's statement is: one that may have
+            // opened a transaction `leaves` cannot see counts as opening one,
+            // so an idle close or a role change does not run over it.
+            leaves.transaction = leaves
+                .transaction
+                .or_else(|| sql::transaction_uncertain(engine, text).then_some(true));
+            // MySQL's `autocommit` turned on commits only from off: from on,
+            // a `START TRANSACTION`'s writes are still pending after it.
+            if leaves.transaction == Some(false)
+                && !profile.autocommit_off
+                && sql::ends_by_autocommit_alone(engine, text)
+            {
+                leaves.transaction = None;
+            }
+            if let Some(on) = sql::autocommit_assigned(engine, text) {
+                profile.autocommit_off = !on;
+            }
+            // An end that opens the next transaction behind it, as Manual's
+            // Commit sends it, keeps the record until it lands too: if its
+            // end fails, the transaction the record lists can still be open.
+            let reopens = leaves.transaction == Some(true) && sql::ends_transaction(engine, text);
+            if leaves.transaction.is_some() {
+                profile.transaction_in_flight = Some(tab);
+            }
+            if (leaves.transaction == Some(false) || reopens) && profile.in_transaction {
+                // Whether it is a lone end, whose failure the engine may say
+                // left the transaction open (SQLite's `SQLITE_BUSY`).
+                let lone = sql::after_last_end(engine, text).is_empty();
+                // Where the record stands as it goes: what other tabs send
+                // before it lands may run in the transaction it opens.
+                let since = profile.transaction_statements.len();
+                ending = Some((
+                    sql.clone(),
+                    lone,
+                    reopens,
+                    profile.transaction_sends(),
+                    since,
+                ));
+            } else {
+                profile.record_sent(&sql, leaves.transaction);
+                if let Some(open) = leaves.transaction {
+                    if open && !profile.in_transaction {
+                        profile.transaction_aborted = false;
+                    }
+                    profile.in_transaction = open;
+                    published = Some(profile.transaction_sent());
+                }
             }
             profile.session_changed |= leaves.settings;
         }
+        // A failed Postgres transaction is usable again once this succeeds.
+        let rolls_back_to_savepoint =
+            binding.is_none() && sql::rolls_back_to_savepoint(engine, &sql);
+        // Where the transaction state stood once this went, on the profile's
+        // own session: a server's word that the statement ended the
+        // transaction is about the one open then, not one opened since. A role
+        // change runs on a session of its own, and its failure says nothing
+        // of the transaction on this one.
+        let own_sent_at = (binding.is_none() && !role_change)
+            .then(|| self.issued_to(&id, generation))
+            .flatten()
+            .map(|profile| profile.transaction_sends());
         // The same, for the session of a bound tab's database, which a
         // transaction holds for every tab bound to it: marked on the session
         // as the statement goes (`Bound::leave`).
@@ -2732,6 +2728,16 @@ impl Workspace {
                 .or_else(|| sql::transaction_uncertain(engine, text).then_some(true));
             (open, leaves.settings)
         });
+        // An edit dbdelve applies on the connection's own session runs inside
+        // the user's open transaction and is committed or rolled back with it,
+        // so the prompt that ends it lists it. Its reads stay out.
+        if generated
+            && edit
+            && refusal.is_none()
+            && let Some(profile) = self.issued_to(&id, generation)
+        {
+            profile.record_sent(&sql, None);
+        }
         // A plan is never cut short: its rows are the plan, not data.
         let limit = match tab {
             Tab::Query(query) if explaining.is_none() => self
@@ -2749,7 +2755,8 @@ impl Workspace {
                     ObjectBody::Relation { limit, .. } => *limit,
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
-                    | ObjectBody::Diagram { .. } => None,
+                    | ObjectBody::Diagram { .. }
+                    | ObjectBody::Users { .. } => None,
                 }),
             Tab::Object(_) | Tab::Query(_) => None,
         };
@@ -2764,7 +2771,8 @@ impl Workspace {
         let feed = (!keep_rows && !kept && streams && explaining.is_none()).then(Feed::default);
         if let Some(feed) = feed.clone() {
             let (id, results, lane) = (id.clone(), results.clone(), lane.clone());
-            let (names, widths, column_view) = (shown.0.clone(), shown.1.clone(), shown.4.clone());
+            let (names, widths, horizontal, column_view) =
+                (shown.0.clone(), shown.1.clone(), shown.3, shown.4.clone());
             cx.spawn(async move |workspace, cx| {
                 loop {
                     cx.background_executor()
@@ -2782,7 +2790,7 @@ impl Workspace {
                         // draw, not the grid's. Only when something arrived:
                         // the clock has a tick of its own.
                         let began = results.read(cx).delegate().streamed_set();
-                        if running && pour(&feed, &results, mode, engine, (&names, &widths, &column_view), cx) {
+                        if running && pour(&feed, &results, mode, engine, (&names, &widths, &column_view), horizontal, cx) {
                             // The first arrival reveals the stream; a later
                             // explicit hide lasts until the run completes.
                             if began.is_none()
@@ -2820,8 +2828,11 @@ impl Workspace {
         // database shares. An edit of dbdelve's is refused while one is open
         // (`Profile::bound_write_refusal`), and the user's statements go on
         // running as typed; the upgrade is a session of the tab's own.
-        let ends_transaction =
-            binding.is_some() && sql::leaves(engine, &sql).transaction == Some(false);
+        // Not a MySQL statement that commits implicitly, which moves the
+        // session as freely as anything else and must run where it is bound.
+        let ends_transaction = binding.is_some()
+            && sql::leaves(engine, &sql).transaction == Some(false)
+            && (!sql::implicitly_commits(engine) || sql::ends_transaction(engine, &sql));
         let bound_db = binding.as_ref().map(|binding| binding.database.clone());
         // A `USE` or `SET` in a bound tab is undone, not rewritten: the
         // binding stays what the tab was opened for, and the next run puts the
@@ -2912,6 +2923,7 @@ impl Workspace {
                     fed.as_ref(),
                     preview_limit,
                 ),
+                (None, true, _, None) if role_change => connection.generated_apart(&sql, &cancel),
                 (None, true, ..) => {
                     connection.generated(&sql, &cancel, fed.as_ref(), preview_limit)
                 }
@@ -2930,16 +2942,21 @@ impl Workspace {
                 (Some(bound), Some(binding), _) if refusal_applies => {
                     bound.edit(&binding.database, run)
                 }
-                (Some(bound), _, Some((open, settings))) => bound.leave(open, settings, run),
+                (Some(bound), _, Some((open, settings))) => {
+                    bound.leave(open, settings, run, crate::db::transaction_still_open)
+                }
                 _ => run(),
             };
             // A Row send's row, read inside the transaction that wrote it: the
             // one row is the whole answer.
             let read_back = verified_read;
             // A connection of the lane's own that failed is gone with it, and
-            // says nothing about the profile's.
+            // says nothing about the profile's; nor does a role change's, run
+            // on a session apart, whose probe would wait on the session's lock
+            // behind another tab's long statement.
             let failed = result.is_err() || matches!(read_back, Some(Err(_)));
-            let lost = !alongside && failed && connection.is_lost();
+            let apart = role_change && generated && verification.is_none() && binding.is_none();
+            let lost = !alongside && !apart && failed && connection.is_lost();
             (
                 result,
                 lost,
@@ -3095,6 +3112,11 @@ impl Workspace {
                 .map(|entry| answered(entry, &result, feed.is_some(), started.elapsed(), target));
             workspace
                 .update(cx, |workspace, cx| {
+                    // A landing for a profile since reconnected is not use of
+                    // the new connection.
+                    if workspace.issued_to(&id, generation).is_some() {
+                        workspace.mark_activity(&id, cx);
+                    }
                     // The plan is carried out of this block rather than stored
                     // inside it: `slot` holds the session borrowed, and the tab
                     // it belongs on has to be reached through the same session.
@@ -3173,6 +3195,7 @@ impl Workspace {
                         // answers Draft and keeps them.
                         let row_washes =
                             profile.session.edit_mode(tab) != crate::session::EditMode::Classic;
+                        let deletes = row_deletes(target, tab, profile.session.edit_mode(tab));
                         // Read before `slot` for the same reason. A view sorted
                         // in memory is sorted again as its rows land: a page
                         // turn or a re-run hands them back in the server's order.
@@ -3220,12 +3243,124 @@ impl Workspace {
                                 queue.remaining.clear();
                             }
                         }
+                        // Settled here, before a tab closed under the run can
+                        // end the block: whether the end really ended anything
+                        // is only known now.
+                        let ended_ok = result.is_ok();
+                        // Not once a later submission set the transaction
+                        // state as it went: the session ran it after this
+                        // end, so what it said stands.
+                        if profile.transaction_in_flight == Some(tab) {
+                            profile.transaction_in_flight = None;
+                        }
+                        // Whether the transaction Manual was holding ended
+                        // here, which turns the switch back to Auto.
+                        let mut left_manual = false;
+                        // A `COMMIT` that ran over a failed transaction,
+                        // which the server rolled back instead.
+                        let mut commit_rolled_back = false;
+                        let error = result.as_ref().err();
+                        // SQL Server's `COMMIT` at a nesting depth past one,
+                        // which ends a level and commits nothing.
+                        let outlived_end = result
+                            .as_ref()
+                            .is_ok_and(crate::db::transaction_still_open);
+                        if let Some((sent, lone, reopens, sent_at, since)) = &ending
+                            && (lost || !profile.superseded(*sent_at))
+                        {
+                            commit_rolled_back = error.is_none()
+                                && profile.transaction_failed()
+                                && sql::last_end_commits(engine, sent);
+                            left_manual = match reopens {
+                                // An end that left the transaction open ran
+                                // inside it, and the next end still ends it:
+                                // a reopening pair's too, whose `BEGIN` only
+                                // nested one level deeper.
+                                _ if outlived_end => {
+                                    profile.record_sent(sent, None);
+                                    false
+                                }
+                                true => profile.reopen_landed(sent, *since, lost, error),
+                                false => profile.end_landed(sent, *lone, lost, error),
+                            };
+                        } else if bound_db.is_none()
+                            && !lost
+                            && let (Some(error), Some(sent_at)) = (error, own_sent_at)
+                        {
+                            if crate::db::transaction_ended(error) {
+                                left_manual = profile.ended_by_server(sent_at);
+                            } else if engine.failure_aborts_transaction()
+                                && profile.in_transaction
+                                && !crate::db::sent_nothing(error)
+                                && !profile.superseded(sent_at)
+                            {
+                                profile.transaction_aborted = true;
+                            }
+                        } else if bound_db.is_none()
+                            && error.is_none()
+                            && engine.failure_aborts_transaction()
+                            && rolls_back_to_savepoint
+                        {
+                            profile.transaction_aborted = false;
+                        } else if bound_db.is_none()
+                            && !alongside
+                            && let (Ok(ran), Some(sent_at)) = (&result, own_sent_at)
+                            && ran.transaction_open == Some(false)
+                        {
+                            // The engine's own word that nothing is open on
+                            // the profile's session (a lane's is a session of
+                            // its own), which the text cannot give: SQLite's
+                            // `RELEASE` of a savepoint an earlier submission
+                            // opened.
+                            left_manual = profile.ended_by_server(sent_at);
+                        }
+                        let ended_by_server = error.is_some_and(crate::db::transaction_rolled_back);
+                        if left_manual && profile.session.auto_after_end != Some(tab) {
+                            profile.session.notice = Some(
+                                match ended_by_server {
+                                    true => {
+                                        "The server rolled the transaction back, so \
+                                         auto-commit is on again."
+                                    }
+                                    false => "The transaction ended, so auto-commit is on again.",
+                                }
+                                .into(),
+                            );
+                        }
+                        if profile.session.manual_after_begin == Some(tab) {
+                            profile.session.manual_after_begin = None;
+                            // Dropped unsent, it opened nothing: the session
+                            // is still autocommitting, and the switch says so.
+                            if matches!(&result, Err(error) if crate::db::sent_nothing(error)) {
+                                profile.auto_commit = true;
+                                if published.is_some_and(|at| !profile.superseded(at)) {
+                                    profile.in_transaction = false;
+                                    profile.transaction_statements.clear();
+                                }
+                            }
+                        }
+                        if profile.session.auto_after_end == Some(tab) {
+                            profile.session.auto_after_end = None;
+                            if ended_ok && !outlived_end {
+                                profile.auto_commit = true;
+                            }
+                        }
                         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref())
                         else {
+                            // A role change whose Users tab closed under it
+                            // may still have changed the roles: they are read
+                            // again, or the tree and a reopened tab keep the
+                            // list from before it.
+                            if role_change {
+                                profile.roles = RolesState::Unloaded;
+                            }
                             // A tab closed mid-run has no slot, but the
                             // connection's row still has to say it failed.
                             if lost && bound_db.is_none() {
                                 workspace.rebuild_connections(cx);
+                            }
+                            if role_change {
+                                workspace.load_roles(&id, cx);
                             }
                             return;
                         };
@@ -3269,6 +3404,18 @@ impl Workspace {
                                     error.message = format!("{}\n\n{cost}", error.message);
                                 }
                                 Err(error)
+                            }
+                            result => result,
+                        };
+                        // Postgres answers it with the `ROLLBACK` tag and no
+                        // error, so the run reads as a commit otherwise.
+                        let result = match result {
+                            Ok(mut ran) if commit_rolled_back => {
+                                ran.notice = Some(match ran.notice.take() {
+                                    Some(notice) => format!("{notice}\n\n{COMMIT_ROLLED_BACK}"),
+                                    None => COMMIT_ROLLED_BACK.into(),
+                                });
+                                Ok(ran)
                             }
                             result => result,
                         };
@@ -3398,6 +3545,7 @@ impl Workspace {
                                         mode,
                                         engine,
                                         (names, widths, column_view),
+                                        shown.3,
                                         cx,
                                     );
                                     let (mut rows, streamed_columns) =
@@ -3484,6 +3632,7 @@ impl Workspace {
                                         .with_layout(&carried_names, &carried_widths)
                                         .with_column_view(&column_view);
                                     table.delegate_mut().set_row_washes(row_washes);
+                                    table.delegate_mut().set_row_deletes(deletes);
                                     // Streamed rows are the finished result's
                                     // first rows, in order, so what was picked
                                     // out of them as they came still names
@@ -3595,11 +3744,17 @@ impl Workspace {
                                 error.position = error
                                     .position
                                     .and_then(|position| position.checked_sub(prefix));
+                                // The Users tab draws no result pane, so a
+                                // role change the server refused says why in
+                                // the status bar. A cancel was the user's own.
+                                let refused = (!cancelled
+                                    && matches!(refresh, Some(Refresh::Roles)))
+                                .then(|| error.message.clone());
                                 *state = match restored {
                                     Some(previous) if cancelled => previous,
                                     _ => QueryState::Failed(error),
                                 };
-                                (false, false, None, Vec::new(), None, landed)
+                                (false, false, None, Vec::new(), refused, landed)
                             }
                         }
                     };
@@ -3817,6 +3972,28 @@ impl Workspace {
                                 "The change was applied. Run the statement again to see it.".into(),
                             );
                         }
+                    } else if !succeeded
+                        && part_way
+                        && rereads_part_way
+                        && let Tab::Object(object) = tab
+                    {
+                        let pending = workspace
+                            .issued_to(&id, generation)
+                            .and_then(|profile| profile.session.slot(tab))
+                            .is_some_and(|(_, results)| results.read(cx).delegate().has_pending());
+                        if in_front && !pending {
+                            // The read takes the notice down; what it reads is
+                            // what the notice explains, so it goes back up.
+                            let said = workspace
+                                .issued_to(&id, generation)
+                                .and_then(|profile| profile.session.tab_notice.clone());
+                            workspace.refresh_relation(object, cx);
+                            if let Some(profile) = workspace.issued_to(&id, generation) {
+                                profile.session.tab_notice = said;
+                            }
+                        } else if let Some(profile) = workspace.issued_to(&id, generation) {
+                            profile.session.mark_stale(object);
+                        }
                     } else if succeeded && let Some(refresh) = refresh {
                         match refresh {
                             Refresh::Statement { sql, .. } => workspace.execute_sql(sql, tab, cx),
@@ -3842,6 +4019,7 @@ impl Workspace {
                             // Landed where it stands, above.
                             Refresh::Row { .. } => {}
                             Refresh::Relation { id, .. } => workspace.refresh_relation(id, cx),
+                            Refresh::Roles => workspace.load_roles(&id, cx),
                         }
                     }
                     // A refresh belongs to a generated edit, so the run that
@@ -4439,6 +4617,7 @@ fn pour(
     mode: Mode,
     engine: Engine,
     (names, widths, column_view): (&[String], &[ColumnWidth], &ColumnView),
+    horizontal: gpui::Point<gpui::Pixels>,
     cx: &mut App,
 ) -> bool {
     let fed = feed.take();
@@ -4465,6 +4644,10 @@ fn pour(
                 .with_column_view(&column_view)
                 .streaming(fed.set);
             table.refresh(cx);
+            // Later batches keep any scroll the user has made while fetching.
+            if fed.set == 1 && table.delegate().layout().0 == names {
+                table.horizontal_scroll_handle.set_offset(horizontal);
+            }
         } else if table.delegate().result().columns != fed.columns {
             table.delegate_mut().set_column_types(fed.columns);
             typed = true;
@@ -4490,13 +4673,37 @@ fn pour(
     changed
 }
 
+/// What Delete row does on tab `tab`'s grid in a view of `mode`, before the
+/// grid's own rows are asked whether they can be named. A view whose edits
+/// stay in the grid until the server answers (`Target::keeps_edits`) marks
+/// rows in Draft; otherwise, where the apply is verified, it reviews one
+/// `DELETE` per selected row, written as a draft's marks are. A target whose
+/// rows are written one guarded statement at a time reviews one row's. A query
+/// tab takes a delete only where its engine reviews it there
+/// (`Target::edits_query_rows`).
+///
+/// Several rows want the verified apply, not just the transaction: on a table
+/// with no primary key, two rows of the same values would each be named by a
+/// `DELETE` that matches both, and only the re-read counting one refuses that.
+pub(crate) fn row_deletes(target: Target, tab: Tab, mode: EditMode) -> RowDeletes {
+    match tab {
+        _ if target.unwritable().is_some() => RowDeletes::Not,
+        Tab::Object(_) if target.keeps_edits() => match mode {
+            EditMode::Draft => RowDeletes::Marks,
+            EditMode::Classic | EditMode::Row if target.verifies_applies() => RowDeletes::Selected,
+            EditMode::Classic | EditMode::Row => RowDeletes::One,
+        },
+        Tab::Object(_) => RowDeletes::One,
+        Tab::Query(_) if target.edits_query_rows() => RowDeletes::One,
+        Tab::Query(_) => RowDeletes::Not,
+    }
+}
+
 /// [`Workspace::has_markable_row`] over what it reads: a Draft view of a
 /// relation's rows on a target whose edits stay in the grid until the server
 /// answers, whose selection holds an added row or a row named by its key.
 fn markable_row(target: Target, tab: Tab, mode: EditMode, grid: &ResultGrid) -> bool {
-    matches!(tab, Tab::Object(_))
-        && mode == EditMode::Draft
-        && target.keeps_edits()
+    row_deletes(target, tab, mode) == RowDeletes::Marks
         && grid.insert_target().is_some()
         && grid
             .selected_draft_rows()
@@ -4628,7 +4835,8 @@ fn stopped_part_way(verify: &Verification, stopped: usize, sentence: String) -> 
 }
 
 /// [`stopped_part_way`]'s sentences for `(applied, stopped)`: the first
-/// `applied` statements applied and have left the draft, the one at index
+/// `applied` statements applied (and have left the draft, where the steps are
+/// one: `Verification::leaves_draft`), the one at index
 /// `stopped` is what `sentence` says, and the rest were not sent. A
 /// `stopped` of `None` says nothing of how many applied, for a first write
 /// whose own outcome is not known. `after` closes it.
@@ -4639,13 +4847,15 @@ fn told_part_way(
     after: Option<&str>,
 ) -> String {
     let total = verify.steps.len();
-    let applied = match (applied, stopped) {
-        (0, None) => None,
-        (0, _) => Some("Nothing was applied.".to_string()),
-        (1, _) => Some("Statement 1 was applied and has left the draft.".to_string()),
-        (written, _) => Some(format!(
+    let applied = match (applied, stopped, verify.leaves_draft) {
+        (0, None, _) => None,
+        (0, _, _) => Some("Nothing was applied.".to_string()),
+        (1, _, true) => Some("Statement 1 was applied and has left the draft.".to_string()),
+        (1, _, false) => Some("Statement 1 was applied.".to_string()),
+        (written, _, true) => Some(format!(
             "Statements 1 to {written} were applied and have left the draft."
         )),
+        (written, _, false) => Some(format!("Statements 1 to {written} were applied.")),
     };
     let last = stopped.unwrap_or(0);
     let unsent = match total.saturating_sub(last + 1) {
@@ -4873,6 +5083,87 @@ pub(super) fn answered(
 mod tests {
     use super::*;
 
+    /// Several rows are deleted at once only where a draft's marks are
+    /// written: a target that writes one guarded statement at a time deletes
+    /// one row, and a query tab takes a delete only where its engine reviews
+    /// one there.
+    #[test]
+    fn delete_row_takes_the_selection_where_a_draft_deletes_it() {
+        let (table, query) = (Tab::Object(1), Tab::Query(1));
+        let sqlite = Target::built_in(Engine::Sqlite);
+        assert_eq!(
+            row_deletes(sqlite, table, EditMode::Classic),
+            RowDeletes::Selected
+        );
+        assert_eq!(
+            row_deletes(sqlite, table, EditMode::Row),
+            RowDeletes::Selected
+        );
+        assert_eq!(
+            row_deletes(sqlite, table, EditMode::Draft),
+            RowDeletes::Marks
+        );
+        assert_eq!(row_deletes(sqlite, query, EditMode::Draft), RowDeletes::Not);
+        let mongo = Target::built_in(Engine::MongoDb);
+        assert_eq!(
+            row_deletes(mongo, table, EditMode::Classic),
+            RowDeletes::Selected
+        );
+        let clickhouse = Target::built_in(Engine::ClickHouse);
+        assert_eq!(
+            row_deletes(clickhouse, table, EditMode::Classic),
+            RowDeletes::One
+        );
+        assert_eq!(
+            row_deletes(clickhouse, query, EditMode::Draft),
+            RowDeletes::One
+        );
+        let redis = Target::built_in(Engine::Redis);
+        assert_eq!(row_deletes(redis, query, EditMode::Draft), RowDeletes::One);
+    }
+
+    #[gpui::test]
+    fn the_first_streamed_set_restores_horizontal_scroll(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let results = cx.new(|cx| TableState::new(ResultGrid::empty(), window, cx));
+            let names = ["metric".to_owned()];
+            let column_view = ColumnView::default();
+            let layout = (&names[..], &[][..], &column_view);
+            let previous = gpui::point(gpui::px(-240.), gpui::px(0.));
+            let scrolled = gpui::point(gpui::px(-120.), gpui::px(0.));
+            let feed = Feed::default();
+            let column = db::Column {
+                name: names[0].clone(),
+                data_type: None,
+            };
+            let pour_batch = |cx: &mut App| {
+                pour(
+                    &feed,
+                    &results,
+                    Mode::ReadOnly,
+                    Engine::Postgres,
+                    layout,
+                    previous,
+                    cx,
+                );
+            };
+            feed.begin(vec![column.clone()]);
+
+            pour_batch(cx);
+            let handle = results.read(cx).horizontal_scroll_handle.clone();
+            assert_eq!(handle.offset(), previous);
+
+            handle.set_offset(scrolled);
+            feed.push(Row::new([Some("1")]).unwrap());
+            pour_batch(cx);
+            assert_eq!(handle.offset(), scrolled);
+
+            feed.begin(vec![column]);
+            pour_batch(cx);
+            assert_eq!(handle.offset(), scrolled);
+        });
+    }
+
     fn verification() -> Verification {
         let step = |kind| db::VerifiedStep {
             sql: String::new(),
@@ -4890,6 +5181,7 @@ mod tests {
             ],
             rows: vec!["id = 1".into(), "id = 2".into(), "added row 1".into()],
             identities: Vec::new(),
+            leaves_draft: true,
         }
     }
 
@@ -5102,6 +5394,7 @@ mod tests {
                 "added row 3".into(),
             ],
             identities: Vec::new(),
+            leaves_draft: true,
         };
         let failed = |stage| ApplyOutcome::Failed {
             stage,
@@ -5242,6 +5535,29 @@ mod tests {
         let landed = verified_result(failed(db::ApplyStage::Write(2)), &verify, true)
             .expect_err("a part-way failure is an error");
         assert!(landed.message.starts_with("Statements 1 to 2 were applied"));
+    }
+
+    /// A Delete row over selected documents holds no draft, so a stop part
+    /// way says what was applied and not that it left one.
+    #[test]
+    fn a_stop_part_way_with_no_draft_does_not_speak_of_one() {
+        let step = db::VerifiedStep {
+            sql: String::new(),
+            kind: db::StepKind::Delete,
+            reread: None,
+            before: Vec::new(),
+            read_back: None,
+            by_key: true,
+        };
+        let verify = Verification {
+            steps: vec![step.clone(), step.clone(), step],
+            rows: vec!["_id = 1".into(), "_id = 2".into(), "_id = 3".into()],
+            identities: Vec::new(),
+            leaves_draft: false,
+        };
+        let said = stopped_part_way(&verify, 2, "It failed.".into());
+        assert_eq!(said, "Statements 1 to 2 were applied. It failed.");
+        assert!(!said.contains("draft"));
     }
 
     #[test]

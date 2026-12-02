@@ -329,7 +329,9 @@ impl Workspace {
                 crate::palette::listed_imports(source, side)
                     .position(|(_, candidate)| candidate.name == picked)
             }
-            PaletteMode::Schema => self.profile().and_then(crate::palette::active_schema_row),
+            PaletteMode::Schema(pick) => self
+                .profile()
+                .and_then(|profile| crate::palette::active_schema_row(profile, pick)),
             PaletteMode::MoveToProject(index) => self.profiles.get(index).and_then(|profile| {
                 crate::palette::current_project_row(index, &profile.id, &self.projects)
             }),
@@ -707,6 +709,8 @@ impl Workspace {
         match command {
             Command::OpenObject(target) => self.open_explorer_target(target, window, cx),
             Command::OpenQuery(name) => self.open_saved_query(name, window, cx),
+            Command::OpenFile(path) => self.open_listed_file(path, window, cx),
+            Command::MoveSavedQueries => self.pick_queries_folder(window, cx),
             Command::OpenScratch => self.open_scratch_query(window, cx),
             Command::NewQuery => self.new_query(&NewQuery, window, cx),
             Command::RunQuery => self.run_query(&RunQuery, window, cx),
@@ -714,7 +718,7 @@ impl Workspace {
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
             Command::ShowPlan(showing) => self.show_plan(showing, cx),
             Command::SaveQuery => self.save_query(&SaveQuery, window, cx),
-            Command::RenameQuery => self.rename_query(window, cx),
+            Command::SaveQueryAs => self.save_query_as(&crate::actions::SaveQueryAs, window, cx),
             Command::PickQueryToDelete => self.open_palette(PaletteMode::DeleteQuery, window, cx),
             Command::DeleteQuery(name) => self.ask_delete_saved_query(name, cx),
             Command::QueryHistory => {
@@ -722,9 +726,11 @@ impl Workspace {
             }
             Command::RecallStatement(sql) => self.recall_statement(sql, window, cx),
             Command::ShowStructure(structure) => self.show_structure(structure, window, cx),
-            Command::ShowDiagram { schema, centre } => {
-                self.open_diagram(schema, centre, window, cx)
-            }
+            Command::ShowDiagram {
+                database,
+                schema,
+                centre,
+            } => self.open_diagram(database, schema, centre, window, cx),
             Command::RefreshRelation(id) => self.refresh_relation(id, cx),
             Command::CountRows(id) => self.count_rows(id, cx),
             Command::NextPage => self.turn_page(true, cx),
@@ -801,6 +807,19 @@ impl Workspace {
             }
             Command::SelectTheme => self.select_theme(&SelectTheme, window, cx),
             Command::SelectDatabase => self.select_database(&SelectDatabase, window, cx),
+            Command::FilterDatabases => {
+                if let Some(profile) = self.profile().map(|profile| profile.id.clone()) {
+                    self.open_filter_picker(&profile, window, cx);
+                }
+            }
+            Command::FilterTables => {
+                if let (Some(profile), Some(scope)) = (
+                    self.profile().map(|profile| profile.id.clone()),
+                    self.front_table_scope(),
+                ) {
+                    self.open_table_picker(scope, &profile, window, cx);
+                }
+            }
             Command::SetDatabase(name) => _ = self.set_database(name, window, cx),
             Command::SetTarget(target) => {
                 if let Some(form) = &mut self.form {
@@ -810,7 +829,26 @@ impl Workspace {
             }
             Command::SelectSchema => self.select_schema(window, cx),
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
-            Command::SetTheme(side, theme) => self.set_theme(side, *theme, window, cx),
+            Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
+            Command::ExportSchema(database, name) => self.open_schema_export(database, name, cx),
+            // The row holds the theme as the list opened on it; a file
+            // rewritten since must not be put back on screen and kept there.
+            Command::SetTheme(side, theme) => {
+                let theme = theme::user::current(*theme);
+                match side.filter(|side| theme.appearance != *side) {
+                    // Its file changed side since the list opened: filed
+                    // under this one it would be worn on the wrong side.
+                    Some(side) => self.note(
+                        format!(
+                            "{} is no longer a {}.",
+                            theme.name,
+                            side.theme_label().to_lowercase()
+                        ),
+                        cx,
+                    ),
+                    None => self.set_theme(side, theme, window, cx),
+                }
+            }
             Command::BrowseThemes(source, side) => {
                 self.open_palette(PaletteMode::ImportTheme(source, side), window, cx)
             }
@@ -922,7 +960,9 @@ impl Workspace {
             Command::ShowStructureSection(section) => self.show_structure_section(section, cx),
             Command::DownloadUpdate(url) => cx.open_url(&url),
             Command::InstallUpdate => self.install_update(cx),
-            Command::RestartIntoUpdate(installed) => restart_into(installed, cx),
+            Command::RestartIntoUpdate(installed) => {
+                self.leave(Leaving::Restart(Some(installed)), cx)
+            }
         }
     }
 }

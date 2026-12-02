@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
+    path::{Path, PathBuf},
 };
 
 use gpui_component::tree::TreeItem;
 
 use crate::db::{
     Catalog, Engine, EngineSpec, ForeignTable, MaterializedViewDrop, RelationKind, Routine,
-    RoutineKind, Schema, SelectTop, Syntax, Target, Truncate,
+    RoutineKind, Schema, SelectTop, Shown, Syntax, Target, Truncate,
 };
 use crate::fuzzy::{Fuzzy, Query};
 use crate::{mql, redis_cmd};
@@ -35,17 +36,21 @@ const ROUTINE_CATEGORIES: [(RoutineKind, &str); 2] = [
     (RoutineKind::Procedure, "Procedures"),
 ];
 
-/// The id of the sidebar's Queries group, the profile's saved queries listed
-/// above its schemas.
-pub const QUERIES_GROUP: &str = "queries";
+/// The id of the sidebar's Files group, the profile's files and saved
+/// queries listed above its schemas. Still `queries`, the id it had as the
+/// Queries group, so the fold stored for it in `profiles.toml` still applies.
+pub const FILES_GROUP: &str = "queries";
 
 /// What a saved query's row id starts with. Its name follows: query names are
 /// file names, so no other row's id can take this shape.
 const QUERY_ROW: &str = "query:";
 
+/// What a listed file's row id starts with, its path following.
+const FILE_ROW: &str = "file:";
+
 /// Whether a row is a schema's own: the only row "Set as Active Schema" and
 /// "Show Diagram" mean anything on. Asked by id, since a schema's label can be anything,
-/// "Queries" included.
+/// "Files" included.
 pub fn is_schema_row(id: &str) -> bool {
     id.starts_with(SCHEMA_ROW)
 }
@@ -62,6 +67,12 @@ const SCHEMA_ROW: &str = "schema-";
 /// The row id of a schema.
 pub fn schema_row(name: &str) -> String {
     format!("{SCHEMA_ROW}{name}")
+}
+
+/// The one row an unread schema holds ([`Catalog::unread`]). Its id starts
+/// where no other row's does, and names the schema after its length.
+fn unread_row(schema: &str) -> String {
+    format!("unread:{}:{schema}", schema.len())
 }
 
 /// Whether each top-level row of an unfiltered sidebar opens: as `saved`
@@ -130,6 +141,18 @@ pub fn saved_query(id: &str) -> Option<&str> {
 /// The row id of a saved query, the inverse of [`saved_query`].
 pub fn query_row(name: &str) -> String {
     format!("{QUERY_ROW}{name}")
+}
+
+/// The row id of a file the Files group lists. Matched against the listed
+/// paths rather than parsed back, since a path need not be UTF-8. Spelled by
+/// `Debug`, which escapes the bytes that are not, where `display` would make
+/// two such paths one row.
+pub fn file_row(path: &Path) -> String {
+    format!("{FILE_ROW}{path:?}")
+}
+
+pub fn is_file_row(id: &str) -> bool {
+    id.starts_with(FILE_ROW)
 }
 
 /// The row id of a relation. By name and not by place, so that a row is the
@@ -264,6 +287,13 @@ pub struct ExplorerTree {
     pub highlights: HashMap<String, Vec<Range<usize>>>,
     /// What each row in a folder or the Pinned group stands for, by row id.
     pub shortcuts: HashMap<String, Shortcut>,
+    /// What the include filter dropped from the catalog this tree was built
+    /// from, so a count can say how many of how many it shows.
+    pub left_out: usize,
+    /// How many relations a schema's table list hid from each schema row
+    /// drawn, by row id: only the schemas it hid some of. A count draws
+    /// `N of M` for these, M being N's relations plus these.
+    pub tables_left_out: HashMap<String, usize>,
 }
 
 impl ExplorerTree {
@@ -273,6 +303,8 @@ impl ExplorerTree {
         self.leaves.extend(other.leaves);
         self.highlights.extend(other.highlights);
         self.shortcuts.extend(other.shortcuts);
+        self.left_out += other.left_out;
+        self.tables_left_out.extend(other.tables_left_out);
     }
 }
 
@@ -332,6 +364,7 @@ impl Builder {
 
 pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
     let mut builder = Builder::new(filter);
+    let mut tables_left_out = HashMap::new();
 
     let items = catalog
         .by_name()
@@ -340,6 +373,12 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
             let id = schema_row(&schema.name);
             let schema_matches = builder.name_matches(&id, &schema.name);
             let mut groups = Vec::new();
+            // Noted before the schema can be left out, which a search that
+            // matches nothing in it does; a count says it only unsearched.
+            let hidden = catalog.hidden_in(&schema.name);
+            if hidden > 0 {
+                tables_left_out.insert(id.clone(), hidden);
+            }
 
             let partitions = partitions_by_parent(schema);
             let nested: HashSet<usize> = partitions.values().flatten().copied().collect();
@@ -436,6 +475,15 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
             if !schema_matches && groups.is_empty() {
                 return None;
             }
+            // A schema whose relations are not read yet holds one row saying
+            // so until its row is opened and they are.
+            if let Some(failed) = catalog.unread.get(&schema.name) {
+                let text = failed.as_deref().unwrap_or(crate::sidebar::LOADING);
+                groups.insert(
+                    0,
+                    TreeItem::new(unread_row(&schema.name), text.to_string()).disabled(true),
+                );
+            }
 
             Some(
                 TreeItem::new(id, schema.name.clone())
@@ -450,27 +498,90 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
         leaves: builder.leaves,
         highlights: builder.highlights,
         shortcuts: HashMap::new(),
+        left_out: catalog.left_out,
+        tables_left_out,
     }
 }
 
-/// The Queries group, holding every saved query whose name the filter keeps,
-/// or no row at all when it keeps none. Only the names are matched: a filter
-/// that matched the group's own label would keep every query for typing `q`.
-pub fn queries(names: &[String], filter: &str) -> ExplorerTree {
+/// How the Files group orders its rows, app-wide. Neither moves a row when
+/// a file is opened or saved again, so a click never lands on a row the
+/// list has just moved under the pointer. Nothing is ordered by a file's
+/// dates on disk: a save replaces the file, which resets its creation time
+/// and moves its modification time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilesOrder {
+    /// Every row by its label, without case.
+    #[default]
+    Name,
+    /// The recent files in the order each entered the list, oldest first,
+    /// then the rest by name.
+    Added,
+}
+
+impl FilesOrder {
+    pub const ALL: [FilesOrder; 2] = [FilesOrder::Name, FilesOrder::Added];
+
+    /// How `profiles.toml` spells it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            FilesOrder::Name => "name",
+            FilesOrder::Added => "added",
+        }
+    }
+
+    /// The order a stored slug names; none, or one this build does not know,
+    /// is by name.
+    pub fn from_slug(slug: Option<&str>) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|order| Some(order.slug()) == slug)
+            .unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FilesOrder::Name => "Sort by Name",
+            FilesOrder::Added => "Sort by Date Added",
+        }
+    }
+}
+
+/// The Files group: every file in `files` and saved query in `queries` whose
+/// name the filter keeps, or no row at all when it keeps none, in `order`
+/// (`files` as `Profile::listed_files` gives them, `queries` by name). Only
+/// the names are matched: a filter that matched the group's own label would
+/// keep every row for typing `f`. A file shares its name with another listed
+/// only alongside its folder's name.
+pub fn files(
+    files: &[PathBuf],
+    queries: &[String],
+    filter: &str,
+    order: FilesOrder,
+) -> ExplorerTree {
     let mut builder = Builder::new(filter);
-    let children: Vec<TreeItem> = names
+    let file_rows = files
         .iter()
-        .filter_map(|name| {
-            let id = query_row(name);
+        .map(|path| file_row(path))
+        .zip(file_labels(files));
+    let query_rows = queries
+        .iter()
+        .map(|name| (query_row(name), query_file_name(name)));
+    let mut rows: Vec<(String, String)> = file_rows.chain(query_rows).collect();
+    if order == FilesOrder::Name {
+        rows.sort_by_cached_key(|(_, label)| label.to_lowercase());
+    }
+    let children: Vec<TreeItem> = rows
+        .into_iter()
+        .filter_map(|(id, label)| {
             builder
-                .name_matches(&id, name)
-                .then(|| TreeItem::new(id, name.clone()))
+                .name_matches(&id, &label)
+                .then(|| TreeItem::new(id, label))
         })
         .collect();
     let items = match children.is_empty() {
         true => Vec::new(),
         false => vec![
-            TreeItem::new(QUERIES_GROUP, "Queries")
+            TreeItem::new(FILES_GROUP, "Files")
                 .expanded(true)
                 .children(children),
         ],
@@ -480,7 +591,35 @@ pub fn queries(names: &[String], filter: &str) -> ExplorerTree {
         leaves: HashMap::new(),
         highlights: builder.highlights,
         shortcuts: HashMap::new(),
+        left_out: 0,
+        tables_left_out: HashMap::new(),
     }
+}
+
+/// Each of `files` by its name, and by its folder too where another listed
+/// beside it has the same name.
+pub fn file_labels(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .map(|path| file_label(path, files.iter().map(PathBuf::as_path)))
+        .collect()
+}
+
+/// `path` by its name, and by its folder too where another of `listed` has
+/// the same name.
+pub fn file_label<'a>(path: &Path, mut listed: impl Iterator<Item = &'a Path>) -> String {
+    let name = crate::sql_file::file_name;
+    let own = name(path);
+    let shared = listed.any(|other| other != path && name(other) == own);
+    match path.parent().and_then(Path::file_name) {
+        Some(folder) if shared => format!("{own} — {}", folder.to_string_lossy()),
+        _ => own,
+    }
+}
+
+/// A saved query by its file's name, as the files listed beside it are.
+pub fn query_file_name(name: &str) -> String {
+    format!("{name}.sql")
 }
 
 /// The id of the sidebar's Pinned group, listed above everything else.
@@ -942,6 +1081,12 @@ pub enum Shortcut {
         /// out of the connecting role's sight. Kept, and drawn greyed, since
         /// it may well come back.
         missing: bool,
+        /// In a schema or database the connection's filter hides, so the
+        /// narrowed catalog does not list it, which says nothing about
+        /// whether it exists. A relation is not missing then and opens by its
+        /// name all the same; a routine, whose tab needs the catalog's body,
+        /// stays greyed as a missing one does, and both say why.
+        hidden: bool,
     },
 }
 
@@ -979,7 +1124,23 @@ impl Shortcut {
         }
     }
 
-    /// The row in the schema tree or the Queries group it repeats.
+    /// The relation a member the filter hides names, which opens by its
+    /// name without the catalog listing it.
+    pub fn hidden_relation(&self) -> Option<(&ObjectRef, RelationKind)> {
+        match self {
+            Shortcut::Member {
+                member: Member::Object(object),
+                hidden: true,
+                ..
+            } => match object.kind {
+                ObjectKind::Relation(kind) => Some((object, kind)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The row in the schema tree or the Files group it repeats.
     fn repeats(&self) -> Option<String> {
         match self {
             Shortcut::Folder(_) => None,
@@ -998,17 +1159,21 @@ impl Shortcut {
 /// The Pinned group, when anything is pinned, then every folder not pinned,
 /// by name. The filter is the schema tree's: a folder whose name matches keeps
 /// every member, otherwise it keeps those whose names match and goes when none
-/// do. The group's own label is never matched, as the Queries group's is not.
+/// do. The group's own label is never matched, as the Files group's is not.
 ///
 /// Where the catalog is one database's, a member of another is left out
 /// rather than greyed, since it is not missing, only elsewhere, and so is
 /// every member with a database while which one is open is not known. One
 /// without a database there is greyed: it cannot say which it was made in.
+///
+/// A member in a schema `shown` leaves out is hidden rather than missing:
+/// the narrowed catalog not listing it says nothing about whether it exists.
 pub fn shortcuts(
     shortcuts: &Shortcuts,
     catalog: Option<&Catalog>,
     queries: &[String],
     database: &ShortcutDatabase,
+    shown: &Shown,
     filter: &str,
 ) -> ExplorerTree {
     let mut build = ShortcutBuilder {
@@ -1017,6 +1182,7 @@ pub fn shortcuts(
         catalog,
         queries,
         database,
+        shown,
     };
     let pinned: Vec<TreeItem> = shortcuts
         .pins
@@ -1054,6 +1220,8 @@ pub fn shortcuts(
         leaves: build.builder.leaves,
         highlights: build.builder.highlights,
         shortcuts: build.rows,
+        left_out: 0,
+        tables_left_out: HashMap::new(),
     }
 }
 
@@ -1063,6 +1231,7 @@ struct ShortcutBuilder<'a> {
     catalog: Option<&'a Catalog>,
     queries: &'a [String],
     database: &'a ShortcutDatabase,
+    shown: &'a Shown,
 }
 
 impl ShortcutBuilder<'_> {
@@ -1097,8 +1266,13 @@ impl ShortcutBuilder<'_> {
         inherited: bool,
     ) -> Option<TreeItem> {
         let id = nested_row(parent, &member.id());
-        let (label, leaf, present) = match member {
-            Member::Query(name) => (name.as_str(), None, self.queries.contains(name)),
+        let (label, leaf, present, hidden) = match member {
+            Member::Query(name) => (
+                query_file_name(name),
+                None,
+                self.queries.contains(name),
+                false,
+            ),
             Member::Object(object) => {
                 let here = match (self.database, object.database.as_deref()) {
                     (ShortcutDatabase::Unnamed, _) => true,
@@ -1109,7 +1283,16 @@ impl ShortcutBuilder<'_> {
                 let leaf = here
                     .then(|| self.catalog.and_then(|catalog| object.leaf(catalog)))
                     .flatten();
-                (object.name.as_str(), leaf, leaf.is_some())
+                // Every member drawn here is of the own database, so its
+                // schema, and a relation's name in that schema's table list,
+                // are matched as the own catalog's are.
+                let relation =
+                    matches!(object.kind, ObjectKind::Relation(_)).then_some(object.name.as_str());
+                let hidden = here
+                    && leaf.is_none()
+                    && !self.shown.lists_object(None, &object.schema, relation);
+                let opens = hidden && matches!(object.kind, ObjectKind::Relation(_));
+                (object.name.clone(), leaf, leaf.is_some() || opens, hidden)
             }
         };
         // A routine's label carries its arguments; only its name is matched,
@@ -1118,8 +1301,8 @@ impl ShortcutBuilder<'_> {
             Member::Object(ObjectRef {
                 kind: ObjectKind::Routine(_),
                 ..
-            }) => label.split('(').next().unwrap_or(label),
-            _ => label,
+            }) => label.split('(').next().unwrap_or(&label),
+            _ => &label,
         };
         if !(self.builder.name_matches(&id, name) || inherited) {
             return None;
@@ -1133,9 +1316,10 @@ impl ShortcutBuilder<'_> {
                 member: member.clone(),
                 folder: folder.map(str::to_string),
                 missing: !present,
+                hidden,
             },
         );
-        Some(TreeItem::new(id, label.to_string()))
+        Some(TreeItem::new(id, label))
     }
 }
 
@@ -1604,7 +1788,37 @@ mod tests {
                 },
             ],
             database: None,
+            ..Default::default()
         }
+    }
+
+    /// An unread schema is a folder holding one row that says it is loading,
+    /// or why its read failed, ahead of the routines already read of it.
+    #[test]
+    fn an_unread_schema_holds_one_row_saying_it_is_loading_or_why_not() {
+        let mut catalog = catalog();
+        catalog.schemas[0].relations.clear();
+        catalog.unread.insert("analytics".into(), None);
+        let explorer = tree(&catalog, "");
+        let analytics = &explorer.items[0];
+        assert_eq!(analytics.children.len(), 1);
+        assert_eq!(
+            analytics.children[0].label.as_ref(),
+            crate::sidebar::LOADING
+        );
+        assert!(analytics.children[0].is_disabled());
+        assert!(
+            explorer.items[1]
+                .children
+                .iter()
+                .all(|row| !row.is_disabled())
+        );
+
+        catalog
+            .unread
+            .insert("analytics".into(), Some("denied".into()));
+        let explorer = tree(&catalog, "");
+        assert_eq!(explorer.items[0].children[0].label.as_ref(), "denied");
     }
 
     fn partitioned_catalog() -> Catalog {
@@ -1650,6 +1864,7 @@ mod tests {
                 sequences: Vec::new(),
             }],
             database: None,
+            ..Default::default()
         }
     }
 
@@ -1773,12 +1988,95 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_file_is_named_by_its_file_and_by_its_folder_too_where_names_meet() {
+        let files_listed = [
+            PathBuf::from("/work/reports/orders.sql"),
+            PathBuf::from("/work/billing/orders.sql"),
+            PathBuf::from("/work/daily.sql"),
+        ];
+        let listed = files(
+            &files_listed,
+            &["nightly".to_string()],
+            "",
+            FilesOrder::Added,
+        );
+        let rows: Vec<_> = listed.items[0]
+            .children
+            .iter()
+            .map(|row| (row.id.as_ref(), row.label.as_ref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (r#"file:"/work/reports/orders.sql""#, "orders.sql — reports"),
+                (r#"file:"/work/billing/orders.sql""#, "orders.sql — billing"),
+                (r#"file:"/work/daily.sql""#, "daily.sql"),
+                ("query:nightly", "nightly.sql"),
+            ]
+        );
+        assert!(rows.iter().take(3).all(|(id, _)| is_file_row(id)));
+        let chip =
+            |open: &[&PathBuf]| file_label(&files_listed[0], open.iter().map(|p| p.as_path()));
+        assert_eq!(chip(&[&files_listed[0], &files_listed[2]]), "orders.sql");
+        assert_eq!(
+            chip(&[&files_listed[0], &files_listed[1]]),
+            "orders.sql — reports"
+        );
+        assert_eq!(listed.items[0].label.as_ref(), "Files");
+        let narrowed = files(
+            &files_listed,
+            &["nightly".to_string()],
+            "dai",
+            FilesOrder::Added,
+        );
+        assert_eq!(narrowed.items[0].children.len(), 1);
+    }
+
+    #[test]
+    fn the_files_group_lists_by_name_or_as_given_then_the_saved_queries() {
+        let listed = [
+            PathBuf::from("/work/zeta.sql"),
+            PathBuf::from("/work/Beta.sql"),
+        ];
+        let queries = ["alpha".to_string(), "gamma".to_string()];
+        let labels = |order| {
+            files(&listed, &queries, "", order).items[0]
+                .children
+                .iter()
+                .map(|row| row.label.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(FilesOrder::Name),
+            ["alpha.sql", "Beta.sql", "gamma.sql", "zeta.sql"]
+        );
+        assert_eq!(
+            labels(FilesOrder::Added),
+            ["zeta.sql", "Beta.sql", "alpha.sql", "gamma.sql"]
+        );
+        assert_eq!(FilesOrder::from_slug(Some("added")), FilesOrder::Added);
+        assert_eq!(FilesOrder::from_slug(Some("modified")), FilesOrder::Name);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_whose_names_are_not_utf8_keep_rows_of_their_own() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = |bytes: &[u8]| Path::new(std::ffi::OsStr::from_bytes(bytes)).to_path_buf();
+        assert_ne!(
+            file_row(&path(b"/work/q\x80.sql")),
+            file_row(&path(b"/work/q\x81.sql"))
+        );
+    }
+
+    #[test]
     fn every_saved_query_is_listed_under_its_group_and_a_filter_narrows_them() {
         let names = ["daily revenue".to_string(), "signups".to_string()];
 
-        let all = queries(&names, "");
+        let all = files(&[], &names, "", FilesOrder::Name);
         assert_eq!(all.items.len(), 1);
-        assert_eq!(all.items[0].id.as_ref(), QUERIES_GROUP);
+        assert_eq!(all.items[0].id.as_ref(), FILES_GROUP);
         let rows: Vec<_> = all.items[0]
             .children
             .iter()
@@ -1787,22 +2085,22 @@ mod tests {
         assert_eq!(
             rows,
             [
-                (Some("daily revenue"), "daily revenue"),
-                (Some("signups"), "signups")
+                (Some("daily revenue"), "daily revenue.sql"),
+                (Some("signups"), "signups.sql")
             ]
         );
 
-        let narrowed = queries(&names, "rev");
+        let narrowed = files(&[], &names, "rev", FilesOrder::Name);
         assert_eq!(narrowed.items[0].children.len(), 1);
         assert_eq!(
-            marked(&narrowed, "query:daily revenue", "daily revenue").as_deref(),
+            marked(&narrowed, "query:daily revenue", "daily revenue.sql").as_deref(),
             Some("rev")
         );
 
         // No query, or none the filter keeps, is no group rather than an
         // empty one.
-        assert!(queries(&names, "zzz").items.is_empty());
-        assert!(queries(&[], "").items.is_empty());
+        assert!(files(&[], &names, "zzz", FilesOrder::Name).items.is_empty());
+        assert!(files(&[], &[], "", FilesOrder::Name).items.is_empty());
     }
 
     #[test]
@@ -1817,7 +2115,7 @@ mod tests {
         assert!(!ids.is_empty());
         assert!(
             ids.iter()
-                .all(|id| saved_query(id).is_none() && id != QUERIES_GROUP)
+                .all(|id| saved_query(id).is_none() && id != FILES_GROUP)
         );
     }
 
@@ -1826,7 +2124,7 @@ mod tests {
         // A schema named like the group is still a schema, and the group is
         // never one: picking it would set and save a schema called Queries.
         let names = ["daily".to_string()];
-        let mut explorer = queries(&names, "");
+        let mut explorer = files(&[], &names, "", FilesOrder::Name);
         explorer.extend(tree(&catalog(), ""));
         let roots: Vec<_> = explorer
             .items
@@ -1836,7 +2134,7 @@ mod tests {
         assert_eq!(
             roots,
             [
-                (QUERIES_GROUP, false),
+                (FILES_GROUP, false),
                 ("schema-analytics", true),
                 ("schema-public", true)
             ]
@@ -1851,7 +2149,7 @@ mod tests {
         // Each root of a sidebar built afresh, as `root_folds` leaves it. Built
         // expanded, so a schema it failed to close would show here as open.
         let shown = |catalog: &Catalog, saved: &BTreeMap<String, bool>, active| {
-            let mut explorer = queries(&["daily".to_string()], "");
+            let mut explorer = files(&[], &["daily".to_string()], "", FilesOrder::Name);
             explorer.extend(tree(catalog, ""));
             let folds = root_folds(&explorer.items, saved, active);
             with_folds(explorer.items, &folds)
@@ -1864,7 +2162,7 @@ mod tests {
         assert_eq!(
             shown(&catalog(), &none, Some("analytics")),
             [
-                row(QUERIES_GROUP, true),
+                row(FILES_GROUP, true),
                 row("schema-analytics", true),
                 row("schema-public", false)
             ]
@@ -1873,7 +2171,7 @@ mod tests {
             assert_eq!(
                 shown(&catalog(), &none, active),
                 [
-                    row(QUERIES_GROUP, true),
+                    row(FILES_GROUP, true),
                     row("schema-analytics", false),
                     row("schema-public", false)
                 ],
@@ -1884,13 +2182,13 @@ mod tests {
         let saved = BTreeMap::from([
             ("schema-analytics".to_string(), false),
             ("schema-public".to_string(), true),
-            (QUERIES_GROUP.to_string(), false),
+            (FILES_GROUP.to_string(), false),
             ("schema-dropped".to_string(), true),
         ]);
         assert_eq!(
             shown(&catalog(), &saved, Some("analytics")),
             [
-                row(QUERIES_GROUP, false),
+                row(FILES_GROUP, false),
                 row("schema-analytics", false),
                 row("schema-public", true)
             ],
@@ -1902,7 +2200,7 @@ mod tests {
         for within in [None, Some("gone")] {
             assert_eq!(
                 shown(&single, &none, within),
-                [row(QUERIES_GROUP, true), row("schema-analytics", true)],
+                [row(FILES_GROUP, true), row("schema-analytics", true)],
                 "the only schema, whatever names one not listed"
             );
         }
@@ -1911,7 +2209,7 @@ mod tests {
     #[test]
     fn a_change_to_the_saved_queries_keeps_what_was_folded_and_opened() {
         let build = |names: &[String]| {
-            let mut explorer = queries(names, "");
+            let mut explorer = files(&[], names, "", FilesOrder::Name);
             explorer.extend(tree(&partitioned_catalog(), ""));
             explorer.items
         };
@@ -1950,7 +2248,7 @@ mod tests {
         assert_eq!(state.get(&parent_id), Some(&true));
         // The group's new query is there, and the group is open as it was.
         assert_eq!(after[0].children.len(), 2);
-        assert_eq!(state.get(QUERIES_GROUP), Some(&true));
+        assert_eq!(state.get(FILES_GROUP), Some(&true));
     }
 
     fn marked(explorer: &ExplorerTree, id: &str, label: &str) -> Option<String> {
@@ -2106,17 +2404,18 @@ mod tests {
             Some(&catalog()),
             &names,
             &ShortcutDatabase::Unnamed,
+            &Shown::everything(),
             "",
         );
-        explorer.extend(queries(&names, ""));
+        explorer.extend(files(&[], &names, "", FilesOrder::Name));
         explorer.extend(tree(&catalog(), ""));
 
         assert_eq!(
             labels(&explorer.items),
-            ["Hot", "Queries", "analytics", "public"]
+            ["Hot", "Files", "analytics", "public"]
         );
         let hot = &explorer.items[0];
-        assert_eq!(labels(&hot.children), ["accounts", "daily"]);
+        assert_eq!(labels(&hot.children), ["accounts", "daily.sql"]);
         // The shortcut opens what the row it repeats opens.
         assert_eq!(
             explorer.leaves.get(hot.children[0].id.as_ref()),
@@ -2157,9 +2456,10 @@ mod tests {
             Some(&catalog),
             &names,
             &ShortcutDatabase::Unnamed,
+            &Shown::everything(),
             "",
         );
-        explorer.extend(queries(&names, ""));
+        explorer.extend(files(&[], &names, "", FilesOrder::Name));
         explorer.extend(tree(&catalog, ""));
         let mut ids = Vec::new();
         every_id(&explorer.items, &mut ids);
@@ -2225,12 +2525,13 @@ mod tests {
             Some(&catalog()),
             &["daily".into()],
             &ShortcutDatabase::Unnamed,
+            &Shown::everything(),
             "",
         );
 
         assert_eq!(labels(&explorer.items), ["Pinned", "Alpha", "gamma"]);
         let pinned = &explorer.items[0];
-        assert_eq!(labels(&pinned.children), ["daily", "beta", "accounts"]);
+        assert_eq!(labels(&pinned.children), ["daily.sql", "beta", "accounts"]);
         assert_eq!(labels(&pinned.children[1].children), ["events"]);
         // Nothing pinned is no group at all.
         let unpinned = Shortcuts {
@@ -2242,6 +2543,7 @@ mod tests {
             Some(&catalog()),
             &[],
             &ShortcutDatabase::Unnamed,
+            &Shown::everything(),
             "",
         );
         assert_eq!(labels(&explorer.items), ["Alpha", "beta", "gamma"]);
@@ -2274,11 +2576,12 @@ mod tests {
             Some(&catalog()),
             &[],
             &ShortcutDatabase::On("dev".into()),
+            &Shown::everything(),
             "",
         );
         let rows = &explorer.items[0].children;
 
-        assert_eq!(labels(rows), ["accounts", "dropped", "gone"]);
+        assert_eq!(labels(rows), ["accounts", "dropped", "gone.sql"]);
         let missing: Vec<_> = rows
             .iter()
             .map(|row| match &explorer.shortcuts[row.id.as_ref()] {
@@ -2312,7 +2615,14 @@ mod tests {
             pins: Vec::new(),
         };
         let listed = |database: ShortcutDatabase| {
-            let explorer = super::shortcuts(&shortcuts, Some(&catalog()), &[], &database, "");
+            let explorer = super::shortcuts(
+                &shortcuts,
+                Some(&catalog()),
+                &[],
+                &database,
+                &Shown::everything(),
+                "",
+            );
             explorer.items[0]
                 .children
                 .iter()
@@ -2354,7 +2664,14 @@ mod tests {
             pins: Vec::new(),
         };
         let database = ShortcutDatabase::On("dev".into());
-        let explorer = super::shortcuts(&shortcuts, Some(&catalog()), &[], &database, "");
+        let explorer = super::shortcuts(
+            &shortcuts,
+            Some(&catalog()),
+            &[],
+            &database,
+            &Shown::everything(),
+            "",
+        );
 
         let listed: Vec<_> = explorer.items[0]
             .children
@@ -2365,6 +2682,140 @@ mod tests {
             })
             .collect();
         assert_eq!(listed, members);
+    }
+
+    #[test]
+    fn a_pin_in_a_schema_the_filter_hides_is_hidden_not_missing() {
+        let routine = Member::Object(ObjectRef {
+            database: None,
+            schema: "audit".into(),
+            name: "purge()".into(),
+            kind: ObjectKind::Routine(RoutineKind::Function),
+        });
+        let shortcuts = Shortcuts {
+            folders: Vec::new(),
+            pins: vec![
+                Pin::Member(relation("audit", "events")),
+                Pin::Member(routine),
+                Pin::Member(relation("public", "dropped")),
+            ],
+        };
+        let shown = crate::db::Include::from_stored(Vec::new(), vec!["public".into()]).resolve(
+            crate::db::Levels::DatabaseThenSchema,
+            None,
+            None,
+        );
+        let mut narrowed = catalog();
+        narrowed.schemas.retain(|schema| schema.name == "public");
+        let explorer = super::shortcuts(
+            &shortcuts,
+            Some(&narrowed),
+            &[],
+            &ShortcutDatabase::Unnamed,
+            &shown,
+            "",
+        );
+
+        let states: Vec<_> = explorer.items[0]
+            .children
+            .iter()
+            .map(|row| {
+                let shortcut = &explorer.shortcuts[row.id.as_ref()];
+                let Shortcut::Member {
+                    missing, hidden, ..
+                } = shortcut
+                else {
+                    panic!("a pinned object is a member shortcut");
+                };
+                (*missing, *hidden, shortcut.hidden_relation().is_some())
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (false, true, true),
+                (true, true, false),
+                (true, false, false)
+            ],
+            "a hidden relation opens by name, a hidden routine cannot, a dropped one is missing"
+        );
+    }
+
+    #[test]
+    fn a_pin_on_a_relation_the_table_list_hides_is_hidden_not_missing() {
+        let shortcuts = Shortcuts {
+            folders: Vec::new(),
+            pins: vec![
+                // Hidden by the list, so absent from the narrowed catalog.
+                Pin::Member(relation("public", "active_accounts")),
+                // Shown by it and present.
+                Pin::Member(relation("public", "accounts")),
+                // In a schema with no list, present.
+                Pin::Member(relation("analytics", "events")),
+            ],
+        };
+        let shown = crate::db::Include::default()
+            .with_tables(vec![crate::db::TableFilter {
+                database: None,
+                schema: "public".into(),
+                tables: vec!["accounts".into()],
+            }])
+            .resolve(crate::db::Levels::Flat, None, None);
+        let narrowed = shown.narrow_catalog(catalog());
+        assert_eq!(narrowed.hidden_in("public"), 1);
+        let explorer = super::shortcuts(
+            &shortcuts,
+            Some(&narrowed),
+            &[],
+            &ShortcutDatabase::Unnamed,
+            &shown,
+            "",
+        );
+
+        let states: Vec<_> = explorer.items[0]
+            .children
+            .iter()
+            .map(|row| {
+                let shortcut = &explorer.shortcuts[row.id.as_ref()];
+                let Shortcut::Member {
+                    missing, hidden, ..
+                } = shortcut
+                else {
+                    panic!("a pinned object is a member shortcut");
+                };
+                (*missing, *hidden, shortcut.hidden_relation().is_some())
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (false, true, true),
+                (false, false, false),
+                (false, false, false)
+            ],
+            "a hidden relation opens by name; the others are listed"
+        );
+    }
+
+    #[test]
+    fn the_tree_notes_how_many_relations_each_schema_row_lost_to_its_table_list() {
+        let shown = crate::db::Include::default()
+            .with_tables(vec![crate::db::TableFilter {
+                database: None,
+                schema: "public".into(),
+                tables: vec!["accounts".into()],
+            }])
+            .resolve(crate::db::Levels::Flat, None, None);
+        let built = tree(&shown.narrow_catalog(catalog()), "");
+        assert_eq!(
+            built.tables_left_out,
+            HashMap::from([(schema_row("public"), 1)])
+        );
+
+        let mut both = tree(&catalog(), "");
+        assert!(both.tables_left_out.is_empty());
+        both.extend(built);
+        assert_eq!(both.tables_left_out.len(), 1);
     }
 
     #[test]
@@ -2384,6 +2835,7 @@ mod tests {
             Some(&catalog()),
             &[],
             &ShortcutDatabase::Unnamed,
+            &Shown::everything(),
             "",
         );
 
@@ -2411,6 +2863,7 @@ mod tests {
                 Some(&catalog()),
                 &[],
                 &ShortcutDatabase::Unnamed,
+                &Shown::everything(),
                 filter,
             )
         };
@@ -2456,9 +2909,10 @@ mod tests {
             Some(&catalog()),
             &names,
             &ShortcutDatabase::Unnamed,
+            &Shown::everything(),
             "",
         );
-        explorer.extend(queries(&names, ""));
+        explorer.extend(files(&[], &names, "", FilesOrder::Name));
         explorer.extend(tree(&catalog(), ""));
 
         let mut ids = Vec::new();
@@ -2582,8 +3036,12 @@ mod tests {
                 Fetch::default(),
             )
             .unwrap();
-        let mut catalog = connection.catalog().unwrap();
-        catalog.merge(connection.routines().unwrap());
+        let mut catalog = connection.catalog(&crate::db::Shown::everything()).unwrap();
+        catalog.merge(
+            connection
+                .routines(&crate::db::Shown::everything())
+                .unwrap(),
+        );
 
         let tree = tree(&catalog, "");
         let ids = row_ids(&tree.items);
@@ -2636,6 +3094,7 @@ mod tests {
                 Some(catalog),
                 &[],
                 &ShortcutDatabase::Unnamed,
+                &Shown::everything(),
                 "",
             )
         };
@@ -2906,7 +3365,7 @@ mod tests {
         assert_eq!(members(&moved, "Hot"), [query("a"), query("c")]);
         assert_eq!(members(&moved, "Cold"), [query("d"), query("b")]);
 
-        // From the schemas, Saved Queries or Pinned, the row stays where it was.
+        // From the schemas, Files or Pinned, the row stays where it was.
         for from in [None, Some(&Container::Pinned)] {
             let mut added = two_folders();
             added.drop_on(&Pin::Member(query("a")), from, &into_cold);
@@ -3044,6 +3503,7 @@ mod tests {
             None,
             &["a".into(), "b".into(), "c".into(), "d".into()],
             &ShortcutDatabase::Unnamed,
+            &Shown::everything(),
             "",
         );
         let hot = folder_row("Hot");
@@ -3090,6 +3550,31 @@ mod tests {
             })
         );
         assert_eq!(land(&hot_c, folder), None);
+    }
+
+    #[test]
+    fn extending_a_tree_carries_what_the_filter_left_out() {
+        let narrowed = Catalog {
+            left_out: 3,
+            ..catalog()
+        };
+        let built = super::tree(&narrowed, "");
+        assert_eq!(built.left_out, 3);
+
+        let mut after_queries = super::files(&[], &["q".to_string()], "", FilesOrder::Name);
+        after_queries.extend(built);
+        assert_eq!(after_queries.left_out, 3);
+
+        let mut after_shortcuts = super::shortcuts(
+            &Shortcuts::default(),
+            Some(&narrowed),
+            &[],
+            &ShortcutDatabase::On("dev".into()),
+            &Shown::everything(),
+            "",
+        );
+        after_shortcuts.extend(super::tree(&narrowed, ""));
+        assert_eq!(after_shortcuts.left_out, 3);
     }
 
     #[test]
