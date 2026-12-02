@@ -12,8 +12,11 @@ use gpui_component::{Root, input::InputState, tree::TreeEvent};
 use super::Workspace;
 use crate::{
     actions::{CancelQuery, Disconnect, ImportRowsFromClipboard, SubmitConnection},
-    connection_form::{ConnectionForm, ConnectionTest},
-    db::{CancelToken, ConnectionConfig, Engine, ExternalConfig, Fetch, RelationKind, SshTunnel},
+    connection_form::{ConnectionForm, ConnectionTest, Transport},
+    db::{
+        CancelToken, ConnectionConfig, Engine, ExternalConfig, Fetch, RelationKind, SshTunnel,
+        proxy::ProxyKind,
+    },
     explorer::{self, ObjectKind},
     keybindings,
     palette::{Command, Mode as PaletteMode, Scope},
@@ -9968,8 +9971,9 @@ fn turning_the_tunnel_off_from_key_passphrase_hands_the_keyboard_to_password(
         });
         settle(cx);
         let toggle_tunnel = |cx: &mut VisualTestContext| {
-            let enabled =
-                workspace.read_with(cx, |workspace, _| workspace.form.as_ref().unwrap().ssh);
+            let enabled = workspace.read_with(cx, |workspace, _| {
+                workspace.form.as_ref().unwrap().transport == Transport::Ssh
+            });
             let switch = cx
                 .debug_bounds(if enabled {
                     "tunnel-kind-0"
@@ -9998,7 +10002,10 @@ fn turning_the_tunnel_off_from_key_passphrase_hands_the_keyboard_to_password(
 
         toggle_tunnel(cx);
         let password = field(cx, |form| &form.password);
-        assert!(!workspace.read_with(cx, |workspace, _| workspace.form.as_ref().unwrap().ssh));
+        assert!(workspace.read_with(
+            cx,
+            |workspace, _| workspace.form.as_ref().unwrap().transport == Transport::Direct
+        ));
         assert!(cx.update(|window, cx| password.focus_handle(cx).is_focused(window)));
         cx.simulate_input("hunter2");
         assert_eq!(
@@ -13547,7 +13554,7 @@ fn ssm_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         select(cx, "ssh-tunnel");
         assert!(workspace.read_with(cx, |workspace, _| {
             let form = workspace.form.as_ref().unwrap();
-            form.ssh && !form.ssm
+            form.transport == Transport::Ssh
         }));
         select(cx, "tunnel-kind-2");
         assert_eq!(
@@ -13557,7 +13564,7 @@ fn ssm_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         select(cx, "tunnel-kind-0");
         assert!(workspace.read_with(cx, |workspace, _| {
             let form = workspace.form.as_ref().unwrap();
-            !form.ssh && !form.ssm
+            form.transport == Transport::Direct
         }));
         quit(workspace, cx);
     });
@@ -13585,17 +13592,185 @@ fn ssm_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
                 });
                 let mut form =
                     crate::connection_form::ConnectionForm::new(Some(&config), window, cx);
-                assert!(form.ssm && !form.ssh);
+                assert_eq!(form.transport, Transport::Ssm);
                 let (_, reopened) = form.config(cx).unwrap();
                 assert_eq!(reopened.ssm(), config.ssm());
                 assert_eq!(reopened.server().unwrap().host, "private.example.test");
                 form.ssm_target
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 assert!(form.config(cx).is_err());
-                form.ssm = false;
+                form.transport = Transport::Direct;
                 assert!(form.config(cx).unwrap().1.ssm().is_none());
             });
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let picked = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let form = workspace.form.as_ref().unwrap();
+                (form.transport, form.proxy_kind)
+            })
+        };
+        select(cx, "tunnel-kind-3");
+        let host = cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().proxy_host.clone());
+        assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
+        assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::Socks5));
+        cx.simulate_input("proxy.internal");
+        select(cx, "proxy-kind-1");
+        select(cx, "ssh-tunnel");
+        assert_eq!(picked(cx), (Transport::Ssh, ProxyKind::HttpConnect));
+        select(cx, "tunnel-kind-3");
+        assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::HttpConnect));
+        assert_eq!(
+            cx.update(|_, cx| host.read(cx).value().to_string()),
+            "proxy.internal"
+        );
+        select(cx, "tunnel-kind-0");
+        assert_eq!(picked(cx).0, Transport::Direct);
+
+        // MongoDB offers no SSM, and Proxy keeps its place after the gap.
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_target(crate::db::Target::built_in(Engine::MongoDb));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("tunnel-kind-2").is_none());
+        select(cx, "tunnel-kind-3");
+        assert_eq!(picked(cx).0, Transport::Proxy);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let proxy = crate::db::proxy::Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "proxy.example.test".into(),
+            port: 3128,
+            user: "a@b.example".into(),
+            password: None,
+        };
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "private.example.test".into(),
+                user: "reader".into(),
+                proxy: Some(proxy.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Proxied".into(),
+                config.clone(),
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            // As a connect leaves it, filled from the Keychain.
+            let profile = workspace.profiles.last_mut().unwrap();
+            profile.config.proxy_mut().unwrap().password = Some("kept".into());
+        });
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            assert_eq!(form.transport, Transport::Proxy);
+            assert_eq!(form.proxy_password.read(cx).value(), "");
+            // Blank keeps the Keychain's, so the edit reads back as saved.
+            assert_eq!(form.config(cx).unwrap().1.proxy(), Some(&proxy));
+            form.proxy_port
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            assert_eq!(form.config(cx).unwrap_err(), "Proxy port is required.");
+            form.transport = Transport::Direct;
+            assert!(form.config(cx).unwrap().1.proxy().is_none());
+
+            let form = ConnectionForm::duplicating(
+                profile,
+                "Copy".into(),
+                [None, None, Some("copied".into())],
+                window,
+                cx,
+            );
+            assert_eq!(form.proxy_password.read(cx).unmask_value(), "copied");
+            assert_eq!(
+                form.config(cx).unwrap().1.proxy(),
+                Some(&crate::db::proxy::Proxy {
+                    password: Some("copied".into()),
+                    ..proxy.clone()
+                })
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Turning the proxy off with the keyboard in its password takes that row
+/// away, so the keyboard goes to Password rather than nowhere.
+#[gpui::test]
+fn turning_the_proxy_off_from_its_password_hands_the_keyboard_to_password(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+            });
+        });
+        settle(cx);
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let field = |cx: &mut VisualTestContext,
+                     field: fn(&ConnectionForm) -> &Entity<InputState>| {
+            cx.update(|_, cx| field(workspace.read(cx).form.as_ref().unwrap()).clone())
+        };
+
+        select(cx, "tunnel-kind-3");
+        let proxy_password = field(cx, |form| &form.proxy_password);
+        cx.update(|window, cx| proxy_password.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        cx.simulate_input("correct horse");
+        assert_eq!(
+            cx.update(|_, cx| proxy_password.read(cx).unmask_value().to_string()),
+            "correct horse"
+        );
+
+        select(cx, "tunnel-kind-0");
+        let password = field(cx, |form| &form.password);
+        assert!(cx.update(|window, cx| password.focus_handle(cx).is_focused(window)));
+        cx.simulate_input("hunter2");
+        assert_eq!(
+            cx.update(|_, cx| password.read(cx).unmask_value().to_string()),
+            "hunter2"
+        );
+
         quit(workspace, cx);
     });
 }
@@ -13608,7 +13783,7 @@ fn ssm_setup_checks_missing_tools_and_discards_edited_paths(cx: &mut TestAppCont
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_aws_cli.update(cx, |input, cx| {
                     input.set_value(
                         std::env::temp_dir()
@@ -13671,7 +13846,7 @@ fn ssm_setup_recheck_preserves_detected_path_layout(cx: &mut TestAppContext) {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_advanced = true;
                 // Invalid explicit paths keep this test independent of local tools.
                 for input in [&form.ssm_aws_cli, &form.ssm_plugin] {
@@ -13745,7 +13920,7 @@ fn ssm_setup_first_expansion_keeps_detail_rows_through_detection(cx: &mut TestAp
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 for input in [&form.ssm_aws_cli, &form.ssm_plugin] {
                     input.update(cx, |input, cx| input.set_value("relative-path", window, cx));
                 }
@@ -13804,7 +13979,7 @@ fn ssm_setup_long_paths_keep_one_line_at_larger_ui_fonts(cx: &mut TestAppContext
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_advanced = true;
                 form.ssm_dependencies = Some([
                     Status::Found("/aws".into()),
@@ -13887,7 +14062,7 @@ fn ssm_setup_advanced_collapse_restores_focus_and_keeps_paths(cx: &mut TestAppCo
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_advanced = true;
                 // Keep this focus test independent of installed tools.
                 form.ssm_dependencies = Some([
@@ -13927,7 +14102,7 @@ fn ssm_picker_selection_rechecks_tools_but_cancel_keeps_the_result(cx: &mut Test
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_dependencies = Some([Status::Missing, Status::Missing]);
                 form.ssm_aws_cli.clone()
             })
@@ -13977,7 +14152,7 @@ fn ssm_wrong_executable_offers_picker_before_installation_guide(cx: &mut TestApp
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_dependencies = Some([
                     Status::WrongExecutable("Choose the aws executable.".into()),
                     Status::Unavailable("Version check timed out.".into()),
