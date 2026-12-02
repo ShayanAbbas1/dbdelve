@@ -12,7 +12,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,8 +22,17 @@ use serde::{Deserialize, Serialize};
 
 use super::{DbError, plain_error, ssh::pump};
 
-const CONNECT_WITHIN: Duration = Duration::from_secs(10);
-const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
+/// One deadline for reaching the proxy and its whole handshake, under the
+/// 10 s SQL Server, MongoDB and Redis give a whole connect: a proxy that
+/// stalls must fail here first, or the driver's bare timeout is all anyone
+/// sees.
+const REACHED_WITHIN: Duration = Duration::from_secs(8);
+
+/// How long [`Tunnel::explain`] waits on a handshake still in flight.
+const EXPLAINED_WITHIN: Duration = Duration::from_millis(500);
+
+/// How long a drop waits to wake the accept loop with a connection of its own.
+const WAKE_WITHIN: Duration = Duration::from_secs(1);
 
 /// The most of an HTTP proxy's response header read before giving up on it.
 const HEADER_LIMIT: usize = 16 * 1024;
@@ -179,6 +188,8 @@ struct Route {
     host: String,
     port: u16,
     stopped: AtomicBool,
+    /// Connections accepted whose handshake has not finished yet.
+    reaching: AtomicUsize,
     /// The last handshake that failed, for [`Tunnel::explain`] to take.
     failure: Mutex<Option<String>>,
 }
@@ -206,6 +217,7 @@ impl Tunnel {
             host: unbracketed(host).to_owned(),
             port,
             stopped: AtomicBool::new(false),
+            reaching: AtomicUsize::new(0),
             failure: Mutex::default(),
         });
         let accepting = {
@@ -245,10 +257,17 @@ impl Tunnel {
     /// the proxy would not carry it there. Without it the engine can only say
     /// that the connection closed.
     pub fn explain(&self, mut error: DbError) -> DbError {
-        if let Some(failure) = self.route.failure() {
-            error.message = format!("{}\n{failure}", error.message);
+        let deadline = Instant::now() + EXPLAINED_WITHIN;
+        loop {
+            if let Some(failure) = self.route.failure() {
+                error.message = format!("{}\n{failure}", error.message);
+                return error;
+            }
+            if self.route.reaching.load(Ordering::SeqCst) == 0 || Instant::now() >= deadline {
+                return error;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-        error
     }
 }
 
@@ -256,7 +275,7 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         self.route.stopped.store(true, Ordering::SeqCst);
         // A connection of our own is what wakes the blocking accept to see it.
-        let woken = TcpStream::connect_timeout(&self.local, CONNECT_WITHIN).is_ok();
+        let woken = TcpStream::connect_timeout(&self.local, WAKE_WITHIN).is_ok();
         if let Some(accepting) = self.accepting.take()
             && (woken || accepting.is_finished())
         {
@@ -274,6 +293,7 @@ impl Route {
             }
             match client {
                 Ok(client) => {
+                    self.reaching.fetch_add(1, Ordering::SeqCst);
                     let route = self.clone();
                     thread::spawn(move || route.relay(client));
                 }
@@ -292,14 +312,16 @@ impl Route {
     }
 
     fn relay(&self, client: TcpStream) {
-        match self.reach() {
-            Ok((upstream, early)) => splice(client, upstream, &early),
-            Err(failure) => {
-                tracing::warn!("proxy handshake failed");
-                tracing::debug!("proxy handshake failed: {failure}");
-                // Before the client closes, so the engine's error finds it.
-                *self.lock_failure() = Some(failure);
-            }
+        let reached = self.reach();
+        if let Err(failure) = &reached {
+            tracing::warn!("proxy handshake failed");
+            tracing::debug!("proxy handshake failed: {failure}");
+            // Before the client closes, so the engine's error finds it.
+            *self.lock_failure() = Some(failure.clone());
+        }
+        self.reaching.fetch_sub(1, Ordering::SeqCst);
+        if let Ok((upstream, early)) = reached {
+            splice(client, upstream, &early);
         }
     }
 
@@ -308,11 +330,17 @@ impl Route {
     fn reach(&self) -> Result<(TcpStream, Vec<u8>), String> {
         let proxy = &self.proxy;
         let named = proxy.named();
-        let mut upstream =
-            connect(proxy).map_err(|error| format!("{named} could not be reached: {error}."))?;
+        let deadline = Instant::now() + REACHED_WITHIN;
+        let mut upstream = connect(proxy, deadline).map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => format!(
+                "{named} could not be reached within {} seconds.",
+                REACHED_WITHIN.as_secs()
+            ),
+            _ => format!("{named} could not be reached: {error}."),
+        })?;
         let mut timed = Timed {
             stream: &mut upstream,
-            deadline: Instant::now() + HANDSHAKE_WITHIN,
+            deadline,
         };
         let early = match proxy.kind {
             ProxyKind::Socks5 => socks5(&mut timed, proxy, &self.host, self.port).map(|()| vec![]),
@@ -337,11 +365,16 @@ impl Route {
     }
 }
 
-/// The proxy's own name is resolved here, as any server's is.
-fn connect(proxy: &Proxy) -> io::Result<TcpStream> {
+/// The proxy's own name is resolved here, as any server's is. Every address
+/// it resolves to shares the one deadline.
+fn connect(proxy: &Proxy, deadline: Instant) -> io::Result<TcpStream> {
     let mut last = None;
     for address in (unbracketed(&proxy.host), proxy.port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, CONNECT_WITHIN) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match TcpStream::connect_timeout(&address, left) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = Some(error),
         }
@@ -430,10 +463,9 @@ impl Failed {
             Self::Said(said) => said,
             Self::Io(error) => match error.kind() {
                 // A read timeout is `WouldBlock` on Unix.
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => format!(
-                    "did not answer within {} seconds",
-                    HANDSHAKE_WITHIN.as_secs()
-                ),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    format!("did not answer within {} seconds", REACHED_WITHIN.as_secs())
+                }
                 io::ErrorKind::UnexpectedEof => "closed the connection during its handshake".into(),
                 _ => format!("failed during its handshake: {error}"),
             },
@@ -801,6 +833,27 @@ mod tests {
                 format!("closed\nThe SOCKS5 proxy 127.0.0.1:{port} {said}.")
             );
         }
+    }
+
+    #[test]
+    fn explain_waits_for_a_handshake_still_in_flight() {
+        let port = fake(|stream| {
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            stream.write_all(&[5, 0xFF]).unwrap();
+            false
+        });
+        let tunnel =
+            Tunnel::open(&proxy(ProxyKind::Socks5, port, "", ""), "db.internal", 5432).unwrap();
+        let _stream = TcpStream::connect(tunnel.dial().unwrap()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            tunnel.explain(plain_error("timed out".into())).message,
+            format!(
+                "timed out\nThe SOCKS5 proxy 127.0.0.1:{port} requires a username and password."
+            )
+        );
     }
 
     /// The HTTP server side: the request header sent back on `asked`, then
