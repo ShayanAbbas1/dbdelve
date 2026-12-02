@@ -1282,7 +1282,7 @@ impl Workspace {
         if !show {
             for profile in &self.profiles {
                 for grid in profile.session.grids() {
-                    grid.update(cx, |table, _| table.delegate_mut().release_floors());
+                    grid.update(cx, |table, _| table.delegate_mut().hide_types());
                 }
             }
         }

@@ -1216,12 +1216,16 @@ impl ResultGrid {
     /// as a floor it would keep that room after they are hidden. Called on the
     /// toggle only: a grid built for a rerun starts out showing types, so its
     /// first draw cannot tell a toggle from a setting that was already off.
-    pub(crate) fn release_floors(&mut self) {
+    /// Refitted now rather than at the next draw, so a rerun landing on a tab
+    /// not drawn since carries the narrow widths.
+    pub(crate) fn hide_types(&mut self) {
+        self.show_types = false;
         for sizing in &mut self.sizing {
             if let Sizing::Fitted { floor } = sizing {
                 *floor = 0.;
             }
         }
+        self.refit();
     }
 
     fn data_type_width(&self, label: &str) -> f32 {
@@ -8896,10 +8900,9 @@ mod tests {
         grid.refit();
         assert_eq!(grid.columns[0].width, typed_header);
 
-        grid.release_floors();
-        grid.show_types = false;
-        grid.refit();
+        grid.hide_types();
         assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
+        assert_eq!(grid.layout().1[0].width, px(25. + 100. + 16.));
     }
 
     #[test]
