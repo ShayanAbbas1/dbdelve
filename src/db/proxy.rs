@@ -794,6 +794,58 @@ mod tests {
     }
 
     #[test]
+    fn a_socks5_reply_is_read_to_its_end_whatever_address_it_binds() {
+        let port = [0x15, 0x38];
+        for reply in [
+            [&[5, 0, 0, 1, 10, 0, 0, 1][..], &port].concat(),
+            [&[5, 0, 0, 3, 9][..], b"proxy.lan", &port].concat(),
+            [&[5, 0, 0, 4][..], &[0xFD; 16], &port].concat(),
+        ] {
+            let mut script = Scripted::new(&[&[5, 0], &reply, b"db"]);
+            let config = proxy(ProxyKind::Socks5, 1080, "", "");
+            assert!(socks5(&mut script, &config, "db.internal", 5432).is_ok());
+            let mut database = vec![];
+            script.read_to_end(&mut database).unwrap();
+            assert_eq!(database, b"db", "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn a_relayed_stream_keeps_no_handshake_timeout() {
+        let (asked, _request) = std::sync::mpsc::channel();
+        let port = fake(socks_server(0, None, 0, asked));
+        let route = Route {
+            proxy: proxy(ProxyKind::Socks5, port, "", ""),
+            host: "db.internal".into(),
+            port: 5432,
+            stopped: AtomicBool::new(false),
+            reaching: AtomicUsize::new(0),
+            failure: Mutex::default(),
+        };
+        let Ok((upstream, _)) = route.reach() else {
+            panic!("the handshake failed");
+        };
+        assert_eq!(upstream.read_timeout().unwrap(), None);
+        assert_eq!(upstream.write_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn credentials_a_proxy_cannot_be_sent_are_refused() {
+        let long = "a".repeat(SOCKS_FIELD_LIMIT + 1);
+        let most = "a".repeat(SOCKS_FIELD_LIMIT);
+        let validated =
+            |kind, user: &str, password: &str| proxy(kind, 1080, user, password).validate();
+        assert!(validated(ProxyKind::Socks5, &most, &most).is_ok());
+        for (user, password) in [(long.as_str(), "s3cret"), ("ada", long.as_str())] {
+            let error = validated(ProxyKind::Socks5, user, password).unwrap_err();
+            assert!(error.contains("at most 255 bytes"), "{error}");
+        }
+        assert!(validated(ProxyKind::HttpConnect, &long, &long).is_ok());
+        let error = validated(ProxyKind::HttpConnect, "ada:corp", "s3cret").unwrap_err();
+        assert!(error.contains("cannot contain a colon"), "{error}");
+    }
+
+    #[test]
     fn an_address_is_sent_as_its_own_type() {
         assert_eq!(socks_address("10.1.2.3"), [1, 10, 1, 2, 3]);
         let mut v6 = vec![4];
