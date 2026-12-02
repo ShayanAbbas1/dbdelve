@@ -558,13 +558,16 @@ pub(super) const DEFAULT_PORT: u16 = 1433;
 /// and `ROWCOUNT` would cut a preview short. `DATEFORMAT` is belt and braces:
 /// `Engine::quote_value` spells `datetime` in the ISO form no `DATEFORMAT` or
 /// `SET LANGUAGE` reorders, since the same literal is appended to a query
-/// tab's buffer and runs there under the user's. See [`scoped`] for why they do
-/// not outlive the batch.
+/// tab's buffer and runs there under the user's. The last three are what the
+/// xml `.value()` the catalog's `FOR XML PATH` lists are read through demands
+/// (Msg 1934 otherwise), so a user's `SET CONCAT_NULL_YIELDS_NULL OFF` cannot
+/// break Structure. See [`scoped`] for why they do not outlive the batch.
 ///
 /// One line: it goes in front of the statement, whose line numbers the
 /// server's errors are counted in.
 const SESSION_OPTIONS: &str = "SET XACT_ABORT ON; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; \
-    SET ANSI_WARNINGS ON; SET IMPLICIT_TRANSACTIONS OFF; SET ROWCOUNT 0; SET DATEFORMAT ymd; ";
+    SET ANSI_WARNINGS ON; SET IMPLICIT_TRANSACTIONS OFF; SET ROWCOUNT 0; SET DATEFORMAT ymd; \
+    SET ANSI_PADDING ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF; ";
 
 /// What the preflight and describe of a user's statement assert of the
 /// session, and nothing more: they compile the statement, so they do it under
@@ -4156,7 +4159,7 @@ mod tests {
     /// The compose server's database is at level 160, where `STRING_AGG`
     /// works, so no live test would see it come back.
     #[test]
-    fn catalog_queries_read_on_a_database_at_compatibility_level_100() {
+    fn catalog_queries_never_use_string_agg() {
         for sql in [
             ROUTINES_SQL,
             STRUCTURE_INDEXES_SQL,
