@@ -640,13 +640,11 @@ fn http_connect(
         if read == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
-        let searched = response.len().saturating_sub(3);
+        // An end split across reads starts at most two bytes back.
+        let searched = response.len().saturating_sub(2);
         response.extend_from_slice(&chunk[..read]);
-        if let Some(at) = response[searched..]
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-        {
-            break searched + at + 4;
+        if let Some(end) = header_end(&response[searched..]) {
+            break searched + end;
         }
         if response.len() > HEADER_LIMIT {
             return Err(Failed::Said(format!(
@@ -656,8 +654,9 @@ fn http_connect(
     };
 
     let status = response
-        .split(|&byte| byte == b'\r')
+        .split(|&byte| byte == b'\n')
         .next()
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .and_then(|line| std::str::from_utf8(line).ok())
         .and_then(|line| {
             let mut parts = line.split(' ');
@@ -680,6 +679,16 @@ fn http_connect(
             "refused to connect to {target}: HTTP {code}"
         ))),
     }
+}
+
+/// Just past the blank line that ends a header, its lines ended by CRLF or,
+/// as RFC 9112 lets a recipient accept, a bare LF.
+fn header_end(bytes: &[u8]) -> Option<usize> {
+    (0..bytes.len()).find_map(|at| match &bytes[at..] {
+        [b'\n', b'\n', ..] => Some(at + 2),
+        [b'\n', b'\r', b'\n', ..] => Some(at + 3),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -970,6 +979,77 @@ mod tests {
             request.recv().unwrap(),
             "CONNECT db.internal:5432 HTTP/1.1\r\nHost: db.internal:5432\r\n\
              Proxy-Authorization: Basic YWRhQGNvcnA6czNjcmV0\r\n\r\n"
+        );
+    }
+
+    /// A proxy's side of a handshake as a script: each read is handed the next
+    /// piece, and what is written is kept.
+    struct Scripted {
+        pieces: std::collections::VecDeque<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl Scripted {
+        fn new(pieces: &[&[u8]]) -> Self {
+            Self {
+                pieces: pieces.iter().map(|piece| piece.to_vec()).collect(),
+                written: vec![],
+            }
+        }
+    }
+
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(mut piece) = self.pieces.pop_front() else {
+                return Ok(0);
+            };
+            let read = piece.len().min(buf.len());
+            buf[..read].copy_from_slice(&piece[..read]);
+            if read < piece.len() {
+                self.pieces.push_front(piece.split_off(read));
+            }
+            Ok(read)
+        }
+    }
+
+    impl Write for Scripted {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What follows an HTTP proxy's header sent in `pieces`, or what is said
+    /// of the proxy.
+    fn answered(pieces: &[&[u8]]) -> Result<Vec<u8>, String> {
+        let config = proxy(ProxyKind::HttpConnect, 3128, "", "");
+        http_connect(&mut Scripted::new(pieces), &config, "db.internal", 5432).map_err(Failed::said)
+    }
+
+    #[test]
+    fn an_http_header_ends_at_its_blank_line_however_it_arrives() {
+        for pieces in [
+            &[&b"HTTP/1.1 200 OK\r\n\r\nhello"[..]][..],
+            &[b"HTTP/1.1 200 OK\r\n\r", b"\nhello"],
+            &[b"HTTP/1.1 200 OK\r\n", b"\r\nhello"],
+            &[b"HTTP/1.1 200 OK\n\nhello"],
+            &[b"HTTP/1.1 200\n", b"\nhello"],
+        ] {
+            assert_eq!(answered(pieces), Ok(b"hello".to_vec()), "{pieces:?}");
+        }
+    }
+
+    #[test]
+    fn an_http_header_past_the_cap_is_refused() {
+        let line = b"Via: a proxy that never ends its header\r\n".repeat(HEADER_LIMIT / 32);
+        assert_eq!(
+            answered(&[b"HTTP/1.1 200 OK\r\n", &line]),
+            Err(format!(
+                "sent a response header longer than {HEADER_LIMIT} bytes"
+            ))
         );
     }
 
