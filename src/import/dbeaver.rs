@@ -269,7 +269,12 @@ fn import(
                 );
                 let proxy_login =
                     credentials.and_then(|credentials| credentials.get("network/socks_proxy"));
-                server.proxy = proxy(&configuration["handlers"], proxy_login, &mut notes);
+                server.proxy = proxy(
+                    &configuration["handlers"],
+                    proxy_login,
+                    server.ssh.is_some(),
+                    &mut notes,
+                );
                 if let Some(profile) = field("config-profile") {
                     // Its handlers are DBeaver's to resolve at connect, and
                     // may hold the tunnel or proxy this connection goes
@@ -405,20 +410,26 @@ fn ssh(handler: &Value, login: Option<&Value>, notes: &mut Vec<String>) -> Optio
 /// answers only that; DBeaver keeps no setting for which. It comes in as
 /// SOCKS5, so a SOCKS4-only proxy fails at connect saying it isn't one, never
 /// connecting around it.
-fn proxy(handlers: &Value, login: Option<&Value>, notes: &mut Vec<String>) -> Option<Proxy> {
-    for (id, _) in handlers
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(id, handler)| {
-            id.as_str() != "socks_proxy"
-                && enabled(handler)
-                && text(handler.get("type")).as_deref() == Some("PROXY")
-        })
-    {
-        notes.push(format!(
-            "proxy {id} left off: DBDelve reads DBeaver's SOCKS proxy only"
-        ));
+fn proxy(
+    handlers: &Value,
+    login: Option<&Value>,
+    ssh_imported: bool,
+    notes: &mut Vec<String>,
+) -> Option<Proxy> {
+    for (id, handler) in handlers.as_object().into_iter().flatten() {
+        if !enabled(handler) {
+            continue;
+        }
+        match (text(handler.get("type")).as_deref(), id.as_str()) {
+            (Some("PROXY"), "socks_proxy") | (Some("TUNNEL"), "ssh_tunnel") => {}
+            (Some("PROXY"), _) => notes.push(format!(
+                "proxy {id} left off: DBDelve reads DBeaver's SOCKS proxy only"
+            )),
+            (Some("TUNNEL"), _) => notes.push(format!(
+                "tunnel {id} left off: DBDelve reads DBeaver's SSH tunnel only"
+            )),
+            _ => {}
+        }
     }
     let handler = &handlers["socks_proxy"];
     if !enabled(handler) {
@@ -429,21 +440,28 @@ fn proxy(handlers: &Value, login: Option<&Value>, notes: &mut Vec<String>) -> Op
         None
     };
     if enabled(&handlers["ssh_tunnel"]) {
-        return left_off(
+        // Left off either way: DBeaver's route went through the SSH host, so a
+        // proxy alone would dial the database from a different place.
+        return left_off(if ssh_imported {
             "DBDelve takes an SSH tunnel or a proxy, not both; a ProxyCommand in ~/.ssh/config \
-             can take ssh through it",
-        );
+             can take ssh through it"
+        } else {
+            "it goes with an SSH tunnel that didn't come in"
+        });
     }
     let properties = &handler["properties"];
-    // DBeaver goes direct without a host or a port, as this does.
+    // DBeaver goes direct without a host or with a zero port; the 1080 its
+    // dialog shows is only what the field starts at, never read back.
     let Some(host) = text(properties.get("socks-host")) else {
         return left_off("it has no host");
     };
-    let Some(port) = text(properties.get("socks-port"))
-        .and_then(|port| port.parse::<u16>().ok())
-        .filter(|port| *port != 0)
-    else {
-        return left_off("it has no port");
+    let port = match text(properties.get("socks-port")) {
+        None => return left_off("it has no port"),
+        Some(port) => match port.parse::<u16>() {
+            Ok(0) => return left_off("it has no port"),
+            Ok(port) => port,
+            Err(_) => return left_off("its port isn't valid"),
+        },
     };
     let login = |key: &str| {
         text(login.and_then(|login| login.get(key)))
@@ -1045,6 +1063,14 @@ mod tests {
                 json!({ "socks-host": "proxy.corp", "socks-port": 0 }),
                 "it has no port",
             ),
+            (
+                json!({ "socks-host": "proxy.corp", "socks-port": 70000 }),
+                "its port isn't valid",
+            ),
+            (
+                json!({ "socks-host": "proxy.corp", "socks-port": "abc" }),
+                "its port isn't valid",
+            ),
         ] {
             assert_eq!(
                 proxied(socks(properties), login.clone()),
@@ -1072,6 +1098,21 @@ mod tests {
             ]
         );
 
+        let mut ssh_off = socks(json!({ "socks-host": "proxy.corp", "socks-port": 1080 }));
+        ssh_off["ssh_tunnel"] = json!({
+            "enabled": true,
+            "properties": { "host": "bastion", "authType": "PASSWORD" }
+        });
+        assert_eq!(
+            imported(with_handlers(ssh_off), Some(login.clone()))
+                .unwrap()
+                .notes,
+            vec![
+                "SSH tunnel left off: it logs in with a password".to_string(),
+                "proxy left off: it goes with an SSH tunnel that didn't come in".to_string()
+            ]
+        );
+
         let unknown = json!({
             "http_proxy": { "type": "PROXY", "enabled": true, "properties": {} },
             "kubernetes": { "type": "TUNNEL", "enabled": true, "properties": {} }
@@ -1082,6 +1123,8 @@ mod tests {
                 None,
                 vec![
                     "proxy http_proxy left off: DBDelve reads DBeaver's SOCKS proxy only"
+                        .to_string(),
+                    "tunnel kubernetes left off: DBDelve reads DBeaver's SSH tunnel only"
                         .to_string()
                 ]
             )
