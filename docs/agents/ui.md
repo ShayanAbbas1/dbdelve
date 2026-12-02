@@ -169,6 +169,9 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
 - **Titlebar**: macOS and Windows get DBDelve's own strip over a transparent
   system titlebar (`ui::CLIENT_TITLEBAR`); Windows draws no buttons into it, so
   `ui::titlebar` draws them. Linux keeps the system bar.
+- **Window frame (Linux client-side decorations)**: `Theme::apply_to_components`
+  maps the frame's `window_border` token to the theme's `border`, so the frame
+  follows the palette instead of the library's hard-coded light/dark greys.
 - **Appearance**: with Match system appearance on, the window wears
   `Settings::light_theme` or `dark_theme` by the system's side, switched by
   `cx.observe_window_appearance` (`follow_system_appearance`). All three
