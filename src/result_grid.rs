@@ -1212,6 +1212,16 @@ impl ResultGrid {
             + icon
     }
 
+    /// A width carried over was fitted with the type labels' room in it, and
+    /// as a floor it would keep that room after they are hidden.
+    fn release_floors(&mut self) {
+        for sizing in &mut self.sizing {
+            if let Sizing::Fitted { floor } = sizing {
+                *floor = 0.;
+            }
+        }
+    }
+
     fn data_type_width(&self, label: &str) -> f32 {
         label.chars().count() as f32 * self.advances.data_type
     }
@@ -4536,6 +4546,9 @@ pub(crate) fn fit_to_face(
         grid.face = Some(face);
     }
     if refaced || grid.show_types != show_types {
+        if grid.show_types && !show_types {
+            grid.release_floors();
+        }
         grid.show_types = show_types;
         grid.refit();
     }
@@ -8869,6 +8882,25 @@ mod tests {
         grid.refit();
         assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
         assert!(grid.resized);
+    }
+
+    #[test]
+    fn hiding_types_narrows_a_column_whose_width_was_carried_over() {
+        let typed_header = px(25. + 100. + 4. + 240. + 16.);
+        let mut grid = measured(
+            vec![typed("created_at", "timestamp with time zone")],
+            Vec::new(),
+        );
+        grid.sizing[0] = Sizing::Fitted {
+            floor: f32::from(typed_header),
+        };
+        grid.refit();
+        assert_eq!(grid.columns[0].width, typed_header);
+
+        grid.release_floors();
+        grid.show_types = false;
+        grid.refit();
+        assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
     }
 
     #[test]
