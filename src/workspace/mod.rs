@@ -3408,6 +3408,7 @@ mod tests {
             password: String::new(),
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
         }))
         .unwrap();

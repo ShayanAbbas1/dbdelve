@@ -39,6 +39,7 @@ mod password_command;
 pub(crate) mod plugin;
 mod postgres;
 mod properties;
+pub(crate) mod proxy;
 mod redis;
 mod rewrites;
 pub mod roles;
@@ -1275,6 +1276,7 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         statement_timeout: 0,
         // Same reason: a URL has nowhere to say it either.
         ssm: None,
+        proxy: None,
         ssh: None,
         schema: None,
         time_zone: None,
@@ -1380,6 +1382,7 @@ pub struct ServerConfig {
     /// directly. None is the ordinary direct connection.
     pub ssh: Option<SshTunnel>,
     pub ssm: Option<SsmTunnel>,
+    pub proxy: Option<proxy::Proxy>,
     /// The schema unqualified names resolve in first, where
     /// [`Target::picks_schema`]. None leaves the server's
     /// `search_path` alone.
@@ -1424,7 +1427,7 @@ pub fn check_time_zone(zone: &str) -> Result<(), String> {
 
 impl ServerConfig {
     pub fn has_tunnel(&self) -> bool {
-        self.ssh.is_some() || self.ssm.is_some()
+        self.ssh.is_some() || self.ssm.is_some() || self.proxy.is_some()
     }
 
     pub fn endpoint(&self) -> String {
@@ -1570,6 +1573,20 @@ impl ConnectionConfig {
         match self {
             Self::External(c) => c.ssm.as_ref(),
             _ => self.server()?.ssm.as_ref(),
+        }
+    }
+
+    pub fn proxy(&self) -> Option<&proxy::Proxy> {
+        match self {
+            Self::External(external) => external.proxy.as_ref(),
+            _ => self.server()?.proxy.as_ref(),
+        }
+    }
+
+    pub fn proxy_mut(&mut self) -> Option<&mut proxy::Proxy> {
+        match self {
+            Self::External(external) => external.proxy.as_mut(),
+            _ => self.server_mut()?.proxy.as_mut(),
         }
     }
 
@@ -1770,7 +1787,8 @@ impl ConnectionConfig {
     /// what the Keychain holds, so blank there means "leave it alone" -- taken
     /// literally it would drop and reopen the connection every time a colour
     /// was saved. A password that was typed does count, since applying it is
-    /// the only reason to type one. The same goes for the key passphrase.
+    /// the only reason to type one. The same goes for the key passphrase and
+    /// the proxy's password.
     pub fn needs_reconnect(&self, edited: &Self) -> bool {
         let mut current = self.clone();
         if let Some(password) = current.password_mut()
@@ -1782,6 +1800,12 @@ impl ConnectionConfig {
             && edited.ssh().is_some_and(|ssh| ssh.passphrase.is_empty())
         {
             ssh.passphrase.clear();
+        }
+        if let Some(proxy) = current.proxy_mut()
+            && let Some(edited) = edited.proxy()
+            && edited.password.as_deref().is_none_or(str::is_empty)
+        {
+            proxy.password.clone_from(&edited.password);
         }
         current != *edited
     }
@@ -1808,6 +1832,12 @@ impl ConnectionConfig {
                 .map(|ssh| format!("ssh {}:{:?}", ssh.host, ssh.port)),
             self.ssm()
                 .map(|ssm| format!("ssm {} {:?} {:?}", ssm.target, ssm.region, ssm.profile)),
+            self.proxy().map(|proxy| {
+                format!(
+                    "proxy {:?} {}:{} {}",
+                    proxy.kind, proxy.host, proxy.port, proxy.user
+                )
+            }),
         ];
         let place: Vec<String> = match self {
             Self::Postgres(PostgresConfig { server, service }) => vec![
@@ -1914,7 +1944,7 @@ pub enum Connection {
 
 impl Connection {
     pub fn open(config: ConnectionConfig) -> Result<Self, DbError> {
-        tunnel::selected(config.ssh(), config.ssm())?;
+        tunnel::selected(config.ssh(), config.ssm(), config.proxy())?;
         match config {
             ConnectionConfig::Postgres(postgres) => postgres
                 .resolved()

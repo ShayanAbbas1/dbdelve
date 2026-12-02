@@ -826,6 +826,7 @@ impl ConnectionForm {
             password: self.password.read(cx).unmask_value().to_string(),
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
+            proxy: None,
             ssh: self.ssh_tunnel(cx)?,
         })
     }
@@ -1107,6 +1108,7 @@ impl ConnectionForm {
             root_certificate,
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
+            proxy: None,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
             time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
@@ -2265,6 +2267,7 @@ mod tests {
             root_certificate: None,
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -2342,6 +2345,7 @@ mod tests {
                 password: password.into(),
                 statement_timeout: 0,
                 ssm: None,
+                proxy: None,
                 ssh: None,
             })
         };
@@ -2372,6 +2376,7 @@ mod tests {
             statement_timeout: 0,
             ssh,
             ssm: None,
+            proxy: None,
         }
     }
 

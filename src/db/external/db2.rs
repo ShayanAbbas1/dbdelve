@@ -64,6 +64,7 @@ fn config() -> ExternalConfig {
         password: env::var("dbdelve_ODBC_DB2_PASSWORD").unwrap_or_default(),
         statement_timeout: 0,
         ssm: None,
+        proxy: None,
         ssh: None,
     }
 }

@@ -14,6 +14,7 @@ legacy Postgres(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -55,6 +56,7 @@ pg Postgres(
                 },
             ),
             ssm: None,
+            proxy: None,
             schema: Some(
                 "billing",
             ),
@@ -81,6 +83,7 @@ alias Postgres(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -108,6 +111,7 @@ mysql MySql(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -131,6 +135,7 @@ maria MariaDb(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -191,6 +196,7 @@ mssql SqlServer(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: Some(
             "dbo",
         ),
@@ -215,6 +221,7 @@ mongo MongoDb(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -244,6 +251,7 @@ redis Redis(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -278,6 +286,7 @@ clk ClickHouse(
             },
         ),
         ssm: None,
+        proxy: None,
         schema: None,
         time_zone: None,
         properties: Properties {

@@ -9681,6 +9681,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 password: String::new(),
                 statement_timeout: timeout,
                 ssm: None,
+                proxy: None,
                 ssh,
             })
         };
