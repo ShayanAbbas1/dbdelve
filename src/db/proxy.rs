@@ -418,21 +418,22 @@ fn splice(mut client: TcpStream, upstream: TcpStream, early: &[u8]) {
     thread::spawn(move || forward(from_client, to_upstream));
     if client.write_all(early).is_ok() {
         forward(upstream, client);
+    } else {
+        end(&client, &upstream);
     }
 }
 
 fn forward(mut from: TcpStream, mut to: TcpStream) {
-    match pump(&mut from, &mut to) {
-        Ok(()) => {
-            let _ = to.shutdown(Shutdown::Write);
-        }
-        // So the other direction's read ends too, rather than waiting on a
-        // side that is gone.
-        Err(_) => {
-            let _ = from.shutdown(Shutdown::Both);
-            let _ = to.shutdown(Shutdown::Both);
-        }
-    }
+    let _ = pump(&mut from, &mut to);
+    end(&from, &to);
+}
+
+/// Both ways, once either way ends: no database protocol here half-closes,
+/// and a proxy that holds its side open after the driver has gone would
+/// otherwise keep the other direction's read, and its thread, forever.
+fn end(one: &TcpStream, other: &TcpStream) {
+    let _ = one.shutdown(Shutdown::Both);
+    let _ = other.shutdown(Shutdown::Both);
 }
 
 /// A handshake's stream, every read and write bounded by one deadline for the
@@ -879,6 +880,32 @@ mod tests {
                 "timed out\nThe SOCKS5 proxy 127.0.0.1:{port} requires a username and password."
             )
         );
+    }
+
+    #[test]
+    fn a_relay_ends_when_the_driver_does_though_the_proxy_holds_on() {
+        let (asked, _request) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let serve = socks_server(0, None, 0, asked);
+        let port = fake(move |stream| {
+            serve(stream);
+            let mut from = stream.try_clone().unwrap();
+            let _ = pump(&mut from, stream);
+            let _ = held.recv();
+            false
+        });
+        let tunnel =
+            Tunnel::open(&proxy(ProxyKind::Socks5, port, "", ""), "db.internal", 5432).unwrap();
+        let mut stream = TcpStream::connect(tunnel.dial().unwrap()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(b"ping").unwrap();
+        let mut echoed = [0; 4];
+        stream.read_exact(&mut echoed).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut echoed).unwrap(), 0);
+        drop(release);
     }
 
     #[test]
