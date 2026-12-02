@@ -333,12 +333,17 @@ impl Route {
 
     fn relay(&self, client: TcpStream) {
         let reached = self.reach();
-        if let Err(failure) = &reached {
-            tracing::warn!("proxy handshake failed");
-            tracing::debug!("proxy handshake failed: {failure}");
-            // Before the client closes, so the engine's error finds it.
-            *self.lock_failure() = Some(failure.clone());
-        }
+        // A success clears an earlier failure, which a later error, one that
+        // got through the proxy, must not be blamed on.
+        *self.lock_failure() = match &reached {
+            Ok(_) => None,
+            Err(failure) => {
+                tracing::warn!("proxy handshake failed");
+                tracing::debug!("proxy handshake failed: {failure}");
+                // Before the client closes, so the engine's error finds it.
+                Some(failure.clone())
+            }
+        };
         self.reaching.fetch_sub(1, Ordering::SeqCst);
         if let Ok((upstream, early)) = reached {
             splice(client, upstream, &early);
@@ -873,6 +878,31 @@ mod tests {
             format!(
                 "timed out\nThe SOCKS5 proxy 127.0.0.1:{port} requires a username and password."
             )
+        );
+    }
+
+    #[test]
+    fn a_handshake_that_succeeds_clears_an_earlier_failure() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for method in [0xFF, 0] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (asked, _request) = std::sync::mpsc::channel();
+                if socks_server(method, None, 0, asked)(&mut stream) {
+                    let mut from = stream.try_clone().unwrap();
+                    let _ = pump(&mut from, &mut stream);
+                }
+            }
+        });
+        let tunnel =
+            Tunnel::open(&proxy(ProxyKind::Socks5, port, "", ""), "db.internal", 5432).unwrap();
+        let mut refused = TcpStream::connect(tunnel.dial().unwrap()).unwrap();
+        assert_eq!(refused.read(&mut [0; 1]).unwrap(), 0);
+        assert_eq!(round_trip(&tunnel, b"ping", 4).unwrap(), b"ping");
+        assert_eq!(
+            tunnel.explain(plain_error("WRONGPASS".into())).message,
+            "WRONGPASS"
         );
     }
 
