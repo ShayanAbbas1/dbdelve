@@ -1,9 +1,9 @@
 // From:
 // https://github.com/zed-industries/zed/blob/56daba28d40301ee4c05546fadb691d070b7b2b6/crates/gpui/examples/window_shadow.rs
 use gpui::{
-    AnyElement, App, CursorStyle, Decorations, Edges, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, RenderOnce, ResizeEdge, Size, Styled as _, Tiling,
-    Window, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, Corners, CursorStyle, Decorations, Edges, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce, ResizeEdge, Size, Styled as _,
+    Tiling, Window, div, point, prelude::FluentBuilder as _, px,
 };
 
 use crate::ActiveTheme;
@@ -15,11 +15,39 @@ pub(crate) const SHADOW_SIZE: Pixels = px(20.0);
 const BORDER_SIZE: Pixels = px(1.0);
 /// Half-width of the resize hit band on each side of the visible frame (inner border).
 const RESIZE_HIT_SIZE: Pixels = px(4.0);
+// dbdelve patch: round client-decorated windows.
+/// The radius of a client-side decorated window's frame, as Zed draws it.
+const WINDOW_RADIUS: Pixels = px(10.0);
+
+/// The corners of a client-decorated window's frame: the radius on every edge
+/// the compositor has not tiled against, and zero on a server-decorated window.
 ///
-/// GPUI currently clips overflowing children to a rectangular content mask. A non-zero
-/// radius here would round the frame itself but leave child backgrounds visible in the
-/// corners, so keep the generic window wrapper square until rounded content masks exist.
-pub(crate) const BORDER_RADIUS: Pixels = px(0.0);
+/// GPUI clips overflowing children to a rectangular content mask, so this only
+/// rounds the frame itself. Every surface with a background that touches a
+/// window corner has to round that corner too, or it paints over the frame's
+/// curve. [`crate::Root`] does it for the window surface; an application's own
+/// titlebar, status bar and full-height views have to do the same.
+pub fn window_corner_radii(window: &Window) -> Corners<Pixels> {
+    // The frame is drawn only for Linux's client-side decorations; elsewhere
+    // the platform owns the window shape.
+    if !cfg!(target_os = "linux") {
+        return Corners::default();
+    }
+    corner_radii(WINDOW_RADIUS, window.window_decorations())
+}
+
+fn corner_radii(radius: Pixels, decorations: Decorations) -> Corners<Pixels> {
+    let Decorations::Client { tiling } = decorations else {
+        return Corners::default();
+    };
+    let corner = |rounded: bool| if rounded { radius } else { px(0.0) };
+    Corners {
+        top_left: corner(!tiling.top && !tiling.left),
+        top_right: corner(!tiling.top && !tiling.right),
+        bottom_left: corner(!tiling.bottom && !tiling.left),
+        bottom_right: corner(!tiling.bottom && !tiling.right),
+    }
+}
 
 /// Create a new window border.
 pub fn window_border() -> WindowBorder {
@@ -153,6 +181,7 @@ impl RenderOnce for WindowBorder {
         };
         let resize_hit_size = self.resize_hit_size;
         window.set_client_inset(platform_inset);
+        let radii = window_corner_radii(window);
         let window_size = window.window_bounds().get_bounds().size;
         let is_window_active = window.is_window_active();
         // dbdelve patch: the frame takes the app's border colour, not a
@@ -165,12 +194,10 @@ impl RenderOnce for WindowBorder {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(!(tiling.top || tiling.right), |div| {
-                div.rounded_tr(BORDER_RADIUS)
-            })
-            .when(!(tiling.top || tiling.left), |div| {
-                div.rounded_tl(BORDER_RADIUS)
-            })
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
             .when(!tiling.top, |div| div.pt(visual_shadow))
             .when(!tiling.bottom, |div| div.pb(visual_shadow))
             .when(!tiling.left, |div| div.pl(visual_shadow))
@@ -202,12 +229,10 @@ impl RenderOnce for WindowBorder {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .when(!(tiling.top || tiling.right), |div| {
-                        div.rounded_tr(BORDER_RADIUS)
-                    })
-                    .when(!(tiling.top || tiling.left), |div| {
-                        div.rounded_tl(BORDER_RADIUS)
-                    })
+                    .rounded_tl(radii.top_left)
+                    .rounded_tr(radii.top_right)
+                    .rounded_bl(radii.bottom_left)
+                    .rounded_br(radii.bottom_right)
                     .border_color(border_color)
                     .when(!tiling.top, |div| div.border_t(BORDER_SIZE))
                     .when(!tiling.bottom, |div| div.border_b(BORDER_SIZE))

@@ -1752,6 +1752,27 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
+        // The content's bottom-left is a window corner only while the sidebar
+        // is folded; otherwise the sidebar owns it and this plane ends against
+        // the sidebar, not the frame.
+        let edge_corners = gpui::Corners {
+            top_left: gpui::px(0.),
+            top_right: gpui::px(0.),
+            bottom_left: if self.sidebar_hidden {
+                window_radii.bottom_left
+            } else {
+                gpui::px(0.)
+            },
+            // Settings sits beside the content, so the content's right edge is
+            // internal while it is open; the window corner belongs to the
+            // surface behind the panel.
+            bottom_right: if self.settings_open {
+                gpui::px(0.)
+            } else {
+                window_radii.bottom_right
+            },
+        };
         let imports_rows = self.profile().is_some_and(|profile| {
             profile
                 .session
@@ -2419,6 +2440,22 @@ impl Render for Workspace {
             || structure_copies.is_some()
             || has_pending;
 
+        // The status bar owns the content's bottom edge when it is there; a
+        // notice line below the body does too. Only when nothing sits below
+        // the body do its corners meet the frame.
+        let content_corners = if bar_has_content || notice.is_some() {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+        // The notice takes the body's place as the bottom surface when the bar
+        // is absent; it rounds where the body would have.
+        let notice_corners = if bar_has_content {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+
         // On a line of its own above the bar, free to wrap, so no width cuts it
         // and the bar keeps its room for what a keystroke will do.
         let notice_line = notice.map(|notice| {
@@ -2433,6 +2470,8 @@ impl Render for Workspace {
                 .px(px(layout::SPACE_MD))
                 .py(px(layout::SPACE_XS))
                 .bg(t.data_glass())
+                .rounded_bl(notice_corners.bottom_left)
+                .rounded_br(notice_corners.bottom_right)
                 .text_color(t.text_muted)
                 .child(one_line(&notice))
         });
@@ -2451,6 +2490,8 @@ impl Render for Workspace {
                 .gap(px(layout::SPACE_SM))
                 .px(px(layout::SPACE_MD))
                 .bg(t.data_glass())
+                .rounded_bl(edge_corners.bottom_left)
+                .rounded_br(edge_corners.bottom_right)
                 .children(inline_status)
                 // What a keystroke will do to the database, kept whole outside
                 // the side that gives way, so the bar cuts the Sort menu first.
@@ -2716,6 +2757,7 @@ impl Render for Workspace {
                 &self.tab_strip,
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
+                content_corners,
                 cx,
             )))
             .children(results_status);
@@ -2989,7 +3031,7 @@ impl Render for Workspace {
                         [
                             ("show-ddl", self.render_show_ddl(cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),
-                            ("show-grants", self.render_show_grants(cx)),
+                            ("show-grants", self.render_show_grants(window, cx)),
                             ("role-form", self.render_role_form(cx)),
                             ("apply-review", self.render_apply_review(cx)),
                             ("import-rows", self.render_import_rows(window, cx)),

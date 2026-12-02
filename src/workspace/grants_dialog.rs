@@ -1,7 +1,7 @@
 //! Drawing the Show Grants dialog and the role form.
 
 use gpui::{
-    CursorStyle, MouseButton, MouseDownEvent, Pixels, SharedString, Size, relative, size,
+    CursorStyle, MouseButton, MouseDownEvent, Pixels, SharedString, Size, Window, relative, size,
     uniform_list,
 };
 use gpui_component::Icon;
@@ -34,9 +34,14 @@ const PRIVILEGE_COLUMN: f32 = 74.;
 const ROLE_INDENT: f32 = 18.;
 
 impl Workspace {
-    pub(crate) fn render_show_grants(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_show_grants(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let view = self.grants_view_in_front()?;
         let t = popup_theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
         let mono = fonts(cx).editor.clone();
         let filter = view.filter.read(cx).value().to_string();
         let (columns, rows) = (&view.matrix.columns, &view.matrix.rows);
@@ -438,6 +443,10 @@ impl Workspace {
                 .inset_0()
                 .occlude()
                 .bg(t.scrim())
+                .rounded_tl(window_radii.top_left)
+                .rounded_tr(window_radii.top_right)
+                .rounded_bl(window_radii.bottom_left)
+                .rounded_br(window_radii.bottom_right)
                 .flex()
                 .items_center()
                 .justify_center()
