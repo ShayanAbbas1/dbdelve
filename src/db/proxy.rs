@@ -1019,17 +1019,21 @@ mod tests {
 
     #[test]
     fn explain_waits_for_a_handshake_still_in_flight() {
-        let port = fake(|stream| {
+        let (greeted, in_flight) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let port = fake(move |stream| {
             let mut greeting = [0; 3];
             stream.read_exact(&mut greeting).unwrap();
-            thread::sleep(Duration::from_millis(300));
+            greeted.send(()).unwrap();
+            held.recv().unwrap();
             stream.write_all(&[5, 0xFF]).unwrap();
             false
         });
         let tunnel =
             Tunnel::open(&proxy(ProxyKind::Socks5, port, "", ""), "db.internal", 5432).unwrap();
         let _stream = TcpStream::connect(tunnel.dial().unwrap()).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        in_flight.recv().unwrap();
+        release.send(()).unwrap();
         assert_eq!(
             tunnel.explain(plain_error("timed out".into())).message,
             format!(
