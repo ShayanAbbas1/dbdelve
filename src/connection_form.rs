@@ -661,13 +661,13 @@ impl ConnectionForm {
     }
 
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
-    /// creates a new profile. Unlike `editing`, the password and the key
-    /// passphrase are prefilled, because a duplicate has no Keychain entry of
-    /// its own to fall back to.
+    /// creates a new profile. Unlike `editing`, the password, the key
+    /// passphrase and the proxy password are prefilled, because a duplicate
+    /// has no Keychain entry of its own to fall back to.
     pub(crate) fn duplicating(
         profile: &Profile,
         name: String,
-        [password, passphrase]: [Option<String>; 2],
+        [password, passphrase, proxy_password]: [Option<String>; 3],
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
@@ -681,6 +681,11 @@ impl ConnectionForm {
             && let Some(ssh) = config.ssh_mut()
         {
             ssh.passphrase = passphrase;
+        }
+        if let Some(password) = proxy_password
+            && let Some(proxy) = config.proxy_mut()
+        {
+            proxy.password = Some(password);
         }
         let mut form = Self::new(Some(&config), window, cx);
         form.color = profile.color;
@@ -1646,6 +1651,15 @@ pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
         .filter(|passphrase| !passphrase.is_empty())
 }
 
+/// The proxy password that earns a Keychain entry, if any: one typed, since
+/// blank is none.
+pub(crate) fn proxy_password_to_persist(config: &ConnectionConfig) -> Option<&str> {
+    config
+        .proxy()
+        .and_then(|proxy| proxy.password.as_deref())
+        .filter(|password| !password.is_empty())
+}
+
 /// The password that earns a Keychain entry, if any.
 ///
 /// A file engine has none. A blank one is valid and never warned about, but an
@@ -2324,6 +2338,32 @@ mod tests {
         assert_eq!(passphrase_to_persist(&tunnelled("")), None);
         assert_eq!(
             passphrase_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_typed_proxy_password_goes_to_the_keychain_and_blank_is_none() {
+        let proxied = |password: Option<&str>| {
+            ConnectionConfig::MySql(ServerConfig {
+                proxy: Some(crate::db::proxy::Proxy {
+                    host: "proxy".into(),
+                    port: 1080,
+                    user: "relay".into(),
+                    password: password.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        assert_eq!(
+            proxy_password_to_persist(&proxied(Some("correct horse"))),
+            Some("correct horse")
+        );
+        assert_eq!(proxy_password_to_persist(&proxied(Some(""))), None);
+        assert_eq!(proxy_password_to_persist(&proxied(None)), None);
+        assert_eq!(
+            proxy_password_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
             None
         );
     }

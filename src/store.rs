@@ -1522,7 +1522,17 @@ pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Result<(), Stri
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
-/// Both of a profile's secrets, the password and the key passphrase.
+/// The password a profile's proxy is logged in to with, read as [`password`]
+/// is.
+pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
+    secret(Secret::ProxyPassword, profile_id)
+}
+
+pub fn set_proxy_password(profile_id: &str, password: &str) -> Result<(), String> {
+    set_secret(Secret::ProxyPassword, profile_id, password)
+}
+
+/// Every one of a profile's secrets.
 pub fn delete_secrets(profile_id: &str) {
     let Ok(variant) = variant_name() else {
         return;
@@ -1531,7 +1541,7 @@ pub fn delete_secrets(profile_id: &str) {
         secrets::VAULTS.forget(&SystemKeychain, &variant, profile_id);
         return;
     }
-    for kind in Secret::BOTH {
+    for kind in Secret::ALL {
         if let Ok(entry) = keychain_entry(kind, &variant, profile_id) {
             let _ = entry.delete_credential();
         }
@@ -1544,6 +1554,11 @@ pub fn delete_secrets(profile_id: &str) {
 /// service can spell this one either.
 fn passphrase_service(variant: &str) -> String {
     format!("{variant}/ssh-passphrase")
+}
+
+/// Apart from the others for the reason [`passphrase_service`] is.
+fn proxy_password_service(variant: &str) -> String {
+    format!("{variant}/proxy-password")
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
@@ -5806,13 +5821,23 @@ open_objects = []
     /// `DBDELVE_VARIANT` is process-wide too, and every other test here reads
     /// it through `dbdelve_directory`.
     #[test]
-    fn no_variant_is_named_like_another_variants_passphrase_service() {
-        for variant in ["dbdelve", "dbdelve-dev", "dbdelve-x.ssh-passphrase"] {
-            let service = passphrase_service(variant);
-            assert_ne!(service, variant);
-            let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
-            assert!(unsafe_component(suffix).is_some(), "{service}");
+    fn no_variant_is_named_like_another_variants_secret_service() {
+        for variant in [
+            "dbdelve",
+            "dbdelve-dev",
+            "dbdelve-x.ssh-passphrase",
+            "dbdelve-x.proxy-password",
+        ] {
+            for service in [passphrase_service(variant), proxy_password_service(variant)] {
+                assert_ne!(service, variant);
+                let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
+                assert!(unsafe_component(suffix).is_some(), "{service}");
+            }
         }
+        assert_ne!(
+            passphrase_service("dbdelve"),
+            proxy_password_service("dbdelve")
+        );
     }
 
     #[test]

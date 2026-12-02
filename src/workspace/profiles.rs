@@ -570,6 +570,7 @@ impl Workspace {
         );
         let password = password_to_persist(&config, origin).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
             name,
@@ -634,6 +635,11 @@ impl Workspace {
         {
             self.note(message, cx);
         }
+        if let Some(password) = proxy_password
+            && let Err(message) = store::set_proxy_password(&id, &password)
+        {
+            self.note(message, cx);
+        }
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         self.profiles.len() - 1
@@ -661,6 +667,7 @@ impl Workspace {
         );
 
         let tunnelled = profile.config.ssh().is_some();
+        let proxied = profile.config.proxy().is_some();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
@@ -668,6 +675,9 @@ impl Workspace {
                     store::password(&id).ok().flatten(),
                     tunnelled
                         .then(|| store::ssh_passphrase(&id).ok().flatten())
+                        .flatten(),
+                    proxied
+                        .then(|| store::proxy_password(&id).ok().flatten())
                         .flatten(),
                 ]
             })
@@ -1296,6 +1306,12 @@ impl Workspace {
                 {
                     ssh.passphrase = passphrase;
                 }
+                if let Some(id) = &editing
+                    && let Some(proxy) = config.proxy_mut()
+                    && proxy.password.as_deref().is_none_or(str::is_empty)
+                {
+                    proxy.password = store::proxy_password(id)?;
+                }
                 let connection = Connection::open(config).map_err(|error| error.message)?;
                 if mode == Mode::ReadOnly {
                     connection
@@ -1357,6 +1373,7 @@ impl Workspace {
 
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
@@ -1405,6 +1422,11 @@ impl Workspace {
         }
         if let Some(passphrase) = passphrase
             && let Err(message) = store::set_ssh_passphrase(id, &passphrase)
+        {
+            self.note(message, cx);
+        }
+        if let Some(password) = proxy_password
+            && let Err(message) = store::set_proxy_password(id, &password)
         {
             self.note(message, cx);
         }
@@ -2577,6 +2599,14 @@ impl Workspace {
                 {
                     match store::ssh_passphrase(&id) {
                         Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
+                        Err(message) => return Err(failed("keychain", message)),
+                    }
+                }
+                if let Some(proxy) = config.proxy_mut()
+                    && proxy.password.as_deref().is_none_or(str::is_empty)
+                {
+                    match store::proxy_password(&id) {
+                        Ok(password) => proxy.password = password,
                         Err(message) => return Err(failed("keychain", message)),
                     }
                 }

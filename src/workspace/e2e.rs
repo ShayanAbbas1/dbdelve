@@ -9881,7 +9881,7 @@ fn duplicating_an_odbc_profile_keeps_its_password(cx: &mut TestAppContext) {
                 let form = ConnectionForm::duplicating(
                     profile,
                     "DSN copy".into(),
-                    [Some("hunter2".into()), None],
+                    [Some("hunter2".into()), None, None],
                     window,
                     cx,
                 );
@@ -9936,7 +9936,7 @@ fn the_forms_save_and_test_refuse_run_as_without_a_socket_directory(cx: &mut Tes
                     let form = ConnectionForm::duplicating(
                         profile,
                         "Copy".into(),
-                        [None, None],
+                        [None, None, None],
                         window,
                         cx,
                     );
