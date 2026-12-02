@@ -686,9 +686,11 @@ fn http_connect(
         407 if proxy.user.is_empty() => Err(Failed::Said(
             "requires a username and password (407)".into(),
         )),
-        407 => Err(Failed::Said(
-            "refused the username and password (407)".into(),
-        )),
+        // tinyproxy answers wrong credentials with a 401 and sends 407 only
+        // when none were offered.
+        401 | 407 if !proxy.user.is_empty() => Err(Failed::Said(format!(
+            "refused the username and password ({status})"
+        ))),
         code => Err(Failed::Said(format!(
             "refused to connect to {target}: HTTP {code}"
         ))),
@@ -1216,6 +1218,16 @@ mod tests {
                 "ada",
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
                 "refused the username and password (407)",
+            ),
+            (
+                "ada",
+                b"HTTP/1.0 401 Unauthorized\r\n\r\n",
+                "refused the username and password (401)",
+            ),
+            (
+                "",
+                b"HTTP/1.1 401 Unauthorized\r\n\r\n",
+                "refused to connect to db.internal:5432: HTTP 401",
             ),
             (
                 "",

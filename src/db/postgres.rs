@@ -6701,7 +6701,7 @@ mod tests {
         let mut proxy = crate::db::proxy::live_http_connect();
         proxy.password = Some("not the password".into());
         let said = format!(
-            "\nThe HTTP proxy {}:{} refused the username and password (407).",
+            "\nThe HTTP proxy {}:{} refused the username and password (401).",
             proxy.host, proxy.port
         );
         let Err(error) = Connection::open(&live_proxied(proxy)) else {
