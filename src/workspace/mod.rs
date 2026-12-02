@@ -1279,6 +1279,13 @@ impl Workspace {
         }
         self.settings.show_column_types = show;
         cx.set_global(result_grid::ShowColumnTypes(show));
+        if !show {
+            for profile in &self.profiles {
+                for grid in profile.session.grids() {
+                    grid.update(cx, |table, _| table.delegate_mut().release_floors());
+                }
+            }
+        }
         self.remember_profiles(cx);
         // Every grid is its own entity, and none of their rows changed.
         cx.refresh_windows();

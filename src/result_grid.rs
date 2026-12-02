@@ -1213,8 +1213,10 @@ impl ResultGrid {
     }
 
     /// A width carried over was fitted with the type labels' room in it, and
-    /// as a floor it would keep that room after they are hidden.
-    fn release_floors(&mut self) {
+    /// as a floor it would keep that room after they are hidden. Called on the
+    /// toggle only: a grid built for a rerun starts out showing types, so its
+    /// first draw cannot tell a toggle from a setting that was already off.
+    pub(crate) fn release_floors(&mut self) {
         for sizing in &mut self.sizing {
             if let Sizing::Fitted { floor } = sizing {
                 *floor = 0.;
@@ -4546,9 +4548,6 @@ pub(crate) fn fit_to_face(
         grid.face = Some(face);
     }
     if refaced || grid.show_types != show_types {
-        if grid.show_types && !show_types {
-            grid.release_floors();
-        }
         grid.show_types = show_types;
         grid.refit();
     }
@@ -8901,6 +8900,18 @@ mod tests {
         grid.show_types = false;
         grid.refit();
         assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
+    }
+
+    #[test]
+    fn a_rerun_with_types_hidden_keeps_the_width_it_carried() {
+        let mut grid = measured(vec![column("v")], vec![vec![Some("short".into())]]);
+        grid.carry_widths(&[ColumnWidth {
+            width: px(300.),
+            dragged: false,
+        }]);
+        grid.show_types = false;
+        grid.refit();
+        assert_eq!(grid.columns[0].width, px(300.));
     }
 
     #[test]
