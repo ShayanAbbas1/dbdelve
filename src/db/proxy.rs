@@ -241,12 +241,12 @@ impl Tunnel {
         }))
     }
 
-    /// `error`, from an engine that dialled through this proxy, after why the
-    /// proxy would not carry it there. Without it the engine can only say that
-    /// the connection closed.
+    /// `error`, from an engine that dialled through this proxy, followed by why
+    /// the proxy would not carry it there. Without it the engine can only say
+    /// that the connection closed.
     pub fn explain(&self, mut error: DbError) -> DbError {
         if let Some(failure) = self.route.failure() {
-            error.message = format!("{failure}\n{}", error.message);
+            error.message = format!("{}\n{failure}", error.message);
         }
         error
     }
@@ -756,8 +756,8 @@ mod tests {
                 assert_eq!(
                     error,
                     format!(
-                        "The SOCKS5 proxy 127.0.0.1:{port} refused the username and \
-                         password.\nclosed"
+                        "closed\nThe SOCKS5 proxy 127.0.0.1:{port} refused the username \
+                         and password."
                     )
                 );
             }
@@ -798,7 +798,7 @@ mod tests {
             let error = round_trip(&tunnel, b"ping", 4).unwrap_err();
             assert_eq!(
                 error,
-                format!("The SOCKS5 proxy 127.0.0.1:{port} {said}.\nclosed")
+                format!("closed\nThe SOCKS5 proxy 127.0.0.1:{port} {said}.")
             );
         }
     }
@@ -878,7 +878,7 @@ mod tests {
             let error = round_trip(&tunnel, b"ping", 4).unwrap_err();
             assert_eq!(
                 error,
-                format!("The HTTP proxy 127.0.0.1:{port} {said}.\nclosed")
+                format!("closed\nThe HTTP proxy 127.0.0.1:{port} {said}.")
             );
         }
     }
