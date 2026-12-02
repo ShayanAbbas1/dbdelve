@@ -358,9 +358,12 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
   `<variant>/proxy-password`), filled at connect and Test only when the proxy
   has a user (`wants_saved_proxy_password`; `Proxy::validate` refuses a
   password with none), carried by Duplicate and removed with the profile. An
-  edit that drops the proxy or its user deletes it
-  (`proxy_password_is_orphaned`). On macOS the vault is written as version 2
-  only while it holds a proxy password: a version 1 build refuses an unknown
+  edit that drops the proxy or its user deletes it, once `profiles.toml` is
+  written (`drops_saved_proxy_password`); only a proxy with a user can have
+  one, so no other edit touches the Keychain, which on Linux without a
+  Secret Service fails even a delete of nothing. A delete that fails is not
+  retried by a later save. On macOS the vault is written as version 2 only
+  while it holds a proxy password: a version 1 build refuses an unknown
   field, and with it every password in the vault, so a downgrade costs
   nothing until a proxy password exists, and then says why. Deleting the
   last one, with its profile or as an orphan, writes version 1 again.

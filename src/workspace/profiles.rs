@@ -208,10 +208,17 @@ const TRANSACTION_BLOCKS_SWITCH: &str = "The database was not switched: a transa
      this connection. Commit or roll it back first.";
 
 impl Workspace {
-    pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) {
+    /// Whether `profiles.toml` was written; a failure is noted.
+    pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) -> bool {
         match self.save_profiles(cx) {
-            Ok(()) => self.profiles_unsaved = false,
-            Err(message) => self.note(message, cx),
+            Ok(()) => {
+                self.profiles_unsaved = false;
+                true
+            }
+            Err(message) => {
+                self.note(message, cx);
+                false
+            }
         }
     }
 
@@ -1427,14 +1434,19 @@ impl Workspace {
         {
             self.note(message, cx);
         }
-        if let Some(password) = proxy_password {
-            if let Err(message) = store::set_proxy_password(id, &password) {
-                self.note(message, cx);
-            }
-        } else if orphaned_proxy_password && let Err(message) = store::delete_proxy_password(id) {
+        if let Some(password) = proxy_password
+            && let Err(message) = store::set_proxy_password(id, &password)
+        {
             self.note(message, cx);
         }
-        self.remember_profiles(cx);
+        // After the write: a delete cannot be undone, and a profiles.toml that
+        // failed to save still names the proxy user the password was for.
+        if self.remember_profiles(cx)
+            && orphaned_proxy_password
+            && let Err(message) = store::delete_proxy_password(id)
+        {
+            self.note(message, cx);
+        }
         // The name is the row's label.
         self.rebuild_connections(cx);
 
