@@ -282,6 +282,7 @@ impl Workspace {
             sidebar_density: Some(self.settings.density.slug().into()),
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
+            grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),
             edit_mode: (self.settings.edit_mode != EditMode::default())

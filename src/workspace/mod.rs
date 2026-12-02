@@ -133,6 +133,8 @@ pub(crate) struct Settings {
     pub(crate) show_host: bool,
     /// Whether either tree shows sizes, and whether any is read.
     pub(crate) show_sizes: bool,
+    /// Whether the results grid's headers show each column's type.
+    pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
 }
 
@@ -178,6 +180,7 @@ impl Default for Settings {
             density: Density::default(),
             show_host: true,
             show_sizes: true,
+            show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
         }
     }
@@ -818,6 +821,11 @@ impl Workspace {
                     Density::from_slug(stored_settings.sidebar_density.as_deref());
                 workspace.settings.show_host = stored_settings.sidebar_show_host.unwrap_or(true);
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
+                workspace.settings.show_column_types =
+                    stored_settings.grid_show_types.unwrap_or(true);
+                cx.set_global(result_grid::ShowColumnTypes(
+                    workspace.settings.show_column_types,
+                ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
                 // Ahead of the restore, which must not prune grids an
@@ -1263,6 +1271,24 @@ impl Workspace {
         self.settings.row_limit = rows;
         self.remember_profiles(cx);
         cx.notify();
+    }
+
+    pub(crate) fn set_show_column_types(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.settings.show_column_types == show {
+            return;
+        }
+        self.settings.show_column_types = show;
+        cx.set_global(result_grid::ShowColumnTypes(show));
+        if !show {
+            for profile in &self.profiles {
+                for grid in profile.session.grids() {
+                    grid.update(cx, |table, _| table.delegate_mut().hide_types());
+                }
+            }
+        }
+        self.remember_profiles(cx);
+        // Every grid is its own entity, and none of their rows changed.
+        cx.refresh_windows();
     }
 
     pub(crate) fn set_check_for_updates(&mut self, check: bool, cx: &mut Context<Self>) {

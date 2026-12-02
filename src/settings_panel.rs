@@ -112,6 +112,7 @@ enum SettingId {
     RowLimit,
     DefaultSorting,
     DefaultEditMode,
+    ShowColumnTypes,
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
@@ -197,6 +198,14 @@ fn setting_rows() -> Vec<SettingRow> {
              left or saved, with no dialog. Tabs already open keep theirs; \
              each can be switched from its status bar.",
             &["edit", "row", "draft", "classic", "save"],
+        ),
+        row(
+            SettingId::ShowColumnTypes,
+            SettingsTab::General,
+            "Results",
+            "Show column types",
+            "Column headers show each column's type beside its name.",
+            &["data type", "header", "grid", "label", "hide"],
         ),
         row(
             SettingId::QualifyCompletions,
@@ -975,6 +984,12 @@ fn render_control(
                 }))
                 .into_any_element()
         }
+        SettingId::ShowColumnTypes => switch("show-column-types", settings.show_column_types, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_column_types;
+                workspace.set_show_column_types(show, cx);
+            }))
+            .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let alias = !workspace.settings.alias_completions;
@@ -1334,6 +1349,13 @@ mod tests {
     }
 
     #[test]
+    fn the_column_types_setting_is_found_by_its_words() {
+        for word in ["types", "data type", "header"] {
+            assert!(found(word).contains(&SettingId::ShowColumnTypes), "{word}");
+        }
+    }
+
+    #[test]
     fn font_finds_the_three_font_rows() {
         let found = found("font");
         for slot in [FontSlot::Chrome, FontSlot::Editor, FontSlot::Grid] {
@@ -1406,7 +1428,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 23);
+        assert_eq!(found("!keyboard").len(), 24);
     }
 
     #[test]

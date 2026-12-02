@@ -394,6 +394,9 @@ pub struct ResultGrid {
     /// The grid's family and scale the widths were fitted in, or `None` while
     /// they are fitted to `Advances::estimated`.
     face: Option<(SharedString, f32)>,
+    /// Whether the headers draw their column's type, as [`ShowColumnTypes`]
+    /// was when the widths were last fitted.
+    show_types: bool,
     advances: Advances,
     /// A fitted width changed since the table last read the widths, which it
     /// does only on a refresh.
@@ -767,6 +770,7 @@ impl ResultGrid {
             widest: vec![0; result.columns.len()],
             fitted_rows: 0,
             face: None,
+            show_types: true,
             advances: Advances::estimated(),
             resized: false,
             sort: Vec::new(),
@@ -1192,6 +1196,7 @@ impl ResultGrid {
             .columns
             .get(col)
             .and_then(|column| column.data_type.as_deref())
+            .filter(|_| self.show_types)
             .map_or(0., |data_type| {
                 layout::SPACE_XS + self.data_type_width(&data_type.to_uppercase())
             });
@@ -1205,6 +1210,22 @@ impl ResultGrid {
             + self.columns[col].name.chars().count() as f32 * self.advances.name
             + data_type
             + icon
+    }
+
+    /// A width carried over was fitted with the type labels' room in it, and
+    /// as a floor it would keep that room after they are hidden. Called on the
+    /// toggle only: a grid built for a rerun starts out showing types, so its
+    /// first draw cannot tell a toggle from a setting that was already off.
+    /// Refitted now rather than at the next draw, so a rerun landing on a tab
+    /// not drawn since carries the narrow widths.
+    pub(crate) fn hide_types(&mut self) {
+        self.show_types = false;
+        for sizing in &mut self.sizing {
+            if let Sizing::Fitted { floor } = sizing {
+                *floor = 0.;
+            }
+        }
+        self.refit();
     }
 
     fn data_type_width(&self, label: &str) -> f32 {
@@ -4506,6 +4527,12 @@ pub(crate) fn relaid(table: &mut TableState<ResultGrid>, cx: &mut Context<TableS
     }
 }
 
+/// The Settings choice of whether the grid's headers show each column's type.
+/// Unset reads as shown.
+pub(crate) struct ShowColumnTypes(pub bool);
+
+impl gpui::Global for ShowColumnTypes {}
+
 /// Fit the columns in the face the grid is drawn in, measured once per family
 /// and size, and have the table take any width that changed. Called as the grid
 /// is drawn and before the table lays it out, so rows that just arrived are
@@ -4515,10 +4542,17 @@ pub(crate) fn fit_to_face(
     cx: &mut Context<TableState<ResultGrid>>,
 ) {
     let face = (fonts(cx).grid.clone(), layout::grid(1.));
+    let show_types = cx
+        .try_global::<ShowColumnTypes>()
+        .is_none_or(|shown| shown.0);
     let grid = table.delegate_mut();
-    if grid.face.as_ref() != Some(&face) {
+    let refaced = grid.face.as_ref() != Some(&face);
+    if refaced {
         grid.advances = Advances::measured(&face.0, cx);
         grid.face = Some(face);
+    }
+    if refaced || grid.show_types != show_types {
+        grid.show_types = show_types;
         grid.refit();
     }
     if std::mem::take(&mut grid.resized) {
@@ -5220,6 +5254,7 @@ impl ResultGrid {
                     .columns
                     .get(col_ix)
                     .and_then(|column| column.data_type.clone())
+                    .filter(|_| self.show_types)
                     .map(|data_type| {
                         let label = data_type.to_uppercase();
                         // Only the room the name leaves: from no width of its
@@ -8838,6 +8873,48 @@ mod tests {
         assert_eq!(grid.widest[3], NULL_LABEL.len());
         // Narrow, but still something to grab.
         assert_eq!(grid.columns[3].width, px(MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn hidden_types_leave_a_header_only_its_name() {
+        let mut grid = measured(
+            vec![typed("created_at", "timestamp with time zone")],
+            Vec::new(),
+        );
+        grid.show_types = false;
+        grid.refit();
+        assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
+        assert!(grid.resized);
+    }
+
+    #[test]
+    fn hiding_types_narrows_a_column_whose_width_was_carried_over() {
+        let typed_header = px(25. + 100. + 4. + 240. + 16.);
+        let mut grid = measured(
+            vec![typed("created_at", "timestamp with time zone")],
+            Vec::new(),
+        );
+        grid.sizing[0] = Sizing::Fitted {
+            floor: f32::from(typed_header),
+        };
+        grid.refit();
+        assert_eq!(grid.columns[0].width, typed_header);
+
+        grid.hide_types();
+        assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
+        assert_eq!(grid.layout().1[0].width, px(25. + 100. + 16.));
+    }
+
+    #[test]
+    fn a_rerun_with_types_hidden_keeps_the_width_it_carried() {
+        let mut grid = measured(vec![column("v")], vec![vec![Some("short".into())]]);
+        grid.carry_widths(&[ColumnWidth {
+            width: px(300.),
+            dragged: false,
+        }]);
+        grid.show_types = false;
+        grid.refit();
+        assert_eq!(grid.columns[0].width, px(300.));
     }
 
     #[test]
