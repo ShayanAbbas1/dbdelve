@@ -1843,12 +1843,8 @@ impl ConnectionConfig {
                 .map(|ssh| format!("ssh {}:{:?}", ssh.host, ssh.port)),
             self.ssm()
                 .map(|ssm| format!("ssm {} {:?} {:?}", ssm.target, ssm.region, ssm.profile)),
-            self.proxy().map(|proxy| {
-                format!(
-                    "proxy {:?} {}:{} {}",
-                    proxy.kind, proxy.host, proxy.port, proxy.user
-                )
-            }),
+            self.proxy()
+                .map(|proxy| format!("proxy {}:{}", proxy.host, proxy.port)),
         ];
         let place: Vec<String> = match self {
             Self::Postgres(PostgresConfig { server, service }) => vec![
@@ -6685,6 +6681,12 @@ mod tests {
         assert!(!stored.needs_reconnect(&proxied(Some(""))));
         assert!(stored.needs_reconnect(&proxied(Some("typed"))));
         assert!(!stored.retargets(&proxied(Some("typed"))));
+        let mut other_login = stored.clone();
+        other_login.proxy_mut().unwrap().user = "grace".into();
+        assert!(!stored.retargets(&other_login));
+        let mut other_kind = stored.clone();
+        other_kind.proxy_mut().unwrap().kind = proxy::ProxyKind::HttpConnect;
+        assert!(!stored.retargets(&other_kind));
         let mut elsewhere = stored.clone();
         elsewhere.proxy_mut().unwrap().port = 3128;
         assert!(stored.retargets(&elsewhere));
