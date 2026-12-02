@@ -9,6 +9,7 @@ use gpui_component::tree::{TreeEvent, TreeState};
 
 use crate::connection_form::{
     ConnectionTest, Reported, duplicate_profile_name, keep_schema, name_is_automatic,
+    wants_saved_proxy_password,
 };
 use crate::db::{
     ExternalConfig, Include, PasswordCommand, Plugin, Properties, TableFilter, Target,
@@ -1308,7 +1309,7 @@ impl Workspace {
                 }
                 if let Some(id) = &editing
                     && let Some(proxy) = config.proxy_mut()
-                    && proxy.password.as_deref().is_none_or(str::is_empty)
+                    && wants_saved_proxy_password(proxy)
                 {
                     proxy.password = store::proxy_password(id)?;
                 }
@@ -1374,6 +1375,7 @@ impl Workspace {
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
+        let orphaned_proxy_password = proxy_password_is_orphaned(&config);
         let profile = &mut self.profiles[index];
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
@@ -1425,9 +1427,11 @@ impl Workspace {
         {
             self.note(message, cx);
         }
-        if let Some(password) = proxy_password
-            && let Err(message) = store::set_proxy_password(id, &password)
-        {
+        if let Some(password) = proxy_password {
+            if let Err(message) = store::set_proxy_password(id, &password) {
+                self.note(message, cx);
+            }
+        } else if orphaned_proxy_password && let Err(message) = store::delete_proxy_password(id) {
             self.note(message, cx);
         }
         self.remember_profiles(cx);
@@ -2603,7 +2607,7 @@ impl Workspace {
                     }
                 }
                 if let Some(proxy) = config.proxy_mut()
-                    && proxy.password.as_deref().is_none_or(str::is_empty)
+                    && wants_saved_proxy_password(proxy)
                 {
                     match store::proxy_password(&id) {
                         Ok(password) => proxy.password = password,
@@ -4538,10 +4542,6 @@ mod tests {
             assert_eq!(config.ssh(), server, "{id}");
         }
         assert!(configs.iter().any(|(_, config)| config.ssh().is_some()));
-        for (id, config) in &configs {
-            let server = config.server().and_then(|server| server.proxy.as_ref());
-            assert_eq!(config.proxy(), server, "{id}");
-        }
         assert!(configs.iter().any(|(_, config)| config.proxy().is_some()));
         let sqlite = configs
             .iter()

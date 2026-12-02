@@ -1790,6 +1790,19 @@ pub(crate) fn proxy_password_to_persist(config: &ConnectionConfig) -> Option<&st
         .filter(|password| !password.is_empty())
 }
 
+/// A saved password is for a proxy with a username that was not given one
+/// typed; with no username `Proxy::validate` refuses a password, and the form
+/// has no way to clear it.
+pub(crate) fn wants_saved_proxy_password(proxy: &crate::db::proxy::Proxy) -> bool {
+    !proxy.user.is_empty() && proxy.password.as_deref().is_none_or(str::is_empty)
+}
+
+/// Whether a saved proxy password has nothing left to authenticate: the
+/// config has no proxy, or one with no username.
+pub(crate) fn proxy_password_is_orphaned(config: &ConnectionConfig) -> bool {
+    config.proxy().is_none_or(|proxy| proxy.user.is_empty())
+}
+
 /// The password that earns a Keychain entry, if any.
 ///
 /// A file engine has none. A blank one is valid and never warned about, but an
@@ -2551,6 +2564,41 @@ mod tests {
             proxy_password_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
             None
         );
+    }
+
+    #[test]
+    fn a_saved_proxy_password_is_filled_only_for_a_proxy_with_a_user() {
+        let proxy = |user: &str, password: Option<&str>| crate::db::proxy::Proxy {
+            host: "proxy".into(),
+            port: 1080,
+            user: user.into(),
+            password: password.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(wants_saved_proxy_password(&proxy("relay", None)));
+        assert!(wants_saved_proxy_password(&proxy("relay", Some(""))));
+        assert!(!wants_saved_proxy_password(&proxy("relay", Some("typed"))));
+        assert!(!wants_saved_proxy_password(&proxy("", None)));
+    }
+
+    #[test]
+    fn a_saved_proxy_password_is_orphaned_without_a_proxy_or_its_user() {
+        let proxied = |user: &str| {
+            ConnectionConfig::MySql(ServerConfig {
+                proxy: Some(crate::db::proxy::Proxy {
+                    host: "proxy".into(),
+                    port: 1080,
+                    user: user.into(),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        assert!(!proxy_password_is_orphaned(&proxied("relay")));
+        assert!(proxy_password_is_orphaned(&proxied("")));
+        assert!(proxy_password_is_orphaned(&ConnectionConfig::MySql(
+            ServerConfig::default()
+        )));
     }
 
     #[test]

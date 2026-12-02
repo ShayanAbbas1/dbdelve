@@ -195,6 +195,15 @@ impl Vault {
         self.profiles.remove(profile_id);
     }
 
+    fn clear(&mut self, profile_id: &str, kind: Secret) {
+        if let Some(saved) = self.profiles.get_mut(profile_id) {
+            *saved.slot(kind) = None;
+            if *saved == Saved::default() {
+                self.profiles.remove(profile_id);
+            }
+        }
+    }
+
     fn decode(text: &str) -> Result<Self, String> {
         let unreadable = |_| "the saved item could not be read".to_string();
         let Version { version } = serde_json::from_str(text).map_err(unreadable)?;
@@ -424,6 +433,22 @@ impl Vaults {
         for (profile_id, kind, _) in secrets {
             delete_item(keychain, &kind.item_service(variant), profile_id);
         }
+        Ok(())
+    }
+
+    /// One secret of a profile, in the vault and in its item of its own.
+    pub(crate) fn delete(
+        &self,
+        keychain: &impl Keychain,
+        variant: &str,
+        kind: Secret,
+        profile_id: &str,
+    ) -> Result<(), String> {
+        let mut loaded = self.cache();
+        let _held = self.update(&mut loaded, keychain, variant, |vault| {
+            vault.clear(profile_id, kind)
+        })?;
+        delete_item(keychain, &kind.item_service(variant), profile_id);
         Ok(())
     }
 
@@ -820,6 +845,26 @@ mod tests {
         );
         vaults.forget(&keychain, VARIANT, "a");
         assert_eq!(version(), 1);
+    }
+
+    #[test]
+    fn deleting_the_only_proxy_password_returns_the_vault_to_version_1() {
+        let keychain = FakeKeychain::default();
+        let vaults = Vaults::scratch();
+        vaults
+            .write(&keychain, VARIANT, Secret::Password, "a", "pw-a")
+            .unwrap();
+        vaults
+            .write(&keychain, VARIANT, Secret::ProxyPassword, "a", "proxy-a")
+            .unwrap();
+        vaults
+            .delete(&keychain, VARIANT, Secret::ProxyPassword, "a")
+            .unwrap();
+        let text = keychain.get("dbdelve/secrets", "vault").unwrap();
+        assert_eq!(serde_json::from_str::<Version>(&text).unwrap().version, 1);
+        let vault = vault_of(&keychain);
+        assert_eq!(vault.get("a", Secret::ProxyPassword), None);
+        assert_eq!(vault.get("a", Secret::Password), Some("pw-a"));
     }
 
     #[test]

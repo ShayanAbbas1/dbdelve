@@ -1532,6 +1532,23 @@ pub fn set_proxy_password(profile_id: &str, password: &str) -> Result<(), String
     set_secret(Secret::ProxyPassword, profile_id, password)
 }
 
+/// A profile that no longer has a proxy login keeps no proxy password: on the
+/// macOS vault one left behind holds the vault at a version older builds
+/// cannot read.
+pub fn delete_proxy_password(profile_id: &str) -> Result<(), String> {
+    let variant = variant_name()?;
+    let failed = |error: String| format!("Could not delete the proxy password: {error}");
+    if secrets::ONE_ITEM {
+        return secrets::VAULTS
+            .delete(&SystemKeychain, &variant, Secret::ProxyPassword, profile_id)
+            .map_err(failed);
+    }
+    match keychain_entry(Secret::ProxyPassword, &variant, profile_id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
 /// Every one of a profile's secrets.
 pub fn delete_secrets(profile_id: &str) {
     let Ok(variant) = variant_name() else {
