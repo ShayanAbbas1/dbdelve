@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 use std::net::{Shutdown, SocketAddr};
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
@@ -34,10 +34,11 @@ use tracing::span;
 
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
-    Catalog, Cell, Column, DbError, EditTarget, Engine, Fetch, GraphCancel, QueryResult, Reference,
-    RelationKind, Row, SchemaGraph, ServerConfig, SslMode, Stopped, Structure, assemble_catalog,
-    assemble_databases, assemble_foreign_keys, assemble_references, assemble_schema_graph,
-    assemble_sequences, assemble_structure, create_table, plain_error, required_cell, terminated,
+    ApplyOutcome, ApplyStage, Catalog, Cell, Column, DbError, EditTarget, Engine, ExportDdl, Fetch,
+    GraphCancel, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
+    ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
+    assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
+    assemble_structure, create_table, plain_error, required_cell, split_foreign_keys, terminated,
 };
 
 const DATABASES_SQL: &str = "
@@ -150,8 +151,15 @@ ORDER BY s.name, o.name
 /// `TYPE_NAME(p.user_type_id)` is null for an alias type the login has no
 /// permission on, so it falls back to the base system type: an approximation,
 /// but never the null that used to fail the whole tab.
-const TYPE_SQL: &str = "(COALESCE(TYPE_NAME(p.user_type_id), TYPE_NAME(p.system_type_id)) COLLATE DATABASE_DEFAULT + CASE
-    WHEN p.user_type_id <> p.system_type_id THEN N''
+///
+/// `{named}` is where DDL puts [`DDL_TYPE_NAME_SQL`], and `{resolved}` where
+/// it asks that an alias's name be known before it leaves the length out
+/// (see [`type_sql`]).
+const TYPE_SQL: &str = "(COALESCE({named}
+    TYPE_NAME(p.user_type_id),
+    TYPE_NAME(p.system_type_id)
+) COLLATE DATABASE_DEFAULT + CASE
+    WHEN p.user_type_id <> p.system_type_id{resolved} THEN N''
     WHEN TYPE_NAME(p.system_type_id) IN ('varchar', 'char', 'varbinary', 'binary')
         THEN N'(' + CASE WHEN p.max_length = -1 THEN N'max'
             ELSE CAST(p.max_length AS nvarchar(10)) END + N')'
@@ -164,6 +172,33 @@ const TYPE_SQL: &str = "(COALESCE(TYPE_NAME(p.user_type_id), TYPE_NAME(p.system_
         THEN N'(' + CAST(p.scale AS nvarchar(10)) + N')'
     ELSE N''
 END)";
+
+/// A user-defined type as DDL spells it: quoted and schema-qualified. Its
+/// name is the user's, and DDL is text meant to be run back, where a name
+/// such as `int); DROP TABLE t; --` would otherwise be statements of its own.
+/// Null for a built-in type, which keeps its catalog spelling.
+const DDL_TYPE_NAME_SQL: &str = "(
+        SELECT QUOTENAME(SCHEMA_NAME(t.schema_id), '\"') + N'.' + QUOTENAME(t.name, '\"')
+        FROM sys.types AS t
+        WHERE t.user_type_id = p.user_type_id AND t.is_user_defined = 1
+    ),";
+
+/// [`TYPE_SQL`] for DDL, which quotes a user-defined type, or for display,
+/// which shows its bare name. Display text holds no subquery: a routine's
+/// signature aggregates it, and SQL Server refuses a subquery inside an
+/// aggregate.
+///
+/// An alias the login may not see falls back to its base type. Shown, the
+/// bare base name is enough; in DDL it is written with its length, since a
+/// bare `nvarchar` declares `nvarchar(1)` and the rows would not fit.
+fn type_sql(ddl: bool) -> String {
+    match ddl {
+        true => TYPE_SQL
+            .replace("{named}", DDL_TYPE_NAME_SQL)
+            .replace("{resolved}", " AND TYPE_NAME(p.user_type_id) IS NOT NULL"),
+        false => TYPE_SQL.replace("{named}", "").replace("{resolved}", ""),
+    }
+}
 
 // The structure queries name one relation by `{object}`, an `OBJECT_ID` over
 // the quoted name, substituted by `structure_sql`. `{column}` spells a column
@@ -326,6 +361,7 @@ SELECT
         CASE WHEN f.update_referential_action_desc <> 'NO_ACTION'
             THEN CONCAT(N' ON UPDATE ', REPLACE(f.update_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
             ELSE N'' END,
+        CASE WHEN f.is_not_for_replication = 1 THEN N' NOT FOR REPLICATION' ELSE N'' END,
         CASE WHEN {ddl} = 0 AND f.is_disabled = 1 THEN N' DISABLED' ELSE N'' END,
         CASE WHEN {ddl} = 0 AND f.is_not_trusted = 1 THEN N' NOT TRUSTED' ELSE N'' END
     )
@@ -454,6 +490,20 @@ WHERE i.object_id = {object} AND i.is_primary_key = 1
 ORDER BY ic.key_ordinal
 ";
 
+// What a table with no primary key is edited by: each of its columns and the
+// type the catalog names. `sys.tables` is what keeps a view out: its rows are
+// no table's, and it has no primary key to have been refused for. A column
+// that is an alias type reports the alias, which is on no list, or its base
+// type where the login cannot see the alias.
+const EDIT_COLUMNS_SQL: &str = "
+SELECT c.name AS column_name,
+       COALESCE(TYPE_NAME(c.user_type_id), TYPE_NAME(c.system_type_id)) AS data_type
+FROM sys.tables AS t
+JOIN sys.columns AS c ON c.object_id = t.object_id
+WHERE t.object_id = {object}
+ORDER BY c.column_id
+";
+
 // Mode 2 describes a view as the view, as a cursor would, rather than seeing
 // through it to its base tables: a row read through a view is edited through
 // the view's own key, which it has none of. `is_hidden` columns are keys the
@@ -530,6 +580,15 @@ pub fn config_from_url(url: &str) -> Result<ServerConfig, String> {
 
 type Tds = Client<Compat<TcpStream>>;
 
+/// The name the server shows for this login: the profile's, else `DBDelve`.
+fn application_name_of(server: &ServerConfig) -> &str {
+    server
+        .properties
+        .application_name
+        .as_deref()
+        .unwrap_or("DBDelve")
+}
+
 /// dbdelve's five rungs as tiberius's two settings.
 ///
 /// tiberius builds its own rustls configuration and offers three trusts:
@@ -551,7 +610,7 @@ fn config(server: &ServerConfig, encryption: EncryptionLevel) -> Config {
     if !server.database.is_empty() {
         config.database(&server.database);
     }
-    config.application_name("DBDelve");
+    config.application_name(application_name_of(server));
     // Sent as typed, blank included: cloud IAM issues a token or nothing.
     config.authentication(AuthMethod::sql_server(&server.user, &server.password));
     config.encryption(encryption);
@@ -599,6 +658,13 @@ struct Session {
     /// The user's own `SET ROWCOUNT` is in force, which a capped read's reset
     /// would take with it, so reads are drained instead.
     rowcount: bool,
+    /// The last statement failed in transit, not by the server's word: the
+    /// socket broke, or the server went away. A verified apply's `COMMIT`
+    /// that fails so may have landed.
+    in_transit: bool,
+    /// A verified apply's read is in flight: it runs under `REPEATABLE READ`,
+    /// so the shared locks it takes are held to the apply's `COMMIT`.
+    repeatable_read: bool,
 }
 
 enum Lost {
@@ -804,6 +870,26 @@ struct InFlight {
     /// A Cancel that arrived while one was waiting, carried out when it gets
     /// the session.
     cancel_queued: bool,
+    /// A second handle on the socket of a login still replaying the startup
+    /// script, which a statement waiting on it has no bound on. A Cancel for
+    /// that statement shuts it down, which drops the login unsent to.
+    signing_in: Option<std::net::TcpStream>,
+}
+
+impl InFlight {
+    /// Publishes `socket` as a login's still replaying its startup script,
+    /// for a Cancel to drop. `false`, publishing nothing, when a Cancel for
+    /// the statement waiting on this login came while it signed in, before
+    /// there was a socket to shut: the script would otherwise run unbounded
+    /// for a statement already cancelled. `cancel_queued` stays set, for
+    /// `acquire` to answer that statement with.
+    fn replaying(&mut self, socket: Option<std::net::TcpStream>) -> bool {
+        if self.cancel_queued {
+            return false;
+        }
+        self.signing_in = socket;
+        true
+    }
 }
 
 /// A live connection. Cloneable so a background task can take one without
@@ -832,6 +918,13 @@ pub struct Connection {
     /// A Cancel for this session's schema graph read ([`Self::schema_graph`]),
     /// asked and taken under [`Self::in_flight`]'s lock.
     graph: GraphCancel,
+    /// The login's default schema in the database it opened on.
+    default_schema: Option<String>,
+    /// The statements the profile's gated startup script came to, run by
+    /// [`Self::connect`] on every login: the main session's, one opened for a
+    /// database, one beside it, and any reconnect after a stop. Empty until
+    /// [`Self::with_startup`] sets it.
+    startup: Arc<[String]>,
 }
 
 impl Connection {
@@ -844,6 +937,8 @@ impl Connection {
                 tunnel,
                 alongside: false,
                 graph: GraphCancel::default(),
+                default_schema: None,
+                startup: Arc::default(),
             };
             let mut session = connection.connect()?;
             // Asked even when the profile names one, for the server's spelling
@@ -859,9 +954,23 @@ impl Connection {
                     ),
                     false => error,
                 })?;
+            let session = connection.read_default_schema(session)?;
             *connection.session.lock().expect("unshared until returned") = Some(session);
             Ok(connection)
         })
+    }
+
+    /// Read the login's default schema over `session`, which is only where a
+    /// list of schemas opens and so not worth failing a login over. A read
+    /// that times out marks the session lost, though, and a lost session
+    /// stored as open fails its first statement without sending it, so that
+    /// one is replaced by a new login.
+    fn read_default_schema(&mut self, mut session: Session) -> Result<Session, DbError> {
+        self.default_schema = first_value(&mut session, "SELECT SCHEMA_NAME()").unwrap_or_default();
+        match session.lost {
+            Some(_) => self.connect(),
+            None => Ok(session),
+        }
     }
 
     fn connect(&self) -> Result<Session, DbError> {
@@ -896,14 +1005,90 @@ impl Connection {
         }
         .map_err(|error| connect_error(&error, &self.server))?;
 
-        self.in_flight().socket = Some(socket);
-        Ok(Session {
+        let mut session = Session {
             runtime,
             client,
             timeout: self.server.statement_timeout,
             lost: None,
             rowcount: false,
-        })
+            in_transit: false,
+            repeatable_read: false,
+        };
+        // Session options last on a login are the script's: a login holds them
+        // until the connection drops, so replaying here covers every one.
+        // Published for the while as a login's, so a Cancel can drop it.
+        // A login with no script has nothing left to bound, and `acquire`
+        // still honours the Cancel once it returns.
+        if !self.startup.is_empty() && !self.in_flight().replaying(socket.try_clone().ok()) {
+            return Err(plain_error(super::CANCELLED_QUEUED.into()));
+        }
+        let replayed = run_startup(&mut session, &self.startup, &self.server.database);
+        self.in_flight().signing_in = None;
+        // Only once the script ran: a login it failed is dropped here, and
+        // its socket with it, rather than kept open for a Cancel to find.
+        replayed?;
+        self.in_flight().socket = Some(socket);
+        Ok(session)
+    }
+
+    /// Runs `statements` now on the session `open` logged in, and keeps them
+    /// for every login from here on. The first error stops the rest.
+    pub fn with_startup(mut self, statements: Vec<String>) -> Result<Self, DbError> {
+        {
+            let mut session = self.session.lock().map_err(|_| {
+                plain_error(
+                    "The connection is unavailable after an earlier internal failure.".into(),
+                )
+            })?;
+            if let Some(session) = session.as_mut() {
+                run_startup(session, &statements, &self.server.database)?;
+            }
+        }
+        self.startup = statements.into();
+        Ok(self)
+    }
+
+    /// One `SELECT 1` on the session. A statement holding it is the session in
+    /// use, so the ping is skipped, never queued behind it; a session that has
+    /// not logged in yet is left alone, since a ping that logged in would open
+    /// a login nobody asked for. A poisoned lock is a session every later
+    /// statement would fail on. `idle` is asked once the session is held, and
+    /// a `false` skips it too, as on Postgres.
+    pub fn ping(&self, idle: &dyn Fn() -> bool) -> Result<(), DbError> {
+        let mut session = match self.session.try_lock() {
+            Ok(session) => session,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(plain_error("The connection is closed.".into()));
+            }
+        };
+        match session.as_mut() {
+            None => Ok(()),
+            Some(_) if !idle() => Ok(()),
+            Some(session) => {
+                // Bounded by [`super::PING_WITHIN`] even under no statement
+                // timeout: one that expires marks the session lost, so the
+                // next statement finds it so rather than waiting behind a
+                // ping on a socket gone quiet.
+                let within = u32::try_from(super::PING_WITHIN.as_secs()).unwrap_or(u32::MAX);
+                let bound = match session.timeout {
+                    0 => within,
+                    timeout => timeout.min(within),
+                };
+                let kept = std::mem::replace(&mut session.timeout, bound);
+                let pinged = ask(session, "SELECT 1").map(|_| ());
+                session.timeout = kept;
+                match pinged {
+                    Err(_) if matches!(session.lost, Some(Lost::TimedOut)) => {
+                        Err(plain_error(format!(
+                            "The server did not answer a keep-alive within {bound} seconds, \
+                             so the connection was closed."
+                        )))
+                    }
+                    pinged => pinged,
+                }
+            }
+        }
     }
 
     /// The profile's database, or the login's default when it names none,
@@ -951,8 +1136,13 @@ impl Connection {
         // The server's spelling, as `open` asks for it: a restore after a
         // `USE` and a reconnect then name it as the server does.
         connection.server.database = current_database(&mut session)?;
+        let session = connection.read_default_schema(session)?;
         *connection.session.lock().expect("unshared until returned") = Some(session);
         Ok(connection)
+    }
+
+    pub fn current_schema(&self) -> Option<&str> {
+        self.default_schema.as_deref()
     }
 
     fn in_flight(&self) -> std::sync::MutexGuard<'_, InFlight> {
@@ -972,8 +1162,14 @@ impl Connection {
         self.graph.ask();
         if !in_flight.running {
             // Waiting behind a catalog load: stopping the load would let the
-            // statement run anyway.
+            // statement run anyway. Waiting on a login's startup script, which
+            // runs unbounded under no statement timeout: that login is dropped.
             in_flight.cancel_queued = in_flight.queued > 0;
+            if in_flight.cancel_queued
+                && let Some(socket) = &in_flight.signing_in
+            {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
             return Ok(());
         }
         in_flight.stopped = true;
@@ -1005,6 +1201,108 @@ impl Connection {
         self.run(sql, Origin::Generated, fetch, true)
     }
 
+    /// A draft applied as one verified sequence on the session's lock, taken
+    /// once (see [`super::run_verified`]). Every statement goes through
+    /// [`Self::execute`] as [`Origin::Generated`], the way a grid's preview
+    /// and edits do: a re-read is previewed by [`readable_preview`], so a CLR
+    /// or `sql_variant` column reads as the grid's cell did and is neither
+    /// refused nor a false drift; `BEGIN TRANSACTION` and `COMMIT` go out
+    /// bare, as `execute` sends a bracket; and a write's count is the
+    /// `SELECT @@ROWCOUNT` `execute` asks right after it, before anything
+    /// else is sent, since a bracket or a later statement would reset it.
+    ///
+    /// Counted in `in_flight` as [`Self::run`] is, so a Cancel finds it. No
+    /// binding is put back for a bound tab: a session a `USE` moved is moved
+    /// back before any run returns ([`held_to_database`]).
+    pub fn apply_verified(
+        &self,
+        steps: &[VerifiedStep],
+        proceed: &dyn Fn() -> bool,
+    ) -> ApplyOutcome {
+        let failed = |error| ApplyOutcome::Failed {
+            stage: ApplyStage::Begin,
+            error,
+        };
+        let mut guard = match self.acquire(true) {
+            Ok(guard) => guard,
+            Err(error) => return failed(error),
+        };
+        // Registers the run, so a Cancel finds the session, and checks for one
+        // that came first.
+        if !proceed() {
+            return failed(plain_error("Cancelled before it was sent.".into()));
+        }
+        // Read off the held session after each statement, for the lost test,
+        // which cannot borrow the guard `send` holds: a `COMMIT` that failed
+        // in transit, not by the server's word, may have landed.
+        let in_transit = std::cell::Cell::new(false);
+        let mut send = |sql: &str, sending: Sending| {
+            // A session whose `ROLLBACK` failed is closed and opened again,
+            // which ends whatever the apply left open on it.
+            if sending == Sending::Abandon {
+                let reset = self.stop(
+                    &mut guard,
+                    "The apply's ROLLBACK failed, so its session was closed.".into(),
+                );
+                return match guard.is_some() {
+                    true => Ok(QueryResult::default()),
+                    false => Err(reset),
+                };
+            }
+            // A statement that reset the session leaves a fresh one, or none
+            // when the reconnect failed; only a `ROLLBACK` follows, whose
+            // error the sequence does not report.
+            let Some(session) = guard.as_mut() else {
+                return Err(plain_error(
+                    "The connection is unavailable after it was reset.".into(),
+                ));
+            };
+            if sending == Sending::Open {
+                outside_transaction(session)?;
+            }
+            // A re-read's rows stay locked until the apply ends, so no other
+            // session changes one between its re-read and its write. The level
+            // is set inside the read's own `sp_executesql`, which puts the
+            // session's back when it returns.
+            session.repeatable_read = sending == Sending::Read;
+            // A read is gated in the `LIMIT` spelling the grammar reads, and
+            // sent in T-SQL's, as a preview is.
+            let paged = match sending {
+                Sending::Read => crate::sql::paged(Engine::SqlServer, sql, &[]),
+                _ => None,
+            };
+            let sql = paged.as_deref().unwrap_or(sql);
+            // Nothing here reads where the rows came from, so no describe is paid.
+            let result = self
+                .run_held(
+                    &mut guard,
+                    sql,
+                    Origin::Generated,
+                    Fetch::default(),
+                    true,
+                    false,
+                )
+                .and_then(|(result, _)| kept_transaction(sql, result))
+                .and_then(|result| counted_alone(sending, result));
+            in_transit.set(guard.as_ref().is_some_and(|session| session.in_transit));
+            result
+        };
+        // ponytail: a write's count is the outer statement's `@@ROWCOUNT`. An
+        // `INSTEAD OF` trigger that writes nothing still counts 1, and an
+        // `AFTER` trigger's writes are not counted, with or without `SET
+        // NOCOUNT ON`, so on SQL Server the count does not prove the write. The
+        // re-read before it still catches a changed or missing row. The
+        // upgrade is a read-back of the row after each write.
+        super::run_verified(
+            Engine::SqlServer,
+            steps,
+            &mut send,
+            proceed,
+            &|_| false,
+            &|error| lost_session(error) || in_transit.get(),
+        )
+    }
+
     /// dbdelve's own SQL. Its rows are never editable, so it does not pay for
     /// the describe that would say where they came from.
     fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
@@ -1020,6 +1318,23 @@ impl Connection {
         fetch: Fetch,
         cancellable: bool,
     ) -> Result<QueryResult, DbError> {
+        let mut guard = self.acquire(cancellable)?;
+        let (mut result, probed) =
+            self.run_held(&mut guard, sql, origin, fetch, cancellable, true)?;
+        if !probed.is_empty() {
+            drop(guard);
+            (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
+        }
+        Ok(result)
+    }
+
+    /// The session's lock, taken for a run, with a session behind it: one
+    /// stopped earlier whose reconnect failed is opened again here.
+    /// `cancellable` counts the wait in the queue a Cancel reads.
+    fn acquire(
+        &self,
+        cancellable: bool,
+    ) -> Result<std::sync::MutexGuard<'_, Option<Session>>, DbError> {
         if cancellable {
             self.in_flight().queued += 1;
         }
@@ -1036,17 +1351,33 @@ impl Connection {
             in_flight.queued -= 1;
             std::mem::take(&mut in_flight.cancel_queued)
         };
-        let mut guard = locked.map_err(|_| DbError {
+        let guard = locked.map_err(|_| DbError {
             message: "The connection is unavailable after an earlier internal failure.".into(),
             position: None,
         })?;
         if cancelled {
-            return Err(plain_error(
-                "Cancelled before it started: nothing was sent to the server.".into(),
-            ));
+            return Err(plain_error(super::CANCELLED_QUEUED.into()));
         }
         connected?;
-        let session = guard.as_mut().expect("connected above");
+        Ok(guard)
+    }
+
+    /// One statement on the session `guard` holds, with Cancel and the timeout
+    /// reaching it, and what each does to the session settled: a stopped or
+    /// lost session is closed and replaced before this returns. The columns
+    /// are those [`Self::edit_target`] asks about, which the caller does once
+    /// it has let go of the lock. `describe` is whether they are asked for at
+    /// all: a verified apply never reads them, so it does not pay the trip.
+    fn run_held(
+        &self,
+        guard: &mut Option<Session>,
+        sql: &str,
+        origin: Origin,
+        fetch: Fetch,
+        cancellable: bool,
+        describe: bool,
+    ) -> Result<(QueryResult, Vec<ProbedColumn>), DbError> {
+        let session = guard.as_mut().expect("acquired with a session");
 
         let held = if cancellable {
             // Under the lock Cancel takes, so a Cancel either finds the
@@ -1059,7 +1390,7 @@ impl Connection {
         } else {
             None
         };
-        let ran = self.execute(session, sql, origin, fetch);
+        let ran = self.execute(session, sql, origin, fetch, describe);
         // While it still reads as running: a Cancel let in after this would
         // find nothing running and keep itself for the next statement queued.
         drop(held);
@@ -1101,10 +1432,10 @@ impl Connection {
                         // error or as rows a cancel cut short, and the reset
                         // is said beside it.
                         Ok(mut result) => {
-                            let reset = self
-                                .stop(&mut guard, format!("The statement finished, but {after}"));
+                            let reset =
+                                self.stop(guard, format!("The statement finished, but {after}"));
                             result.notice = Some(reset.message);
-                            return Ok(result);
+                            return Ok((result, Vec::new()));
                         }
                         Err(error) => {
                             format!("{}\n\nThe statement failed, but {after}", error.message)
@@ -1112,18 +1443,13 @@ impl Connection {
                     }
                 }
             };
-            return Err(self.stop(&mut guard, what));
+            return Err(self.stop(guard, what));
         }
 
         let Some(Ran { result, probed }) = ran else {
             unreachable!("a run that did not finish was stopped or lost the session")
         };
-        let mut result = result?;
-        if !probed.is_empty() {
-            drop(guard);
-            result.edit = self.edit_target(&probed);
-        }
-        Ok(result)
+        Ok((result?, probed))
     }
 
     /// The statement and every round trip that belongs to it, all inside the
@@ -1135,6 +1461,7 @@ impl Connection {
         sql: &str,
         origin: Origin,
         fetch: Fetch,
+        describe: bool,
     ) -> Option<Ran> {
         let mut statement = sql.to_string();
         let mut before = None;
@@ -1171,6 +1498,10 @@ impl Connection {
             Origin::Generated if crate::sql::is_transaction_bracket(&statement) => {
                 statement.clone()
             }
+            Origin::Generated if session.repeatable_read => scoped_under(
+                &format!("{SESSION_OPTIONS}SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; "),
+                &statement,
+            ),
             Origin::Generated | Origin::Internal => scoped(&statement),
         };
         // A lone read is stopped at the limit by the server: one row past it
@@ -1196,6 +1527,7 @@ impl Connection {
         // profile's queries, and time spent waiting behind the catalog load is
         // not time the server spent on this statement.
         let started = Instant::now();
+        session.in_transit = false;
         let outcome = session.fetching(&submitted, fetch, origin != Origin::Internal)?;
         let elapsed = started.elapsed();
         if origin == Origin::User
@@ -1224,7 +1556,10 @@ impl Connection {
             Err(error @ tiberius::error::Error::Server(_)) => Err(query_error(&error, sql)),
             // The socket Cancel shut down, rather than anything the server said.
             Err(_) if self.in_flight().stopped => return None,
-            Err(error) => Err(query_error(&error, sql)),
+            Err(error) => {
+                session.in_transit = true;
+                Err(query_error(&error, sql))
+            }
         };
         if capped.is_some() {
             // Taken back whatever the statement did, before anything else is
@@ -1263,6 +1598,12 @@ impl Connection {
                 .and_then(Result::ok)
                 .and_then(|count| count.result.rows.first()?.get(0)?.parse().ok());
         }
+        if let Ok(collected) = &mut result
+            && origin == Origin::User
+            && let Some(before) = before
+        {
+            still_open(session, sql, before, &mut collected.result);
+        }
         // After a failure too: a batch that moved the session and then failed
         // leaves it moved all the same.
         if mentions_use(sql)
@@ -1281,7 +1622,7 @@ impl Connection {
         let (result, probed) = match result {
             Ok(collected) => {
                 let rows = collected.result;
-                let probed = if collected.sets == 1 && !rows.columns.is_empty() {
+                let probed = if describe && collected.sets == 1 && !rows.columns.is_empty() {
                     describe_columns(session, &statement, &rows.columns, origin)
                 } else {
                     Vec::new()
@@ -1305,8 +1646,6 @@ impl Connection {
         if self.alongside {
             return plain_error(what);
         }
-        let lost = "The connection was reset: the server rolled back any transaction that was \
-                    open, and temporary tables and SET options are gone with the session.";
         let reconnected = match self.connect() {
             Ok(fresh) => {
                 *session = Some(fresh);
@@ -1314,30 +1653,54 @@ impl Connection {
             }
             Err(error) => format!("Reconnecting failed: {}", error.message),
         };
-        plain_error(format!("{what} {lost} {reconnected}"))
+        plain_error(format!("{what} {RESET} {reconnected}"))
     }
 
-    /// Which table these rows can be written back to, if any.
+    /// Which table these rows can be written back to, if any, and when the
+    /// answer is no for a reason the user can act on, that reason.
     ///
     /// Every step is allowed to answer "no": an undescribable statement, a
-    /// join, a computed column, a table without a primary key, a key the select
-    /// omitted. A failure answers "no" too -- this runs after the user's
-    /// statement already succeeded, and must not turn that into an error.
-    fn edit_target(&self, probed: &[ProbedColumn]) -> Option<EditTarget> {
-        let (schema, table) = sole_table(probed)?;
+    /// join, a computed column, a key the select omitted. A failure answers
+    /// "no" too -- this runs after the user's statement already succeeded, and
+    /// must not turn that into an error.
+    fn edit_target(
+        &self,
+        sql: &str,
+        probed: &[ProbedColumn],
+    ) -> (Option<EditTarget>, Option<String>) {
+        let Some((schema, table)) = sole_table(probed) else {
+            return (None, None);
+        };
         // ponytail: one catalog round trip per result set, no cache. A map from
         // table to key held on the connection is the upgrade path if the trip
         // shows up in query timings.
-        let key = self
-            .internal_query(&structure_sql(PRIMARY_KEY_SQL, &schema, &table))
-            .ok()?;
-        let key = key
+        let Ok(key) = self.internal_query(&structure_sql(PRIMARY_KEY_SQL, &schema, &table)) else {
+            return (None, None);
+        };
+        let Ok(key) = key
             .rows
             .iter()
             .map(|row| required_cell(&key, row, "column_name").map(str::to_string))
             .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        resolve_edit_target(probed, &schema, &table, &key)
+        else {
+            return (None, None);
+        };
+        if !key.is_empty() {
+            return (resolve_edit_target(probed, &schema, &table, &key), None);
+        }
+        // No primary key: the table's rows are named by every column, which
+        // takes the columns' types.
+        if let Some(why) = not_a_plain_read(sql) {
+            return (None, Some(why));
+        }
+        let Ok(catalog) = self.internal_query(&structure_sql(EDIT_COLUMNS_SQL, &schema, &table))
+        else {
+            return (None, None);
+        };
+        match table_columns(&catalog) {
+            Some(columns) => resolve_keyless_target(probed, &schema, &table, &columns),
+            None => (None, None),
+        }
     }
 
     pub fn databases(&self) -> Result<super::Databases, DbError> {
@@ -1352,7 +1715,7 @@ impl Connection {
     pub fn routines(&self) -> Result<Catalog, DbError> {
         assemble_catalog(
             QueryResult::default(),
-            self.internal_query(&ROUTINES_SQL.replace("{type}", TYPE_SQL))?,
+            self.internal_query(&ROUTINES_SQL.replace("{type}", &type_sql(false)))?,
         )
     }
 
@@ -1404,7 +1767,7 @@ impl Connection {
             let query = |template: &str| {
                 self.run(
                     &template
-                        .replace("{type}", TYPE_SQL)
+                        .replace("{type}", &type_sql(false))
                         .replace("{schema}", &Engine::SqlServer.quote_literal(schema)),
                     Origin::Internal,
                     Fetch {
@@ -1422,6 +1785,7 @@ impl Connection {
     }
 
     fn structure_for(&self, schema: &str, relation: &str, ddl: bool) -> Result<Structure, DbError> {
+        let types = type_sql(ddl);
         let (column, ddl) = match ddl {
             true => ("QUOTENAME(c.name, '\"')", "1"),
             false => ("c.name", "0"),
@@ -1429,7 +1793,7 @@ impl Connection {
         let query = |template: &str| {
             self.internal_query(&structure_sql(
                 &template
-                    .replace("{type}", TYPE_SQL)
+                    .replace("{type}", &types)
                     .replace("{column}", column)
                     .replace("{ddl}", ddl),
                 schema,
@@ -1451,10 +1815,78 @@ impl Connection {
     /// table put in after `INDEX`.
     ///
     /// ponytail: a disabled or untrusted foreign key is written as an ordinary
-    /// one, and an XML or spatial index's options are not written; a `NOCHECK`
-    /// statement per such key and reading `sys.xml_indexes` /
-    /// `sys.spatial_index_tessellations` are the upgrade paths.
+    /// one, as a schema export's are not ([`Self::export_ddl`]), and an XML or
+    /// spatial index's options are not written; a `NOCHECK` statement per such
+    /// key and reading `sys.xml_indexes` / `sys.spatial_index_tessellations`
+    /// are the upgrade paths.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
+        Ok(self.render_ddl(schema, relation, kind, false)?.create)
+    }
+
+    /// A table's DDL with its foreign keys left to statements of their own,
+    /// each as enforced as it is.
+    pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
+        self.render_ddl(schema, relation, RelationKind::Table, true)
+    }
+
+    /// `added`, the `ALTER TABLE … ADD CONSTRAINT` of each of the table's
+    /// foreign keys, as enforced as each is: one not trusted is added without
+    /// checking the rows already in, which it may not hold, and one disabled
+    /// is then disabled again.
+    fn as_enforced(
+        &self,
+        schema: &str,
+        relation: &str,
+        added: Vec<String>,
+    ) -> Result<Vec<String>, DbError> {
+        let unchecked = self.internal_query(&structure_sql(
+            "SELECT f.name AS name, CAST(f.is_disabled AS int) AS disabled
+             FROM sys.foreign_keys AS f
+             WHERE f.parent_object_id = {object} AND f.is_not_trusted = 1",
+            schema,
+            relation,
+        ))?;
+        let table = Engine::SqlServer.qualified(schema, relation);
+        let plain = format!("ALTER TABLE {table} ADD CONSTRAINT ");
+        let mut statements = Vec::with_capacity(added.len());
+        for statement in added {
+            let state = unchecked.rows.iter().find_map(|row| {
+                let name = Engine::SqlServer
+                    .quote_identifier(required_cell(&unchecked, row, "name").ok()?);
+                statement
+                    .strip_prefix(&plain)?
+                    .starts_with(&format!("{name} "))
+                    .then(|| {
+                        (
+                            name,
+                            required_cell(&unchecked, row, "disabled").ok() == Some("1"),
+                        )
+                    })
+            });
+            match state {
+                Some((name, disabled)) => {
+                    statements.push(statement.replacen(
+                        &plain,
+                        &format!("ALTER TABLE {table} WITH NOCHECK ADD CONSTRAINT "),
+                        1,
+                    ));
+                    if disabled {
+                        statements.push(format!("ALTER TABLE {table} NOCHECK CONSTRAINT {name};"));
+                    }
+                }
+                None => statements.push(statement),
+            }
+        }
+        Ok(statements)
+    }
+
+    fn render_ddl(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        keys_apart: bool,
+    ) -> Result<ExportDdl, DbError> {
         let name = Engine::SqlServer.qualified(schema, relation);
         if let RelationKind::View | RelationKind::MaterializedView = kind {
             let result = self.internal_query(&structure_sql(
@@ -1466,7 +1898,10 @@ impl Connection {
                 .rows
                 .first()
                 .and_then(|row| row.get(0))
-                .map(terminated)
+                .map(|definition| ExportDdl {
+                    create: terminated(definition),
+                    foreign_keys: Vec::new(),
+                })
                 .ok_or_else(|| plain_error(format!("{name} has no definition to show.")));
         }
 
@@ -1475,7 +1910,15 @@ impl Connection {
         if structure.columns.is_empty() {
             return Err(plain_error(format!("{schema} has no relation {relation}.")));
         }
-        Ok(create_table(
+        let (structure, mut foreign_keys) = match keys_apart {
+            true => {
+                let (rest, added) =
+                    split_foreign_keys(Engine::SqlServer, schema, relation, &structure);
+                (rest, self.as_enforced(schema, relation, added)?)
+            }
+            false => (structure, Vec::new()),
+        };
+        let mut create = create_table(
             Engine::SqlServer,
             &format!("CREATE TABLE {name}"),
             &structure,
@@ -1487,7 +1930,52 @@ impl Connection {
                 ),
                 None => index.definition.clone(),
             },
-        ))
+        );
+        if keys_apart {
+            let (before_rows, after_rows) = self.unchecked_checks(schema, relation)?;
+            for statement in before_rows {
+                create.push('\n');
+                create.push_str(&statement);
+            }
+            foreign_keys.extend(after_rows);
+        }
+        Ok(ExportDdl {
+            create,
+            foreign_keys,
+        })
+    }
+
+    /// The statements that bring back a table's CHECK constraints that do not
+    /// check its rows: a disabled one, or one enabled without checking the
+    /// rows it already had, which the catalog calls untrusted. Either may
+    /// hold rows it would refuse, so it is disabled right after the table is
+    /// created, and an untrusted one is enabled again after the rows, still
+    /// without checking them. An ordinary CHECK stays in the `CREATE TABLE`.
+    fn unchecked_checks(
+        &self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<(Vec<String>, Vec<String>), DbError> {
+        let unchecked = self.internal_query(&structure_sql(
+            "SELECT c.name AS name, CAST(c.is_disabled AS int) AS disabled
+             FROM sys.check_constraints AS c
+             WHERE c.parent_object_id = {object} AND c.is_not_trusted = 1
+             ORDER BY c.name",
+            schema,
+            relation,
+        ))?;
+        let table = Engine::SqlServer.qualified(schema, relation);
+        let (mut before_rows, mut after_rows) = (Vec::new(), Vec::new());
+        for row in &unchecked.rows {
+            let name = Engine::SqlServer.quote_identifier(required_cell(&unchecked, row, "name")?);
+            before_rows.push(format!("ALTER TABLE {table} NOCHECK CONSTRAINT {name};"));
+            if required_cell(&unchecked, row, "disabled")? != "1" {
+                after_rows.push(format!(
+                    "ALTER TABLE {table} WITH NOCHECK CHECK CONSTRAINT {name};"
+                ));
+            }
+        }
+        Ok((before_rows, after_rows))
     }
 }
 
@@ -2152,6 +2640,157 @@ fn resolve_edit_target(
     })
 }
 
+/// Why `sql`'s rows are not edited by their values, `None` when they may be.
+/// Provenance names a column's table, never which instance of it: the two
+/// sides of a self-join each read `t`, and every-column matching would then
+/// name a row that is neither. Only a plain read of one table qualifies, read
+/// in the `LIMIT` spelling a preview was paged from ([`crate::sql::unpaged`]).
+fn not_a_plain_read(sql: &str) -> Option<String> {
+    crate::sql::table_read_or_why(Engine::SqlServer, &crate::sql::unpaged(sql))
+        .err()
+        .map(|why| why.reason().into())
+}
+
+/// One column of a table as [`EDIT_COLUMNS_SQL`] describes it.
+struct TableColumn {
+    name: String,
+    /// The catalog's type name, which [`is_matchable`] is asked about.
+    data_type: String,
+}
+
+/// The table's columns in order, or `None` where the catalog said none (a view,
+/// or a table that is not there) or an answer was malformed.
+fn table_columns(result: &QueryResult) -> Option<Vec<TableColumn>> {
+    let columns = result
+        .rows
+        .iter()
+        .map(|row| {
+            Some(TableColumn {
+                name: required_cell(result, row, "column_name").ok()?.to_string(),
+                data_type: required_cell(result, row, "data_type").ok()?.to_string(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!columns.is_empty()).then_some(columns)
+}
+
+/// Whether `=` against a column's value rendered as text finds it, for the
+/// type [`EDIT_COLUMNS_SQL`] names. Fail closed: only types the compose server
+/// was seen to match are listed.
+///
+/// ponytail: a type is added when
+/// `tests::live_every_listed_type_matches_its_row_by_its_rendered_text`
+/// exercises it. Left off: `xml`, `text`, `ntext` and `image`, which have no `=`
+/// (the server answers a comparison with an error, mid-transaction); `geography`,
+/// `geometry`, `hierarchyid` and `sql_variant`, which this driver cannot read;
+/// `money` and `smallmoney`, which the driver hands over as an `f64`, so two
+/// amounts past about 1e12 render alike and one's literal names the other's
+/// row; and any alias type, never exercised. `timestamp` is rowversion's
+/// `TYPE_NAME`, matched by its bare hex as `live_a_rowversion_filters_by_its_bare_hex`
+/// shows, and never set: the server writes it.
+fn is_matchable(data_type: &str) -> bool {
+    matches!(
+        data_type,
+        "tinyint"
+            | "smallint"
+            | "int"
+            | "bigint"
+            | "decimal"
+            | "numeric"
+            | "real"
+            | "float"
+            | "bit"
+            | "char"
+            | "varchar"
+            | "nchar"
+            | "nvarchar"
+            | "date"
+            | "time"
+            | "datetime"
+            | "datetime2"
+            | "smalldatetime"
+            | "datetimeoffset"
+            | "uniqueidentifier"
+            | "binary"
+            | "varbinary"
+            | "timestamp"
+    )
+}
+
+/// The target of a result set over a table with no primary key: every column
+/// of the table names the row, a NULL as `IS NULL`, the computed, identity and
+/// rowversion columns matched but never set. Or the reason it cannot be, when
+/// the user can do something about it.
+///
+/// Never a unique index, and never some of the columns: a column left out of
+/// the `WHERE` matches rows the user is not looking at, so a column that cannot
+/// be matched by its value, or that the result omits, makes the whole result
+/// read-only.
+fn resolve_keyless_target(
+    probed: &[ProbedColumn],
+    schema: &str,
+    table: &str,
+    columns: &[TableColumn],
+) -> (Option<EditTarget>, Option<String>) {
+    let refusal = |what: String| {
+        Some(format!(
+            "A table without a primary key is edited by matching every column, and {what}."
+        ))
+    };
+    // Before the shape of the result: a column the driver cannot read is sent
+    // as an expression, and the table is still the one it is a column of.
+    if let Some(column) = columns
+        .iter()
+        .find(|column| !is_matchable(&column.data_type))
+    {
+        return (
+            None,
+            refusal(format!(
+                "{} ({}) cannot be matched by its value",
+                column.name, column.data_type
+            )),
+        );
+    }
+    let column_of = |column: &ProbedColumn| column.table.as_ref().and(column.column.clone());
+    // As for a key: two result columns reading one table column are the two
+    // sides of a self-join, and a column computed beside the real ones is no
+    // table's row.
+    let mut origins = HashSet::new();
+    if !probed
+        .iter()
+        .map(column_of)
+        .all(|column| column.is_some_and(|column| origins.insert(column)))
+    {
+        return (None, None);
+    }
+    let mut keys = Vec::new();
+    let mut fixed = Vec::new();
+    for column in columns {
+        let Some(at) = probed
+            .iter()
+            .position(|probed| column_of(probed).as_deref() == Some(column.name.as_str()))
+        else {
+            return (
+                None,
+                refusal(format!("{} is not in the result", column.name)),
+            );
+        };
+        keys.push(at);
+        if !probed[at].writable {
+            fixed.push(at);
+        }
+    }
+    let target = EditTarget {
+        schema: schema.to_string(),
+        table: table.to_string(),
+        columns: probed.iter().map(column_of).collect(),
+        keys,
+        row_match: RowMatch::EveryColumn { fixed },
+        ..Default::default()
+    };
+    (Some(target), None)
+}
+
 /// A relation name is user data and can contain a quote. `QUOTENAME` brackets
 /// it for `OBJECT_ID`, which reads brackets whatever `QUOTED_IDENTIFIER` says.
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
@@ -2366,6 +3005,71 @@ fn sets_rowcount(sql: &str) -> Option<bool> {
         .map(|window| window[2].parse::<u64>() != Ok(0))
 }
 
+/// The startup `statements` on `session`, the first error stopping the rest,
+/// kept as a user's own run is: a `SET ROWCOUNT` they leave in force is
+/// theirs, so no read caps over it, and a script that leaves the session on
+/// another database than the one it started on, `database`, is moved back and
+/// refused, since the explorer and every statement dbdelve writes name
+/// `database`'s objects. Told apart by `DB_ID()`, not by name: on a
+/// case-sensitive server `Sales` and `sales` are two databases.
+fn run_startup(
+    session: &mut Session,
+    statements: &[String],
+    database: &str,
+) -> Result<(), DbError> {
+    let home = match statements.iter().any(|statement| mentions_use(statement)) {
+        true => Some(database_id(session)?),
+        false => None,
+    };
+    for statement in statements {
+        ask(session, statement).map_err(|error| startup_error(session, error))?;
+        if let Some(set) = sets_rowcount(statement) {
+            session.rowcount = set;
+        }
+    }
+    let Some(home) = home else {
+        return Ok(());
+    };
+    if database_id(session)? == home {
+        return Ok(());
+    }
+    // Refused either way; moved back so a session kept after the refusal is
+    // not left elsewhere.
+    let _ = ask(session, &format!("USE [{}]", database.replace(']', "]]")));
+    Err(plain_error(format!(
+        "The startup script was refused: it moved the session off database {database}, whose \
+         objects this connection's explorer and every statement dbdelve writes name."
+    )))
+}
+
+/// What a startup statement failed with, said where the session was lost and
+/// [`ask`] has no words for it: no `run_held` reports that here.
+fn startup_error(session: &Session, error: DbError) -> DbError {
+    if !error.message.is_empty() {
+        return error;
+    }
+    plain_error(match &session.lost {
+        Some(Lost::TimedOut) => format!(
+            "A startup statement ran past the {}-second statement timeout and was stopped by \
+             closing its connection.",
+            session.timeout
+        ),
+        Some(Lost::Panicked(message)) => message.clone(),
+        _ => "The connection was lost while the startup script ran.".into(),
+    })
+}
+
+/// The server's id of the database the session is on.
+fn database_id(session: &mut Session) -> Result<String, DbError> {
+    Ok(ask(session, "SELECT DB_ID()")?
+        .result
+        .rows
+        .first()
+        .and_then(|row| row.get(0))
+        .map(str::to_string)
+        .unwrap_or_default())
+}
+
 fn ask(session: &mut Session, statement: &str) -> Result<Collected, DbError> {
     match session.trip(statement) {
         Some(result) => result.map_err(|error| plain_error(describe(&error))),
@@ -2375,13 +3079,16 @@ fn ask(session: &mut Session, statement: &str) -> Result<Collected, DbError> {
 }
 
 fn current_database(session: &mut Session) -> Result<String, DbError> {
-    Ok(ask(session, "SELECT DB_NAME()")?
+    Ok(first_value(session, "SELECT DB_NAME()")?.unwrap_or_default())
+}
+
+fn first_value(session: &mut Session, sql: &str) -> Result<Option<String>, DbError> {
+    Ok(ask(session, sql)?
         .result
         .rows
         .first()
         .and_then(|row| row.get(0))
-        .map(str::to_string)
-        .unwrap_or_default())
+        .map(str::to_string))
 }
 
 fn held_to_database(session: &mut Session, database: &str) -> Result<(), DbError> {
@@ -2407,14 +3114,202 @@ fn held_to_database(session: &mut Session, database: &str) -> Result<(), DbError
     )))
 }
 
-/// Say what a failed statement did to the transactions open around it.
+/// What a reset session says of itself, in the error [`Connection::stop`]
+/// returns.
+const RESET: &str = "The connection was reset: the server rolled back any transaction that was \
+                     open, and temporary tables and SET options are gone with the session.";
+
+/// Whether `session` is outside any transaction, as a verified apply needs it
+/// before its `BEGIN TRANSACTION`: one already open would be nested, and the
+/// apply's `COMMIT` would leave its writes uncommitted inside it. So would
+/// `IMPLICIT_TRANSACTIONS` on, which opens one at the `BEGIN` itself. Asked
+/// bare, not under [`SESSION_OPTIONS`], which turn implicit transactions off
+/// inside the batch they scope.
+fn outside_transaction(session: &mut Session) -> Result<(), DbError> {
+    const PROBE: &str = "SELECT @@TRANCOUNT, @@OPTIONS & 2";
+    let collected = match session.trip(PROBE) {
+        Some(Ok(collected)) => collected,
+        Some(Err(error)) => return Err(query_error(&error, PROBE)),
+        None => {
+            return Err(plain_error(
+                "Whether a transaction is open on this connection could not be read; the \
+                 edits were not applied."
+                    .into(),
+            ));
+        }
+    };
+    let row = collected.result.rows.first();
+    let set = |at: usize| row.and_then(|row| row.get(at)).map(|value| value != "0");
+    match (set(0), set(1)) {
+        (Some(false), Some(false)) => Ok(()),
+        (Some(false), Some(true)) => Err(plain_error(IMPLICIT_TRANSACTIONS.into())),
+        _ => Err(super::in_a_transaction()),
+    }
+}
+
+/// What an apply says when the session opens a transaction at each statement.
+const IMPLICIT_TRANSACTIONS: &str = "Implicit transactions are on for this connection \
+     (SET IMPLICIT_TRANSACTIONS ON); the edits were not applied.";
+
+/// Whether `error` is [`Connection::stop`]'s: the session the statement ran on
+/// was closed and replaced, so whether a `COMMIT` that was on its way landed is
+/// not known. A [`Connection`] opened beside one ([`Connection::alongside`])
+/// says no such thing, and never runs a verified apply.
+fn lost_session(error: &DbError) -> bool {
+    error.message.contains(RESET)
+}
+
+/// `result` of `sql` as a verified sequence may take it. A statement that
+/// finished but whose count round trip then reset the session returns whole,
+/// with the reset said in its notice, and the server has rolled the
+/// transaction back with the session: whatever the sequence sends next would
+/// run on its own, so it is an error, not a write. A `COMMIT` that finished
+/// stands whatever came after it.
+/// A write of a verified apply that came back with rows: a trigger's result
+/// set, which `execute` takes as the batch's answer in place of the outer
+/// statement's `@@ROWCOUNT`, so the count would be the trigger's rows. Refused,
+/// which rolls the apply back, rather than read as a count.
+fn counted_alone(sending: Sending, result: QueryResult) -> Result<QueryResult, DbError> {
+    match sending {
+        Sending::Write(_) if !result.columns.is_empty() || !result.rest.is_empty() => {
+            Err(plain_error(
+                "A trigger on the table returned rows, so the rows the edit wrote could not be \
+                 counted. Nothing was saved."
+                    .into(),
+            ))
+        }
+        _ => Ok(result),
+    }
+}
+
+fn kept_transaction(sql: &str, result: QueryResult) -> Result<QueryResult, DbError> {
+    match &result.notice {
+        Some(notice) if sql != "COMMIT" && notice.contains(RESET) => {
+            Err(plain_error(notice.clone()))
+        }
+        _ => Ok(result),
+    }
+}
+
+/// Says so in `result`'s notice when `sql`, which ran whole and ends the
+/// transaction, left the one it ended open ([`outlived_end`]): a `COMMIT`
+/// takes one level off `@@TRANCOUNT`, so inside a nested `BEGIN
+/// TRANSACTION` it commits nothing. Manual's Commit, which opens the next
+/// transaction behind its end, is asked too. `before` is the depth the
+/// batch started at.
+fn still_open(session: &mut Session, sql: &str, before: u64, result: &mut QueryResult) {
+    if !ends(sql) {
+        return;
+    }
+    let read = session
+        .trip("SELECT @@TRANCOUNT, @@OPTIONS & 2")
+        .and_then(Result::ok);
+    let row = read
+        .as_ref()
+        .and_then(|collected| collected.result.rows.first());
+    let depth = row.and_then(|row| row.get(0)?.parse::<u64>().ok());
+    let implicit = row
+        .and_then(|row| row.get(1)?.parse::<u64>().ok())
+        .is_some_and(|bit| bit != 0);
+    if depth.is_some_and(|depth| outlived_end(sql, before, depth, implicit)) {
+        result.notice = Some(match result.notice.take() {
+            Some(notice) => format!("{notice}\n\n{}", super::TRANSACTION_STILL_OPEN),
+            None => super::TRANSACTION_STILL_OPEN.to_string(),
+        });
+    }
+}
+
+/// Whether `sql` ends a transaction, where it lands or before a `BEGIN
+/// TRANSACTION` behind it.
+fn ends(sql: &str) -> bool {
+    crate::sql::leaves(Engine::SqlServer, sql).transaction == Some(false)
+        || crate::sql::ends_transaction(Engine::SqlServer, sql)
+}
+
+/// Whether the transaction `sql` ended is still open, `before` being what
+/// `@@TRANCOUNT` read as the batch started and `depth` what it reads once
+/// it ran, with `implicit` transactions on or not. Nothing is open at depth
+/// zero, whatever the option read after the batch says about one before.
 ///
-/// `SET XACT_ABORT ON` is what makes a generated batch's brackets atomic:
-/// without it a constraint violation ends only its own statement, the batch
-/// carries on, and the `COMMIT` dbdelve wrote commits the rows before it. It is
-/// the session's default too, so a failing statement of the user's ends a
-/// transaction they began earlier. T-SQL has no nested transactions, so either
-/// takes every open level with it -- which the counts before and after tell.
+/// A batch whose only end is a `COMMIT` is told by `before` and the levels
+/// opened ahead of it: the `COMMIT` takes one level off, so the old
+/// transaction is left when more than one was open as it ran. The final depth
+/// cannot say it with `IMPLICIT_TRANSACTIONS` on, where the statements behind
+/// a `COMMIT` that ended the old one may open a new level, and a `BEGIN
+/// TRANSACTION` two. Ahead of it the depth leaves zero only where the batch
+/// starts at zero, and the `COMMIT` that then ran whole found the one level
+/// implicit transactions opened, beside the ones `BEGIN TRANSACTION` did.
+///
+/// Any other batch is read off `depth`: one that ended the outermost level
+/// is left with only the levels it opened after its last end, so any deeper
+/// is the old transaction still there. With implicit transactions on, the
+/// statements after an end that left no level, counted from `before`, may
+/// also have opened one more implicitly, and only a depth beyond that says
+/// the old one is left.
+fn outlived_end(sql: &str, before: u64, depth: u64, implicit: bool) -> bool {
+    if depth == 0 || !ends(sql) {
+        return false;
+    }
+    let after = crate::sql::after_last_end(Engine::SqlServer, sql);
+    let (whole, rest) = (
+        crate::sql::Buffer::for_engine(Engine::SqlServer, sql),
+        crate::sql::Buffer::for_engine(Engine::SqlServer, after),
+    );
+    let (statements, behind) = (whole.statements(), rest.statements());
+    let opened_in = |text: &str, ranges: &[std::ops::Range<usize>]| -> u64 {
+        (ranges.iter())
+            .map(|range| crate::sql::levels_opened(Engine::SqlServer, &text[range.clone()]))
+            .fold(0, u64::saturating_add)
+    };
+    let last_end = (statements.len().checked_sub(behind.len()))
+        .and_then(|upto| statements[..upto].split_last());
+    if let Some((end, ahead)) = last_end
+        && is_commit(&sql[end.clone()])
+        && !(ahead.iter()).any(|range| {
+            crate::sql::ends_transaction_at_any_depth(Engine::SqlServer, &sql[range.clone()])
+        })
+    {
+        let opened = opened_in(sql, ahead);
+        return before
+            .saturating_add(opened)
+            .saturating_add(u64::from(implicit && before == 0))
+            > 1;
+    }
+    let opened = opened_in(after, behind);
+    let zeroed = last_end.is_some_and(|(end, _)| {
+        is_bare(&sql[end.clone()], "ROLLBACK")
+            || crate::sql::trancount_after(Engine::SqlServer, &sql[..end.end], before, implicit)
+                == Some(0)
+    });
+    let implicitly = u64::from(implicit && zeroed && !behind.is_empty());
+    depth > opened.saturating_add(implicitly)
+}
+
+/// Whether `statement` is a plain `COMMIT`, which takes one level off
+/// `@@TRANCOUNT` at any depth.
+fn is_commit(statement: &str) -> bool {
+    is_bare(statement, "COMMIT")
+}
+
+/// Whether `statement` is `keyword` alone or with `TRAN`, `TRANSACTION` or
+/// `WORK`, naming no transaction or savepoint.
+fn is_bare(statement: &str, keyword: &str) -> bool {
+    let words: Vec<String> = (statement.split_whitespace())
+        .map(|word| word.trim_end_matches(';').to_ascii_uppercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [first] => *first == keyword,
+        [first, "TRAN" | "TRANSACTION" | "WORK"] => *first == keyword,
+        _ => false,
+    }
+}
+
 fn transaction_outcome(
     session: &mut Session,
     sql: &str,
@@ -2449,8 +3344,14 @@ fn transaction_outcome(
             false => "The transaction the batch began is still open.",
         }
     } else if after == 0 && before > 0 {
-        "The transaction that was open before this statement was rolled back, and everything \
-         written in it is gone."
+        ended_outcome(sql, bracketed)
+    } else if after > 0
+        && !bracketed
+        && crate::sql::ends_transaction_at_any_depth(Engine::SqlServer, sql)
+    {
+        // A compile error stops the batch before its `COMMIT` or `ROLLBACK`
+        // runs, and `XACT_ABORT` rolls back only on a runtime one.
+        super::TRANSACTION_KEPT_OPEN
     } else if bracketed {
         match before {
             0 => "The transaction did not commit: nothing the batch wrote remains.",
@@ -2462,6 +3363,21 @@ fn transaction_outcome(
     DbError {
         message: format!("{}\n\n{outcome}", error.message),
         position: error.position,
+    }
+}
+
+/// What a failed batch did to the transaction open before it, now that none
+/// is: `XACT_ABORT` rolled it back, unless the batch may have committed it
+/// first (`COMMIT; SELECT 1/0`), which leaves the depth at zero just the same.
+/// So may a procedure, whose body is not in the text: one that commits and
+/// returns raises error 266 with nothing rolled back (`sql::runs_unseen`).
+/// A batch dbdelve brackets commits only the level it opened.
+fn ended_outcome(sql: &str, bracketed: bool) -> &'static str {
+    let may_commit = crate::sql::may_commit(Engine::SqlServer, sql)
+        || crate::sql::runs_unseen(Engine::SqlServer, sql);
+    match !bracketed && may_commit {
+        true => super::TRANSACTION_ENDED,
+        false => super::TRANSACTION_ROLLED_BACK,
     }
 }
 
@@ -2499,8 +3415,371 @@ mod tests {
         config_from_url(&url).expect("dbdelve_MSSQL_URL should parse")
     }
 
+    #[test]
+    fn a_cancel_that_arrived_during_the_login_stops_the_startup_script() {
+        let mut waiting = InFlight {
+            queued: 1,
+            ..InFlight::default()
+        };
+        assert!(waiting.replaying(None), "no Cancel: the script replays");
+        let mut cancelled = InFlight {
+            queued: 1,
+            cancel_queued: true,
+            ..InFlight::default()
+        };
+        assert!(!cancelled.replaying(None), "the login is dropped instead");
+        // Kept for `acquire`, which answers the waiting statement with it.
+        assert!(cancelled.cancel_queued);
+    }
+
+    #[test]
+    fn an_end_inside_a_nested_transaction_is_told_by_the_depth_left() {
+        let manual_commit = "COMMIT;\n\nBEGIN TRANSACTION;";
+        // Manual's Commit at depth 2 takes one level off and opens one more:
+        // nothing committed, and the outer transaction is still open.
+        assert!(outlived_end(manual_commit, 2, 2, false));
+        assert!(!outlived_end(manual_commit, 1, 1, false));
+        assert!(outlived_end("COMMIT", 2, 1, false));
+        assert!(!outlived_end("COMMIT", 1, 0, false));
+        assert!(outlived_end("COMMIT; BEGIN TRAN; BEGIN TRAN", 2, 3, false));
+        assert!(!outlived_end("COMMIT; BEGIN TRAN; BEGIN TRAN", 1, 2, false));
+        assert!(!outlived_end(
+            "BEGIN TRAN; UPDATE t SET a = 1; COMMIT",
+            0,
+            0,
+            false
+        ));
+        // A SET in a block opens no level, but the block's BEGIN TRAN does.
+        let block = "BEGIN SET NOCOUNT ON; BEGIN TRAN; END; COMMIT;";
+        assert!(outlived_end(block, 1, 1, false));
+        assert!(!outlived_end(block, 0, 0, false));
+        // The block opened two levels, so the COMMIT left one of them open.
+        let nested = "BEGIN BEGIN TRAN; BEGIN TRAN; END; COMMIT;";
+        assert!(outlived_end(nested, 0, 1, false));
+        assert!(outlived_end(nested, 1, 2, false));
+        assert!(!outlived_end(
+            "COMMIT; BEGIN BEGIN TRAN; BEGIN TRAN; END",
+            1,
+            2,
+            false
+        ));
+        // The block's ROLLBACK ended the old transaction before its BEGIN TRAN.
+        assert!(!outlived_end(
+            "BEGIN ROLLBACK; BEGIN TRAN; END; COMMIT; BEGIN TRAN;",
+            1,
+            1,
+            false
+        ));
+        // A batch that ends nothing is not asked about.
+        assert!(!outlived_end("SELECT 1", 3, 3, false));
+        assert!(!outlived_end("BEGIN TRANSACTION", 2, 2, false));
+    }
+
+    /// With `IMPLICIT_TRANSACTIONS` on, the `BEGIN TRANSACTION` behind a
+    /// `COMMIT` that ended the old transaction opens two levels: the depth
+    /// after reads as the old one left, and only the depth before can say.
+    #[test]
+    fn an_implicit_transaction_opened_behind_a_commit_is_not_the_old_one() {
+        let manual_commit = "COMMIT;\n\nBEGIN TRANSACTION;";
+        assert!(!outlived_end(manual_commit, 1, 2, true), "committed");
+        assert!(
+            outlived_end(manual_commit, 2, 2, true),
+            "nested: one level left"
+        );
+        assert!(!outlived_end("ROLLBACK; UPDATE t SET a = 1", 3, 1, true));
+        assert!(outlived_end("ROLLBACK; UPDATE t SET a = 1", 3, 2, true));
+        // Two COMMITs from two levels end the old transaction, and the BEGIN
+        // behind them opens two; from three, one level of it is left.
+        assert!(!outlived_end("COMMIT; COMMIT; BEGIN TRAN", 2, 2, true));
+        assert!(outlived_end("COMMIT; COMMIT; BEGIN TRAN", 3, 2, true));
+        // The BEGIN at depth 0 opened two levels, so the COMMIT left one.
+        assert!(outlived_end(
+            "BEGIN TRAN; UPDATE t SET a = 1; COMMIT; SELECT @@TRANCOUNT",
+            0,
+            1,
+            true
+        ));
+        // Implicit transactions turned on after the BEGIN opened no level
+        // under it, and nothing is open at depth 0.
+        assert!(!outlived_end(
+            "BEGIN TRANSACTION; SET IMPLICIT_TRANSACTIONS ON; COMMIT",
+            0,
+            0,
+            true
+        ));
+        // Turning implicit transactions on opens no level of its own.
+        assert!(!outlived_end(
+            "SET IMPLICIT_TRANSACTIONS ON; COMMIT",
+            1,
+            0,
+            true
+        ));
+        // Each ends at the same depth from one level as from two: only the
+        // depth before says whether the COMMIT ended the old transaction.
+        for (batch, depth) in [
+            ("COMMIT; BEGIN TRAN; UPDATE t SET a = 1", 2),
+            (
+                "UPDATE t SET a = 1; COMMIT; BEGIN TRAN; UPDATE t SET a = 1",
+                2,
+            ),
+            ("UPDATE t SET a = 1; COMMIT; UPDATE t SET a = 1", 1),
+        ] {
+            assert!(!outlived_end(batch, 1, depth, true), "{batch}");
+            assert!(outlived_end(batch, 2, depth, true), "{batch}");
+        }
+        assert!(is_bare("rollback tran", "ROLLBACK") && !is_bare("ROLLBACK TRAN sp", "ROLLBACK"));
+        assert!(is_commit("COMMIT") && is_commit("commit tran;") && is_commit("COMMIT WORK"));
+        assert!(!is_commit("COMMIT TRAN named") && !is_commit("ROLLBACK"));
+    }
+
+    #[test]
+    fn a_procedure_that_ended_the_transaction_is_never_said_to_have_rolled_back() {
+        // A procedure that commits and returns raises error 266; its body is
+        // not in the text, so how the transaction ended is not known.
+        for sql in [
+            "EXEC dbo.p",
+            "EXECUTE dbo.p @a = 1",
+            "UPDATE t SET a = 1; EXEC dbo.p",
+        ] {
+            assert_eq!(
+                ended_outcome(sql, false),
+                crate::db::TRANSACTION_ENDED,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_batch_that_may_have_committed_never_says_it_rolled_back() {
+        for sql in [
+            "COMMIT; SELECT 1/0",
+            "COMMIT TRANSACTION; SELECT 1/0",
+            "UPDATE t SET a = 1; COMMIT; EXEC dbo.p",
+            // Text the grammar cannot read, which may still commit.
+            "COMMIT TRAN; SELECT TOP 1 x FROM t ORDER BY x OFFSET",
+            // A `COMMIT` inside a block or a branch.
+            "BEGIN COMMIT; THROW 50000, 'stop', 1; END;",
+            "IF 1 = 1 BEGIN COMMIT END; SELECT 1/0",
+        ] {
+            assert_eq!(
+                ended_outcome(sql, false),
+                crate::db::TRANSACTION_ENDED,
+                "{sql}"
+            );
+        }
+        for sql in ["SELECT 1/0; ROLLBACK", "UPDATE t SET a = 1/0"] {
+            assert_eq!(
+                ended_outcome(sql, false),
+                crate::db::TRANSACTION_ROLLED_BACK,
+                "{sql}"
+            );
+        }
+        // dbdelve's own batch commits only the level it opened.
+        assert_eq!(
+            ended_outcome("BEGIN TRANSACTION; UPDATE t SET a = 1; COMMIT", true),
+            crate::db::TRANSACTION_ROLLED_BACK
+        );
+    }
+
+    #[test]
+    fn a_blank_application_name_keeps_dbdelve() {
+        let named = |application_name: Option<&str>| {
+            application_name_of(&ServerConfig {
+                properties: crate::db::Properties {
+                    application_name: application_name.map(str::to_string),
+                    connect_timeout: None,
+                },
+                ..ServerConfig::default()
+            })
+            .to_string()
+        };
+        assert_eq!(named(None), "DBDelve");
+        assert_eq!(named(Some("billing")), "billing");
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_driver_properties_reach_the_server() {
+        let name = |connection: &Connection| {
+            let result = connection
+                .query("SELECT APP_NAME()", Fetch::default())
+                .expect("the name reads");
+            result.rows[0].get(0).map(str::to_string)
+        };
+        assert_eq!(name(&live()).as_deref(), Some("DBDelve"));
+        let config = ServerConfig {
+            properties: crate::db::Properties {
+                application_name: Some("billing app".into()),
+                connect_timeout: None,
+            },
+            ..live_config()
+        };
+        let main = Connection::open(&config).expect("the connection opens");
+        assert_eq!(name(&main).as_deref(), Some("billing app"));
+        assert_eq!(name(&main.alongside()).as_deref(), Some("billing app"));
+    }
+
     fn live() -> Connection {
         Connection::open(&live_config()).expect("connection should open")
+    }
+
+    /// A default-schema lookup that loses its session, as one that times out
+    /// does, hands back a new login rather than the lost session, which
+    /// would fail its first statement without sending it.
+    #[test]
+    #[ignore = "needs a live SQL Server: set dbdelve_MSSQL_URL"]
+    fn live_a_session_the_schema_lookup_lost_is_replaced() {
+        let mut connection = live();
+        let mut session = connection.connect().expect("a second login");
+        session.lost = Some(Lost::TimedOut);
+        let mut session = connection
+            .read_default_schema(session)
+            .expect("the lost session is replaced");
+        assert!(session.lost.is_none());
+        assert_eq!(
+            first_value(&mut session, "SELECT 1").expect("it reaches the server"),
+            Some("1".to_string())
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_keep_alive_ping_answers_and_never_waits_on_a_busy_session() {
+        let connection = live();
+        assert!(connection.ping(&|| true).is_ok(), "an idle session answers");
+
+        // A statement holds the session for as long as it runs; the round
+        // skips it rather than queue behind it.
+        let busy = connection.session.lock().expect("nothing else holds it");
+        let started = Instant::now();
+        assert!(
+            connection.ping(&|| true).is_ok(),
+            "a busy session is skipped"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "and the skip does not wait"
+        );
+        drop(busy);
+
+        let unopened = connection.alongside();
+        assert!(
+            unopened.ping(&|| true).is_ok(),
+            "a session never logged in is left alone"
+        );
+        assert!(
+            unopened
+                .session
+                .lock()
+                .expect("nothing else holds it")
+                .is_none(),
+            "and the ping did not log it in"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_commit_inside_a_nested_transaction_says_one_is_still_open() {
+        let connection = live();
+        let run = |sql: &str| {
+            connection
+                .query(sql, Fetch::default())
+                .unwrap_or_else(|error| panic!("{sql}: {}", error.message))
+        };
+        run("BEGIN TRANSACTION");
+        run("BEGIN TRANSACTION");
+        assert!(crate::db::transaction_still_open(&run("COMMIT")));
+        assert!(!crate::db::transaction_still_open(&run("COMMIT")));
+        assert!(!crate::db::transaction_still_open(&run("SELECT 1")));
+        // Manual's Commit at depth 2 commits nothing either.
+        run("BEGIN TRANSACTION");
+        run("BEGIN TRANSACTION");
+        let manual_commit = "COMMIT;\n\nBEGIN TRANSACTION;";
+        assert!(crate::db::transaction_still_open(&run(manual_commit)));
+        run("ROLLBACK");
+        run("BEGIN TRANSACTION");
+        assert!(!crate::db::transaction_still_open(&run(manual_commit)));
+        run("ROLLBACK");
+        // Under implicit transactions the BEGIN opens two levels, so the
+        // COMMIT behind it leaves one.
+        run("SET IMPLICIT_TRANSACTIONS ON");
+        assert!(crate::db::transaction_still_open(&run(
+            "BEGIN TRAN; SELECT 1; COMMIT; SELECT @@TRANCOUNT"
+        )));
+        run("ROLLBACK");
+        // From one level the COMMIT ends it, and the two behind are new.
+        run("CREATE TABLE #implicit (a INT)");
+        assert!(!crate::db::transaction_still_open(&run(
+            "INSERT INTO #implicit VALUES (0); COMMIT; BEGIN TRAN; INSERT INTO #implicit VALUES (1)"
+        )));
+        run("ROLLBACK");
+        run("SET IMPLICIT_TRANSACTIONS OFF");
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_cancel_drops_a_reconnect_stuck_in_its_startup_script() {
+        let mut connection = live();
+        connection.startup = vec!["WAITFOR DELAY '00:01:00'".to_string()].into();
+        *connection.session.lock().unwrap() = None;
+        let user = connection.clone();
+        let started = Instant::now();
+        let run = std::thread::spawn(move || user.query("SELECT 1", Fetch::default()));
+        while connection.in_flight().signing_in.is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the login replays"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        connection.cancel().unwrap();
+
+        let error = run
+            .join()
+            .unwrap()
+            .expect_err("the statement was cancelled");
+        assert!(
+            error.message.starts_with("Cancelled before it started"),
+            "{}",
+            error.message
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "without the script's wait"
+        );
+        assert!(
+            connection.session.lock().unwrap().is_none(),
+            "the login is not kept"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_startup_script_holds_on_every_login() {
+        let first_day = |connection: &Connection| {
+            let result = connection
+                .query("SELECT @@DATEFIRST", Fetch::default())
+                .expect("the option reads");
+            result.rows[0].get(0).map(str::to_string)
+        };
+        let plain = live();
+        let default = first_day(&plain);
+        assert_ne!(default.as_deref(), Some("3"));
+        let scripted = live()
+            .with_startup(vec!["SET DATEFIRST 3".into()])
+            .expect("the script runs");
+        assert_eq!(first_day(&scripted).as_deref(), Some("3"));
+        // The lazy first login of a session beside it.
+        let beside = scripted.alongside();
+        assert_eq!(first_day(&beside).as_deref(), Some("3"));
+        let database = scripted.current_database().to_string();
+        let other = scripted.on_database(&database).expect("a session opens");
+        assert_eq!(first_day(&other).as_deref(), Some("3"));
+        assert_eq!(
+            first_day(&plain),
+            default,
+            "the script is the session's own"
+        );
     }
 
     #[test]
@@ -2663,13 +3942,7 @@ mod tests {
                 database: "dbdelve_test".into(),
                 user: "person@example.com".into(),
                 password: "pa ss".into(),
-                password_command: None,
-                sslmode: SslMode::default(),
-                root_certificate: None,
-                statement_timeout: 0,
-                ssm: None,
-                ssh: None,
-                schema: None,
+                ..ServerConfig::default()
             }
         );
         let error = config_from_url("mssql://someone@db.example.test/db?encrypt=true").unwrap_err();
@@ -2953,6 +4226,27 @@ mod tests {
         assert_eq!(sets_rowcount("SET NOCOUNT ON"), None);
     }
 
+    /// A self-join reads one table twice, so a row of it is no row of the
+    /// table; a preview, paged or not, and a plain read of it are.
+    #[test]
+    fn only_a_plain_read_of_a_keyless_table_is_edited_by_its_values() {
+        for read in [
+            "SELECT * FROM \"dbo\".\"t\" ORDER BY (SELECT NULL) \
+             OFFSET 0 ROWS FETCH NEXT 1000 ROWS ONLY",
+            "SELECT * FROM \"dbo\".\"t\" WHERE \"bird\" = N'wren' ORDER BY \"bird\" DESC \
+             OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY",
+            "SELECT bird, place FROM dbo.t",
+        ] {
+            assert_eq!(not_a_plain_read(read), None, "{read}");
+        }
+        for joined in [
+            "SELECT a.bird, b.place FROM dbo.t a CROSS JOIN dbo.t b",
+            "SELECT a.bird, b.place FROM dbo.t AS a JOIN dbo.t AS b ON a.bird = b.bird",
+        ] {
+            assert!(not_a_plain_read(joined).is_some(), "{joined}");
+        }
+    }
+
     #[test]
     fn sole_table_needs_one_local_table_and_at_least_one() {
         assert_eq!(
@@ -3013,6 +4307,180 @@ mod tests {
                 &["id".to_string()],
             )
             .is_none()
+        );
+    }
+
+    fn keyless(columns: &[(&str, &str)]) -> Vec<TableColumn> {
+        columns
+            .iter()
+            .map(|(name, data_type)| TableColumn {
+                name: (*name).to_string(),
+                data_type: (*data_type).to_string(),
+            })
+            .collect()
+    }
+
+    /// A result over `sightings` carrying these columns, in this order.
+    fn sightings(columns: &[&str]) -> Vec<ProbedColumn> {
+        probed(
+            &columns
+                .iter()
+                .map(|column| (Some("sightings"), Some(*column)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn a_table_without_a_primary_key_is_matched_by_every_column_or_read_only_with_a_reason() {
+        use crate::db::RowMatch;
+        let table = keyless(&[
+            ("bird", "nvarchar"),
+            ("place", "varchar"),
+            ("seen", "int"),
+            ("weight", "float"),
+            ("at", "datetime2"),
+        ]);
+        let whole = sightings(&["bird", "place", "seen", "weight", "at"]);
+        let (target, reason) = resolve_keyless_target(&whole, "dbo", "sightings", &table);
+        let target = target.expect("every column is of a listed type");
+        assert_eq!(target.schema, "dbo");
+        assert_eq!(target.table, "sightings");
+        assert_eq!(target.keys, [0, 1, 2, 3, 4]);
+        assert_eq!(
+            target.columns,
+            ["bird", "place", "seen", "weight", "at"].map(|name| Some(name.to_string()))
+        );
+        assert_eq!(target.row_match, RowMatch::EveryColumn { fixed: vec![] });
+        assert_eq!(reason, None);
+
+        // Table order, whatever order the result lists them in.
+        let (reordered, _) = resolve_keyless_target(
+            &sightings(&["place", "bird", "seen", "weight", "at"]),
+            "dbo",
+            "sightings",
+            &table,
+        );
+        assert_eq!(reordered.expect("reordered").keys, [1, 0, 2, 3, 4]);
+
+        // A computed, identity or rowversion column is matched and never set.
+        let mut columns = sightings(&["bird", "label", "n"]);
+        columns[1].writable = false;
+        let (computed, _) = resolve_keyless_target(
+            &columns,
+            "dbo",
+            "sightings",
+            &keyless(&[("bird", "nvarchar"), ("label", "nvarchar"), ("n", "int")]),
+        );
+        let computed = computed.expect("a computed column is matched");
+        assert_eq!(computed.row_match, RowMatch::EveryColumn { fixed: vec![1] });
+        assert_eq!(computed.keys, [0, 1, 2]);
+
+        let refused = |column: &str| {
+            Some(format!(
+                "A table without a primary key is edited by matching every column, \
+                 and {column} cannot be matched by its value."
+            ))
+        };
+        // The types `=` errors on, the CLR ones the driver cannot read at all,
+        // and the money types the driver reads lossily.
+        for data_type in [
+            "money",
+            "smallmoney",
+            "xml",
+            "text",
+            "ntext",
+            "image",
+            "geography",
+            "geometry",
+            "hierarchyid",
+            "sql_variant",
+            "sysname",
+            "",
+        ] {
+            let (target, reason) = resolve_keyless_target(
+                &sightings(&["bird", "shape"]),
+                "dbo",
+                "sightings",
+                &keyless(&[("bird", "nvarchar"), ("shape", data_type)]),
+            );
+            assert!(target.is_none(), "{data_type}");
+            assert_eq!(
+                reason,
+                refused(&format!("shape ({data_type})")),
+                "{data_type}"
+            );
+        }
+        // A column the preview reads as text for the driver is computed beside
+        // the real ones, and the table's own type is still what is said.
+        let (target, reason) = resolve_keyless_target(
+            &probed(&[(Some("sightings"), Some("bird")), (None, None)]),
+            "dbo",
+            "sightings",
+            &keyless(&[("bird", "nvarchar"), ("shape", "geography")]),
+        );
+        assert!(target.is_none());
+        assert_eq!(reason, refused("shape (geography)"));
+        for data_type in [
+            "tinyint",
+            "smallint",
+            "int",
+            "bigint",
+            "decimal",
+            "numeric",
+            "real",
+            "float",
+            "bit",
+            "char",
+            "varchar",
+            "nchar",
+            "nvarchar",
+            "date",
+            "time",
+            "datetime",
+            "datetime2",
+            "smalldatetime",
+            "datetimeoffset",
+            "uniqueidentifier",
+            "binary",
+            "varbinary",
+            "timestamp",
+        ] {
+            let (target, reason) = resolve_keyless_target(
+                &sightings(&["one"]),
+                "dbo",
+                "sightings",
+                &keyless(&[("one", data_type)]),
+            );
+            assert!(target.is_some(), "{data_type}");
+            assert_eq!(reason, None, "{data_type}");
+        }
+
+        // A column the result leaves out would be left out of the WHERE.
+        let (target, reason) =
+            resolve_keyless_target(&sightings(&["bird"]), "dbo", "sightings", &table);
+        assert!(target.is_none());
+        assert_eq!(
+            reason,
+            Some(
+                "A table without a primary key is edited by matching every column, \
+                 and place is not in the result."
+                    .to_string()
+            )
+        );
+        // Computed beside real columns, and a self-join, are no table's rows.
+        let one = keyless(&[("bird", "nvarchar")]);
+        assert_eq!(
+            resolve_keyless_target(
+                &probed(&[(Some("sightings"), Some("bird")), (None, None)]),
+                "dbo",
+                "sightings",
+                &one,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_keyless_target(&sightings(&["bird", "bird"]), "dbo", "sightings", &one),
+            (None, None)
         );
     }
 
@@ -3106,6 +4574,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_connection_knows_the_logins_default_schema() {
+        assert_eq!(live().current_schema(), Some("dbo"));
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_the_databases_list_flags_the_one_connected_to() {
         let databases = live().databases().expect("databases should list");
 
@@ -3139,7 +4613,7 @@ mod tests {
             .expect("the probe sequence should be created");
 
         let second = crate::db::Connection::SqlServer(live())
-            .routines()
+            .routines(&crate::db::Shown::everything())
             .expect("the second half should read");
         let listed: Vec<_> = second
             .schemas
@@ -3504,6 +4978,54 @@ mod tests {
 
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_export_ddl_adds_foreign_keys_after_the_rows() {
+        let connection = live();
+        let setup = |sql: &str| {
+            connection
+                .query(sql, Fetch::default())
+                .expect("the fixture statements should run");
+        };
+        setup(
+            "DROP TABLE IF EXISTS dbdelve_test_export_child; \
+             DROP TABLE IF EXISTS dbdelve_test_export_parent; \
+             CREATE TABLE dbdelve_test_export_parent (id bigint NOT NULL PRIMARY KEY); \
+             CREATE TABLE dbdelve_test_export_child (id bigint NOT NULL PRIMARY KEY, \
+                 parent_id bigint NULL, \
+                 CONSTRAINT dbdelve_test_export_fk FOREIGN KEY (parent_id) \
+                     REFERENCES dbdelve_test_export_parent (id))",
+        );
+        let exported = connection.export_ddl("dbo", "dbdelve_test_export_child");
+        setup("DROP TABLE dbdelve_test_export_child; DROP TABLE dbdelve_test_export_parent");
+        let exported = exported.expect("the table's DDL should load");
+
+        assert!(
+            !exported.create.contains("FOREIGN KEY"),
+            "{}",
+            exported.create
+        );
+        assert_eq!(
+            exported.foreign_keys.len(),
+            1,
+            "{:?}",
+            exported.foreign_keys
+        );
+        assert!(exported.foreign_keys[0].starts_with(
+            "ALTER TABLE \"dbo\".\"dbdelve_test_export_child\" \
+             ADD CONSTRAINT \"dbdelve_test_export_fk\" FOREIGN KEY"
+        ));
+        setup("CREATE TABLE dbdelve_test_export_parent (id bigint NOT NULL PRIMARY KEY)");
+        let replayed = connection.query(
+            &format!("{}\n{}", exported.create, exported.foreign_keys.join("\n")),
+            Fetch::default(),
+        );
+        setup(
+            "DROP TABLE IF EXISTS dbdelve_test_export_child; DROP TABLE dbdelve_test_export_parent",
+        );
+        replayed.expect("the table and its key should run on the server");
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_the_ddl_of_a_table_and_a_view_reads_back_as_their_create_statements() {
         let connection = live();
         connection
@@ -3755,9 +5277,14 @@ mod tests {
             .query("EXECUTE AS USER = 'fix_cat_lowpriv'", Fetch::default())
             .expect("impersonation should start");
         let structure = connection.structure("dbo", "fix_cat_people");
+        let ddl = connection.ddl("dbo", "fix_cat_people", RelationKind::Table);
         connection
             .query("REVERT", Fetch::default())
             .expect("impersonation should end");
+        // Written to be run, the base type keeps its length: a bare `nvarchar`
+        // would declare one character.
+        let ddl = ddl.expect("the DDL should load despite the withheld permissions");
+        assert!(ddl.contains("\"email\" nvarchar(50)"), "{ddl}");
         let structure = structure.expect("structure should load despite the withheld permissions");
 
         let email = structure
@@ -4640,6 +6167,90 @@ mod tests {
 
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_startup_rowcount_is_the_users_own_and_kept() {
+        let connection = live()
+            .with_startup(vec!["SET ROWCOUNT 20".into()])
+            .expect("the script runs");
+        let read = "SELECT name FROM sys.all_columns";
+        let drained = connection.query(read, stoppable(10)).unwrap();
+        assert_eq!(drained.stopped, None);
+        assert_eq!(drained.capped_from, Some(20));
+        let kept = connection.query(read, Fetch::default()).unwrap();
+        assert_eq!(kept.rows.len(), 20, "no capped read reset it");
+        let database = connection.current_database().to_string();
+        let other = connection.on_database(&database).expect("a session opens");
+        let kept = other.query(read, stoppable(10)).unwrap();
+        assert_eq!(kept.capped_from, Some(20), "a replay keeps it too");
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_startup_script_that_leaves_the_database_is_refused() {
+        let connection = live();
+        let database = connection.current_database().to_string();
+        let error = live()
+            .with_startup(vec!["USE master".into()])
+            .err()
+            .expect("the script is refused");
+        assert!(
+            error.message.contains("startup script"),
+            "{}",
+            error.message
+        );
+        // Told by id, not by a name in another case.
+        let error = live()
+            .with_startup(vec![format!(
+                "USE [{}]",
+                database.to_uppercase().replace(']', "]]")
+            )])
+            .err()
+            .map(|error| error.message);
+        let case_sensitive = live()
+            .query(
+                "SELECT CASE WHEN 'a' = 'A' THEN 0 ELSE 1 END",
+                Fetch::default(),
+            )
+            .unwrap()
+            .rows[0]
+            .get(0)
+            == Some("1");
+        if !case_sensitive {
+            assert_eq!(error, None, "the same database, spelled in another case");
+        }
+        // One that comes back where it started is its own business.
+        let scripted = connection
+            .with_startup(vec![
+                "USE master".into(),
+                format!("USE [{}]", database.replace(']', "]]")),
+            ])
+            .expect("the script runs");
+        let here = scripted
+            .query("SELECT DB_NAME()", Fetch::default())
+            .unwrap();
+        assert_eq!(here.rows[0].get(0), Some(database.as_str()));
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_startup_statement_past_the_timeout_says_so() {
+        let connection = Connection::open(&ServerConfig {
+            statement_timeout: 1,
+            ..live_config()
+        })
+        .expect("connection should open");
+        let error = connection
+            .with_startup(vec!["WAITFOR DELAY '00:00:03'".into()])
+            .err()
+            .expect("the timeout stops it");
+        assert!(
+            error.message.contains("1-second statement timeout"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_a_read_that_fails_still_takes_its_cap_back() {
         let connection = live();
         probe_table(&connection, "#dbdelve_rowcount_probe", 50);
@@ -4891,6 +6502,62 @@ mod tests {
         );
     }
 
+    /// An apply is refused before its `BEGIN TRANSACTION` while implicit
+    /// transactions are on, which would nest it and leave its writes
+    /// uncommitted, or while a transaction of the user's is open.
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_an_apply_under_implicit_transactions_or_the_users_own_is_refused() {
+        use crate::db::{ApplyOutcome, ApplyStage, StepKind};
+
+        let connection = live();
+        let steps = [VerifiedStep {
+            sql: "INSERT INTO \"dbo\".\"measurements\" (\"id\") VALUES ('1')".into(),
+            kind: StepKind::Insert,
+            reread: None,
+            before: Vec::new(),
+            read_back: None,
+            by_key: true,
+        }];
+        let trancount = || {
+            let count = connection
+                .query("SELECT @@TRANCOUNT AS depth", Fetch::default())
+                .unwrap();
+            first(&count)[0].map(str::to_string)
+        };
+        connection
+            .query("SET IMPLICIT_TRANSACTIONS ON", Fetch::default())
+            .unwrap();
+        assert_eq!(
+            connection.apply_verified(&steps, &|| true),
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                error: plain_error(IMPLICIT_TRANSACTIONS.into()),
+            }
+        );
+        assert_eq!(trancount().as_deref(), Some("0"), "nothing was opened");
+        connection
+            .query("SET IMPLICIT_TRANSACTIONS OFF", Fetch::default())
+            .unwrap();
+
+        connection
+            .query("BEGIN TRANSACTION", Fetch::default())
+            .unwrap();
+        assert_eq!(
+            connection.apply_verified(&steps, &|| true),
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Begin,
+                error: crate::db::in_a_transaction(),
+            }
+        );
+        assert_eq!(
+            trancount().as_deref(),
+            Some("1"),
+            "the user's is still open"
+        );
+        connection.query("ROLLBACK", Fetch::default()).unwrap();
+    }
+
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_dbdelves_statements_run_under_their_own_options_and_leave_the_users_alone() {
@@ -5012,6 +6679,62 @@ mod tests {
             error
                 .message
                 .contains("open before this statement was rolled back"),
+            "{}",
+            error.message
+        );
+        let open = connection
+            .query("SELECT @@TRANCOUNT", Fetch::default())
+            .unwrap();
+        assert_eq!(first(&open), vec![Some("0")]);
+    }
+
+    /// What the app reads off an error to keep its transaction state true
+    /// to the session's: a runtime error under `XACT_ABORT` ended the
+    /// transaction, and a compile error stopped the batch before the
+    /// `COMMIT` that would have.
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_failure_tells_the_app_whether_the_transaction_outlived_it() {
+        let connection = live();
+        connection
+            .query("CREATE TABLE #work (id int)", Fetch::default())
+            .unwrap();
+        connection
+            .query(
+                "BEGIN TRANSACTION; INSERT INTO #work VALUES (1)",
+                Fetch::default(),
+            )
+            .unwrap();
+        // A parse error, not a name one: an unknown column is caught only
+        // when the statement compiles as it runs, which `XACT_ABORT` reads as
+        // a runtime error and rolls back. `LIMIT` parses for sqlparser, which
+        // must see the `COMMIT`, and stops the whole batch on the server.
+        let error = connection
+            .query(
+                "INSERT INTO #work VALUES (2); SELECT 1 LIMIT 1; COMMIT",
+                Fetch::default(),
+            )
+            .expect_err("SQL Server has no LIMIT");
+        assert!(
+            crate::db::transaction_kept_open(&error),
+            "{}",
+            error.message
+        );
+        assert!(
+            !crate::db::transaction_rolled_back(&error),
+            "{}",
+            error.message
+        );
+        let open = connection
+            .query("SELECT @@TRANCOUNT", Fetch::default())
+            .unwrap();
+        assert_eq!(first(&open), vec![Some("1")]);
+
+        let error = connection
+            .query("SELECT 1/0", Fetch::default())
+            .expect_err("division by zero");
+        assert!(
+            crate::db::transaction_rolled_back(&error),
             "{}",
             error.message
         );
@@ -5219,6 +6942,8 @@ mod tests {
             "{}",
             error.message
         );
+        // So a COMMIT dropped this way leaves the transaction recorded open.
+        assert!(crate::db::sent_nothing(&error));
         assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
     }
 
@@ -5297,6 +7022,8 @@ mod tests {
             tunnel: None,
             alongside: true,
             graph: GraphCancel::default(),
+            default_schema: None,
+            startup: Arc::default(),
         };
         let reader = side.clone();
         let read = std::thread::spawn(move || reader.schema_graph("dbo"));
@@ -5327,6 +7054,8 @@ mod tests {
             tunnel: None,
             alongside: false,
             graph: GraphCancel::default(),
+            default_schema: None,
+            startup: Arc::default(),
         };
         let user = connection.clone();
         let run = std::thread::spawn(move || user.query("SELECT 1", Fetch::default()));
@@ -5427,6 +7156,9 @@ mod tests {
         capped_read_keeps_the_users_transaction,
         read_only_session_refuses_a_write,
         generated_writes_round_trip,
+        generated_draft_round_trip,
+        verified_draft_round_trip,
+        verified_keyless_round_trip,
     );
 
     #[test]
@@ -5439,5 +7171,603 @@ mod tests {
             "dbo",
             "varbinary(16)",
         );
+    }
+
+    /// Drops scratch tables and views when a test ends, panicking or not.
+    struct Scratch<'a>(&'a Connection, &'a [&'a str]);
+
+    impl Scratch<'_> {
+        fn drop_all(&self) {
+            for name in self.1 {
+                for kind in ["VIEW", "TABLE"] {
+                    let _ = self.0.query(
+                        &format!("DROP {kind} IF EXISTS dbo.{name}"),
+                        Fetch::default(),
+                    );
+                }
+            }
+        }
+    }
+
+    impl Drop for Scratch<'_> {
+        fn drop(&mut self) {
+            self.drop_all();
+        }
+    }
+
+    /// One column of each listed type, with a value that shows how it renders.
+    const TYPE_SAMPLES: &[(&str, &str)] = &[
+        ("tinyint", "200"),
+        ("smallint", "-300"),
+        ("int", "42"),
+        ("bigint", "9007199254740993"),
+        ("decimal(10,2)", "-12.50"),
+        ("numeric(5,1)", "3.5"),
+        ("real", "0.1"),
+        ("float", "0.30000000000000004"),
+        ("bit", "1"),
+        ("char(3)", "'ab'"),
+        ("varchar(32)", "'h''e llo, \\ {a: 1}'"),
+        ("nchar(3)", "N'ab'"),
+        ("nvarchar(64)", "N'h''e llo, \u{fc}n\u{ef} \u{2603} {a: 1}'"),
+        ("nvarchar(max)", "N'long'"),
+        ("varchar(max)", "'long'"),
+        ("date", "'2024-02-29'"),
+        ("time(6)", "'12:34:56.123456'"),
+        ("datetime", "'2024-02-29 12:34:56.123'"),
+        ("datetime2(6)", "'2024-02-29 12:34:56.123456'"),
+        ("smalldatetime", "'2024-02-29 12:34:00'"),
+        ("datetimeoffset(3)", "'2024-06-01 00:00:00.500 -07:00'"),
+        ("uniqueidentifier", "'8F1F4D3A-1B2C-4D5E-8F90-123456789ABC'"),
+        ("binary(4)", "0x61626364"),
+        ("varbinary(8)", "0xdeadbeef"),
+        ("varbinary(max)", "0x00ff"),
+    ];
+
+    /// Types left off the list because they have no `=` of their own, which the
+    /// server answers with an error rather than a count. The CLR types and
+    /// `sql_variant` are left off with them, and cannot be read by this driver
+    /// to be exercised.
+    const UNMATCHED_SAMPLES: &[(&str, &str)] = &[
+        ("xml", "'<a/>'"),
+        ("text", "'abc'"),
+        ("ntext", "N'abc'"),
+        ("image", "0x00ff"),
+    ];
+
+    /// Types left off the list that nothing was matched with: the grid is
+    /// read-only and says which column is why.
+    const UNLISTED_SAMPLES: &[(&str, &str)] = &[("sysname", "N'x'")];
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_every_listed_type_matches_its_row_by_its_rendered_text() {
+        let connection = live();
+        let scratch = Scratch(
+            &connection,
+            &[
+                "dbdelve_keyless_types",
+                "dbdelve_keyless_probe",
+                "dbdelve_keyless_view",
+            ],
+        );
+        scratch.drop_all();
+        let run = |sql: &str| connection.query(sql, Fetch::default());
+        let columns: Vec<String> = TYPE_SAMPLES
+            .iter()
+            .enumerate()
+            .map(|(index, (declared, _))| format!("c{index} {declared}"))
+            .collect();
+        let values: Vec<&str> = TYPE_SAMPLES.iter().map(|(_, value)| *value).collect();
+        run(&format!(
+            "CREATE TABLE dbo.dbdelve_keyless_types ({})",
+            columns.join(", ")
+        ))
+        .expect("the scratch table is built");
+        run(&format!(
+            "INSERT INTO dbo.dbdelve_keyless_types VALUES ({})",
+            values.join(", ")
+        ))
+        .expect("the scratch row is inserted");
+
+        let read = run("SELECT * FROM dbo.dbdelve_keyless_types").expect("the row reads");
+        let edit = read.edit.clone().unwrap_or_else(|| {
+            panic!(
+                "every column is of a listed type: {:?}",
+                read.read_only_reason
+            )
+        });
+        assert_eq!(
+            edit.row_match,
+            crate::db::RowMatch::EveryColumn { fixed: vec![] }
+        );
+        assert_eq!(edit.keys.len(), TYPE_SAMPLES.len());
+        for (index, (declared, value)) in TYPE_SAMPLES.iter().enumerate() {
+            let column = &read.columns[index];
+            let rendered = read.rows[0].get(index).expect("a value");
+            // The literal the keyless WHERE writes for it.
+            let literal = Engine::SqlServer.quote_value(rendered, column.data_type.as_deref());
+            let counted = run(&format!(
+                "SELECT COUNT(*) FROM dbo.dbdelve_keyless_types WHERE {} = {literal}",
+                Engine::SqlServer.quote_identifier(&column.name)
+            ))
+            .map(|result| result.rows[0].get(0).unwrap_or("NULL").to_string())
+            .map_err(|error| error.message);
+            assert_eq!(
+                counted.as_deref(),
+                Ok("1"),
+                "{declared}: {value} -> {rendered}"
+            );
+        }
+
+        for (declared, value) in UNMATCHED_SAMPLES.iter().chain(UNLISTED_SAMPLES) {
+            scratch.drop_all();
+            run(&format!(
+                "CREATE TABLE dbo.dbdelve_keyless_probe (c {declared})"
+            ))
+            .expect("the scratch table is built");
+            run(&format!(
+                "INSERT INTO dbo.dbdelve_keyless_probe VALUES ({value})"
+            ))
+            .expect("the scratch row is inserted");
+            let read = run("SELECT * FROM dbo.dbdelve_keyless_probe").expect("the row reads");
+            assert!(read.edit.is_none(), "{declared}");
+            let kind = declared.split('(').next().unwrap_or(declared);
+            assert!(
+                read.read_only_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(&format!("c ({kind})"))),
+                "{declared}: {:?}",
+                read.read_only_reason
+            );
+        }
+        for (declared, _) in UNMATCHED_SAMPLES {
+            scratch.drop_all();
+            run(&format!(
+                "CREATE TABLE dbo.dbdelve_keyless_probe (c {declared})"
+            ))
+            .expect("the scratch table is built");
+            run("INSERT INTO dbo.dbdelve_keyless_probe VALUES (NULL)").expect("a row");
+            let counted = run(&format!(
+                "SELECT COUNT(*) FROM dbo.dbdelve_keyless_probe WHERE c = {}",
+                Engine::SqlServer.quote_literal("abc")
+            ))
+            .map(|result| result.rows[0].get(0).unwrap_or("NULL").to_string());
+            assert!(counted.is_err(), "{declared} has an `=`: {counted:?}");
+        }
+
+        // A column the server computes is matched and never set; a unique
+        // index is no primary key.
+        scratch.drop_all();
+        run("CREATE TABLE dbo.dbdelve_keyless_probe (
+                a int NOT NULL UNIQUE,
+                i int IDENTITY(1,1),
+                k AS (a + 1),
+                p AS (a + 2) PERSISTED,
+                n int
+            )")
+        .expect("the table is built");
+        run("INSERT INTO dbo.dbdelve_keyless_probe (a, n) VALUES (1, 4)").expect("a row");
+        let computed = run("SELECT * FROM dbo.dbdelve_keyless_probe").expect("the row reads");
+        assert_eq!(
+            computed
+                .edit
+                .expect("a unique index alone is no key")
+                .row_match,
+            crate::db::RowMatch::EveryColumn {
+                fixed: vec![1, 2, 3]
+            },
+            "{:?}",
+            computed.read_only_reason
+        );
+        scratch.drop_all();
+
+        // A view over a table with no primary key names no row of its own.
+        run("CREATE TABLE dbo.dbdelve_keyless_probe (c int)").expect("the table is built");
+        run("CREATE VIEW dbo.dbdelve_keyless_view AS SELECT c FROM dbo.dbdelve_keyless_probe")
+            .expect("the view is built");
+        let viewed = run("SELECT * FROM dbo.dbdelve_keyless_view").expect("the view reads");
+        assert!(viewed.edit.is_none());
+        assert_eq!(viewed.read_only_reason, None);
+    }
+
+    /// Drops a scratch table when a test ends, panicking or not.
+    struct ScratchTable<'a>(&'a crate::db::Connection, &'static str);
+
+    impl ScratchTable<'_> {
+        fn drop_all(&self) {
+            let _ = self.0.query(
+                &format!("DROP TABLE IF EXISTS dbo.{}", self.1),
+                &crate::db::CancelToken::default(),
+                Fetch::default(),
+            );
+        }
+    }
+
+    impl Drop for ScratchTable<'_> {
+        fn drop(&mut self) {
+            self.drop_all();
+        }
+    }
+
+    #[test]
+    fn a_reset_at_commit_is_an_unknown_outcome_and_before_it_is_not_applied() {
+        use crate::db::{StepKind, run_verified};
+
+        let reset = |what: &str| plain_error(format!("{what} {RESET} dbdelve reconnected."));
+        let steps = [VerifiedStep {
+            sql: "UPDATE \"dbo\".\"t\" SET \"a\" = N'x' WHERE \"id\" = '1'".into(),
+            kind: StepKind::Update,
+            reread: Some("SELECT * FROM \"dbo\".\"t\" WHERE \"id\" = '1' LIMIT 2".into()),
+            before: Vec::new(),
+            read_back: None,
+            by_key: true,
+        }];
+        // Fails the one statement `at`, the way the arm's send closure would
+        // answer it, and counts every other as the one row it wrote.
+        let fails = |at: &str, error: DbError| {
+            let mut sent = Vec::new();
+            let outcome = run_verified(
+                Engine::SqlServer,
+                &steps,
+                &mut |sql, _| {
+                    sent.push(sql.to_string());
+                    match (sql == at, sql.starts_with("SELECT")) {
+                        (true, _) => Err(error.clone()),
+                        (false, true) => Ok(QueryResult {
+                            rows: vec![Row::new([Some("1")]).unwrap()],
+                            ..QueryResult::default()
+                        }),
+                        (false, false) => Ok(QueryResult {
+                            rows_affected: Some(1),
+                            ..QueryResult::default()
+                        }),
+                    }
+                },
+                &|| true,
+                &|_| false,
+                &lost_session,
+            );
+            (outcome, sent)
+        };
+
+        let error = reset("Cancel arrived.");
+        assert_eq!(
+            fails("COMMIT", error.clone()).0,
+            ApplyOutcome::Unknown(error.clone()),
+            "the answer to a COMMIT sent on a session that was reset is lost"
+        );
+        let (outcome, sent) = fails(&steps[0].sql, error.clone());
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Write(0),
+                error
+            },
+            "a reset before COMMIT rolled the transaction back"
+        );
+        assert!(!sent.iter().any(|sql| sql == "COMMIT"), "{sent:?}");
+        let server = plain_error("Violation of PRIMARY KEY constraint.".into());
+        assert_eq!(
+            fails("COMMIT", server.clone()).0,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Commit,
+                error: server
+            },
+            "a COMMIT the server refused on a live session was not applied"
+        );
+
+        // A write that finished but whose count round trip reset the session
+        // lost the transaction with it, so it is no write of this sequence.
+        let after_reset = |sql: &str, notice: &str| {
+            kept_transaction(
+                sql,
+                QueryResult {
+                    notice: Some(notice.into()),
+                    ..QueryResult::default()
+                },
+            )
+        };
+        let notice = format!("The statement finished, but Cancel arrived after that. {RESET}");
+        assert!(after_reset(&steps[0].sql, &notice).is_err());
+        assert!(after_reset("BEGIN TRANSACTION", &notice).is_err());
+        assert!(
+            after_reset("COMMIT", &notice).is_ok(),
+            "a COMMIT that finished stands, whatever came after it"
+        );
+        assert!(
+            after_reset(&steps[0].sql, "(1 row affected)").is_ok(),
+            "a message the server sent is not a reset"
+        );
+    }
+
+    #[test]
+    fn a_write_that_returns_rows_is_refused_rather_than_counted_by_them() {
+        use crate::db::StepKind;
+        let trigger_rows = QueryResult {
+            columns: vec![Column {
+                name: "audited".into(),
+                data_type: None,
+            }],
+            rows: vec![Row::new([Some("1")]).unwrap()],
+            rows_affected: Some(1),
+            ..QueryResult::default()
+        };
+        assert!(counted_alone(Sending::Write(StepKind::Update), trigger_rows.clone()).is_err());
+        assert!(counted_alone(Sending::Read, trigger_rows).is_ok());
+        let counted = QueryResult {
+            rows_affected: Some(1),
+            ..QueryResult::default()
+        };
+        assert_eq!(
+            counted_alone(Sending::Write(StepKind::Update), counted.clone()),
+            Ok(counted)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_keyless_edit_after_a_compacting_delete_is_refused() {
+        let connection =
+            crate::db::Connection::open(crate::db::ConnectionConfig::SqlServer(live_config()))
+                .expect("connection should open");
+        crate::db::conformance::keyless_edit_after_a_compacting_delete(
+            &connection,
+            Engine::SqlServer,
+            "dbo",
+            &[
+                "CREATE TABLE dbo.queue (pos int, name nvarchar(10))",
+                "CREATE TRIGGER dbo.queue_compact ON dbo.queue AFTER DELETE AS \
+                 BEGIN SET NOCOUNT ON; \
+                 UPDATE dbo.queue SET pos = pos - 1 WHERE pos > (SELECT MIN(pos) FROM deleted); \
+                 END",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_trigger_that_returns_rows_fails_the_write_it_fired_on() {
+        use crate::db::{
+            ApplyOutcome, ApplyStage, CancelToken, FetchedCell, StepKind,
+            conformance::verified_steps,
+        };
+
+        let connection =
+            crate::db::Connection::open(crate::db::ConnectionConfig::SqlServer(live_config()))
+                .expect("connection should open");
+        let table = "verified_trigger_rows";
+        let scratch = ScratchTable(&connection, table);
+        scratch.drop_all();
+        let run = |sql: &str| {
+            connection
+                .query(sql, &CancelToken::default(), Fetch::default())
+                .unwrap_or_else(|error| panic!("`{sql}`: {error}"))
+        };
+        run(&format!(
+            "CREATE TABLE dbo.{table} (id int PRIMARY KEY, label nvarchar(50));
+             INSERT INTO dbo.{table} VALUES (1, N'one')"
+        ));
+        // Matches nothing the update names, and still answers one row.
+        run(&format!(
+            "CREATE TRIGGER dbo.{table}_rows ON dbo.{table} AFTER UPDATE AS \
+             BEGIN SELECT 1 AS audited; END"
+        ));
+        let row = run(&format!("SELECT * FROM dbo.{table} WHERE id = 1"));
+        let before: Vec<FetchedCell> = row
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| FetchedCell {
+                column: column.name.clone(),
+                text: row.rows[0].get(index).map(str::to_string),
+                cell_type: None,
+                column_type: column.data_type.clone(),
+            })
+            .collect();
+        let write =
+            format!("UPDATE \"dbo\".\"{table}\" SET \"label\" = N'changed' WHERE \"id\" = '1'");
+        let steps = verified_steps(Engine::SqlServer, &write, vec![(StepKind::Update, before)]);
+
+        let outcome = connection.apply_verified(&steps, &CancelToken::default());
+
+        assert!(
+            matches!(
+                outcome,
+                ApplyOutcome::Failed {
+                    stage: ApplyStage::Write(0),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let label = run(&format!("SELECT label FROM dbo.{table} WHERE id = 1"));
+        assert_eq!(label.rows[0].get(0), Some("one"), "rolled back");
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_an_instead_of_trigger_that_writes_nothing_still_counts_its_row() {
+        use crate::db::{
+            ApplyOutcome, CancelToken, FetchedCell, StepKind, conformance::verified_steps,
+        };
+
+        let connection =
+            crate::db::Connection::open(crate::db::ConnectionConfig::SqlServer(live_config()))
+                .expect("connection should open");
+        let table = "verified_instead_of";
+        let scratch = ScratchTable(&connection, table);
+        scratch.drop_all();
+        let run = |sql: &str| {
+            connection
+                .query(sql, &CancelToken::default(), Fetch::default())
+                .unwrap_or_else(|error| panic!("`{sql}`: {error}"))
+        };
+        run(&format!(
+            "CREATE TABLE dbo.{table} (id int PRIMARY KEY, label nvarchar(50));
+             INSERT INTO dbo.{table} VALUES (1, N'one')"
+        ));
+        run(&format!(
+            "CREATE TRIGGER dbo.{table}_skip ON dbo.{table} INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END"
+        ));
+        let row = run(&format!("SELECT * FROM dbo.{table} WHERE id = 1"));
+        let before: Vec<FetchedCell> = row
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| FetchedCell {
+                column: column.name.clone(),
+                text: row.rows[0].get(index).map(str::to_string),
+                cell_type: None,
+                column_type: column.data_type.clone(),
+            })
+            .collect();
+        let write =
+            format!("UPDATE \"dbo\".\"{table}\" SET \"label\" = N'changed' WHERE \"id\" = '1'");
+        let steps = verified_steps(Engine::SqlServer, &write, vec![(StepKind::Update, before)]);
+
+        // The documented limit: the outer statement's count is 1, though the
+        // trigger wrote nothing.
+        let outcome = connection.apply_verified(&steps, &CancelToken::default());
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { affected: 1, .. }),
+            "{outcome:?}"
+        );
+        let label = run(&format!("SELECT label FROM dbo.{table} WHERE id = 1"));
+        assert_eq!(
+            label.rows[0].get(0),
+            Some("one"),
+            "the trigger kept the row"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_each_write_of_a_verified_sequence_is_counted_apart() {
+        use crate::db::{
+            ApplyOutcome, CancelToken, FetchedCell, StepKind, conformance::verified_steps,
+        };
+
+        let connection =
+            crate::db::Connection::open(crate::db::ConnectionConfig::SqlServer(live_config()))
+                .expect("connection should open");
+        let table = "verified_counted_apart";
+        let scratch = ScratchTable(&connection, table);
+        scratch.drop_all();
+        let run = |sql: &str| {
+            connection
+                .query(sql, &CancelToken::default(), Fetch::default())
+                .unwrap_or_else(|error| panic!("`{sql}`: {error}"))
+        };
+        let fill = || {
+            run(&format!(
+                "DELETE FROM dbo.{table}; INSERT INTO dbo.{table} VALUES (1, N'one'), (2, N'two')"
+            ))
+        };
+        run(&format!(
+            "CREATE TABLE dbo.{table} (id int PRIMARY KEY, label nvarchar(50))"
+        ));
+        fill();
+        let read = |id: u32| -> Vec<FetchedCell> {
+            let row = run(&format!("SELECT * FROM dbo.{table} WHERE id = {id}"));
+            row.columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| FetchedCell {
+                    column: column.name.clone(),
+                    text: row.rows[0].get(index).map(str::to_string),
+                    cell_type: None,
+                    column_type: column.data_type.clone(),
+                })
+                .collect()
+        };
+        let types: Vec<(String, String)> = [("id", "int"), ("label", "nvarchar")]
+            .iter()
+            .map(|(column, kind)| ((*column).to_string(), (*kind).to_string()))
+            .collect();
+        let batch = sql::draft_batch(
+            Engine::SqlServer,
+            &[sql::DraftDelete {
+                schema: "dbo".into(),
+                table: table.into(),
+                keys: vec![("id".into(), "2".into())],
+                null_keys: Vec::new(),
+                types: types.clone(),
+            }],
+            &[PendingRow {
+                schema: "dbo".into(),
+                table: table.into(),
+                sets: vec![("label".into(), NewValue::Value("changed".into()))],
+                keys: vec![("id".into(), "1".into())],
+                types: types.clone(),
+                ..PendingRow::default()
+            }],
+            &[],
+        )
+        .expect("the draft is written");
+        let steps = verified_steps(
+            Engine::SqlServer,
+            &batch,
+            vec![(StepKind::Delete, read(2)), (StepKind::Update, read(1))],
+        );
+        let rows = || {
+            run(&format!("SELECT id, label FROM dbo.{table} ORDER BY id"))
+                .rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get(0).map(str::to_string),
+                        row.get(1).map(str::to_string),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Every re-read runs before the first write, so both find row 1; the
+        // `DELETE` before the update then takes it, and the update's count of
+        // none is what fails the apply.
+        let delete_one = sql::draft_batch(
+            Engine::SqlServer,
+            &[sql::DraftDelete {
+                schema: "dbo".into(),
+                table: table.into(),
+                keys: vec![("id".into(), "1".into())],
+                null_keys: Vec::new(),
+                types: types.clone(),
+            }],
+            &[],
+            &[],
+        )
+        .expect("the delete is written");
+        let gone_first = verified_steps(
+            Engine::SqlServer,
+            &delete_one,
+            vec![(StepKind::Delete, read(1))],
+        );
+        assert_eq!(
+            connection.apply_verified(
+                &[gone_first[0].clone(), steps[1].clone()],
+                &CancelToken::default()
+            ),
+            ApplyOutcome::Miscounted {
+                step: 1,
+                count: Some(0)
+            }
+        );
+        assert_eq!(
+            rows(),
+            [
+                (Some("1".into()), Some("one".into())),
+                (Some("2".into()), Some("two".into()))
+            ],
+            "the deleted row came back with the rollback"
+        );
+
+        let outcome = connection.apply_verified(&steps, &CancelToken::default());
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { affected: 2, .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(rows(), [(Some("1".into()), Some("changed".into()))]);
     }
 }

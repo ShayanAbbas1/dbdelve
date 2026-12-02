@@ -29,14 +29,19 @@ mod duckdb;
 mod external;
 mod graph;
 use graph::assemble_schema_graph;
+mod include;
 mod mongo;
 mod mssql;
 mod mysql;
+mod mysql_roles;
 pub(crate) mod odbc_string;
 mod password_command;
 pub(crate) mod plugin;
 mod postgres;
+mod properties;
 mod redis;
+mod rewrites;
+pub mod roles;
 mod snowflake;
 mod spec;
 mod sqlite;
@@ -50,20 +55,31 @@ mod turso;
 mod xlsx;
 
 pub use builtins::{Builtin, BuiltinKind};
-pub use duckdb::IN_MEMORY as DUCKDB_IN_MEMORY;
+#[cfg(test)]
+pub(crate) use clickhouse::mock as clickhouse_mock;
+pub use duckdb::{IN_MEMORY as DUCKDB_IN_MEMORY, is_in_memory as duckdb_in_memory};
 pub use external::ExternalConfig;
 #[cfg(test)]
 pub(crate) use external::echo;
 pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 #[cfg(test)]
 pub use graph::{GraphKey, GraphTable};
+pub(crate) use include::same_name;
+pub use include::{Include, Shown, TableFilter};
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
+pub use properties::{Properties, Property};
+#[cfg(test)]
+pub(crate) use snowflake::mock as snowflake_mock;
+#[cfg(test)]
+pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
 
 pub use mongo::MongoConfig;
 pub use postgres::PostgresConfig;
 pub use snowflake::{SnowflakeConfig, account_identifier, normalize_host};
+#[cfg(test)]
+pub use spec::DdlNames;
 #[cfg(test)]
 pub use spec::{Abilities, Hints, Hooks};
 pub use spec::{
@@ -71,7 +87,10 @@ pub use spec::{
     MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop, SkipDuplicates,
     SqlSpec, StatementSplit, SubstringMatch, Truncate, TypedExplain,
 };
-pub use spec::{IdentityInsert, ReadOnlySession, UnreadableFloor};
+pub use spec::{
+    ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
+    UnreadableFloor,
+};
 pub use target::{Driver, Levels, Target, cancel_cost, is_cancel};
 
 /// One run's claim on Cancel: [`Connection::query`] runs under it, and
@@ -165,13 +184,99 @@ impl GraphCancel {
     }
 }
 
+/// What a statement a Cancel reached before it held its connection fails
+/// with: it was dropped unsent, so the server never saw it.
+pub(crate) const CANCELLED_UNSENT: &str = "Cancelled before it was sent.";
+
+/// What a SQL Server statement a Cancel reached while it waited for its
+/// session fails with: dropped unsent, as [`CANCELLED_UNSENT`] is.
+pub(crate) const CANCELLED_QUEUED: &str =
+    "Cancelled before it started: nothing was sent to the server.";
+
+/// Whether `error` says the statement never reached the server: a Cancel
+/// dropped it before its turn ([`CANCELLED_UNSENT`], [`CANCELLED_QUEUED`]), or
+/// the binding put back ahead of it failed ([`unplaced`]). What it would have
+/// changed on the session, a transaction's end among it, did not happen.
+pub(crate) fn sent_nothing(error: &DbError) -> bool {
+    error.message == CANCELLED_UNSENT
+        || error.message == CANCELLED_QUEUED
+        || error.message.starts_with(UNPLACED)
+}
+
+/// How long a keep-alive ping waits for its answer before the session it
+/// went out on is taken for lost: a peer that stops answering without
+/// closing the socket would otherwise hold the session from every later
+/// statement, waiting behind the ping.
+pub(crate) const PING_WITHIN: Duration = match cfg!(test) {
+    true => Duration::from_secs(1),
+    false => Duration::from_secs(30),
+};
+
+/// What a driver adds to an error when the server rolled back the
+/// transaction open before the statement on its own (SQL Server under
+/// `XACT_ABORT`): the session is autocommitting again.
+pub(crate) const TRANSACTION_ROLLED_BACK: &str = "The transaction that was open before this \
+     statement was rolled back, and everything written in it is gone.";
+
+/// What a driver adds to an error when the transaction open before the
+/// statement is gone and it cannot tell how: the statement committed it
+/// before failing, or the server rolled it back.
+pub(crate) const TRANSACTION_ENDED: &str = "The transaction that was open before this \
+     statement has ended: committed by the statement before it failed, or rolled back by \
+     the server. Check what it wrote before running it again.";
+
+/// What a driver adds to an error when a statement that would have ended the
+/// open transaction failed short of it (SQL Server's compile error, which
+/// stops the batch before its `COMMIT`; MySQL's refusal ahead of an implicit
+/// commit): the transaction is still open. Worded to hold where none was,
+/// since MySQL's driver cannot ask.
+pub(crate) const TRANSACTION_KEPT_OPEN: &str =
+    "Any transaction open before this statement is still open.";
+
+/// Whether the driver says `error` ended the open transaction
+/// ([`TRANSACTION_ROLLED_BACK`]).
+pub(crate) fn transaction_rolled_back(error: &DbError) -> bool {
+    error.message.ends_with(TRANSACTION_ROLLED_BACK)
+}
+
+/// Whether the driver says `error` ended the open transaction, rolled back
+/// ([`TRANSACTION_ROLLED_BACK`]) or one way or the other
+/// ([`TRANSACTION_ENDED`]).
+pub(crate) fn transaction_ended(error: &DbError) -> bool {
+    transaction_rolled_back(error) || error.message.ends_with(TRANSACTION_ENDED)
+}
+
+/// What a driver adds to a statement's notice when it ended a transaction and
+/// one is still open: SQL Server's `COMMIT` inside a nested `BEGIN
+/// TRANSACTION`, which takes one level off and commits nothing.
+pub(crate) const TRANSACTION_STILL_OPEN: &str = "A transaction is still open: this ended \
+     only the innermost level of the transactions nested in it, and nothing is committed \
+     until the outermost one ends.";
+
+/// Whether the driver says the transaction outlived a statement that ended
+/// one ([`TRANSACTION_STILL_OPEN`]).
+pub(crate) fn transaction_still_open(result: &QueryResult) -> bool {
+    result
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.ends_with(TRANSACTION_STILL_OPEN))
+}
+
+/// Whether the driver says the open transaction outlived `error`
+/// ([`TRANSACTION_KEPT_OPEN`]).
+pub(crate) fn transaction_kept_open(error: &DbError) -> bool {
+    error.message.ends_with(TRANSACTION_KEPT_OPEN)
+}
+
+const UNPLACED: &str = "The statement was not sent:";
+
 /// An error from putting a bound tab's database and schema back, which is
 /// dbdelve's own call and not the user's statement: no byte of their text is
 /// where it points, and it says nothing was sent.
 fn unplaced(error: DbError) -> DbError {
     DbError {
         message: format!(
-            "The statement was not sent: its tab's database and schema could not be set again. {}",
+            "{UNPLACED} its tab's database and schema could not be set again. {}",
             error.message
         ),
         position: None,
@@ -558,6 +663,109 @@ impl Engine {
         }
     }
 
+    /// Whether a connection to this engine verifies an apply: has an arm of
+    /// [`Connection::apply_verified`]. An explicit arm per engine for the reason
+    /// [`Engine::transaction_start`] has one: the engines without one keep
+    /// [`Connection::generated`], and one added later must be decided here.
+    pub fn verifies_applies(self) -> bool {
+        match self {
+            Self::Sqlite
+            | Self::DuckDb
+            | Self::Postgres
+            | Self::MySql
+            | Self::MariaDb
+            | Self::SqlServer
+            | Self::MongoDb => true,
+            Self::Turso | Self::Snowflake | Self::ClickHouse | Self::Redis | Self::Generic => false,
+        }
+    }
+
+    /// How a transaction the user drives is opened on this engine, for the
+    /// `BEGIN` Begin Transaction writes into their buffer. `None` where there
+    /// is none to drive.
+    ///
+    /// Not [`Engine::transaction_start`], which answers a different question:
+    /// whether a *generated* batch needs brackets of its own. Postgres needs
+    /// none there, because one submission is already one implicit
+    /// transaction, and still opens a transaction here, because an explicit
+    /// `BEGIN` is held across submissions by the session. Keeping them apart
+    /// is the point; collapsing them would silently stop opening transactions
+    /// on Postgres. An explicit arm per engine for the reason
+    /// `transaction_start` has one.
+    pub fn begins_transaction(self) -> Option<&'static str> {
+        match self {
+            Self::Postgres
+            | Self::MySql
+            | Self::MariaDb
+            | Self::Sqlite
+            | Self::Turso
+            | Self::DuckDb => Some("BEGIN"),
+            // A bare `BEGIN` opens a statement block in T-SQL, not a
+            // transaction, and this spelling is the one the gate reads.
+            Self::SqlServer => Some("BEGIN TRANSACTION"),
+            // Each request is a session of its own (`stateless_requests`), so
+            // a `BEGIN` ends with its request and every later write commits
+            // on its own under a switch that would read Manual.
+            Self::Snowflake => None,
+            // `MULTI` queues commands and rolls none of them back, and
+            // MongoDB's transactions need a client session dbdelve does not
+            // hold open across statements.
+            Self::MongoDb | Self::Redis => None,
+            // Its spec says `transactions: false`: no statement opens one that
+            // a later submission could close, so there is nothing to drive.
+            Self::ClickHouse => None,
+            // A plugin's server is not known to read `BEGIN` as opening a
+            // transaction (Db2 has no such statement), so none is driven.
+            Self::Generic => None,
+        }
+    }
+
+    /// Whether a `BEGIN` sent inside an open transaction commits it first.
+    ///
+    /// MySQL and MariaDB do: `START TRANSACTION` implicitly commits the
+    /// current transaction. Postgres warns and keeps the open one, Snowflake
+    /// ignores the second, SQL Server only raises its nesting count, and
+    /// SQLite, Turso and DuckDB refuse the `BEGIN`. Answering `false` where
+    /// unsure keeps statements listed rather than dropping them, which is the
+    /// safe side for the list of what the next `COMMIT` ends.
+    pub fn begin_ends_open_transaction(self) -> bool {
+        matches!(self, Self::MySql | Self::MariaDb)
+    }
+
+    /// Whether text dbdelve cannot read opens a transaction at a `BEGIN
+    /// TRAN` anywhere in it, and never at a bare `BEGIN`. SQL Server only: a
+    /// T-SQL batch needs no `;` between statements, so one starting `SET
+    /// XACT_ABORT ON` can open a transaction mid-batch, while `BEGIN TRY` and
+    /// `IF … BEGIN … END` open blocks.
+    pub fn opens_transactions_mid_batch(self) -> bool {
+        self == Self::SqlServer
+    }
+
+    /// Whether a statement that fails inside a transaction leaves it able
+    /// only to roll back: Postgres refuses every later statement but its end,
+    /// and answers a `COMMIT` by rolling it back, without an error.
+    pub fn failure_aborts_transaction(self) -> bool {
+        self == Self::Postgres
+    }
+
+    /// Whether a `COMMIT` or `ROLLBACK` that failed with `message` left the
+    /// transaction open on the session, so a profile that read it as ended
+    /// should read it as open again.
+    ///
+    /// Only SQLite is known to: a `COMMIT` that meets `SQLITE_BUSY` or a
+    /// deferred foreign key keeps the transaction for a retry, unless the
+    /// failure is that none was active. Postgres, MySQL and DuckDB roll back
+    /// a transaction whose `COMMIT` fails, and for the others it is not
+    /// known. `false` is the safe answer: a profile reading "open" over a
+    /// session that is not offers a Roll Back for work already committed, and
+    /// cannot be cleared by a `COMMIT` that has nothing to end.
+    pub fn failed_end_keeps_transaction(self, message: &str) -> bool {
+        self == Self::Sqlite
+            && !message
+                .to_ascii_lowercase()
+                .contains("no transaction is active")
+    }
+
     /// Whether `SET column = DEFAULT` is an assignment this engine accepts.
     ///
     /// Where it is not, the gesture has to be withheld rather than attempted.
@@ -606,6 +814,16 @@ impl Engine {
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self {
             Self::ClickHouse => clickhouse::review_notes(sql),
+            // The apply is ordered and not atomic (`Target::ordered_edits`).
+            Self::MongoDb => match crate::sql::generated_writes(self, sql) {
+                Some(writes) if writes.len() > 1 => vec![
+                    "MongoDB runs these without a transaction. The statements run one at a \
+                     time and stop at the first one refused or that counts other than one \
+                     document; the ones before it stay applied."
+                        .into(),
+                ],
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }
@@ -1059,6 +1277,8 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         ssm: None,
         ssh: None,
         schema: None,
+        time_zone: None,
+        properties: Properties::default(),
     })
 }
 
@@ -1164,6 +1384,42 @@ pub struct ServerConfig {
     /// [`Target::picks_schema`]. None leaves the server's
     /// `search_path` alone.
     pub schema: Option<String>,
+    /// The session time zone, where [`Target::takes_time_zone`]. Applied by
+    /// each engine module as a session default, never spliced into the user's
+    /// submission, and None sends nothing, so the server's own zone stands.
+    pub time_zone: Option<String>,
+    /// The driver settings the profile set, each mapped by the engine module
+    /// onto the one driver field it names. Config, so every connection opened
+    /// from it carries them.
+    pub properties: Properties,
+}
+
+/// The longest a session time zone may be.
+const TIME_ZONE_CAP: usize = 64;
+
+/// Whether `zone` may be sent as a session time zone: a name (`Europe/Paris`,
+/// `Etc/GMT+5`, `UTC`) or an offset (`+05:30`), which is letters, digits and
+/// `_ / + - :`. Nothing else is admitted, so no quote or backslash can end the
+/// literal it is written into.
+pub fn check_time_zone(zone: &str) -> Result<(), String> {
+    let zone = zone.trim();
+    if zone.is_empty() {
+        return Err("The time zone is blank.".to_string());
+    }
+    if zone.chars().count() > TIME_ZONE_CAP {
+        return Err(format!(
+            "The time zone is longer than {TIME_ZONE_CAP} characters."
+        ));
+    }
+    if let Some(bad) = zone
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '+' | '-' | ':')))
+    {
+        return Err(format!(
+            "The time zone `{zone}` holds `{bad}`, which a time zone name does not."
+        ));
+    }
+    Ok(())
 }
 
 impl ServerConfig {
@@ -1530,6 +1786,77 @@ impl ConnectionConfig {
         current != *edited
     }
 
+    /// Whether `edited` reaches another server, or another database on it,
+    /// than `self` does: what rows read under `self`, and edits staged on
+    /// them, could name something else under. Only what picks the target
+    /// counts, a tunnel's way in included, since the host it forwards to is
+    /// read from where it lands: a password, a timeout or TLS is the same
+    /// target reached another way. The user counts, since a blank database
+    /// is the login's default on SQL Server and Postgres, and an unqualified
+    /// name resolves in the user's own default schema. An edit that may move
+    /// it, a service or a plugin's connection string, counts as moving it.
+    pub fn retargets(&self, edited: &Self) -> bool {
+        std::mem::discriminant(self) != std::mem::discriminant(edited)
+            || self.engine() != edited.engine()
+            || self.reaches() != edited.reaches()
+    }
+
+    /// What [`Self::retargets`] compares, one string per part of the target.
+    fn reaches(&self) -> Vec<String> {
+        let tunnel = [
+            self.ssh()
+                .map(|ssh| format!("ssh {}:{:?}", ssh.host, ssh.port)),
+            self.ssm()
+                .map(|ssm| format!("ssm {} {:?} {:?}", ssm.target, ssm.region, ssm.profile)),
+        ];
+        let place: Vec<String> = match self {
+            Self::Postgres(PostgresConfig { server, service }) => vec![
+                server.endpoint(),
+                server.database.clone(),
+                server.user.clone(),
+                format!("{service:?}"),
+            ],
+            Self::MySql(server)
+            | Self::MariaDb(server)
+            | Self::SqlServer(server)
+            | Self::ClickHouse(server)
+            | Self::Redis(server) => vec![
+                server.endpoint(),
+                server.database.clone(),
+                server.user.clone(),
+            ],
+            Self::MongoDb(mongo) => vec![
+                mongo.server.endpoint(),
+                mongo.server.database.clone(),
+                mongo.server.user.clone(),
+                mongo.srv.to_string(),
+                mongo::target_options(&mongo.options),
+            ],
+            Self::Sqlite { path, .. } | Self::Turso { path, .. } => vec![path.clone()],
+            Self::DuckDb { path, database, .. } => vec![path.clone(), database.clone()],
+            Self::Snowflake(account) => vec![
+                account.account.clone(),
+                format!("{:?}", account.host),
+                account.database.clone(),
+                account.user.clone(),
+            ],
+            Self::External(external) => {
+                vec![external.plugin.id.to_string(), external.connection.clone()]
+            }
+        };
+        place
+            .into_iter()
+            .chain(tunnel.into_iter().flatten())
+            .collect()
+    }
+
+    /// Whether the database lives only as long as the connection holds it, as
+    /// a DuckDB in memory does: closing the connection for being idle would
+    /// throw away every table in it.
+    pub fn lives_with_its_connection(&self) -> bool {
+        matches!(self, Self::DuckDb { path, .. } if duckdb::is_in_memory(path))
+    }
+
     /// What was being talked to, for an error or a title to name.
     pub fn endpoint(&self) -> String {
         match self {
@@ -1813,6 +2140,87 @@ impl Connection {
         }
     }
 
+    /// Applies `steps` as one verified sequence held on this session: each
+    /// `UPDATE`'s and `DELETE`'s row read again and compared with the row as it
+    /// was fetched before anything is written, each write counted, then
+    /// `COMMIT` (see [`run_verified`]). Registered in `cancel`, so a Cancel
+    /// finds the session and a Cancel between statements rolls the sequence
+    /// back.
+    ///
+    /// An explicit arm per connection, no wildcard: one that does not answer
+    /// [`Engine::verifies_applies`] answers [`ApplyOutcome::Failed`] with
+    /// nothing sent, and it is `Target::verifies_applies` that keeps an edit
+    /// from being routed here.
+    pub(crate) fn apply_verified(
+        &self,
+        steps: &[VerifiedStep],
+        cancel: &CancelToken,
+    ) -> ApplyOutcome {
+        self.apply_verified_on(steps, cancel, None)
+    }
+
+    /// [`Self::apply_verified`] for a tab bound to this session's database:
+    /// where [`Self::generated_bound`] puts the session back first (MySQL,
+    /// MariaDB and DuckDB), the apply does too, under the lock it holds for
+    /// the whole sequence, so an edit writes to the database its rows came
+    /// from whichever way a `USE` has moved the session since. Every other
+    /// engine that verifies an apply needs nothing put back, for the reasons
+    /// [`Self::generated_bound`] gives.
+    pub(crate) fn apply_verified_bound(
+        &self,
+        schema: Option<&str>,
+        steps: &[VerifiedStep],
+        cancel: &CancelToken,
+    ) -> ApplyOutcome {
+        self.apply_verified_on(steps, cancel, Some(schema))
+    }
+
+    /// `bound` is the schema to put the session back on first, itself `None`
+    /// for its own default, when the apply is a bound tab's.
+    fn apply_verified_on(
+        &self,
+        steps: &[VerifiedStep],
+        cancel: &CancelToken,
+        bound: Option<Option<&str>>,
+    ) -> ApplyOutcome {
+        // ponytail: `running_on` lets go of the session only once the engine
+        // has released its lock, so a Cancel in that gap reaches whatever took
+        // the session next, as before `Fetch::let_go`. Closing it means handing
+        // `let_go` to each engine's apply to call under its own lock.
+        running_on(cancel, self, |held, _| {
+            // The first ask registers the run and checks for a Cancel that came
+            // first; every later one only checks.
+            let registered = std::cell::Cell::new(false);
+            let proceed = || match registered.replace(true) {
+                false => held(),
+                true => {
+                    !cancel
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .asked
+                }
+            };
+            match self {
+                Self::Sqlite(connection) => connection.apply_verified(steps, &proceed),
+                Self::DuckDb(connection) => connection.apply_verified(steps, &proceed, bound),
+                Self::Postgres(connection) => connection.apply_verified(steps, &proceed),
+                Self::MySql(connection) => {
+                    connection.apply_verified(steps, &proceed, bound.is_some())
+                }
+                Self::SqlServer(connection) => connection.apply_verified(steps, &proceed),
+                // Each statement registers its own run in `cancel`, as `query`
+                // does, so this arm never asks `proceed`.
+                Self::MongoDb(connection) => connection.apply_verified(steps, cancel),
+                Self::Turso(_)
+                | Self::Snowflake(_)
+                | Self::ClickHouse(_)
+                | Self::Redis(_)
+                | Self::External(_) => unverifiable(),
+            }
+        })
+    }
+
     /// [`Connection::query`] on a connection of its own, opened the way this
     /// one was (its tunnel and side session shared), so the statement runs
     /// beside whatever this one is running rather than queued behind it, and
@@ -1894,6 +2302,52 @@ impl Connection {
         }
     }
 
+    /// [`Self::generated`] on a session of its own ([`Self::apart`]), for a
+    /// statement that must not run inside a transaction open on this one: a
+    /// role change, which is the server's and not the database's. It fails
+    /// rather than fall back to this session. Run under a
+    /// [`CancelToken::alongside`], a Cancel stops it there.
+    pub fn generated_apart(&self, sql: &str, cancel: &CancelToken) -> Result<QueryResult, DbError> {
+        let side = self.apart()?;
+        running_on(cancel, &side, |hold, _| match hold() {
+            true => side.generated(sql, cancel, None, None),
+            false => Err(plain_error("Cancelled before it was sent.".into())),
+        })
+    }
+
+    /// [`Self::generated_apart`] for a batch whose outcome the caller has to
+    /// tell apart: a failure says whether the side session was lost with
+    /// the batch out, when a `COMMIT` may have landed with no answer back,
+    /// rather than rolled back or never sent.
+    pub fn generated_apart_settled(&self, sql: &str, cancel: &CancelToken) -> ApartOutcome {
+        let side = match self.apart() {
+            Ok(side) => side,
+            Err(error) => return ApartOutcome::Failed(error),
+        };
+        let result = running_on(cancel, &side, |hold, _| match hold() {
+            true => side.generated(sql, cancel, None, None).map(|_| true),
+            false => Ok(false),
+        });
+        match result {
+            Ok(true) => ApartOutcome::Applied,
+            Ok(false) => ApartOutcome::Failed(plain_error("Cancelled before it was sent.".into())),
+            Err(error) if side.is_lost() => ApartOutcome::Unknown(error),
+            Err(error) => ApartOutcome::Failed(error),
+        }
+    }
+
+    /// [`Self::apart`] for reading what a file will run elsewhere: on Postgres
+    /// its `search_path` is empty, so the catalog's text names every schema
+    /// ([`postgres::Connection::alongside_unpathed`]). Every other
+    /// engine's DDL names its objects as written, whatever the session's
+    /// schema.
+    pub fn apart_unpathed(&self) -> Result<Self, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.alongside_unpathed().map(Self::Postgres),
+            _ => self.apart(),
+        }
+    }
+
     /// A session for the (connection, `database`) pair, which the connections
     /// tree reads that database's catalog over and a tab bound to it will run
     /// on. Built from this live connection -- its resolved password and its
@@ -1913,6 +2367,28 @@ impl Connection {
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
             Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Err(plain_error(
                 "This connection has no other database to open a session on.".into(),
+            )),
+        }
+    }
+
+    /// Runs the profile's gated startup `statements` now, on this session, and
+    /// keeps them for every session the driver opens beside it. Only the live
+    /// connection a user works on is handed them: a connection opened from a
+    /// [`ConnectionConfig`] alone holds no script.
+    ///
+    /// An engine without a carrier is handed none; it refuses a non-empty list
+    /// rather than drop it, so a script is never silently skipped.
+    pub fn with_startup(self, statements: Vec<String>) -> Result<Self, DbError> {
+        match self {
+            Self::Sqlite(connection) => connection.with_startup(statements).map(Self::Sqlite),
+            Self::Postgres(connection) => connection.with_startup(statements).map(Self::Postgres),
+            Self::MySql(connection) => connection.with_startup(statements).map(Self::MySql),
+            Self::SqlServer(connection) => connection.with_startup(statements).map(Self::SqlServer),
+            Self::Turso(connection) => connection.with_startup(statements).map(Self::Turso),
+            Self::DuckDb(connection) => connection.with_startup(statements).map(Self::DuckDb),
+            other if statements.is_empty() => Ok(other),
+            _ => Err(plain_error(
+                "This connection runs no startup script.".into(),
             )),
         }
     }
@@ -2015,35 +2491,41 @@ impl Connection {
     /// that there were none, with the tables already in hand after two. The
     /// explorer is worth more open and incomplete than closed and correct, so
     /// what arrives first is shown first.
-    pub fn catalog(&self) -> Result<Catalog, DbError> {
-        match self {
+    ///
+    /// Less the schemas `shown` leaves out, dropped before anything stores the
+    /// catalog.
+    pub fn catalog(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        let catalog = match self {
             Self::Postgres(connection) => connection.catalog(),
-            Self::MySql(connection) => connection.catalog(),
+            Self::MySql(connection) => connection.catalog(shown),
             Self::SqlServer(connection) => connection.catalog(),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog(),
-            Self::ClickHouse(connection) => connection.catalog(),
+            Self::ClickHouse(connection) => connection.catalog(shown),
             Self::MongoDb(connection) => connection.catalog(),
             Self::Redis(connection) => connection.catalog(),
             Self::External(connection) => connection.catalog(),
-        }
+        }?;
+        Ok(shown.narrow_catalog(catalog))
     }
 
     /// The stored functions and procedures, and the sequences of an engine
     /// that lists them, as a catalog holding nothing else, for
-    /// [`Catalog::merge`] to fold into the one already on screen.
-    pub fn routines(&self) -> Result<Catalog, DbError> {
-        match self {
+    /// [`Catalog::merge`] to fold into the one already on screen, less the
+    /// schemas `shown` leaves out: one holding only a sequence would otherwise
+    /// come back through the merge.
+    pub fn routines(&self, shown: &Shown) -> Result<Catalog, DbError> {
+        let routines = match self {
             Self::Postgres(connection) => {
                 with_sequences(Engine::Postgres, connection.routines(), || {
                     connection.sequences()
                 })
             }
             Self::MySql(connection) => {
-                with_sequences(connection.engine(), connection.routines(), || {
-                    connection.sequences()
+                with_sequences(connection.engine(), connection.routines(shown), || {
+                    connection.sequences(shown)
                 })
             }
             Self::SqlServer(connection) => {
@@ -2066,7 +2548,8 @@ impl Connection {
             Self::ClickHouse(_) => Ok(Catalog::default()),
             Self::MongoDb(connection) => connection.routines(),
             Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
-        }
+        }?;
+        Ok(shown.narrow_routines(routines))
     }
 
     /// Each table's on-disk bytes and row estimate, for [`Catalog::set_sizes`]
@@ -2078,10 +2561,14 @@ impl Connection {
     /// profile waits for. Engines whose catalog already carries sizes (SQL
     /// Server's catalog views, a column Snowflake returns anyway) return none
     /// here, as does SQLite, which keeps none.
-    pub fn sizes(&self) -> Result<Sizes, DbError> {
-        match self {
+    ///
+    /// ponytail: Postgres still measures every relation of the database before
+    /// the schemas `shown` leaves out are dropped. The ceiling is a very large
+    /// database; the upgrade is the same per-engine push-down the catalog's.
+    pub fn sizes(&self, shown: &Shown) -> Result<Sizes, DbError> {
+        let sizes = match self {
             Self::Postgres(connection) => connection.sizes(),
-            Self::MySql(connection) => connection.sizes(),
+            Self::MySql(connection) => connection.sizes(shown),
             Self::MongoDb(connection) => connection.sizes(),
             Self::SqlServer(_)
             | Self::Sqlite(_)
@@ -2089,6 +2576,48 @@ impl Connection {
             | Self::DuckDb(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
+            | Self::Redis(_)
+            | Self::External(_) => Ok(Sizes::new()),
+        }?;
+        Ok(shown.narrow_sizes(sizes))
+    }
+
+    /// The relations of `schema` alone, a schema the catalog listed as
+    /// [`Catalog::unread`], narrowed by `shown`'s table list for it, for
+    /// [`Catalog::read_relations`] to put in place. Only MySQL before 8.0
+    /// leaves a schema unread; every other connection answers none.
+    pub fn schema_relations(&self, schema: &str, shown: &Shown) -> Result<Catalog, DbError> {
+        let catalog = match self {
+            Self::MySql(connection) => connection.schema_relations(schema),
+            Self::Postgres(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_)
+            | Self::External(_) => Ok(Catalog::default()),
+        }?;
+        Ok(shown.narrow_catalog(catalog))
+    }
+
+    /// [`Self::sizes`] of the named schemas alone, server-listed names: those
+    /// a catalog with [`Catalog::unread`] schemas has read, so the numbers
+    /// never cost opening every table on the server. Only MySQL leaves a
+    /// schema unread, so only it is asked; the rest answer none.
+    pub fn sizes_of(&self, schemas: &[String]) -> Result<Sizes, DbError> {
+        match self {
+            Self::MySql(connection) => connection.sizes_of(schemas),
+            Self::Postgres(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => Ok(Sizes::new()),
         }
@@ -2114,9 +2643,10 @@ impl Connection {
         }
     }
 
-    /// The databases on the server, for a profile to be moved onto one. Empty
-    /// where [`Target::switches_database`] is false.
-    pub fn databases(&self, engine: Engine) -> Result<Databases, DbError> {
+    /// The databases on the server, for a profile to be moved onto one, less
+    /// those `shown` leaves out. Empty where [`Target::switches_database`] is
+    /// false.
+    pub fn databases(&self, engine: Engine, shown: &Shown) -> Result<Databases, DbError> {
         let mut databases = match self {
             Self::Postgres(connection) => connection.databases(),
             Self::MySql(connection) => connection.databases(),
@@ -2129,7 +2659,35 @@ impl Connection {
             Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Ok(Databases::default()),
         }?;
         databases.system_last(engine);
-        Ok(databases)
+        Ok(shown.narrow_databases(databases))
+    }
+
+    /// The databases the connections tree draws when nothing is filtered,
+    /// which the filter picker lists and a filtered catalog counts against.
+    /// Where the catalog lists databases as schemas, these are the ones
+    /// holding something it reads, the server's own left out. Elsewhere they
+    /// are every database [`Self::databases`] lists, unnarrowed.
+    ///
+    /// ponytail: where the catalog lists databases as schemas, an empty
+    /// database is not listed, since the tree draws none, so the picker's total
+    /// stays the connection row's and the database cannot be ticked before it
+    /// holds something, though a name typed in the pattern field still covers
+    /// it. The upgrade is drawing empty databases in the tree, which would
+    /// change the unfiltered count.
+    pub fn catalog_databases(&self, engine: Engine) -> Result<Databases, DbError> {
+        match self {
+            Self::MySql(connection) => connection.catalog_databases(),
+            Self::ClickHouse(connection) => connection.catalog_databases(),
+            Self::Postgres(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_)
+            | Self::External(_) => self.databases(engine, &Shown::everything()),
+        }
     }
 
     /// Make `schema` the first place unqualified names resolve in every
@@ -2174,6 +2732,7 @@ impl Connection {
         match self {
             Self::Postgres(connection) => connection.current_schema(),
             Self::DuckDb(connection) => Some(connection.current_schema()),
+            Self::SqlServer(connection) => connection.current_schema(),
             _ => None,
         }
     }
@@ -2249,6 +2808,69 @@ impl Connection {
         }
     }
 
+    /// The server's logins and roles and who belongs to whom. Asked only
+    /// where [`Target::manages_roles`] or the target lists roles, on a
+    /// connection from [`Connection::apart`]. A login that may not list
+    /// accounts gets [`roles::Roles::denied`], not an error.
+    pub fn roles(&self) -> Result<roles::Roles, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.roles(),
+            Self::MySql(connection) => connection.roles(),
+            _ => Err(plain_error("This connection lists no roles.".into())),
+        }
+    }
+
+    /// Who holds which privilege on the relation or sequence `schema.name`.
+    pub fn object_grants(&self, schema: &str, name: &str) -> Result<roles::ObjectGrants, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.object_grants(schema, name),
+            Self::MySql(connection) => connection.object_grants(schema, name),
+            _ => Err(plain_error("This connection lists no grants.".into())),
+        }
+    }
+
+    /// What the role `name` can reach in the connection's database; on
+    /// MySQL and MariaDB, in every database, whose name each entry carries.
+    pub fn role_reach(&self, name: &str) -> Result<roles::Reach, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.role_reach(name),
+            Self::MySql(connection) => connection.role_reach(name),
+            _ => Err(plain_error("This connection lists no grants.".into())),
+        }
+    }
+
+    /// What the role `name` holds on every database of the server, read in
+    /// the connection's own: the catalogs it reads are shared. On MySQL and
+    /// MariaDB it says what is inside each database too
+    /// ([`roles::DatabaseAccess::inside`]).
+    pub fn role_access(&self, name: &str) -> Result<roles::RoleAccess, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.role_access(name),
+            Self::MySql(connection) => connection.role_access(name),
+            _ => Err(plain_error("This connection lists no grants.".into())),
+        }
+    }
+
+    /// What the role `name` holds on the schemas and relations of the
+    /// connection's database. Postgres only: MySQL's comes with
+    /// [`Self::role_access`].
+    pub fn role_grants(&self, name: &str) -> Result<roles::RoleGrants, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.role_grants(name),
+            Self::MySql(connection) => connection.role_grants(name),
+            _ => Err(plain_error("This connection lists no grants.".into())),
+        }
+    }
+
+    /// The audit lists of the Users and roles tab's Reports.
+    pub fn role_reports(&self, roles: &roles::Roles) -> Result<roles::Reports, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.role_reports(roles),
+            Self::MySql(connection) => connection.role_reports(roles),
+            _ => Err(plain_error("This connection lists no roles.".into())),
+        }
+    }
+
     /// Whether [`Self::schema_graph`] answers on this connection: what
     /// `target`, the profile's, says for a built-in driver, and for a plugin
     /// whether it offered `graph` when it opened, which `target` cannot know.
@@ -2300,6 +2922,40 @@ impl Connection {
             | Self::External(_) => Err(plain_error(
                 "This connection lists no sequences to show a definition of.".into(),
             )),
+        }
+    }
+
+    /// A table's DDL for a schema export. An engine that adds its foreign keys
+    /// after the rows gets them as statements of their own; every other
+    /// engine's is [`Connection::ddl`] whole, its keys declared with the table.
+    pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
+        let apart = |engine: Engine| {
+            engine
+                .spec()
+                .abilities
+                .exports_schema
+                .is_some_and(|export| export.foreign_keys == spec::ForeignKeyReplay::AddedAfterRows)
+        };
+        match self {
+            Self::Postgres(connection) if apart(Engine::Postgres) => {
+                connection.export_ddl(schema, relation)
+            }
+            Self::SqlServer(connection) if apart(Engine::SqlServer) => {
+                connection.export_ddl(schema, relation)
+            }
+            _ => Ok(ExportDdl {
+                create: self.ddl(schema, relation, RelationKind::Table)?,
+                foreign_keys: Vec::new(),
+            }),
+        }
+    }
+
+    /// The sequences the columns of `tables` own, for a schema export. Only
+    /// Postgres has them to bring back.
+    pub fn export_sequences(&self, schema: &str, tables: &[String]) -> Result<Sequences, DbError> {
+        match self {
+            Self::Postgres(connection) => connection.export_sequences(schema, tables),
+            _ => Ok(Sequences::default()),
         }
     }
 
@@ -2376,6 +3032,31 @@ impl Connection {
         }
     }
 
+    /// One round trip on this session, so an idle cut-off between here and the
+    /// server does not close it. Returns at once, sending nothing, when a
+    /// statement holds the session, and is a no-op on an engine with no
+    /// long-lived session to keep (`Target::keeps_alive`). The error is a
+    /// session that did not answer.
+    ///
+    /// `idle` is asked once a session that runs a statement to answer is
+    /// held: one a transaction was opened on since the round was set is left
+    /// alone. MySQL's ping and Redis's are no statement and take no snapshot.
+    pub fn ping(&self, idle: &dyn Fn() -> bool) -> Result<(), DbError> {
+        match self {
+            Self::Postgres(connection) => connection.ping(idle),
+            Self::MySql(connection) => connection.ping(),
+            Self::SqlServer(connection) => connection.ping(idle),
+            Self::Redis(connection) => connection.ping(),
+            Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::External(_) => Ok(()),
+        }
+    }
+
     /// Ask the server to hold this session to reads, or let go of that hold.
     ///
     /// Defence in depth, not a privilege boundary: this is a session setting,
@@ -2406,8 +3087,15 @@ impl Connection {
         let Some(statement) = read_only_statement(engine, read_only) else {
             return Ok(());
         };
-        self.query(statement, &CancelToken::default(), Fetch::default())
-            .map(|_| ())
+        self.query(statement, &CancelToken::default(), Fetch::default())?;
+        // Every session the driver opens or resets from here on takes it
+        // before the startup script replays.
+        match self {
+            Self::Postgres(connection) => connection.remember_hold(read_only),
+            Self::MySql(connection) => connection.remember_hold(read_only),
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The database the driver says it reached, where a plugin driver
@@ -2758,6 +3446,10 @@ pub struct Databases {
     pub names: Vec<String>,
     /// The one this connection is in. MySQL can be in none.
     pub current: Option<String>,
+    /// How many names the include filter left out of `names`. Set only by
+    /// [`Shown::narrow_databases`], so zero is also what an unfiltered read
+    /// says.
+    pub left_out: usize,
 }
 
 impl Databases {
@@ -2785,9 +3477,89 @@ pub struct Catalog {
     /// move the session it is read on off the one the profile picked:
     /// DuckDB's `USE`. None where the profile says which.
     pub database: Option<String>,
+    /// How many schemas, or databases where the catalog lists databases as
+    /// schemas, the include filter dropped. Set only by the narrowing, so
+    /// [`Catalog::merge`] and [`Catalog::set_sizes`] leave it alone.
+    pub left_out: usize,
+    /// The relations a schema's table list left out of `schemas`, by schema
+    /// name: the name and kind of each that stands alone (a partition goes
+    /// with its parent and is not listed). Set only by the narrowing, so
+    /// [`Catalog::merge`] and [`Catalog::set_sizes`] leave it alone.
+    ///
+    /// A deliberate exception to "nothing stores an unnarrowed answer": the
+    /// relations of a schema are read whole on every engine anyway, so keeping
+    /// their names costs no read, and the filter picker lists them so a hidden
+    /// table can be ticked again without a second one. The names live here,
+    /// apart from `schemas`, so nothing that offers objects (the tree,
+    /// completion, Go to Object) can see them.
+    pub hidden_relations: std::collections::HashMap<String, Vec<(String, RelationKind)>>,
+    /// The schemas listed with their relations not read yet, by name, each
+    /// with why its last read failed, where one did. Only a catalog that lists
+    /// databases as schemas on a server where reading every database's
+    /// relations at once opens every table (MySQL before 8.0) leaves any: the
+    /// connection's own database is read, and another when its row is opened
+    /// ([`Connection::schema_relations`], [`Catalog::read_relations`]). Set
+    /// only by the engine's read, so [`Catalog::merge`], [`Catalog::set_sizes`]
+    /// and the narrowing leave it alone.
+    pub unread: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// The relations of one schema, as the table filter splits them: those the
+/// tree shows and those its table list left out, each name with its kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelationNames {
+    pub shown: Vec<(String, RelationKind)>,
+    pub hidden: Vec<(String, RelationKind)>,
+}
+
+impl RelationNames {
+    /// How many relations the schema holds with no table list: what a count
+    /// of `N of M` is out of.
+    pub fn total(&self) -> usize {
+        self.shown.len() + self.hidden.len()
+    }
 }
 
 impl Catalog {
+    /// What the catalog holds of `schema`'s relations, shown and hidden, for
+    /// the picker. Partitions are not listed: the filter treats one as part of
+    /// its parent. Empty for a schema the catalog does not have.
+    pub fn relations_of(&self, schema: &str) -> RelationNames {
+        let Some(found) = self.schemas.iter().find(|found| found.name == schema) else {
+            return RelationNames::default();
+        };
+        let listed: std::collections::HashSet<&str> = found
+            .relations
+            .iter()
+            .map(|relation| relation.name.as_str())
+            .collect();
+        RelationNames {
+            shown: found
+                .relations
+                .iter()
+                // A parent the catalog did not list leaves its partition
+                // standing alone, as the tree draws it.
+                .filter(|relation| {
+                    !relation
+                        .partition_of
+                        .as_deref()
+                        .is_some_and(|parent| listed.contains(parent))
+                })
+                .map(|relation| (relation.name.clone(), relation.kind))
+                .collect(),
+            hidden: self
+                .hidden_relations
+                .get(schema)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// How many relations of `schema` its table list left out.
+    pub fn hidden_in(&self, schema: &str) -> usize {
+        self.hidden_relations.get(schema).map_or(0, Vec::len)
+    }
+
     /// Fold a later half into this one: the routines and sequences of a schema
     /// already here join it, and a schema that holds only those is added in its
     /// place.
@@ -2829,6 +3601,42 @@ impl Catalog {
                 None => self.schemas.push(schema),
             }
         }
+    }
+
+    /// The relations a read of `schema` alone found ([`Self::unread`]), put on
+    /// the schema of that name here with what its table list hid, and the
+    /// schema no longer unread. Its routines, sequences and sizes stay. A
+    /// schema not here goes on the end, as [`Self::merge`] adds one.
+    pub fn read_relations(&mut self, schema: &str, mut read: Self) {
+        self.unread.remove(schema);
+        if let Some(hidden) = read.hidden_relations.remove(schema) {
+            self.hidden_relations.insert(schema.to_string(), hidden);
+        }
+        let relations = read
+            .schemas
+            .into_iter()
+            .find(|found| found.name == schema)
+            .map(|found| found.relations)
+            .unwrap_or_default();
+        match self.schemas.iter_mut().find(|found| found.name == schema) {
+            Some(existing) => existing.relations = relations,
+            None => self.schemas.push(Schema {
+                name: schema.to_string(),
+                relations,
+                routines: Vec::new(),
+                sequences: Vec::new(),
+            }),
+        }
+    }
+
+    /// The schemas whose relations were read, which is every one but those
+    /// [`Self::unread`] names.
+    pub fn read_schemas(&self) -> Vec<String> {
+        self.schemas
+            .iter()
+            .filter(|schema| !self.unread.contains_key(&schema.name))
+            .map(|schema| schema.name.clone())
+            .collect()
     }
 
     /// Put each schema's sequences on the schema of that name here, pushing a
@@ -3061,6 +3869,12 @@ pub struct QueryResult {
     /// Why these rows cannot be written back, where the engine knows and the
     /// user would otherwise be told only that the row has no primary key.
     pub read_only_reason: Option<String>,
+    /// Whether a transaction is open on the session once the submission ran,
+    /// where the engine says so exactly: SQLite's and Turso's autocommit
+    /// flag, which a `RELEASE` of a savepoint an earlier submission opened
+    /// clears without any statement of this one reading as an end. `None`
+    /// where the engine cannot say.
+    pub transaction_open: Option<bool>,
     /// The submission's result sets after this one, in order.
     ///
     /// One level deep and never a tree: a nested `rest` is always empty,
@@ -3082,6 +3896,21 @@ pub enum Stopped {
     AtLimit,
     /// The user cancelled it part way.
     Cancelled,
+}
+
+/// The statements a file opens and closes with to write rows past the
+/// foreign keys, on an engine whose schema export turns its checks off
+/// ([`ForeignKeyReplay::ChecksOff`]). The pair saves and restores the
+/// session's own setting, so a session that had checks off is not left with
+/// them on.
+pub fn checks_off(engine: Engine) -> Option<(&'static str, &'static str)> {
+    match engine {
+        Engine::MySql | Engine::MariaDb => Some((
+            "SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0;",
+            "SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;",
+        )),
+        _ => None,
+    }
 }
 
 /// How many of a failed statement's own writes stay applied: the documents an
@@ -3128,7 +3957,7 @@ impl<'a> Fetch<'a> {
     fn hold(&self) -> Result<LetGo<'a>, DbError> {
         match self.held.is_none_or(|held| held()) {
             true => Ok(LetGo(self.let_go)),
-            false => Err(plain_error("Cancelled before it was sent.".into())),
+            false => Err(plain_error(CANCELLED_UNSENT.into())),
         }
     }
 }
@@ -3405,6 +4234,17 @@ pub enum UpdateSpelling {
     AlterUpdate,
 }
 
+/// How a batch run on a side session of its own ended.
+#[derive(Debug)]
+pub enum ApartOutcome {
+    Applied,
+    /// The server refused it, or it was never sent: nothing of it applied.
+    Failed(DbError),
+    /// The session was lost with the batch out: whether it committed is not
+    /// known.
+    Unknown(DbError),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbError {
     pub message: String,
@@ -3462,7 +4302,531 @@ pub(super) fn assemble_sequences(result: QueryResult) -> Result<Catalog, DbError
     Ok(Catalog {
         schemas,
         database: None,
+        ..Default::default()
     })
+}
+
+/// What one statement of a verified apply writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepKind {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl StepKind {
+    /// The keyword a generated statement of this kind opens with.
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// One column of a row as it was fetched: the text the grid held, by the real
+/// column's name and not by position, copied by value when the review was
+/// written, since an in-memory sort can move rows while a review is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FetchedCell {
+    pub column: String,
+    /// `None` for a NULL.
+    pub text: Option<String>,
+    /// The cell's own type where the result types each cell, as MongoDB's
+    /// does; `None` on every SQL engine, whose columns are typed whole.
+    pub cell_type: Option<String>,
+    /// The fetched column's [`Column::data_type`]. Never compared: an arm
+    /// reads it to render a re-read's cell as the grid rendered the fetch's.
+    pub column_type: Option<String>,
+}
+
+/// One statement of a verified apply, with what proves the row it writes is
+/// still the row the user read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedStep {
+    /// One statement [`crate::sql::generated_writes`] cut out of the gated
+    /// text, without its bracket.
+    pub sql: String,
+    pub kind: StepKind,
+    /// The read of the row an `UPDATE` or a `DELETE` names, taken inside the
+    /// apply's transaction before any write ([`crate::sql::row_reread`]).
+    /// `None` for an `INSERT`, which has no row to read.
+    pub reread: Option<String>,
+    /// The row as it was fetched, empty for an `INSERT`.
+    pub before: Vec<FetchedCell>,
+    /// A read of the row, run after this statement's write inside the same
+    /// transaction, so a Row-mode send shows what the server now holds.
+    pub read_back: Option<String>,
+    /// Whether the row is named by its key, so a second read that finds
+    /// nothing proves it gone. A row named by every value is not: an earlier
+    /// write that changed one of its values also empties that read.
+    pub by_key: bool,
+}
+
+/// Where a verified apply stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApplyStage {
+    Begin,
+    Reread(usize),
+    Write(usize),
+    /// The second read of a `DELETE`'s row that counted none.
+    Confirm(usize),
+    ReadBack(usize),
+    Commit,
+    /// MongoDB: write `step` was sent and nothing came back to say whether it
+    /// applied: the connection failed, or a Cancel or the statement timeout
+    /// stopped it on its way.
+    Unanswered(usize),
+    /// MongoDB: write `step` applied, and its write concern failed.
+    Concern(usize),
+}
+
+/// How a row differs from the row as it was fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drift {
+    /// It is there, and a column differs or is missing.
+    Changed,
+    /// The re-read returned no row.
+    Gone,
+    /// The re-read returned this many rows, where one was named.
+    Ambiguous(usize),
+}
+
+/// What a statement of a verified apply is, handed to the arm's statement
+/// closure with the statement so an arm reads a write's count by its kind and
+/// leaves a bracket's or a read's alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sending {
+    /// The apply's opening bracket. Before sending it the arm asks its server,
+    /// on the session it holds, whether a transaction is already open there,
+    /// and fails with [`in_a_transaction`] rather than open one inside it.
+    Open,
+    Bracket,
+    /// The apply's `ROLLBACK` failed. The arm makes sure the session is left
+    /// in no transaction of the apply's: it ends one still open, resetting
+    /// the session where it cannot, and answers `Ok` once none is left.
+    Abandon,
+    Read,
+    Write(StepKind),
+    /// A read of the server's catalog the apply asks inside its transaction
+    /// ([`rewrites::probe`]): sent as it is, untyped and unpaged.
+    Catalog,
+}
+
+/// What a verified apply came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ApplyOutcome {
+    /// Every statement counted the one row it was written for, and the
+    /// transaction committed. `affected` is the rows written, all together.
+    /// `read_backs` are the read-backs of the steps that had one, each with
+    /// its step's index, in step order: what the rows hold once written, read
+    /// inside the transaction that wrote them.
+    Applied {
+        affected: u64,
+        read_backs: Vec<(usize, QueryResult)>,
+    },
+    /// No write was sent: these steps' rows are not the rows that were read.
+    Drifted(Vec<(usize, Drift)>),
+    /// A statement counted another number of rows than the one it names; the
+    /// whole sequence was rolled back. An `UPDATE` and an `INSERT` must count
+    /// one. A `DELETE` must count one, or none when its row is named by its key
+    /// ([`VerifiedStep::by_key`]) and a second read of it inside the
+    /// transaction finds it gone, which an earlier `DELETE` of the draft
+    /// taking it along would leave; none with the row still there, or with the
+    /// row named by every value, is a statement something skipped. `count` is
+    /// `None` when the driver gave no count at all.
+    ///
+    /// The count is the server's own for that statement, and SQLite's
+    /// `changes()` excludes what a trigger or a foreign key wrote, so a
+    /// trigger's own writes never raise a count.
+    ///
+    /// MongoDB has no transaction to roll back. There, a `Miscounted` and a
+    /// `Failed` at [`ApplyStage::Write`], [`ApplyStage::Unanswered`],
+    /// [`ApplyStage::Concern`] or [`ApplyStage::ReadBack`] mean the steps
+    /// before `step` (or, at a write concern or a read-back, up to and including
+    /// it) were applied and none after it was sent; `Drifted` and a `Failed`
+    /// at [`ApplyStage::Begin`] or [`ApplyStage::Reread`] wrote nothing. It
+    /// never answers `Unknown`: there is no `COMMIT` to lose.
+    Miscounted { step: usize, count: Option<u64> },
+    /// The server refused something before `COMMIT`, or the apply refused to
+    /// send: nothing the apply opened stayed applied.
+    ///
+    /// On MongoDB, which has no transaction to roll back, that is not so:
+    /// see [`ApplyOutcome::Miscounted`]. A write the server answered with a
+    /// refusal there ([`ApplyStage::Write`]) applied nothing; one nothing
+    /// answered ([`ApplyStage::Unanswered`]) may have, so the workspace takes
+    /// its outcome as unknown until the rows are read again.
+    Failed { stage: ApplyStage, error: DbError },
+    /// `COMMIT` was sent and its answer did not come back: whether it landed
+    /// is not known.
+    Unknown(DbError),
+}
+
+/// Compares the row as it was fetched with the row read again.
+///
+/// The re-read must hold exactly one row: none is [`Drift::Gone`], more is
+/// [`Drift::Ambiguous`]. Each fetched cell is matched to the re-read's column
+/// of the same name, never by position, and compared whole and byte for byte:
+/// NULL equals NULL and nothing else, and no trimming, case folding or number
+/// form is applied, so a difference the user cannot see still refuses. A cell
+/// the re-read lacks is a difference, a column the fetch did not hold is not
+/// compared, and a cell `skipped` names is left out. Where both sides type the
+/// cell, a different type is a different value.
+pub(crate) fn drift(
+    before: &[FetchedCell],
+    reread: &QueryResult,
+    skipped: impl Fn(&FetchedCell) -> bool,
+) -> Option<Drift> {
+    match reread.rows.as_slice() {
+        [] => return Some(Drift::Gone),
+        [_] => {}
+        rows => return Some(Drift::Ambiguous(rows.len())),
+    }
+    let row = &reread.rows[0];
+    let changed = before.iter().filter(|cell| !skipped(cell)).any(|cell| {
+        let Some(col) = reread
+            .columns
+            .iter()
+            .position(|column| column.name == cell.column)
+        else {
+            return true;
+        };
+        let typed = reread.cell_types.first().and_then(|types| types.get(col));
+        row.get(col) != cell.text.as_deref()
+            || cell
+                .cell_type
+                .as_deref()
+                .zip(typed)
+                .is_some_and(|(fetched, now)| fetched != *now)
+    });
+    changed.then_some(Drift::Changed)
+}
+
+/// The sequence of a verified apply, held on one session: every re-read, then
+/// the compare, then each write with its count, then `COMMIT`. The one place
+/// its rules live; an arm hands it closures over the session it already holds.
+///
+/// It opens a transaction of its own and every exit before `COMMIT` sends
+/// `ROLLBACK`, so nothing it opened stays half applied. Never inside the
+/// user's: the caller refuses an apply while one is open on the connection, as
+/// the statements it ran read, and the arm asks the server itself before it
+/// sends the opening bracket ([`Sending::Open`]), under the lock it holds.
+///
+/// Every statement is gated again here, whoever built the steps: each write by
+/// [`crate::sql::is_generated_write_on`] as the one statement it must be, each
+/// re-read as the very [`crate::sql::row_reread`] of its write, and each
+/// read-back as its [`crate::sql::row_read`], before anything is sent.
+///
+/// `send` runs one statement on the held session. `proceed` is asked before
+/// each statement and says no once a Cancel has come. `skipped` and `lost` are
+/// the arm's: a fetched cell the grid rendered after the fetch and so cannot
+/// be compared, and whether an error at `COMMIT` means the session is gone.
+///
+/// Every re-read runs before the first write, so the draft's own cascades and
+/// triggers do not show as drift.
+///
+/// That leaves the window between a step's re-read and its write spanning the
+/// rest of the re-reads and the writes before it, many round trips on a long
+/// draft. The arms close it where their server can:
+/// Postgres opens the apply `REPEATABLE READ`, so a write to a row another
+/// transaction changed since the snapshot fails with 40001; MySQL and MariaDB
+/// open it `SERIALIZABLE`, so each re-read holds a shared lock on its rows to
+/// the `COMMIT`; SQL Server runs each re-read `REPEATABLE READ`, which does
+/// the same. SQLite has one writer, and its re-read's lock, or in WAL a write
+/// on a snapshot another has moved past, keeps the window shut; DuckDB fails a
+/// write that conflicts with a commit since its snapshot. There is no `FOR
+/// UPDATE` on the re-read: the pinned grammar cannot parse it.
+pub(super) fn run_verified(
+    engine: Engine,
+    steps: &[VerifiedStep],
+    send: &mut dyn FnMut(&str, Sending) -> Result<QueryResult, DbError>,
+    proceed: &dyn Fn() -> bool,
+    skipped: &dyn Fn(&FetchedCell) -> bool,
+    lost: &dyn Fn(&DbError) -> bool,
+) -> ApplyOutcome {
+    let refused = |message: &str| ApplyOutcome::Failed {
+        stage: ApplyStage::Begin,
+        error: plain_error(message.into()),
+    };
+    if steps.is_empty() {
+        return refused("There are no statements to apply.");
+    }
+    for step in steps {
+        let writes_one = matches!(
+            crate::sql::generated_writes(engine, &step.sql).as_deref(),
+            Some([one]) if *one == step.sql
+        );
+        let names_kind = step
+            .sql
+            .get(..step.kind.keyword().len())
+            .is_some_and(|word| word.eq_ignore_ascii_case(step.kind.keyword()));
+        // Each read is the one cut from this step's own statement, not just
+        // some read dbdelve could have written: one of another row would
+        // compare that row and write this one.
+        let reads = match (step.kind, &step.reread) {
+            (StepKind::Insert, None) => true,
+            (StepKind::Insert, Some(_)) | (StepKind::Update | StepKind::Delete, None) => false,
+            (StepKind::Update | StepKind::Delete, Some(read)) => {
+                crate::sql::row_reread(engine, &step.sql).as_deref() == Some(read.as_str())
+            }
+        };
+        let reads_back = step
+            .read_back
+            .as_deref()
+            .is_none_or(|read| crate::sql::row_read(engine, &step.sql).as_deref() == Some(read));
+        if !writes_one || !names_kind || !reads || !reads_back {
+            return refused(
+                "dbdelve refused to run a statement it wrote itself: the draft and its \
+                 statements do not match.",
+            );
+        }
+    }
+    // Statements go one at a time, so even an engine whose one submission is
+    // atomic (`Engine::transaction_start` answers `None` there) needs a `BEGIN`.
+    let opening = engine.transaction_start().unwrap_or("BEGIN");
+    if !crate::sql::is_transaction_bracket(opening) {
+        return refused("The apply could not be verified on this connection.");
+    }
+
+    if !proceed() {
+        return ApplyOutcome::Failed {
+            stage: ApplyStage::Begin,
+            error: plain_error("Cancelled before it was sent.".into()),
+        };
+    }
+    // A failed opening sends no `ROLLBACK`: when it failed because a
+    // transaction was already open, that transaction is the user's.
+    if let Err(error) = send(opening, Sending::Open) {
+        return ApplyOutcome::Failed {
+            stage: ApplyStage::Begin,
+            error,
+        };
+    }
+    // A panic part way, in an arm's `send` or here, would leave the session
+    // inside the apply's transaction, holding its locks until it closes: it is
+    // rolled back first, and the panic then goes on its way.
+    let sequence = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        opened(engine, steps, &mut *send, proceed, skipped, lost)
+    }));
+    match sequence {
+        Ok(outcome) => outcome,
+        Err(panic) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| roll_back(send)));
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+/// [`run_verified`] once its transaction is open: the re-reads, the compare,
+/// the writes and `COMMIT`, every exit before it rolling back.
+fn opened(
+    engine: Engine,
+    steps: &[VerifiedStep],
+    send: &mut dyn FnMut(&str, Sending) -> Result<QueryResult, DbError>,
+    proceed: &dyn Fn() -> bool,
+    skipped: &dyn Fn(&FetchedCell) -> bool,
+    lost: &dyn Fn(&DbError) -> bool,
+) -> ApplyOutcome {
+    let cancelled = || plain_error("Cancelled before it was sent.".into());
+
+    if let Some(error) = moved_under(engine, steps, send) {
+        roll_back(send);
+        return ApplyOutcome::Failed {
+            stage: ApplyStage::Begin,
+            error,
+        };
+    }
+
+    let mut drifted = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let Some(read) = &step.reread else {
+            continue;
+        };
+        if !proceed() {
+            roll_back(send);
+            return ApplyOutcome::Failed {
+                stage: ApplyStage::Reread(index),
+                error: cancelled(),
+            };
+        }
+        match send(read, Sending::Read) {
+            Ok(result) => {
+                drifted.extend(drift(&step.before, &result, skipped).map(|drift| (index, drift)))
+            }
+            Err(error) => {
+                roll_back(send);
+                return ApplyOutcome::Failed {
+                    stage: ApplyStage::Reread(index),
+                    error,
+                };
+            }
+        }
+    }
+    if !drifted.is_empty() {
+        roll_back(send);
+        return ApplyOutcome::Drifted(drifted);
+    }
+
+    let (mut affected, mut read_backs) = (0, Vec::new());
+    for (index, step) in steps.iter().enumerate() {
+        if !proceed() {
+            roll_back(send);
+            return ApplyOutcome::Failed {
+                stage: ApplyStage::Write(index),
+                error: cancelled(),
+            };
+        }
+        let count = match send(&step.sql, Sending::Write(step.kind)) {
+            Ok(result) => result.rows_affected,
+            Err(error) => {
+                roll_back(send);
+                return ApplyOutcome::Failed {
+                    stage: ApplyStage::Write(index),
+                    error,
+                };
+            }
+        };
+        let counted = match (step.kind, count) {
+            (_, Some(1)) => true,
+            // A `DELETE` an earlier one of the draft took the row of counts
+            // none, and so does one something skipped. The second read of its
+            // row tells them apart: "cascaded" is observed, not inferred. Only
+            // for a row named by its key: one named by every value reads as
+            // gone once an earlier write changed any of them.
+            (StepKind::Delete, Some(0)) if step.by_key => {
+                let Some(read) = &step.reread else {
+                    roll_back(send);
+                    return ApplyOutcome::Miscounted { step: index, count };
+                };
+                if !proceed() {
+                    roll_back(send);
+                    return ApplyOutcome::Failed {
+                        stage: ApplyStage::Confirm(index),
+                        error: cancelled(),
+                    };
+                }
+                match send(read, Sending::Read) {
+                    Ok(result) => result.rows.is_empty(),
+                    Err(error) => {
+                        roll_back(send);
+                        return ApplyOutcome::Failed {
+                            stage: ApplyStage::Confirm(index),
+                            error,
+                        };
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !counted {
+            roll_back(send);
+            return ApplyOutcome::Miscounted { step: index, count };
+        }
+        affected += count.unwrap_or_default();
+        if let Some(read) = &step.read_back {
+            if !proceed() {
+                roll_back(send);
+                return ApplyOutcome::Failed {
+                    stage: ApplyStage::ReadBack(index),
+                    error: cancelled(),
+                };
+            }
+            match send(read, Sending::Read) {
+                Ok(result) => read_backs.push((index, result)),
+                Err(error) => {
+                    roll_back(send);
+                    return ApplyOutcome::Failed {
+                        stage: ApplyStage::ReadBack(index),
+                        error,
+                    };
+                }
+            }
+        }
+    }
+
+    // A Cancel that came after the last write still stops the commit.
+    if !proceed() {
+        roll_back(send);
+        return ApplyOutcome::Failed {
+            stage: ApplyStage::Commit,
+            error: cancelled(),
+        };
+    }
+    if let Err(error) = send("COMMIT", Sending::Bracket) {
+        if lost(&error) {
+            return ApplyOutcome::Unknown(error);
+        }
+        roll_back(send);
+        return ApplyOutcome::Failed {
+            stage: ApplyStage::Commit,
+            error,
+        };
+    }
+    ApplyOutcome::Applied {
+        affected,
+        read_backs,
+    }
+}
+
+/// Why the apply is refused before any re-read, when a step names its row by
+/// every value after an earlier write that something on the server could
+/// follow with a rewrite of that row's table ([`rewrites::probe`]): another
+/// row moved onto exactly those values would be counted as the step's one.
+/// A key names the same row however the others move, and a first step writes
+/// before anything else could, so neither is asked about.
+fn moved_under(
+    engine: Engine,
+    steps: &[VerifiedStep],
+    send: &mut dyn FnMut(&str, Sending) -> Result<QueryResult, DbError>,
+) -> Option<DbError> {
+    let refused = || plain_error(KEYLESS_AFTER_A_WRITE.into());
+    for (index, step) in steps.iter().enumerate().skip(1) {
+        if step.by_key || !matches!(step.kind, StepKind::Update | StepKind::Delete) {
+            continue;
+        }
+        let Some(later) = crate::sql::written_table(engine, &step.sql) else {
+            return Some(refused());
+        };
+        let mut earlier: Vec<Vec<String>> = Vec::new();
+        for before in &steps[..index] {
+            let Some(table) = crate::sql::written_table(engine, &before.sql) else {
+                return Some(refused());
+            };
+            if !earlier.contains(&table) {
+                earlier.push(table);
+            }
+        }
+        match rewrites::probe(engine, &later, &earlier) {
+            rewrites::Probe::Never => {}
+            rewrites::Probe::Unknown => return Some(refused()),
+            rewrites::Probe::Ask(read) => match send(&read, Sending::Catalog) {
+                Ok(found) if found.rows.is_empty() => {}
+                Ok(_) => return Some(refused()),
+                Err(error) => return Some(error),
+            },
+        }
+    }
+    None
+}
+
+/// Why a draft that writes a row of a table without a primary key after
+/// another write is refused unsent, where a trigger, a rule or a cascading
+/// foreign key could have moved rows under it.
+pub(crate) const KEYLESS_AFTER_A_WRITE: &str = "Nothing was applied. A row of a table without \
+     a primary key is named by its values, and a trigger or a cascading foreign key fired by an \
+     earlier change of this draft could give another row those values. Apply its changes one \
+     row at a time.";
+
+/// Ends the transaction a verified apply opened. Its error is not the apply's
+/// to report: the session it would have ended may be the thing that failed.
+/// When it fails, the arm is asked to make sure the session holds nothing of
+/// the apply's ([`Sending::Abandon`]), resetting it if it must, so a later
+/// `COMMIT` of the user's cannot land the apply's writes.
+fn roll_back(send: &mut dyn FnMut(&str, Sending) -> Result<QueryResult, DbError>) {
+    if send("ROLLBACK", Sending::Bracket).is_err() {
+        let _ = send("ROLLBACK", Sending::Abandon);
+    }
 }
 
 pub(super) fn assemble_catalog(
@@ -3515,6 +4879,7 @@ pub(super) fn assemble_catalog(
     Ok(Catalog {
         schemas: schemas.into_values().collect(),
         database: None,
+        ..Default::default()
     })
 }
 
@@ -3589,6 +4954,62 @@ pub(super) fn assemble_structure(
     }
 
     Ok(structure)
+}
+
+/// The sequences a schema export has to bring back with its tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sequences {
+    /// `CREATE SEQUENCE`, written before the tables whose defaults name them.
+    pub before_tables: Vec<String>,
+    /// `ALTER TABLE … ALTER COLUMN … SET`, which gives an identity column's
+    /// sequence the options its `CREATE TABLE` does not name, before any row.
+    pub identity: Vec<String>,
+    /// `ALTER SEQUENCE … OWNED BY`, which ties each to the column the
+    /// structure creates.
+    pub owned_by: Vec<String>,
+    /// `setval`, which sets each where it stood when it was read.
+    pub values: Vec<String>,
+    /// Sequences the role may not read where they stand, by qualified name,
+    /// which no `setval` can be written for.
+    pub unreadable: Vec<String>,
+}
+
+/// A table's DDL for a schema export: `create` without the foreign keys an
+/// engine adds after the rows, and those keys as statements of their own.
+pub struct ExportDdl {
+    pub create: String,
+    pub foreign_keys: Vec<String>,
+}
+
+/// The structure without its foreign keys, and each as an `ALTER TABLE` that
+/// adds it back once every table it might point at exists.
+pub(super) fn split_foreign_keys(
+    engine: Engine,
+    schema: &str,
+    relation: &str,
+    structure: &Structure,
+) -> (Structure, Vec<String>) {
+    let (keys, rest): (Vec<_>, Vec<_>) = structure
+        .constraints
+        .iter()
+        .cloned()
+        .partition(|constraint| constraint.definition.starts_with("FOREIGN KEY"));
+    let statements = keys
+        .iter()
+        .map(|key| {
+            format!(
+                "ALTER TABLE {} ADD CONSTRAINT {} {};",
+                engine.qualified(schema, relation),
+                engine.quote_identifier(&key.name),
+                key.definition
+            )
+        })
+        .collect();
+    let structure = Structure {
+        constraints: rest,
+        ..structure.clone()
+    };
+    (structure, statements)
 }
 
 /// `{head} (columns, constraints){tail};` written back out of a loaded
@@ -3794,6 +5215,18 @@ pub(super) fn structure_sql(
     schema: &str,
     relation: &str,
 ) -> String {
+    structure_sql_quoted(template, schema, relation, |value| {
+        engine.quote_literal(value)
+    })
+}
+
+/// [`structure_sql`] with each name written by `quote`.
+pub(super) fn structure_sql_quoted(
+    template: &str,
+    schema: &str,
+    relation: &str,
+    quote: impl Fn(&str) -> String,
+) -> String {
     let mut sql = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find('{') {
@@ -3808,17 +5241,52 @@ pub(super) fn structure_sql(
             rest = &rest[1..];
             continue;
         };
-        sql.push_str(&engine.quote_literal(value));
+        sql.push_str(&quote(value));
         rest = &rest[placeholder.len()..];
     }
     sql.push_str(rest);
     sql
 }
 
+/// `value` as a Postgres string literal that reads the same whatever
+/// `standard_conforming_strings` is. With it off, a backslash in a plain
+/// `'…'` escapes the quote after it, so a name such as `x\' OR f() --` would
+/// end the literal early; one holding a backslash is written `E'…'`, where a
+/// backslash always escapes and is doubled. One without stays plain, which
+/// both settings read alike.
+pub(super) fn postgres_literal(value: &str) -> String {
+    let quoted = value.replace('\'', "''");
+    match value.contains('\\') {
+        true => format!("E'{}'", quoted.replace('\\', r"\\")),
+        false => format!("'{quoted}'"),
+    }
+}
+
+/// What an apply says when the server reports a transaction already open on
+/// the session it would run on: its own `BEGIN` and `COMMIT` would end it.
+pub(super) const IN_A_TRANSACTION: &str =
+    "A transaction is open on this connection; the edits were not applied.";
+
+/// [`IN_A_TRANSACTION`] as the error of an apply's opening bracket.
+pub(super) fn in_a_transaction() -> DbError {
+    plain_error(IN_A_TRANSACTION.into())
+}
+
 pub(super) fn plain_error(message: String) -> DbError {
     DbError {
         message,
         position: None,
+    }
+}
+
+/// What a connection with no arm of [`Connection::apply_verified`] answers:
+/// nothing was sent.
+fn unverifiable() -> ApplyOutcome {
+    ApplyOutcome::Failed {
+        stage: ApplyStage::Begin,
+        error: plain_error(
+            "The apply could not be verified on this connection, so nothing was sent.".into(),
+        ),
     }
 }
 
@@ -3850,6 +5318,23 @@ fn read_only_statement(engine: Engine, read_only: bool) -> Option<&'static str> 
         (ReadOnlySession::None, _) => None,
         // Carried by each request's settings, not set on the session.
         (ReadOnlySession::PerRequest, _) => None,
+    }
+}
+
+/// The statement that sets this session's time zone, or `None` where the
+/// engine has no session statement for it: ClickHouse sends the zone as a
+/// setting on each request instead, and the rest take none from a profile.
+///
+/// `zone` has passed [`check_time_zone`] -- the form and the restore both ask
+/// it -- and is quoted here as well, so a zone that slipped past still cannot
+/// end the literal.
+fn time_zone_statement(engine: Engine, zone: &str) -> Option<String> {
+    let spec = engine.spec();
+    let literal = spec.quote_literal(zone);
+    match spec.sql.session_time_zone {
+        SessionTimeZone::SetTimeZone => Some(format!("SET TIME ZONE {literal}")),
+        SessionTimeZone::TimeZoneVariable => Some(format!("SET time_zone = {literal}")),
+        SessionTimeZone::None | SessionTimeZone::RequestSetting => None,
     }
 }
 
@@ -4053,6 +5538,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_mysql_and_mariadb_commit_an_open_transaction_at_a_begin() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert!(engine.begin_ends_open_transaction(), "{engine:?}");
+        }
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Turso,
+            Engine::DuckDb,
+            Engine::SqlServer,
+        ] {
+            assert!(!engine.begin_ends_open_transaction(), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn only_sqlite_keeps_a_transaction_whose_end_failed_and_not_when_none_was_active() {
+        assert!(Engine::Sqlite.failed_end_keeps_transaction("database is locked"));
+        assert!(
+            !Engine::Sqlite
+                .failed_end_keeps_transaction("cannot commit - no transaction is active")
+        );
+        assert!(
+            !Engine::Sqlite
+                .failed_end_keeps_transaction("cannot rollback - no transaction is active")
+        );
+        for engine in [
+            Engine::Postgres,
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::Turso,
+            Engine::DuckDb,
+            Engine::SqlServer,
+            Engine::Snowflake,
+        ] {
+            assert!(
+                !engine.failed_end_keeps_transaction("could not commit"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_time_zone_with_a_quote_is_refused() {
+        for zone in [
+            "UTC",
+            "SYSTEM",
+            "Europe/Paris",
+            "America/Port-au-Prince",
+            "Etc/GMT+5",
+            "+05:30",
+        ] {
+            assert_eq!(check_time_zone(zone), Ok(()), "{zone}");
+        }
+        let long = "a".repeat(65);
+        for zone in ["Europe/Paris'", "a b", "UTC;", r"a\b", long.as_str()] {
+            let message = check_time_zone(zone).expect_err(zone);
+            assert!(
+                message.contains(zone) || message.contains("64"),
+                "names the value or the limit: {message}"
+            );
+        }
+        assert!(check_time_zone("").is_err() && check_time_zone("   ").is_err());
+    }
+
+    #[test]
     fn a_cancel_before_or_between_a_graph_reads_statements_holds_back_the_rest() {
         let graph = GraphCancel::default();
         graph.ask();
@@ -4068,6 +5619,571 @@ mod tests {
         });
         assert_eq!(sent, [true, false]);
         assert!(graph.read(|held| held()));
+    }
+
+    #[test]
+    fn a_write_that_reports_no_count_is_miscounted_and_rolled_back() {
+        let step = VerifiedStep {
+            sql: r#"UPDATE "main"."t" SET "a" = 'x' WHERE "id" = '1'"#.into(),
+            kind: StepKind::Update,
+            reread: Some(r#"SELECT * FROM "main"."t" WHERE "id" = '1' LIMIT 2"#.into()),
+            before: vec![fetched("id", Some("1"))],
+            read_back: None,
+            by_key: true,
+        };
+        let mut sent = Vec::new();
+        let mut send = |sql: &str, _: Sending| {
+            sent.push(sql.to_string());
+            Ok(match sql.starts_with("SELECT") {
+                true => reread(&["id"], &[&[Some("1")]]),
+                false => QueryResult::default(),
+            })
+        };
+        assert_eq!(
+            run_verified(
+                Engine::Sqlite,
+                &[step],
+                &mut send,
+                &|| true,
+                &|_| false,
+                &|_| false
+            ),
+            ApplyOutcome::Miscounted {
+                step: 0,
+                count: None
+            }
+        );
+        assert_eq!(sent.first().map(String::as_str), Some("BEGIN"));
+        assert_eq!(sent.last().map(String::as_str), Some("ROLLBACK"));
+        assert!(!sent.iter().any(|sql| sql == "COMMIT"), "{sent:?}");
+    }
+
+    fn update_step() -> VerifiedStep {
+        VerifiedStep {
+            sql: r#"UPDATE "public"."t" SET "a" = 'x' WHERE "id" = '1'"#.into(),
+            kind: StepKind::Update,
+            reread: Some(r#"SELECT * FROM "public"."t" WHERE "id" = '1' LIMIT 2"#.into()),
+            before: vec![fetched("id", Some("1"))],
+            read_back: None,
+            by_key: true,
+        }
+    }
+
+    /// A step's re-read and read-back must be the very reads cut from its own
+    /// statement: a read of another row, though a read dbdelve could have
+    /// written, is refused before anything is sent.
+    #[test]
+    fn a_read_of_another_row_than_the_steps_own_is_refused() {
+        let sent = std::cell::Cell::new(0);
+        let mut send = |_: &str, _: Sending| {
+            sent.set(sent.get() + 1);
+            Ok(QueryResult::default())
+        };
+        let own = update_step();
+        let other = crate::sql::row_reread(
+            Engine::Postgres,
+            r#"UPDATE "public"."t" SET "a" = 'x' WHERE "id" = '2'"#,
+        );
+        assert!(other.is_some());
+        let steps = [
+            VerifiedStep {
+                reread: other.clone(),
+                ..own.clone()
+            },
+            VerifiedStep {
+                read_back: other,
+                ..own.clone()
+            },
+        ];
+        for step in steps {
+            let outcome = run_verified(
+                Engine::Postgres,
+                &[step],
+                &mut send,
+                &|| true,
+                &|_| false,
+                &|_| false,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    ApplyOutcome::Failed {
+                        stage: ApplyStage::Begin,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(sent.get(), 0, "nothing was sent");
+    }
+
+    /// A `ROLLBACK` that fails is followed by the arm's abandon, which ends
+    /// or resets what the apply left open; one that succeeds is not.
+    #[test]
+    fn a_failed_rollback_asks_the_arm_to_abandon_the_transaction() {
+        let run = |rollback_fails: bool| {
+            let mut sent = Vec::new();
+            let mut send = |sql: &str, sending: Sending| {
+                sent.push((sql.to_string(), sending));
+                match sql.split_whitespace().next() {
+                    Some("SELECT") => Ok(reread(&["id"], &[&[Some("2")]])),
+                    Some("ROLLBACK") if rollback_fails && sending == Sending::Bracket => {
+                        Err(plain_error("the connection closed".into()))
+                    }
+                    _ => Ok(QueryResult::default()),
+                }
+            };
+            let outcome = run_verified(
+                Engine::Postgres,
+                &[update_step()],
+                &mut send,
+                &|| true,
+                &|_| false,
+                &|_| false,
+            );
+            assert!(matches!(outcome, ApplyOutcome::Drifted(_)), "{outcome:?}");
+            sent.into_iter()
+                .filter(|(_, sending)| *sending == Sending::Abandon)
+                .count()
+        };
+        assert_eq!(run(true), 1);
+        assert_eq!(run(false), 0);
+    }
+
+    /// A panic part way through the sequence rolls the apply back before it
+    /// goes on unwinding, so the session is not left inside its transaction.
+    #[test]
+    fn a_panic_part_way_rolls_the_apply_back_and_still_panics() {
+        let sent = std::cell::RefCell::new(Vec::<String>::new());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut send = |sql: &str, _: Sending| {
+                sent.borrow_mut().push(sql.to_string());
+                match sql.split_whitespace().next() {
+                    Some("SELECT") => Ok(reread(&["id"], &[&[Some("1")]])),
+                    Some("UPDATE") => panic!("the driver panicked"),
+                    _ => Ok(QueryResult::default()),
+                }
+            };
+            run_verified(
+                Engine::Postgres,
+                &[update_step()],
+                &mut send,
+                &|| true,
+                &|_| false,
+                &|_| false,
+            )
+        }));
+        assert!(panicked.is_err(), "the panic is not swallowed");
+        assert_eq!(sent.borrow().last().map(String::as_str), Some("ROLLBACK"));
+    }
+
+    /// A `DELETE` that counts none is taken as its row already gone only when
+    /// the row is named by its key: a row named by every value reads as gone
+    /// once an earlier write changed one of them, with the row still there.
+    #[test]
+    fn a_delete_counting_none_is_gone_only_for_a_row_named_by_its_key() {
+        let run = |by_key: bool| {
+            let step = VerifiedStep {
+                sql: r#"DELETE FROM "public"."t" WHERE "code" = 'b' AND "parent" = 'a'"#.into(),
+                kind: StepKind::Delete,
+                reread: Some(
+                    r#"SELECT * FROM "public"."t" WHERE "code" = 'b' AND "parent" = 'a' LIMIT 2"#
+                        .into(),
+                ),
+                before: vec![fetched("code", Some("b"))],
+                read_back: None,
+                by_key,
+            };
+            let reads = std::cell::Cell::new(0);
+            let mut send = |sql: &str, _: Sending| {
+                Ok(match sql.split_whitespace().next() {
+                    // The first read finds the row; by the second an earlier
+                    // write has changed its `parent`, so it matches none.
+                    Some("SELECT") => {
+                        reads.set(reads.get() + 1);
+                        match reads.get() {
+                            1 => reread(&["code"], &[&[Some("b")]]),
+                            _ => reread(&["code"], &[]),
+                        }
+                    }
+                    Some("DELETE") => QueryResult {
+                        rows_affected: Some(0),
+                        ..QueryResult::default()
+                    },
+                    _ => QueryResult::default(),
+                })
+            };
+            run_verified(
+                Engine::Postgres,
+                &[step],
+                &mut send,
+                &|| true,
+                &|_| false,
+                &|_| false,
+            )
+        };
+        assert_eq!(
+            run(false),
+            ApplyOutcome::Miscounted {
+                step: 0,
+                count: Some(0)
+            }
+        );
+        assert!(matches!(
+            run(true),
+            ApplyOutcome::Applied { affected: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_write_rolls_back_rather_than_committing() {
+        let sent = std::cell::RefCell::new(Vec::<String>::new());
+        let mut send = |sql: &str, _: Sending| {
+            sent.borrow_mut().push(sql.to_string());
+            Ok(match sql.starts_with("SELECT") {
+                true => reread(&["id"], &[&[Some("1")]]),
+                false => QueryResult {
+                    rows_affected: Some(1),
+                    ..QueryResult::default()
+                },
+            })
+        };
+        // A Cancel comes once the write has gone out.
+        let proceed = || !sent.borrow().iter().any(|sql| sql.starts_with("UPDATE"));
+        let outcome = run_verified(
+            Engine::Postgres,
+            &[update_step()],
+            &mut send,
+            &proceed,
+            &|_| false,
+            &|_| false,
+        );
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Commit,
+                error: plain_error("Cancelled before it was sent.".into()),
+            }
+        );
+        let sent = sent.into_inner();
+        assert_eq!(sent.last().map(String::as_str), Some("ROLLBACK"));
+        assert!(!sent.iter().any(|sql| sql == "COMMIT"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_cancel_between_statements_rolls_the_sequence_back() {
+        let sent = std::cell::RefCell::new(Vec::<String>::new());
+        let mut send = |sql: &str, _: Sending| {
+            sent.borrow_mut().push(sql.to_string());
+            Ok(match sql.starts_with("SELECT") {
+                true => reread(&["id"], &[&[Some("1")]]),
+                false => QueryResult::default(),
+            })
+        };
+        // A Cancel comes once the re-read has gone out.
+        let proceed = || !sent.borrow().iter().any(|sql| sql.starts_with("SELECT"));
+        let outcome = run_verified(
+            Engine::Postgres,
+            &[update_step()],
+            &mut send,
+            &proceed,
+            &|_| false,
+            &|_| false,
+        );
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Write(0),
+                error: plain_error("Cancelled before it was sent.".into()),
+            }
+        );
+        assert_eq!(
+            sent.into_inner(),
+            [
+                "BEGIN",
+                r#"SELECT * FROM "public"."t" WHERE "id" = '1' LIMIT 2"#,
+                "ROLLBACK"
+            ],
+            "no write went out, and the transaction the apply opened was ended"
+        );
+
+        // A write the server stopped while it ran fails at that write.
+        let sent = std::cell::RefCell::new(Vec::<String>::new());
+        let mut send = |sql: &str, _: Sending| {
+            sent.borrow_mut().push(sql.to_string());
+            match sql.split_whitespace().next() {
+                Some("SELECT") => Ok(reread(&["id"], &[&[Some("1")]])),
+                Some("UPDATE") => Err(plain_error(
+                    "canceling statement due to user request".into(),
+                )),
+                _ => Ok(QueryResult::default()),
+            }
+        };
+        let outcome = run_verified(
+            Engine::Postgres,
+            &[update_step()],
+            &mut send,
+            &|| true,
+            &|_| false,
+            &|_| false,
+        );
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Write(0),
+                error: plain_error("canceling statement due to user request".into()),
+            }
+        );
+        assert_eq!(sent.borrow().last().map(String::as_str), Some("ROLLBACK"));
+    }
+
+    #[test]
+    fn a_lost_session_at_commit_is_an_unknown_outcome_and_before_it_is_not_applied() {
+        // Answers every statement but `failing`, which gets the error.
+        let run = |failing: &str, lost: bool| {
+            let sent = std::cell::RefCell::new(Vec::<String>::new());
+            let mut send = |sql: &str, _: Sending| {
+                sent.borrow_mut().push(sql.to_string());
+                match sql {
+                    _ if sql.starts_with(failing) => {
+                        Err(plain_error("the connection closed".into()))
+                    }
+                    _ if sql.starts_with("SELECT") => Ok(reread(&["id"], &[&[Some("1")]])),
+                    _ if sql.starts_with("UPDATE") => Ok(QueryResult {
+                        rows_affected: Some(1),
+                        ..QueryResult::default()
+                    }),
+                    _ => Ok(QueryResult::default()),
+                }
+            };
+            let outcome = run_verified(
+                Engine::Postgres,
+                &[update_step()],
+                &mut send,
+                &|| true,
+                &|_| false,
+                &|_| lost,
+            );
+            (outcome, sent.into_inner())
+        };
+        let error = || plain_error("the connection closed".into());
+
+        let (outcome, _) = run("SELECT", true);
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Reread(0),
+                error: error()
+            },
+            "a lost session before the write is not applied"
+        );
+        let (outcome, _) = run("UPDATE", true);
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Write(0),
+                error: error()
+            },
+            "a lost session at the write is not applied either"
+        );
+        let (outcome, sent) = run("COMMIT", true);
+        assert_eq!(outcome, ApplyOutcome::Unknown(error()));
+        assert_eq!(
+            sent.last().map(String::as_str),
+            Some("COMMIT"),
+            "nothing is sent after a COMMIT whose answer did not come"
+        );
+        let (outcome, sent) = run("COMMIT", false);
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Failed {
+                stage: ApplyStage::Commit,
+                error: error()
+            },
+            "a COMMIT the server refused on a live session was not applied"
+        );
+        assert_eq!(sent.last().map(String::as_str), Some("ROLLBACK"));
+    }
+
+    #[test]
+    fn only_the_engines_with_an_arm_verify_an_apply() {
+        for engine in Engine::ALL {
+            assert_eq!(
+                engine.verifies_applies(),
+                matches!(
+                    engine,
+                    Engine::Sqlite
+                        | Engine::DuckDb
+                        | Engine::Postgres
+                        | Engine::MySql
+                        | Engine::MariaDb
+                        | Engine::SqlServer
+                        | Engine::MongoDb
+                ),
+                "{engine:?}"
+            );
+        }
+    }
+
+    fn fetched(column: &str, text: Option<&str>) -> FetchedCell {
+        FetchedCell {
+            column: column.into(),
+            text: text.map(Into::into),
+            cell_type: None,
+            column_type: None,
+        }
+    }
+
+    fn reread(columns: &[&str], rows: &[&[Option<&str>]]) -> QueryResult {
+        QueryResult {
+            columns: columns
+                .iter()
+                .map(|name| Column {
+                    name: (*name).into(),
+                    data_type: None,
+                })
+                .collect(),
+            rows: rows
+                .iter()
+                .map(|cells| Row::new(cells.iter().copied()).unwrap())
+                .collect(),
+            ..QueryResult::default()
+        }
+    }
+
+    #[test]
+    fn a_fetched_row_matches_its_reread_by_column_name_and_a_changed_or_missing_one_is_drift() {
+        let before = [fetched("id", Some("7")), fetched("name", Some("wren"))];
+        let same = |result: &QueryResult| drift(&before, result, |_| false);
+
+        assert_eq!(
+            same(&reread(&["id", "name"], &[&[Some("7"), Some("wren")]])),
+            None
+        );
+        assert_eq!(
+            same(&reread(&["name", "id"], &[&[Some("wren"), Some("7")]])),
+            None,
+            "another column order is the same row"
+        );
+        assert_eq!(
+            same(&reread(
+                &["id", "name", "added_since"],
+                &[&[Some("7"), Some("wren"), Some("x")]]
+            )),
+            None,
+            "a column the manifest does not hold is not compared"
+        );
+        assert_eq!(
+            drift(
+                &[fetched("note", None)],
+                &reread(&["note"], &[&[None]]),
+                |_| false
+            ),
+            None,
+            "NULL equals NULL"
+        );
+        // Whole, byte for byte: no trimming, no case folding.
+        for changed in ["wren ", "Wren", "", "wrens"] {
+            assert_eq!(
+                same(&reread(&["id", "name"], &[&[Some("7"), Some(changed)]])),
+                Some(Drift::Changed),
+                "{changed:?}"
+            );
+        }
+        assert_eq!(
+            same(&reread(&["id", "name"], &[&[Some("7"), None]])),
+            Some(Drift::Changed),
+            "a value turned NULL"
+        );
+        assert_eq!(
+            drift(
+                &[fetched("note", None)],
+                &reread(&["note"], &[&[Some("")]]),
+                |_| false
+            ),
+            Some(Drift::Changed),
+            "a NULL turned the empty string"
+        );
+        assert_eq!(
+            same(&reread(&["id"], &[&[Some("7")]])),
+            Some(Drift::Changed),
+            "a manifest column the re-read lacks"
+        );
+        assert_eq!(same(&reread(&["id", "name"], &[])), Some(Drift::Gone));
+        assert_eq!(
+            same(&reread(
+                &["id", "name"],
+                &[&[Some("7"), Some("wren")], &[Some("7"), Some("wren")]]
+            )),
+            Some(Drift::Ambiguous(2))
+        );
+
+        // A cell the arm's predicate names is not compared.
+        let spatial = [
+            fetched("id", Some("7")),
+            fetched("geom", Some("POINT(1 2)")),
+        ];
+        assert_eq!(
+            drift(
+                &spatial,
+                &reread(&["id", "geom"], &[&[Some("7"), Some("0101")]]),
+                |cell| cell.column == "geom"
+            ),
+            None
+        );
+
+        // Where both sides type the cell, a different type is a different value.
+        let typed = FetchedCell {
+            cell_type: Some("int".into()),
+            ..fetched("n", Some("1"))
+        };
+        let mut result = reread(&["n"], &[&[Some("1")]]);
+        result.cell_types = vec![vec!["double"]];
+        assert_eq!(
+            drift(std::slice::from_ref(&typed), &result, |_| false),
+            Some(Drift::Changed)
+        );
+        result.cell_types = vec![vec!["int"]];
+        assert_eq!(
+            drift(std::slice::from_ref(&typed), &result, |_| false),
+            None
+        );
+        result.cell_types = Vec::new();
+        assert_eq!(
+            drift(std::slice::from_ref(&typed), &result, |_| false),
+            None,
+            "an untyped side is not compared by type"
+        );
+    }
+
+    #[test]
+    fn create_table_leaves_foreign_keys_for_after_the_rows() {
+        let named = |name: &str, definition: &str| NamedDefinition {
+            name: name.into(),
+            definition: definition.into(),
+        };
+        let structure = Structure {
+            constraints: vec![
+                named("t_pkey", "PRIMARY KEY (id)"),
+                named(
+                    "t_parent_fk",
+                    "FOREIGN KEY (parent_id) REFERENCES \"s\".\"p\"(id)",
+                ),
+            ],
+            ..Structure::default()
+        };
+
+        let (rest, keys) = split_foreign_keys(Engine::Postgres, "s", "t", &structure);
+
+        assert_eq!(rest.constraints, vec![named("t_pkey", "PRIMARY KEY (id)")]);
+        assert_eq!(
+            keys,
+            vec![
+                "ALTER TABLE \"s\".\"t\" ADD CONSTRAINT \"t_parent_fk\" \
+                 FOREIGN KEY (parent_id) REFERENCES \"s\".\"p\"(id);"
+            ]
+        );
     }
 
     #[test]
@@ -4105,6 +6221,7 @@ mod tests {
             let mut databases = Databases {
                 names: names.iter().map(|name| (*name).to_string()).collect(),
                 current: None,
+                left_out: 0,
             };
             databases.system_last(engine);
             databases.names
@@ -4505,6 +6622,108 @@ mod tests {
             path: "/tmp/dbdelve.db".into(),
             statement_timeout: 0
         }));
+    }
+
+    #[test]
+    fn an_edit_retargets_only_for_where_it_connects() {
+        let stored = ConnectionConfig::postgres(ServerConfig {
+            host: "db.example.test".into(),
+            port: Some(5432),
+            database: "dbdelve".into(),
+            user: "someone".into(),
+            ..ServerConfig::default()
+        });
+        let edited = |change: fn(&mut ServerConfig)| {
+            let mut server = stored.server().unwrap().clone();
+            change(&mut server);
+            ConnectionConfig::postgres(server)
+        };
+
+        // The same server and database, reached another way.
+        assert!(!stored.retargets(&stored.clone()));
+        assert!(!stored.retargets(&edited(|server| server.password = "typed".into())));
+        assert!(!stored.retargets(&edited(|server| server.statement_timeout = 30)));
+        assert!(!stored.retargets(&edited(|server| server.sslmode = SslMode::Require)));
+        assert!(!stored.retargets(&edited(|server| {
+            server.root_certificate = Some("/etc/ca.pem".into())
+        })));
+
+        // Another server, database or way in to them.
+        assert!(stored.retargets(&edited(|server| server.user = "someone_else".into())));
+        let mut named = stored.clone();
+        if let ConnectionConfig::Postgres(postgres) = &mut named {
+            postgres.service = Some("harness".into());
+        }
+        assert!(stored.retargets(&named));
+        assert!(stored.retargets(&edited(|server| server.host = "elsewhere".into())));
+        assert!(stored.retargets(&edited(|server| server.port = Some(6432))));
+        assert!(stored.retargets(&edited(|server| server.database = "other".into())));
+        assert!(stored.retargets(&edited(|server| {
+            server.ssh = Some(SshTunnel {
+                host: "bastion".into(),
+                ..SshTunnel::default()
+            })
+        })));
+        assert!(stored.retargets(&edited(|server| {
+            server.ssm = Some(SsmTunnel {
+                target: "i-0123456789abcdef0".into(),
+                profile: None,
+                region: None,
+                aws_cli: None,
+                session_manager_plugin: None,
+                attempt: None,
+            })
+        })));
+        assert!(stored.retargets(&ConnectionConfig::MySql(stored.server().unwrap().clone())));
+
+        let tunnelled = edited(|server| {
+            server.ssh = Some(SshTunnel {
+                host: "bastion".into(),
+                ..SshTunnel::default()
+            })
+        });
+        let other_bastion = |change: fn(&mut SshTunnel)| {
+            let mut config = tunnelled.clone();
+            change(config.ssh_mut().unwrap());
+            config
+        };
+        assert!(tunnelled.retargets(&other_bastion(|ssh| ssh.host = "jump".into())));
+        assert!(tunnelled.retargets(&other_bastion(|ssh| ssh.port = Some(2222))));
+        assert!(!tunnelled.retargets(&other_bastion(|ssh| ssh.user = "admin".into())));
+
+        let file = |path: &str, statement_timeout| ConnectionConfig::Sqlite {
+            path: path.into(),
+            statement_timeout,
+        };
+        assert!(!file("/tmp/a.db", 0).retargets(&file("/tmp/a.db", 30)));
+        assert!(file("/tmp/a.db", 0).retargets(&file("/tmp/b.db", 0)));
+        assert!(file("/tmp/a.db", 0).retargets(&ConnectionConfig::Turso {
+            path: "/tmp/a.db".into(),
+            statement_timeout: 0
+        }));
+    }
+
+    #[test]
+    fn a_mongo_option_retargets_only_when_it_picks_the_servers() {
+        let with = |options: &str| {
+            ConnectionConfig::MongoDb(MongoConfig {
+                server: ServerConfig {
+                    host: "db.example.test".into(),
+                    database: "app".into(),
+                    ..ServerConfig::default()
+                },
+                srv: false,
+                options: options.into(),
+                login_database: None,
+            })
+        };
+        let stored = with("replicaSet=rs0&connectTimeoutMS=1000");
+
+        assert!(!stored.retargets(&with("connectTimeoutMS=5000&replicaSet=rs0")));
+        assert!(!stored.retargets(&with("replicaSet=rs0&appName=report")));
+        assert!(stored.retargets(&with("replicaSet=rs1&connectTimeoutMS=1000")));
+        assert!(stored.retargets(&with("replicaSet=rs0&authSource=admin")));
+        assert!(stored.retargets(&with("replicaSet=rs0&directConnection=true")));
     }
 
     #[test]
@@ -5056,12 +7275,14 @@ mod tests {
         let mut screen = Catalog {
             schemas: vec![schema("main", &["t"], &[])],
             database: None,
+            ..Default::default()
         };
         let mut second = schema("main", &[], &["f"]);
         second.sequences = vec!["s".to_string()];
         screen.merge(Catalog {
             schemas: vec![second],
             database: None,
+            ..Default::default()
         });
 
         let main = &screen.schemas[0];
@@ -5072,11 +7293,53 @@ mod tests {
         assert_eq!(main.sequences, ["s"]);
     }
 
+    /// An unread schema's relations, read later, land on it whatever has
+    /// landed meanwhile, and only that schema stops being unread. A routines
+    /// merge or sizes in between keep it unread.
+    #[test]
+    fn an_unread_schemas_relations_land_on_it_and_it_alone_stops_being_unread() {
+        let mut screen = Catalog {
+            schemas: vec![schema("own", &["t"], &[]), schema("other", &[], &[])],
+            unread: [("other".to_string(), None), ("third".to_string(), None)].into(),
+            ..Default::default()
+        };
+        screen.merge(Catalog {
+            schemas: vec![schema("other", &[], &["f"])],
+            ..Default::default()
+        });
+        screen.set_sizes(&Sizes::new());
+        assert_eq!(screen.unread.len(), 2);
+        assert_eq!(screen.read_schemas(), ["own"]);
+
+        let mut read = Catalog {
+            schemas: vec![schema("other", &["a", "b"], &[])],
+            ..Default::default()
+        };
+        read.hidden_relations
+            .insert("other".into(), vec![("c".into(), RelationKind::Table)]);
+        screen.read_relations("other", read);
+
+        let other = &screen.schemas[1];
+        assert_eq!(other.relations.len(), 2);
+        assert_eq!(other.routines.len(), 1, "the routines stay");
+        assert_eq!(screen.hidden_in("other"), 1);
+        assert_eq!(screen.unread.keys().collect::<Vec<_>>(), ["third"]);
+        assert_eq!(screen.read_schemas(), ["own", "other"]);
+
+        // A schema the listing did not hold goes on the end, empty if the
+        // read found nothing.
+        screen.read_relations("third", Catalog::default());
+        assert_eq!(screen.schemas[2].name, "third");
+        assert!(screen.schemas[2].relations.is_empty());
+        assert!(screen.unread.is_empty());
+    }
+
     #[test]
     fn the_sequences_join_the_routines_where_the_engine_lists_them() {
         let routines = Ok(Catalog {
             schemas: vec![schema("main", &[], &["f"])],
             database: None,
+            ..Default::default()
         });
         let mut read = schema("main", &[], &[]);
         read.sequences = vec!["a".to_string(), "b".to_string()];
@@ -5086,6 +7349,7 @@ mod tests {
             Ok(Catalog {
                 schemas: vec![read, other],
                 database: None,
+                ..Default::default()
             })
         })
         .expect("the second half is read");
@@ -5102,6 +7366,7 @@ mod tests {
         let routines = Ok(Catalog {
             schemas: vec![schema("main", &[], &["f"])],
             database: None,
+            ..Default::default()
         });
         let second = with_sequences(Engine::DuckDb, routines, || {
             Err(plain_error("no sequence catalog".to_string()))
@@ -5189,6 +7454,7 @@ mod tests {
                 schema("public", &["accounts"], &[]),
             ],
             database: None,
+            ..Default::default()
         };
         catalog.merge(Catalog {
             schemas: vec![
@@ -5198,6 +7464,7 @@ mod tests {
                 schema("audit", &[], &["trail"]),
             ],
             database: None,
+            ..Default::default()
         });
 
         let named = |name: &str| {
@@ -5938,5 +8205,82 @@ mod tests {
             }
         }
         crate::sql_snapshots::check("spellings_read_only", &out);
+    }
+
+    /// Only the engines whose session takes a time zone by a statement have
+    /// one; ClickHouse sends it on each request instead, so it has none here.
+    #[test]
+    fn time_zone_statements_are_recorded_per_engine() {
+        for engine in Engine::ALL {
+            let expected = match engine {
+                Engine::Postgres => Some("SET TIME ZONE 'Europe/Paris'"),
+                Engine::MySql | Engine::MariaDb => Some("SET time_zone = 'Europe/Paris'"),
+                _ => None,
+            };
+            assert_eq!(
+                time_zone_statement(engine, "Europe/Paris").as_deref(),
+                expected,
+                "{engine:?}"
+            );
+        }
+    }
+
+    /// The script is the user's session's: every session the driver opens
+    /// beside theirs replays it, and a connection opened from the config alone
+    /// never sees it.
+    #[test]
+    fn a_startup_script_replays_on_every_user_session() {
+        let directory =
+            std::env::temp_dir().join(format!("dbdelve-startup-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("the directory is creatable");
+        let path = directory.join("startup.db");
+        rusqlite::Connection::open(&path).expect("the file is creatable");
+        let config = ConnectionConfig::Sqlite {
+            path: path.display().to_string(),
+            statement_timeout: 0,
+        };
+        let cache_size = |connection: &Connection| {
+            let result = connection
+                .query(
+                    "PRAGMA cache_size",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .expect("the pragma reads");
+            result.rows[0].get(0).map(str::to_string)
+        };
+
+        let plain = Connection::open(config.clone()).expect("it opens");
+        let default = cache_size(&plain);
+        assert_ne!(default.as_deref(), Some("4000"));
+        let unchanged = Connection::open(config.clone())
+            .and_then(|connection| connection.with_startup(vec![]))
+            .expect("an empty script runs nothing");
+        assert_eq!(cache_size(&unchanged), default);
+
+        let scripted = Connection::open(config.clone())
+            .and_then(|connection| connection.with_startup(vec!["PRAGMA cache_size = 4000".into()]))
+            .expect("the script runs");
+        assert_eq!(cache_size(&scripted).as_deref(), Some("4000"));
+        let apart = scripted.apart().expect("a session beside it opens");
+        assert_eq!(cache_size(&apart).as_deref(), Some("4000"));
+        let beside = scripted
+            .query_alongside(
+                "PRAGMA cache_size",
+                &CancelToken::default(),
+                Fetch::default(),
+                false,
+            )
+            .expect("a statement runs beside it");
+        assert_eq!(beside.rows[0].get(0), Some("4000"));
+
+        let fresh = Connection::open(config).expect("it opens");
+        assert_eq!(
+            cache_size(&fresh),
+            default,
+            "a connection of its own has none"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

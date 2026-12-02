@@ -8,7 +8,9 @@ use super::*;
 use super::sidebar::new_query_binding;
 use crate::db::{ColumnDefinition, Structure};
 use crate::explorer::Pin;
-use crate::session::{Binding, BoundSession, Explained, Finished, Queue, Routed, TabKey};
+use crate::session::{
+    AfterEdits, Binding, BoundSession, Explained, Finished, Queue, Routed, TabKey,
+};
 use crate::sidebar::{
     NodeAction, NodeKind, SelectedNode, SelectionAction, schema_row_is_a_database,
 };
@@ -42,6 +44,29 @@ impl Workspace {
         if let Some(opened) = opened_from(catalog, target)
             && let Some(id) = self.open_object(opened, None, window, cx)
         {
+            self.activate_tab(Tab::Object(id), window, cx);
+            self.remember_profiles(cx);
+        }
+    }
+
+    /// Open a pinned relation the connection's filter hides, by its name: the
+    /// narrowed catalog does not list it, and a relation's tab needs nothing
+    /// the catalog holds.
+    pub(crate) fn open_hidden_relation(
+        &mut self,
+        object: &crate::explorer::ObjectRef,
+        kind: RelationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = OpenedObject::Relation {
+            schema: object.schema.clone(),
+            name: object.name.clone(),
+            kind,
+            filter: String::new(),
+            filters: Vec::new(),
+        };
+        if let Some(id) = self.open_object(opened, None, window, cx) {
             self.activate_tab(Tab::Object(id), window, cx);
             self.remember_profiles(cx);
         }
@@ -96,7 +121,9 @@ impl Workspace {
         let (schema, name, kind) = (opened.schema().to_string(), opened.name(), opened.kind());
         let row_limit = self.settings.row_limit;
         let engine = self.engine();
+        let target = self.target();
         let sorting = Sorting::new(self.settings.client_sort).on(engine);
+        let edit_mode = self.settings.edit_mode.on(target);
         let structure = matches!(opened, OpenedObject::Structure { .. });
         let profile = self.profile_mut()?;
         let existing = matching_tab(
@@ -182,6 +209,7 @@ impl Workspace {
                     query: QueryState::Idle,
                     sort: Vec::new(),
                     sorting,
+                    edit_mode,
                     filter,
                     filters,
                     next_join: Conjunction::default(),
@@ -235,6 +263,17 @@ impl Workspace {
         ) {
             return;
         }
+        // An idle-closed profile stays in front with its tabs, so visiting one
+        // is its reconnect; the landing's `reload_front_object` loads this tab.
+        if let Some(index) = self.active
+            && matches!(
+                self.profiles.get(index).map(|profile| &profile.state),
+                Some(ProfileState::Idle)
+            )
+        {
+            self.begin_connect(index, cx);
+            return;
+        }
         let (schema, relation) = (tab.schema.clone(), tab.name.clone());
         let (query, stale, sent) = match &tab.body {
             ObjectBody::Relation {
@@ -257,6 +296,10 @@ impl Workspace {
                 self.load_diagram(id, cx);
                 return;
             }
+            ObjectBody::Users { .. } => {
+                self.show_users(cx);
+                return;
+            }
             ObjectBody::Routine(_) => return,
         };
         // A tab restored from a snapshot is `Complete` over rows nothing has
@@ -269,6 +312,12 @@ impl Workspace {
         // statement, which a visit would only refuse again. A stale one was
         // marked by a reconnect, whose dialect may now read it.
         if !stale && matches!(query, QueryState::Failed(_)) && !sent {
+            return;
+        }
+        // The rows on screen carry edits nobody has applied. A visit is not a
+        // request to replace them, so the tab stays owed its reload, and asks
+        // nothing: the next refresh the user asks for is the one that asks.
+        if self.has_unapplied_edits(Tab::Object(id), cx) {
             return;
         }
 
@@ -291,6 +340,46 @@ impl Workspace {
         change: impl FnOnce(&mut String, &mut Vec<SortKey>, &mut Option<usize>, &mut usize) -> bool,
         cx: &mut Context<Self>,
     ) {
+        // `change` is asked of copies, and the tab takes them only once the
+        // action may run: a guard after the change would leave a cancelled tab
+        // claiming a page, sort or limit it is not showing.
+        let Some((mut new_filter, mut new_sort, mut new_limit, mut new_offset)) =
+            self.profile().and_then(|profile| {
+                let tab = profile.session.objects.iter().find(|tab| tab.id == id)?;
+                match &tab.body {
+                    ObjectBody::Relation {
+                        filter,
+                        sort,
+                        limit,
+                        offset,
+                        ..
+                    } => Some((filter.clone(), sort.clone(), *limit, *offset)),
+                    ObjectBody::Routine(_)
+                    | ObjectBody::Structure { .. }
+                    | ObjectBody::Diagram { .. }
+                    | ObjectBody::Users { .. } => None,
+                }
+            })
+        else {
+            return;
+        };
+        if !change(
+            &mut new_filter,
+            &mut new_sort,
+            &mut new_limit,
+            &mut new_offset,
+        ) {
+            return;
+        }
+        let held = AfterEdits::Requery {
+            filter: new_filter.clone(),
+            sort: new_sort.clone(),
+            limit: new_limit,
+            offset: new_offset,
+        };
+        if self.held_for_edits(Tab::Object(id), held, cx) {
+            return;
+        }
         let engine = self.engine();
         let Some(profile) = self.profile_mut() else {
             return;
@@ -316,9 +405,10 @@ impl Workspace {
         else {
             return;
         };
-        if !change(filter, sort, limit, offset) {
-            return;
-        }
+        *filter = new_filter;
+        *sort = new_sort;
+        *limit = new_limit;
+        *offset = new_offset;
         // Bars this engine refuses reach here only from a tab restored under
         // another one, whose filter is still that engine's (`restored_filter`):
         // the tab stays as it was and says why, as `apply_filter` leaves it.
@@ -691,6 +781,14 @@ impl Workspace {
                     _ => {}
                 }
             }
+            NodeAction::ShowGrants => {
+                let kind = match node.kind {
+                    NodeKind::Relation(kind) => relation_kind_label(kind),
+                    NodeKind::Sequence => "sequence",
+                    _ => return,
+                };
+                self.show_object_grants(node, kind, window, cx);
+            }
             NodeAction::NewQueryHere => {
                 if !self.make_front(&node.profile, cx) {
                     return;
@@ -727,6 +825,18 @@ impl Workspace {
                 match self.elsewhere(node.database.clone()) {
                     Some(database) => self.reload_database(&node.profile, database, cx),
                     None => self.refresh_schema(cx),
+                }
+            }
+            NodeAction::FilterDatabases => {
+                if self.make_front(&node.profile, cx) {
+                    self.open_filter_picker(&node.profile, window, cx);
+                }
+            }
+            NodeAction::FilterTables => {
+                if let Some(scope) = self.table_scope_of(node)
+                    && self.make_front(&node.profile, cx)
+                {
+                    self.open_table_picker(scope, &node.profile, window, cx);
                 }
             }
         }
@@ -886,7 +996,11 @@ impl Workspace {
     /// `id`, in front or not, by id and generation, with how to reach it.
     /// Another database's is its session, which a read with none open opens
     /// first.
-    fn route_in(&self, id: &str, database: Option<String>) -> Option<(String, u64, Routed)> {
+    pub(super) fn route_in(
+        &self,
+        id: &str,
+        database: Option<String>,
+    ) -> Option<(String, u64, Routed)> {
         let profile = self.profiles.iter().find(|found| found.id == id)?;
         let own = profile.active_database();
         let database = database.filter(|database| own.as_ref() != Some(database));
@@ -1372,7 +1486,9 @@ impl Workspace {
                             }
                             *structure = loaded(result);
                         }
-                        ObjectBody::Routine(_) | ObjectBody::Diagram { .. } => {}
+                        ObjectBody::Routine(_)
+                        | ObjectBody::Diagram { .. }
+                        | ObjectBody::Users { .. } => {}
                     }
                     let pages_by_key = profile.config.engine().pages_by_key();
                     cx.notify();
@@ -1390,7 +1506,8 @@ impl Workspace {
                     // land last, so both sides mark.
                     workspace.mark_columns(id, cx);
                     // The page `requery_relation` held back for this key.
-                    if waited && pages_by_key {
+                    if waited && pages_by_key && !workspace.has_unapplied_edits(Tab::Object(id), cx)
+                    {
                         workspace.requery_relation(id, |_, _, _, _| true, cx);
                     }
                 })
@@ -1423,6 +1540,8 @@ impl Workspace {
         };
         // The session already open, to take out if the read finds it lost.
         let bound = routed.bound();
+        // A tab's read of its own: the user is looking at it.
+        self.mark_activity(id, cx);
         let id = id.to_string();
         cx.spawn(async move |workspace, cx| {
             let resolved = match opens {
@@ -1511,6 +1630,7 @@ impl Workspace {
         let schema = tab.schema.clone();
         let not_nullable = columns_not_nullable(&structure.columns);
         let has_default = columns_with_defaults(engine, &structure.columns);
+        let generated = columns_generated(engine, &structure.columns);
         let results = results.clone();
         results.update(cx, |table, cx| {
             let grid = table.delegate_mut();
@@ -1519,6 +1639,7 @@ impl Workspace {
             grid.mark_primary_key(&primary_key);
             grid.mark_opened(engine.opened_column());
             grid.mark_columns(&not_nullable, &has_default);
+            grid.mark_generated(&generated);
             cx.notify();
         });
     }
@@ -2209,14 +2330,25 @@ impl Workspace {
         let Some(snapshot) = store::read_grid(&profile_id, &key) else {
             return;
         };
-        let Some((results, mode)) = self
-            .profile()
-            .and_then(|profile| Some((profile.session.results(tab)?.clone(), profile.mode)))
-        else {
+        let Some((results, mode, row_washes, deletes)) = self.profile().and_then(|profile| {
+            Some((
+                profile.session.results(tab)?.clone(),
+                profile.mode,
+                // A restored table starts from the default mode, and its grid
+                // takes edits once the stale rows are confirmed.
+                profile.session.edit_mode(tab) != crate::session::EditMode::Classic,
+                queries::row_deletes(self.target(), tab, profile.session.edit_mode(tab)),
+            ))
+        }) else {
             return;
         };
         let engine = self.engine();
         show_snapshot(&results, &snapshot, mode, self.target(), cx);
+        results.update(cx, |table, _| {
+            let grid = table.delegate_mut();
+            grid.set_row_washes(row_washes);
+            grid.set_row_deletes(deletes);
+        });
         // The snapshot holds the rows already in this order. Sorted again so
         // the headers take a click, which a restored grid's do not.
         let sorting = Sorting::restored(snapshot.client_sort.as_deref()).on(engine);
@@ -2361,6 +2493,20 @@ impl Workspace {
     }
 
     pub(crate) fn activate_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        // Before anything is written: a Row view's edited row is saved and the
+        // tab comes forward once it has landed (`AfterEdits::Activate`). A
+        // Draft view is not asked, its draft stays with its tab. A tab just
+        // closed holds no edits and mode, so `front_after_close` passes.
+        let front = self.profile().map(|profile| profile.session.active);
+        if let Some(front) = front
+            && front != tab
+            && self
+                .profile()
+                .is_some_and(|profile| profile.session.edit_mode(front) == EditMode::Row)
+            && self.held_for_edits(front, AfterEdits::Activate(tab), cx)
+        {
+            return;
+        }
         if let Some(profile) = self.profile_mut() {
             profile.session.active = tab;
             profile.session.clear_prompts();
@@ -2467,6 +2613,8 @@ impl Workspace {
             let (got, waiting) = restorable(
                 profile.config.engine(),
                 profile.draws_diagrams(),
+                profile.filter_hides(stored.database.as_deref(), &stored.schema, None)
+                    || !profile.catalog_under_saved_filter(stored.database.as_deref()),
                 profile.catalog_state_of(stored.database.as_deref()),
                 std::slice::from_ref(stored),
             );
@@ -2489,7 +2637,9 @@ impl Workspace {
         for (opened, active, database) in opened {
             let id = match opened {
                 Reopened::Object(opened) => self.open_object(opened, database, window, cx),
-                Reopened::Diagram(schema, view) => self.diagram_tab(schema, Some(view), window, cx),
+                Reopened::Diagram(schema, view) => {
+                    self.diagram_tab(database, schema, Some(view), window, cx)
+                }
             };
             if active {
                 restored_active = id;
@@ -2578,10 +2728,15 @@ fn opened_from(catalog: &Catalog, target: ExplorerTarget) -> Option<OpenedObject
 /// A routine waits for the routines, not just the catalog: resolved against
 /// relations alone it would find nothing and be dropped for good. One whose
 /// routines failed to load keeps waiting, because a failed listing says nothing
-/// about whether the routine still exists.
+/// about whether the routine still exists. One in a schema or database the
+/// connection's filter hides, `hidden`, waits too: the narrowed catalog does
+/// not list it, which says nothing about whether it still exists either. So
+/// does one the filter has just come to show, until a catalog read under it
+/// lands.
 fn restorable(
     engine: Engine,
     draws: bool,
+    hidden: bool,
     catalog: &CatalogState,
     pending: &[store::StoredObject],
 ) -> (Vec<(Reopened, bool)>, Vec<store::StoredObject>) {
@@ -2603,6 +2758,8 @@ fn restorable(
                 ),
                 stored.active,
             ));
+        } else if stored.routine && hidden {
+            still_pending.push(stored.clone());
         } else if stored.routine {
             match catalog {
                 Some(catalog) if routines == Routines::Loaded => opened.extend(
@@ -2711,10 +2868,32 @@ fn refuse(query: &mut QueryState, refusal: &str) -> Option<String> {
     }
 }
 
+/// The columns the server fills itself and refuses a value for
+/// ([`Engine::generates`]): on an added row of a draft they take no value,
+/// where a `GENERATED BY DEFAULT` identity does.
+fn columns_generated(engine: Engine, columns: &[ColumnDefinition]) -> Vec<String> {
+    columns
+        .iter()
+        .filter(|column| engine.generates(column))
+        .map(|column| column.name.clone())
+        .collect()
+}
+
 fn loaded(result: Result<Structure, DbError>) -> StructureState {
     match result {
         Ok(structure) => StructureState::Loaded(structure),
         Err(error) => StructureState::Failed(error.message),
+    }
+}
+
+/// What Show Grants calls a relation of `kind` under its title.
+fn relation_kind_label(kind: RelationKind) -> &'static str {
+    match kind {
+        RelationKind::Table | RelationKind::PartitionedTable => "table",
+        RelationKind::View => "view",
+        RelationKind::MaterializedView => "materialized view",
+        RelationKind::ForeignTable => "foreign table",
+        RelationKind::Dictionary => "dictionary",
     }
 }
 
@@ -2770,8 +2949,13 @@ mod tests {
             stored("digest()", true),
         ];
 
-        let (opened, waiting) =
-            restorable(Engine::Postgres, true, &CatalogState::Loading, &pending);
+        let (opened, waiting) = restorable(
+            Engine::Postgres,
+            true,
+            false,
+            &CatalogState::Loading,
+            &pending,
+        );
 
         assert_eq!(opened.len(), 2, "before the catalog, as a relation");
         assert_eq!(name(&opened[0].0), "accounts");
@@ -2800,8 +2984,13 @@ mod tests {
         };
         let pending = [stored("accounts", false), diagram.clone()];
 
-        let (opened, waiting) =
-            restorable(Engine::Postgres, false, &CatalogState::Loading, &pending);
+        let (opened, waiting) = restorable(
+            Engine::Postgres,
+            false,
+            false,
+            &CatalogState::Loading,
+            &pending,
+        );
         assert_eq!(opened.len(), 1);
         assert_eq!(name(&opened[0].0), "accounts");
         assert_eq!(
@@ -2810,8 +2999,13 @@ mod tests {
             "kept whole, view and all"
         );
 
-        let (opened, waiting) =
-            restorable(Engine::Postgres, true, &CatalogState::Loading, &waiting);
+        let (opened, waiting) = restorable(
+            Engine::Postgres,
+            true,
+            false,
+            &CatalogState::Loading,
+            &waiting,
+        );
         assert!(matches!(opened[..], [(Reopened::Diagram(..), true)]));
         assert!(waiting.is_empty());
     }
@@ -2837,6 +3031,7 @@ mod tests {
                     sequences: Vec::new(),
                 }],
                 database: None,
+                ..Default::default()
             },
             routines,
         )
@@ -2849,8 +3044,13 @@ mod tests {
         // Relations are in, routines are not: the relation opens, and the
         // routine is neither resolved against a catalog without it nor dropped.
         for routines in [Routines::Loading, Routines::Failed] {
-            let (opened, waiting) =
-                restorable(Engine::Postgres, true, &catalog_with(routines), &pending);
+            let (opened, waiting) = restorable(
+                Engine::Postgres,
+                true,
+                false,
+                &catalog_with(routines),
+                &pending,
+            );
             assert_eq!(opened.len(), 1);
             assert_eq!(name(&opened[0].0), "accounts");
             assert_eq!(waiting, [stored("digest()", true)]);
@@ -2859,11 +3059,43 @@ mod tests {
         let (opened, waiting) = restorable(
             Engine::Postgres,
             true,
+            false,
             &catalog_with(Routines::Loaded),
             &pending,
         );
         assert_eq!(opened.len(), 2);
         assert!(waiting.is_empty());
+    }
+
+    #[test]
+    fn a_stored_routine_in_a_schema_the_filter_hides_waits_rather_than_being_dropped() {
+        let pending = [stored("digest()", true)];
+        let hidden = CatalogState::Loaded(Catalog::default(), Routines::Loaded);
+
+        let (opened, waiting) = restorable(Engine::Postgres, true, true, &hidden, &pending);
+
+        assert!(opened.is_empty());
+        assert_eq!(
+            waiting, pending,
+            "kept on disk for when the filter shows it"
+        );
+    }
+
+    #[test]
+    fn a_stored_routine_waits_while_the_depth_skips_the_routines() {
+        let pending = [stored("accounts", false), stored("digest()", true)];
+
+        let (opened, waiting) = restorable(
+            Engine::Postgres,
+            true,
+            false,
+            &catalog_with(Routines::Skipped),
+            &pending,
+        );
+
+        assert_eq!(opened.len(), 1);
+        assert_eq!(name(&opened[0].0), "accounts");
+        assert_eq!(waiting, [stored("digest()", true)]);
     }
 
     #[test]
@@ -2877,7 +3109,13 @@ mod tests {
             stored("accounts", false),
         ];
 
-        let (opened, _) = restorable(Engine::Postgres, true, &CatalogState::Loading, &pending);
+        let (opened, _) = restorable(
+            Engine::Postgres,
+            true,
+            false,
+            &CatalogState::Loading,
+            &pending,
+        );
 
         assert!(matches!(
             opened[0].0,
@@ -2897,13 +3135,82 @@ mod tests {
             ..stored("accounts", false)
         }];
 
-        let (opened, waiting) =
-            restorable(Engine::Postgres, true, &CatalogState::Loading, &pending);
+        let (opened, waiting) = restorable(
+            Engine::Postgres,
+            true,
+            false,
+            &CatalogState::Loading,
+            &pending,
+        );
 
         assert_eq!(opened.len(), 1);
         assert_eq!(name(&opened[0].0), "accounts");
         assert!(opened[0].1, "the tab that was in front comes back in front");
         assert!(waiting.is_empty());
+    }
+
+    #[test]
+    fn a_stored_relation_the_table_list_hides_still_opens_with_the_kind_the_record_keeps() {
+        let shown = crate::db::Include::default()
+            .with_tables(vec![crate::db::TableFilter {
+                database: None,
+                schema: "public".into(),
+                tables: vec!["other".into()],
+            }])
+            .resolve(crate::db::Levels::Flat, None, None);
+        let narrowed = shown.narrow_catalog(crate::db::Catalog {
+            schemas: vec![crate::db::Schema {
+                name: "public".into(),
+                relations: vec![
+                    crate::db::Relation {
+                        name: "accounts".into(),
+                        kind: RelationKind::View,
+                        partition_of: None,
+                        size: None,
+                        rows: None,
+                    },
+                    crate::db::Relation {
+                        name: "other".into(),
+                        kind: RelationKind::Table,
+                        partition_of: None,
+                        size: None,
+                        rows: None,
+                    },
+                ],
+                routines: Vec::new(),
+                sequences: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        assert!(shown.lists_object(None, "public", Some("other")));
+        assert!(!shown.lists_object(None, "public", Some("accounts")));
+        let pending = [store::StoredObject {
+            active: true,
+            ..stored("accounts", false)
+        }];
+
+        // `hidden` is what `restore_objects` passes: a relation tab does not
+        // wait on it, since it opens by name without the catalog.
+        let (opened, waiting) = restorable(
+            Engine::Postgres,
+            true,
+            true,
+            &CatalogState::Loaded(narrowed, Routines::Loaded),
+            &pending,
+        );
+
+        assert!(waiting.is_empty());
+        let Some((Reopened::Object(OpenedObject::Relation { name, kind, .. }), true)) =
+            opened.first()
+        else {
+            panic!("the tab of a hidden table is reopened in front");
+        };
+        assert_eq!(name, "accounts");
+        assert_eq!(
+            *kind,
+            RelationKind::View,
+            "the kind comes from the record of what the list hid"
+        );
     }
 
     #[test]

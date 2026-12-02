@@ -31,7 +31,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace, Word};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::db::{
@@ -71,7 +71,7 @@ impl Buffer {
                 .into_iter()
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
-            Syntax::Sql => statements_in(sql),
+            Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
             Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
         };
@@ -690,10 +690,12 @@ pub fn delete_row(
 
 /// One row's `DELETE`: every column in `keys` matched, and nothing else.
 ///
-/// One row per statement. Multi-row deletion is cut, and the upgrade path when
-/// it is wanted is the `BEGIN`/`COMMIT` bracketing multi-row edits already use
-/// on the engines that commit each statement alone — one `DELETE` per row, each
-/// naming its own key, never one statement with a predicate covering several.
+/// One row per statement. Multi-row deletion by predicate is cut: deleting
+/// several rows is one `DELETE` per row, each naming its own key, in a reviewed
+/// draft ([`draft_batch`], which also writes a Delete row over several
+/// selected rows) inside the `BEGIN`/`COMMIT` multi-row edits use on
+/// the engines that commit each statement alone, never one statement with a
+/// predicate covering several.
 ///
 /// `None` on an empty key list. A `DELETE` with no `WHERE` empties the table, so
 /// it must not be possible to produce one: a caller that has lost the row's key
@@ -785,8 +787,9 @@ fn sql_match(spec: &EngineSpec, row: Match, types: &[(String, String)]) -> Optio
 }
 
 /// Whether `sql` is a statement dbdelve could have written: one or more `UPDATE`s,
-/// a single `INSERT` of literals, a single `DELETE` naming one row, or a lone
-/// transaction bracket, and nothing else at all.
+/// a single `INSERT` of literals, a single `DELETE` naming one row, a draft of
+/// several of those (one-row `INSERT`s and `DELETE`s among them, see
+/// [`draft_sequence`]), or a lone transaction bracket, and nothing else at all.
 ///
 /// The one gate every dbdelve-generated statement passes before anything runs,
 /// and the code half of hard rule 1 — dbdelve never writes a `DROP` or a
@@ -794,6 +797,10 @@ fn sql_match(spec: &EngineSpec, row: Match, types: &[(String, String)]) -> Optio
 /// conjunction of equalities over distinct, unqualified columns. A whitelist,
 /// because a blocklist of keywords is only a list of the spellings someone
 /// thought of.
+///
+/// A draft's `DELETE`s are each one named row, and the draft is reviewed in full
+/// before it runs: hard rule 1 admits a `DELETE` only as the deletion of one
+/// named row, however many a reviewed draft holds.
 ///
 /// The delete's shape is read out of the parse tree rather than trusted because
 /// `delete_row` produced it. A gate that trusts its caller is a comment, and the
@@ -821,6 +828,8 @@ pub fn is_generated_write(sql: &str) -> bool {
 const STRICTEST: SqlSpec = SqlSpec {
     backslash_escapes: true,
     identifier_quote: IdentifierQuote::Backtick,
+    // The draft arm's own checks, read as strictly as the rest.
+    drafts: true,
     ..SqlSpec::ANSI
 };
 
@@ -862,6 +871,19 @@ pub(crate) fn generated_write(spec: &SqlSpec, sql: &str) -> bool {
         return delete_key_columns(spec, sql).is_some();
     }
 
+    // A reviewed draft: several statements of the three kinds the grid writes,
+    // holding at least one that a batch of updates does not, on a spec whose
+    // grid writes one.
+    if spec.drafts
+        && kinds.len() > 1
+        && kinds
+            .iter()
+            .all(|kind| matches!(*kind, "update" | "insert" | "delete"))
+        && kinds.iter().any(|kind| *kind != "update")
+    {
+        return draft_sequence(spec, root, &statements, &kinds, sql);
+    }
+
     // A row named by every value is written only through a predicate the
     // exactly-one guard can count, so each update must be that shape too.
     let updates = !kinds.is_empty()
@@ -871,14 +893,68 @@ pub(crate) fn generated_write(spec: &SqlSpec, sql: &str) -> bool {
             false => literal_sets(spec, *statement, sql),
         });
 
-    // One insert alone, or a batch of updates. A batch of inserts is a shape
-    // nothing generates, so admitting it would widen the gate for nobody.
-    // A comment anywhere refuses either: MySQL runs `/*! … */` as SQL, and
-    // the grammar hides one inside a name or between tokens the shape checks
-    // read only by kind, beside a set value or in a predicate never read.
+    // One insert alone, or a batch of updates. Several inserts are a draft's
+    // and were read by the arm above. A comment anywhere refuses either: MySQL
+    // runs `/*! … */` as SQL, and the grammar hides one inside a name or
+    // between tokens the shape checks read only by kind, beside a set value or
+    // in a predicate never read.
     ((kinds == ["insert"] && literal_insert(statements[0], sql)) || updates)
         && !commented(root, sql)
         && !deletes_anything(root)
+}
+
+/// Whether a submission of several `UPDATE`s, `INSERT`s and `DELETE`s is a
+/// draft dbdelve could have written: every statement one row, and no `DELETE`
+/// anywhere but in a statement of its own.
+///
+/// Each top-level statement is read from the tree: an `INSERT` is one row of
+/// literals with no tail, and a `DELETE` is [`one_row_delete`] over a
+/// conjunction of equalities. The count of `delete` nodes, and of `DELETE`
+/// keywords, in the whole tree must equal the count of those statements, so one
+/// hidden in a CTE beside an `UPDATE` finds no statement to account for it. No
+/// comment is admitted anywhere (MySQL runs `/*! … */` as SQL), and not on a
+/// spec that names a row by every value, whose one-row guard a sequence cannot
+/// carry.
+///
+/// Reads a `DELETE`'s shape and never its key or table, as the lone `DELETE`
+/// does: those are [`draft_deletes_match`]'s to answer.
+fn draft_sequence(
+    spec: &SqlSpec,
+    root: Node,
+    statements: &[Node],
+    kinds: &[&str],
+    sql: &str,
+) -> bool {
+    if spec.row_terms || commented(root, sql) {
+        return false;
+    }
+    let one_row = |statement: &Node, kind: &&str| match *kind {
+        // As the `UPDATE` arm of a batch reads one on a spec that names rows
+        // by key (see `updates` in `generated_write`): every set value a
+        // literal dbdelve writes, and the predicate not read.
+        "update" => literal_sets(spec, *statement, sql),
+        "insert" => one_row_literal_insert(*statement, sql),
+        _ => one_row_delete(*statement)
+            .is_some_and(|(_, predicate)| row_columns(spec, predicate, sql).is_some()),
+    };
+    let deletes = kinds.iter().filter(|kind| **kind == "delete").count();
+    // Both node kinds, as `deletes_anything` read them: the `delete` node and
+    // the keyword inside it, which a spelling of `DELETE` the grammar wraps
+    // otherwise would still carry.
+    statements.iter().zip(kinds).all(|(s, k)| one_row(s, k))
+        && ["delete", "keyword_delete"]
+            .iter()
+            .all(|kind| count_kind(root, kind) == deletes)
+}
+
+/// How many nodes of `kind` the tree holds, at any depth.
+fn count_kind(node: Node, kind: &str) -> usize {
+    let mut cursor = node.walk();
+    usize::from(node.kind() == kind)
+        + node
+            .children(&mut cursor)
+            .map(|child| count_kind(child, kind))
+            .sum::<usize>()
 }
 
 /// `sql` as the write gate reads it: unchanged, except on ClickHouse, where
@@ -970,17 +1046,56 @@ pub(crate) fn is_transaction_bracket(sql: &str) -> bool {
 /// and `ON DUPLICATE KEY UPDATE a = VALUES(a)` are real clauses nothing
 /// generates.
 fn literal_insert(statement: Node, sql: &str) -> bool {
-    // `RETURNING` hangs beside the insert, not under it.
-    let Some(insert) = statement
+    literal_insert_shape(statement, sql).is_some()
+}
+
+/// [`literal_insert`] for a draft's `INSERT`: one row, and nothing after it.
+/// A row-skipping tail is Import Rows' clause and a second row is its chunk,
+/// and neither is something the grid writes.
+fn one_row_literal_insert(statement: Node, sql: &str) -> bool {
+    literal_insert_shape(statement, sql)
+        == Some(InsertShape {
+            rows: 1,
+            tail: false,
+        })
+}
+
+/// What [`literal_insert`] admitted: how many rows of literals the statement
+/// holds and whether a row-skipping tail follows them.
+#[derive(PartialEq, Eq)]
+struct InsertShape {
+    rows: usize,
+    tail: bool,
+}
+
+/// The table `INSERT INTO <t> …` names, read as [`literal_insert_shape`] reads it.
+fn insert_target(statement: Node) -> Option<Node> {
+    let insert = statement
         .named_child(0)
-        .filter(|_| statement.named_child_count() == 1)
-    else {
-        return false;
-    };
+        .filter(|node| node.kind() == "insert")?;
+    let mut cursor = insert.walk();
+    let children: Vec<_> = insert.named_children(&mut cursor).collect();
+    match children.as_slice() {
+        [keyword, into, target, ..]
+            if keyword.kind() == "keyword_insert"
+                && into.kind() == "keyword_into"
+                && target.kind() == "object_reference" =>
+        {
+            Some(*target)
+        }
+        _ => None,
+    }
+}
+
+fn literal_insert_shape(statement: Node, sql: &str) -> Option<InsertShape> {
+    // `RETURNING` hangs beside the insert, not under it.
+    let insert = statement
+        .named_child(0)
+        .filter(|_| statement.named_child_count() == 1)?;
     let mut cursor = insert.walk();
     let children: Vec<_> = insert.named_children(&mut cursor).collect();
     let [keyword, into, target, columns, values, rest @ ..] = children.as_slice() else {
-        return false;
+        return None;
     };
     let kinds = [keyword, into, target, columns, values].map(|node| node.kind());
     if kinds
@@ -993,7 +1108,7 @@ fn literal_insert(statement: Node, sql: &str) -> bool {
         ]
         || !plain_columns(*columns, sql)
     {
-        return false;
+        return None;
     }
 
     let rows = rest.iter().take_while(|node| node.kind() == "list").count();
@@ -1006,13 +1121,8 @@ fn literal_insert(statement: Node, sql: &str) -> bool {
                 .iter()
                 .all(|value| literal_value(*value, sql) || null_literal(*value, sql))
     });
-    let Some(last) = rows.last() else {
-        return false;
-    };
-    let Some(text) = sql.get(last.end_byte()..insert.end_byte()) else {
-        return false;
-    };
-    let text = text.trim();
+    let last = rows.last()?;
+    let text = sql.get(last.end_byte()..insert.end_byte())?.trim();
     let tail_kinds: Vec<_> = tail.iter().map(|node| node.kind()).collect();
     let skip = match tail_kinds.as_slice() {
         [] => text.is_empty(),
@@ -1032,7 +1142,10 @@ fn literal_insert(statement: Node, sql: &str) -> bool {
             .is_some_and(|column| text == format!("ON DUPLICATE KEY UPDATE {column} = {column}")),
         _ => false,
     };
-    literal_rows && skip
+    (literal_rows && skip).then_some(InsertShape {
+        rows: rows.len(),
+        tail: !tail.is_empty(),
+    })
 }
 
 /// A column list whose every entry is a plain or quoted name. A `"…"` name is a
@@ -1065,7 +1178,7 @@ fn updates_itself<'sql>(assignments: Node, sql: &'sql str) -> Option<&'sql str> 
     (assignment.named_child_count() == 2
         && [left, right]
             .iter()
-            .all(|side| side.kind() == "field" && column_name(*side, sql).is_some())
+            .all(|side| side.kind() == "field" && field_name(*side, sql).is_some())
         && sql.get(right.byte_range()) == Some(text))
     .then_some(text)
 }
@@ -1106,6 +1219,232 @@ pub fn is_generated_write_on(engine: Engine, statement: &str) -> bool {
     }
 }
 
+/// The gate every role change DBDelve writes passes before it is shown for
+/// review: `CREATE ROLE` and `ALTER ROLE`, one or more, in the shapes
+/// `db::roles` writes and no other. A
+/// password is admitted only as a SCRAM verifier, so a statement that would
+/// carry one in the clear is refused here whoever wrote it. Never a
+/// superuser, a privilege on an object, or a change of anything else.
+pub fn is_generated_role_change(engine: Engine, sql: &str) -> bool {
+    let spec = &engine.spec().sql;
+    if engine.syntax() != Syntax::Sql || spec.parser_dialect != ParserDialect::PostgreSql {
+        return false;
+    }
+    let dialect = parser(spec.parser_dialect);
+    let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) else {
+        return false;
+    };
+    !statements.is_empty() && statements.iter().all(role_change)
+}
+
+/// The gate every grant change DBDelve writes passes before it is shown for
+/// review: `GRANT` and `REVOKE` of named privileges on one database, schema,
+/// table or sequence to one role, in the shapes `db::roles::grant_statements`
+/// writes and no other. Never `ALL`, `PUBLIC`, a grant option, `CASCADE`, a
+/// column list, a bulk `ALL TABLES IN SCHEMA`, nor a role's membership.
+pub fn is_generated_grant_change(engine: Engine, sql: &str) -> bool {
+    let spec = &engine.spec().sql;
+    if engine.syntax() != Syntax::Sql || spec.parser_dialect != ParserDialect::PostgreSql {
+        return false;
+    }
+    let dialect = parser(spec.parser_dialect);
+    let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) else {
+        return false;
+    };
+    !statements.is_empty()
+        && statements.iter().all(|statement| match statement {
+            Statement::Grant(grant) => {
+                !grant.with_grant_option
+                    && grant.as_grantor.is_none()
+                    && grant.granted_by.is_none()
+                    && grant.current_grants.is_none()
+                    && grant_shape(&grant.privileges, grant.objects.as_ref(), &grant.grantees)
+            }
+            Statement::Revoke(revoke) => {
+                !revoke.grant_option_for
+                    && revoke.granted_by.is_none()
+                    && revoke.cascade.is_none()
+                    && grant_shape(
+                        &revoke.privileges,
+                        revoke.objects.as_ref(),
+                        &revoke.grantees,
+                    )
+            }
+            _ => false,
+        })
+}
+
+/// The part `GRANT` and `REVOKE` share: named privileges the object takes
+/// (`db::roles::grant_applies`, so the builder and the gate cannot drift),
+/// one object, one plain role.
+fn grant_shape(
+    privileges: &sqlparser::ast::Privileges,
+    objects: Option<&sqlparser::ast::GrantObjects>,
+    grantees: &[sqlparser::ast::Grantee],
+) -> bool {
+    use crate::db::roles::{GrantObject, grant_applies};
+    use sqlparser::ast::{Action, GrantObjects, GranteeName, GranteesType, Privileges};
+    let single = |names: &[sqlparser::ast::ObjectName], parts: usize| -> Option<Vec<String>> {
+        let [name] = names else { return None };
+        let idents: Vec<String> = name
+            .0
+            .iter()
+            .map(|part| part.as_ident().map(|ident| ident.value.clone()))
+            .collect::<Option<_>>()?;
+        (idents.len() == parts).then_some(idents)
+    };
+    let object = match objects {
+        Some(GrantObjects::Databases(names)) => {
+            single(names, 1).map(|n| GrantObject::Database(n[0].clone()))
+        }
+        Some(GrantObjects::Schemas(names)) => {
+            single(names, 1).map(|n| GrantObject::Schema(n[0].clone()))
+        }
+        Some(GrantObjects::Tables(names)) => single(names, 2).map(|n| GrantObject::Relation {
+            schema: n[0].clone(),
+            name: n[1].clone(),
+            sequence: false,
+        }),
+        Some(GrantObjects::Sequences(names)) => single(names, 2).map(|n| GrantObject::Relation {
+            schema: n[0].clone(),
+            name: n[1].clone(),
+            sequence: true,
+        }),
+        _ => None,
+    };
+    let Some(object) = object else { return false };
+    let Privileges::Actions(actions) = privileges else {
+        return false;
+    };
+    let named = |action: &Action| match action {
+        Action::Connect => Some("CONNECT"),
+        Action::Temporary => Some("TEMPORARY"),
+        Action::Create { obj_type: None } => Some("CREATE"),
+        Action::Usage => Some("USAGE"),
+        Action::Select { columns: None } => Some("SELECT"),
+        Action::Insert { columns: None } => Some("INSERT"),
+        Action::Update { columns: None } => Some("UPDATE"),
+        Action::Delete => Some("DELETE"),
+        Action::Truncate => Some("TRUNCATE"),
+        Action::References { columns: None } => Some("REFERENCES"),
+        Action::Trigger => Some("TRIGGER"),
+        _ => None,
+    };
+    let [grantee] = grantees else { return false };
+    // `TO "r"` reads as a bare name; `TO PUBLIC` as the PUBLIC type, and a
+    // role named `public` is refused too: `TO public` is the keyword.
+    let plain_role = grantee.grantee_type == GranteesType::None
+        && matches!(
+            &grantee.name,
+            Some(GranteeName::ObjectName(name))
+                if matches!(name.0.as_slice(), [part]
+                    if part.as_ident().is_some_and(|ident| !ident.value.eq_ignore_ascii_case("public")))
+        );
+    plain_role
+        && !actions.is_empty()
+        && actions
+            .iter()
+            .all(|action| named(action).is_some_and(|privilege| grant_applies(&object, privilege)))
+}
+
+/// Whether `text` is a SCRAM-SHA-256 verifier the server takes as one,
+/// `SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>`: an
+/// iteration count above 0 that fits an `int`, a salt that is base64, and
+/// two keys that are base64 of 32 bytes each, as Postgres's
+/// `parse_scram_secret` reads it.
+/// The server takes a string of any other shape, a prefix-alike or one
+/// that only looks like base64 included, as the password itself.
+fn is_scram_verifier(text: &str) -> bool {
+    use base64::Engine as _;
+    const KEY_LEN: usize = 32;
+    let decoded = |part: &str| base64::engine::general_purpose::STANDARD.decode(part).ok();
+    let Some(rest) = text.strip_prefix("SCRAM-SHA-256$") else {
+        return false;
+    };
+    let Some((head, keys)) = rest.split_once('$') else {
+        return false;
+    };
+    let (Some((iterations, salt)), Some((stored, server))) =
+        (head.split_once(':'), keys.split_once(':'))
+    else {
+        return false;
+    };
+    iterations.bytes().all(|b| b.is_ascii_digit())
+        && iterations.parse::<i32>().is_ok_and(|count| count > 0)
+        && decoded(salt).is_some_and(|salt| !salt.is_empty())
+        && decoded(stored).is_some_and(|key| key.len() == KEY_LEN)
+        && decoded(server).is_some_and(|key| key.len() == KEY_LEN)
+}
+
+fn role_change(statement: &Statement) -> bool {
+    use sqlparser::ast::{AlterRoleOperation, CreateRole, Password, RoleOption};
+    let number = |expr: &Expr| matches!(expr, Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::Number(..)));
+    let string = |expr: &Expr| matches!(expr, Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::SingleQuotedString(_)));
+    let verifier = |password: &Password| match password {
+        Password::Password(Expr::Value(value)) => matches!(
+            &value.value,
+            sqlparser::ast::Value::SingleQuotedString(text) if is_scram_verifier(text)
+        ),
+        _ => false,
+    };
+    match statement {
+        Statement::CreateRole(CreateRole {
+            names,
+            if_not_exists: false,
+            login: Some(_),
+            inherit: None,
+            bypassrls: None,
+            password,
+            superuser: None,
+            create_db: None,
+            create_role: None,
+            replication: None,
+            connection_limit,
+            valid_until,
+            in_role,
+            in_group,
+            role,
+            user,
+            admin,
+            authorization_owner: None,
+        }) => {
+            names.len() == 1
+                && password.as_ref().is_none_or(verifier)
+                && connection_limit.as_ref().is_none_or(number)
+                && valid_until.as_ref().is_none_or(string)
+                // Never a way into superuser: `postgres` and the predefined
+                // roles that reach the server's files, programs or sessions.
+                // A superuser of another name is the form's to refuse, which
+                // has the roles read (`Roles::refuses_membership`).
+                && in_role.iter().all(|role| {
+                    let name = match role.quote_style {
+                        Some(_) => role.value.clone(),
+                        None => role.value.to_lowercase(),
+                    };
+                    !crate::db::roles::privileged_name(&name)
+                })
+                && in_group.is_empty()
+                && role.is_empty()
+                && user.is_empty()
+                && admin.is_empty()
+        }
+        Statement::AlterRole {
+            operation: AlterRoleOperation::WithOptions { options },
+            ..
+        } => {
+            !options.is_empty()
+                && options.iter().all(|option| match option {
+                    RoleOption::ConnectionLimit(limit) => number(limit),
+                    RoleOption::ValidUntil(date) => string(date),
+                    RoleOption::Login(_) => true,
+                    RoleOption::Password(password) => verifier(password),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
 /// The statements of a write [`is_generated_write_on`] admits, each as its own
 /// text, the transaction bracket the gate sees through dropped: for a driver
 /// that brackets them in a transaction of its own rather than in text. Each
@@ -1115,11 +1454,36 @@ pub fn is_generated_write_on(engine: Engine, statement: &str) -> bool {
 ///
 /// Cut from the tree the gate reads, since the grammar holds `BEGIN; …;
 /// COMMIT` as one statement a splitter of the buffer would never separate.
+/// For MongoDB, which has no bracket, the statements are the spans of
+/// `mql::parse`, and each passes `mql::is_generated_write` alone as a
+/// one-statement write. Redis writes no batch of this shape.
 pub(crate) fn generated_writes(engine: Engine, sql: &str) -> Option<Vec<String>> {
-    if engine.syntax() != Syntax::Sql || is_transaction_bracket(sql) {
+    generated_writes_for(engine, false, sql)
+}
+
+/// [`generated_writes`] for a plugin that speaks `engine`'s dialect. Its grid
+/// writes no reviewed draft and no row named by every value, so the shapes
+/// those switches admit ([`SqlSpec::drafts`], [`SqlSpec::null_terms`]) stay
+/// refused: they belong to the engines whose built-in grid writes them.
+pub(crate) fn plugin_generated_writes(engine: Engine, sql: &str) -> Option<Vec<String>> {
+    generated_writes_for(engine, true, sql)
+}
+
+fn generated_writes_for(engine: Engine, plugin: bool, sql: &str) -> Option<Vec<String>> {
+    match engine.syntax() {
+        Syntax::Sql => {}
+        Syntax::Mongo => return mongo_writes(sql),
+        Syntax::Redis => return None,
+    }
+    if is_transaction_bracket(sql) {
         return None;
     }
-    let spec = &engine.spec().sql;
+    let mut own = engine.spec().sql;
+    if plugin {
+        own.drafts = false;
+        own.null_terms = false;
+    }
+    let spec = &own;
     let Cow::Borrowed(text) = as_written(spec, sql)? else {
         return None;
     };
@@ -1140,6 +1504,23 @@ pub(crate) fn generated_writes(engine: Engine, sql: &str) -> Option<Vec<String>>
         .then_some(statements)
 }
 
+/// [`generated_writes`] for MongoDB: refused where the gate refuses, and
+/// otherwise each statement's own text from the parse, without its `;`.
+fn mongo_writes(text: &str) -> Option<Vec<String>> {
+    if !crate::mql::is_generated_write(text) {
+        return None;
+    }
+    let statements: Vec<String> = crate::mql::parse(text)
+        .ok()?
+        .iter()
+        .map(|statement| text.get(statement.span.clone()).map(str::to_owned))
+        .collect::<Option<_>>()?;
+    statements
+        .iter()
+        .all(|statement| crate::mql::is_generated_write(statement))
+        .then_some(statements)
+}
+
 /// [`delete_matches_key`] for the engine the statement is bound for.
 pub fn delete_matches_key_on(engine: Engine, statement: &str, keys: &[&str]) -> bool {
     match engine.syntax() {
@@ -1147,6 +1528,80 @@ pub fn delete_matches_key_on(engine: Engine, statement: &str, keys: &[&str]) -> 
         Syntax::Redis => crate::redis_cmd::edit::delete_matches_key(statement, keys),
         Syntax::Sql => delete_key_matches(&engine.spec().sql, statement, keys),
     }
+}
+
+/// How many `DELETE`s `batch` holds, when every one of them names exactly
+/// `keys` on `schema.table`, every `UPDATE` does too, and every `INSERT` is
+/// into `schema.table`: the readout [`is_generated_write_on`] cannot give,
+/// because no key or table reaches it. The caller compares the count with the
+/// rows the user marked.
+///
+/// A reviewed draft needs both answers. The gate reads a statement's shape and
+/// admits any one-row `WHERE` on any table, and an `UPDATE`'s set values but
+/// not its `WHERE`; this reads which columns and which table, so a statement
+/// on another table, an `UPDATE` with no `WHERE`, or one by half a composite
+/// key, is `None` here though the gate admitted it. Like
+/// [`delete_matches_key_on`] it is a readout and admits nothing.
+///
+/// Kinds are read from the same parse tree the gate reads, never from the
+/// caller's word: a statement is a `DELETE` when the tree says so, and an
+/// `UPDATE` whose `WHERE` names the key is not counted. `Some(0)` for a batch
+/// with no `DELETE`. `None` on any `DELETE` that does not match, on anything
+/// the gate's parse refuses (an empty text included), and on Redis, which
+/// writes no draft of this shape. MongoDB's is read by
+/// [`crate::mql::draft_deletes_match`], whose collection is `table`.
+// ponytail: only a top-level `DELETE` is counted. One hidden elsewhere in the
+// tree is not found here, because the gate's whole-tree count of `delete` nodes
+// refuses it first, and a caller runs both.
+pub fn draft_deletes_match(
+    engine: Engine,
+    batch: &str,
+    keys: &[&str],
+    schema: &str,
+    table: &str,
+) -> Option<usize> {
+    match engine.syntax() {
+        Syntax::Sql => {}
+        Syntax::Mongo => return crate::mql::draft_deletes_match(batch, keys, table),
+        Syntax::Redis => return None,
+    }
+    let spec = engine.spec();
+    let sql = as_written(&spec.sql, batch)?;
+    let tree = parse_gated(&sql, &spec.sql)?;
+    let root = tree.root_node();
+    let relation = spec.qualified(schema, table);
+    let mut deletes = 0;
+    let statements = generated_statements(&root)?;
+    if statements.is_empty() {
+        return None;
+    }
+    let names_key = |predicate: Node| {
+        row_columns(&spec.sql, predicate, &sql).is_some_and(|columns| {
+            columns.len() == keys.len() && keys.iter().all(|key| columns.iter().any(|c| c == key))
+        })
+    };
+    for statement in statements {
+        if statement.kind() != "statement" {
+            return None;
+        }
+        let (target, keyed) = match statement.named_child(0).map(|node| node.kind()) {
+            Some("delete") => {
+                let (target, predicate) = one_row_delete(statement)?;
+                deletes += 1;
+                (target, names_key(predicate))
+            }
+            Some("update") => {
+                let (target, _, filter) = update_parts(statement)?;
+                (target, names_key(predicate_of(filter)?))
+            }
+            Some("insert") => (insert_target(statement)?, true),
+            _ => return None,
+        };
+        if !keyed || sql.get(target.byte_range()) != Some(relation.as_str()) {
+            return None;
+        }
+    }
+    Some(deletes)
 }
 
 /// `SELECT COUNT(*) FROM <t> WHERE <p>` for one generated `UPDATE`, `DELETE`
@@ -1180,6 +1635,204 @@ pub fn row_guard(engine: Engine, statement: &str) -> Option<String> {
         text.get(predicate.byte_range())?
     );
     is_generated_select(engine, &guard).then_some(guard)
+}
+
+/// `SELECT * FROM <t> WHERE <p>` for one generated `UPDATE`: the read that
+/// brings back the row it wrote, so the grid shows what the server now holds
+/// and not what was typed (a column's affinity, a default, a trigger).
+///
+/// `<t>` and `<p>` are cut from the tree the write gate reads, never from the
+/// generator's word, and only from a statement the gate admits whose predicate
+/// is a conjunction of one-row terms. A key column is never assigned, so on a
+/// row named by its key `<p>` is the update's own. A row named by every value
+/// is found again only by the values it now holds: each term of a column the
+/// `SET` assigns is replaced by that assignment's literal (`IS NULL` for a
+/// NULL), and a column assigned anything else that the predicate names -- a
+/// `DEFAULT` -- has no known value, so there is no read. `None` for anything
+/// else too -- more than one statement, a statement that is not an `UPDATE` --
+/// and for a read [`is_generated_select`] does not admit: a caller that gets
+/// no read sends nothing.
+///
+/// ClickHouse's `ALTER TABLE … UPDATE` is read as the update it is, so it has a
+/// read too; no Row send is made there (`Target::row_edits`). MongoDB's is the
+/// `find` of the `_id` ([`crate::mql::browse::row_reread`]); Redis has none.
+pub(crate) fn row_read(engine: Engine, statement: &str) -> Option<String> {
+    match engine.syntax() {
+        Syntax::Sql => {}
+        // An `updateOne` never changes `_id`, so the read by the `_id` the write
+        // names finds the document it wrote.
+        Syntax::Mongo => return crate::mql::browse::row_reread(statement),
+        Syntax::Redis => return None,
+    }
+    let spec = &engine.spec().sql;
+    if is_transaction_bracket(statement) || !generated_write(spec, statement) {
+        return None;
+    }
+    let text = as_written(spec, statement)?;
+    let tree = parse_gated(&text, spec)?;
+    let [one] = only_statement(&tree.root_node())?;
+    let (table, assignments, filter) = update_parts(one)?;
+    let predicate = predicate_of(filter)?;
+    row_columns(spec, predicate, &text)?;
+    let read = format!(
+        "SELECT * FROM {} WHERE {}",
+        text.get(table.byte_range())?,
+        held_predicate(spec, predicate, &assignments, &text)?
+    );
+    is_generated_select(engine, &read).then_some(read)
+}
+
+/// `predicate`'s text with each term of a column `assignments` set naming the
+/// value that column now holds, or `None` where it holds none the statement
+/// spells: an assignment that is neither a literal nor `NULL`.
+fn held_predicate(
+    spec: &SqlSpec,
+    predicate: Node,
+    assignments: &[Node],
+    sql: &str,
+) -> Option<String> {
+    let mut set = Vec::new();
+    for assignment in assignments {
+        let mut cursor = assignment.walk();
+        let sides: Vec<_> = assignment.children(&mut cursor).collect();
+        let [left, _, right] = sides.as_slice() else {
+            return None;
+        };
+        let held = if literal_value(*right, sql) {
+            Some(format!(" = {}", sql.get(right.byte_range())?))
+        } else if null_literal(*right, sql) {
+            Some(" IS NULL".to_owned())
+        } else {
+            None
+        };
+        // An assignment's target is an `identifier` where a predicate's column
+        // is a `field` or a `literal`, so it is unquoted from its own text.
+        let target = sql.get(left.byte_range())?;
+        let column = match target.chars().next()? {
+            quote @ ('"' | '`') => unquote(target, quote),
+            _ => target.to_owned(),
+        };
+        set.push((column, held));
+    }
+
+    let mut terms = Vec::new();
+    conjuncts(predicate, &mut terms);
+    let (start, end) = (predicate.start_byte(), predicate.end_byte());
+    let (mut text, mut at) = (String::new(), start);
+    for term in terms {
+        let mut named = Vec::new();
+        if !equality_columns(spec, term, sql, &mut named) {
+            return None;
+        }
+        let Some((_, held)) = set.iter().find(|(column, _)| named.contains(column)) else {
+            continue;
+        };
+        let mut cursor = term.walk();
+        let left = term.children(&mut cursor).next()?;
+        text.push_str(sql.get(at..left.end_byte())?);
+        text.push_str(held.as_deref()?);
+        at = term.end_byte();
+    }
+    text.push_str(sql.get(at..end)?);
+    Some(text)
+}
+
+/// The terms of a conjunction, in the order they are written.
+fn conjuncts<'tree>(node: Node<'tree>, terms: &mut Vec<Node<'tree>>) {
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    match children.as_slice() {
+        [left, operator, right]
+            if node.kind() == "binary_expression" && operator.kind() == "keyword_and" =>
+        {
+            conjuncts(*left, terms);
+            conjuncts(*right, terms);
+        }
+        _ => terms.push(node),
+    }
+}
+
+/// The table one generated `INSERT`, `UPDATE` or `DELETE` writes, one entry
+/// per dotted part of its name with the quoting taken off, as `engine`'s
+/// dialect reads it. `None` for anything else, or for more than one table.
+pub(crate) fn written_table(engine: Engine, statement: &str) -> Option<Vec<String>> {
+    use sqlparser::ast::FromTable;
+
+    let dialect = dialect(engine)?;
+    let mut statements = SqlParser::parse_sql(dialect.as_ref(), statement).ok()?;
+    let one = statements.pop().filter(|_| statements.is_empty())?;
+    let relation = |factor: &TableFactor| match factor {
+        TableFactor::Table { name, .. } => Some(name.clone()),
+        _ => None,
+    };
+    let name: ObjectName = match &one {
+        Statement::Insert(Insert {
+            table: TableObject::TableName(name),
+            ..
+        }) => name.clone(),
+        Statement::Update(Update { table, .. }) if table.joins.is_empty() => {
+            relation(&table.relation)?
+        }
+        Statement::Delete(Delete { tables, from, .. }) if tables.is_empty() => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = from;
+            match from.as_slice() {
+                [only] if only.joins.is_empty() => relation(&only.relation)?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    name.0
+        .iter()
+        .map(|part| part.as_ident().map(|ident| ident.value.clone()))
+        .collect()
+}
+
+/// `SELECT * FROM <t> WHERE <p> LIMIT 2` for one generated `UPDATE` or one-row
+/// `DELETE`: the read of the row it writes, taken inside the apply's
+/// transaction before any write so the row can be compared with the one the
+/// user read, and bounded at the two rows that prove it ambiguous.
+///
+/// Cut as [`row_read`] is, from the tree the write gate reads and never from
+/// the generator's word, and returned only when [`is_generated_select`] admits
+/// it. Unlike [`row_guard`], an `UPDATE`'s assignments are not inspected: a
+/// `DEFAULT` among them is no reason to leave the row unread. `None` for an
+/// `INSERT`, which has no row to read, for a bracket, for more than one
+/// statement, for a `DELETE` or `UPDATE` whose `WHERE` is not a conjunction of
+/// one-row terms, and for Redis: a caller that gets no read sends
+/// nothing, so a draft whose write has no re-read is not reviewed. MongoDB's is
+/// the `find` of the `_id` the write names ([`crate::mql::browse::row_reread`]);
+/// Redis has none.
+pub(crate) fn row_reread(engine: Engine, statement: &str) -> Option<String> {
+    match engine.syntax() {
+        Syntax::Sql => {}
+        Syntax::Mongo => return crate::mql::browse::row_reread(statement),
+        Syntax::Redis => return None,
+    }
+    let spec = &engine.spec().sql;
+    if is_transaction_bracket(statement) || !generated_write(spec, statement) {
+        return None;
+    }
+    let text = as_written(spec, statement)?;
+    let tree = parse_gated(&text, spec)?;
+    let [one] = only_statement(&tree.root_node())?;
+    let (table, predicate) = one_row_delete(one)
+        .or_else(|| {
+            let (table, _, filter) = update_parts(one)?;
+            Some((table, predicate_of(filter)?))
+        })
+        .filter(|(_, predicate)| row_columns(spec, *predicate, &text).is_some())?;
+    // Two rows already prove the predicate names more than one, so no more
+    // are read: a table holding a million copies of the row is not loaded
+    // whole before the apply refuses it.
+    let (table, predicate) = (
+        text.get(table.byte_range())?,
+        text.get(predicate.byte_range())?,
+    );
+    // SQL Server's is re-spelled by its arm after the gate, as a preview is
+    // (`paged`): the grammar reads `LIMIT`, and none of T-SQL's paging.
+    let read = format!("SELECT * FROM {table} WHERE {predicate} LIMIT 2");
+    is_generated_select(engine, &read).then_some(read)
 }
 
 /// Whether `sql` is a `SELECT` dbdelve could have written: exactly one root
@@ -1371,7 +2024,8 @@ fn deletes_anything(node: tree_sitter::Node) -> bool {
 /// tree, and so all arrive here as `None`.
 ///
 /// On an engine that names a row by every value (`row_terms`), a term may also
-/// be `toString(<column>) = '…'` or `<column> IS NULL` ([`equality_columns`]).
+/// be `toString(<column>) = '…'` or `<column> IS NULL`, and under `null_terms`
+/// `<column> IS NULL` alone ([`equality_columns`]).
 ///
 /// `sql` is as [`as_written`] gives it.
 fn delete_key_columns(spec: &SqlSpec, sql: &str) -> Option<Vec<String>> {
@@ -1418,14 +2072,12 @@ fn one_row_delete(statement: Node) -> Option<(Node, Node)> {
     Some((*relation, predicate_of(*filter)?))
 }
 
-/// The table and the predicate of `UPDATE <t> SET <c> = <v>, … WHERE <p>`
-/// where each `<v>` is a literal or `NULL` and no column is set twice, and
-/// nothing else in `statement`: no alias, `FROM`, `RETURNING` or expression.
-fn one_row_update<'tree>(
-    spec: &SqlSpec,
+/// The table, the assignments and the `where` node of `UPDATE <t> SET … WHERE …`
+/// and nothing else in `statement`: no alias, `FROM` or `RETURNING`. What the
+/// assignments hold, and what the `where` holds, are the callers' to read.
+fn update_parts<'tree>(
     statement: Node<'tree>,
-    sql: &str,
-) -> Option<(Node<'tree>, Node<'tree>)> {
+) -> Option<(Node<'tree>, Vec<Node<'tree>>, Node<'tree>)> {
     let mut cursor = statement.walk();
     let parts: Vec<_> = statement.named_children(&mut cursor).collect();
     let [update] = parts.as_slice() else {
@@ -1453,9 +2105,20 @@ fn one_row_update<'tree>(
     {
         return None;
     }
+    Some((*table, assignments.to_vec(), *filter))
+}
 
+/// The table and the predicate of `UPDATE <t> SET <c> = <v>, … WHERE <p>`
+/// where each `<v>` is a literal or `NULL` and no column is set twice, and
+/// nothing else in `statement`: no alias, `FROM`, `RETURNING` or expression.
+fn one_row_update<'tree>(
+    spec: &SqlSpec,
+    statement: Node<'tree>,
+    sql: &str,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let (table, assignments, filter) = update_parts(statement)?;
     let mut columns = Vec::new();
-    for assignment in assignments {
+    for assignment in &assignments {
         let mut cursor = assignment.walk();
         let sides: Vec<_> = assignment.children(&mut cursor).collect();
         let [left, equals, right] = sides.as_slice() else {
@@ -1467,12 +2130,12 @@ fn one_row_update<'tree>(
         {
             return None;
         }
-        columns.push(column_name(*left, sql)?);
+        columns.push(column_name(spec, *left, sql)?);
     }
     distinct(&columns)?;
-    let predicate = predicate_of(*filter)?;
+    let predicate = predicate_of(filter)?;
     row_columns(spec, predicate, sql)?;
-    Some((*table, predicate))
+    Some((table, predicate))
 }
 
 /// The predicate of a `where` node holding nothing but `WHERE <p>`.
@@ -1511,9 +2174,10 @@ fn distinct(columns: &[String]) -> Option<()> {
 ///
 /// Under `row_terms`, two more terms name a column: `toString(<column>) = '…'`
 /// (the server's own text of a value no literal matches exactly, a float or a
-/// `DateTime64`) and `<column> IS NULL`. Nothing else: not `IS NOT NULL`, not a
-/// second argument to `toString` (a time zone changes its text), not any
-/// other function.
+/// `DateTime64`) and `<column> IS NULL`; under `null_terms` the second alone,
+/// which is how a row with a NULL cell is named by every value. Nothing else:
+/// not `IS NOT NULL`, not a second argument to `toString` (a time zone changes
+/// its text), not any other function.
 fn equality_columns(
     spec: &SqlSpec,
     node: tree_sitter::Node,
@@ -1535,10 +2199,12 @@ fn equality_columns(
                 && equality_columns(spec, *right, sql, columns);
         }
         "=" if literal_value(*right, sql) => match left.kind() {
-            "invocation" if spec.row_terms && quoted(*right, sql) => stringified(*left, sql),
-            _ => column_name(*left, sql),
+            "invocation" if spec.row_terms && quoted(*right, sql) => stringified(spec, *left, sql),
+            _ => column_name(spec, *left, sql),
         },
-        "keyword_is" if spec.row_terms && null_literal(*right, sql) => column_name(*left, sql),
+        "keyword_is" if (spec.row_terms || spec.null_terms) && null_literal(*right, sql) => {
+            column_name(spec, *left, sql)
+        }
         _ => None,
     };
     match column {
@@ -1553,7 +2219,7 @@ fn equality_columns(
 /// The column of `toString(<column>)`, spelled exactly so: one argument, a
 /// bare or quoted unqualified column, the function's own name unquoted and
 /// unqualified.
-fn stringified(invocation: Node, sql: &str) -> Option<String> {
+fn stringified(spec: &SqlSpec, invocation: Node, sql: &str) -> Option<String> {
     let mut cursor = invocation.walk();
     let parts: Vec<_> = invocation.children(&mut cursor).collect();
     let [function, open, argument, close] = parts.as_slice() else {
@@ -1570,7 +2236,7 @@ fn stringified(invocation: Node, sql: &str) -> Option<String> {
     {
         return None;
     }
-    column_name(*value, sql)
+    column_name(spec, *value, sql)
 }
 
 fn null_literal(node: Node, sql: &str) -> bool {
@@ -1747,22 +2413,32 @@ fn escaped_quote(text: &str, quotes: &[u8]) -> bool {
 /// kind from `'id'`, so the quote character is what tells them apart. That
 /// matters because Postgres and SQLite quote identifiers with `"`, which is
 /// what `delete_row` writes on both.
-fn column_name(node: tree_sitter::Node, sql: &str) -> Option<String> {
+/// The column `node` names: a bare or backticked name, or a `"…"` one, which
+/// this grammar reads as a `literal`, except on a spec where `"…"` is a string
+/// ([`SqlSpec::double_quoted_strings`]), whose `WHERE "id" = 'id'` holds on
+/// every row.
+fn column_name(spec: &SqlSpec, node: tree_sitter::Node, sql: &str) -> Option<String> {
     let text = sql.get(node.byte_range())?;
     match node.kind() {
-        // `t.id` puts an `object_reference` under the field beside the
-        // identifier. A qualified column is not one this reads.
-        "field" => {
-            let mut cursor = node.walk();
-            let named: Vec<_> = node.named_children(&mut cursor).collect();
-            let [identifier] = named.as_slice() else {
-                return None;
-            };
-            (identifier.kind() == "identifier").then(|| unquote(text, '`'))
+        "field" => field_name(node, sql),
+        "literal" if text.starts_with('"') && !spec.double_quoted_strings => {
+            Some(unquote(text, '"'))
         }
-        "literal" if text.starts_with('"') => Some(unquote(text, '"')),
         _ => None,
     }
+}
+
+/// [`column_name`] of a `field`: a bare or backticked name.
+fn field_name(node: tree_sitter::Node, sql: &str) -> Option<String> {
+    let text = sql.get(node.byte_range())?;
+    // `t.id` puts an `object_reference` under the field beside the
+    // identifier. A qualified column is not one this reads.
+    let mut cursor = node.walk();
+    let named: Vec<_> = node.named_children(&mut cursor).collect();
+    let [identifier] = named.as_slice() else {
+        return None;
+    };
+    (node.kind() == "field" && identifier.kind() == "identifier").then(|| unquote(text, '`'))
 }
 
 fn unquote(text: &str, quote: char) -> String {
@@ -2058,6 +2734,66 @@ fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+/// `sql` blanked, byte for byte, wherever the engine's tokenizer reads a
+/// comment or a string the grammar would read otherwise: a `#` or `//`
+/// comment, and the inside of a literal or quoted name holding a backslash.
+///
+/// The grammar knows only `--` comments and doubled quotes. On MySQL a `'` in
+/// `# don't` or the `\'` of `'O\'Brien'` opened a string it never closed, so
+/// every `;` after it separated nothing and the rest of the buffer ran as one
+/// statement. Blanked to the same length, every range still points into `sql`.
+fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
+    let Some(dialect) = dialect(engine) else {
+        return Cow::Borrowed(sql);
+    };
+    // A buffer still being typed may stop tokenizing at an open quote; what
+    // came before it is blanked all the same.
+    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
+    let mut masked: Option<Vec<u8>> = None;
+    for (token, range) in tokens {
+        let text = &sql[range.clone()];
+        // A token's span is trusted only where the text under it is that
+        // token: inside a MySQL `/*! … */` the tokenizer places what it
+        // expands at the comment's own start, and blanking there would open
+        // the comment up instead.
+        let blank = match token {
+            Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
+                if prefix != "--" && text.starts_with(prefix.as_str()) =>
+            {
+                range
+            }
+            Token::Whitespace(_) => continue,
+            _ if text.contains('\\') => match quoted_interior(text) {
+                Some(inside) => range.start + inside.start..range.start + inside.end,
+                None => continue,
+            },
+            _ => continue,
+        };
+        let bytes = masked.get_or_insert_with(|| sql.as_bytes().to_vec());
+        for byte in &mut bytes[blank] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    // Every byte of a span is overwritten, continuation bytes included, and
+    // spans begin and end on characters, so what is left is still UTF-8.
+    match masked.map(String::from_utf8) {
+        Some(Ok(masked)) => Cow::Owned(masked),
+        _ => Cow::Borrowed(sql),
+    }
+}
+
+/// Inside the quotes of a literal or quoted name spelled `'…'`, `"…"` or
+/// `` `…` ``, after a prefix like `E`, `N` or `_utf8`. `None` for anything
+/// else, a `$$` body among them, whose delimiters are not one quote.
+fn quoted_interior(text: &str) -> Option<Range<usize>> {
+    let quote = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    let close = text[quote..].chars().next()?;
+    (matches!(close, '\'' | '"' | '`') && text.len() >= quote + 2 && text.ends_with(close))
+        .then(|| quote + 1..text.len() - 1)
+}
+
 fn statements_in(sql: &str) -> Vec<Range<usize>> {
     let mut parser = Parser::new();
     parser
@@ -2307,25 +3043,61 @@ pub(crate) fn update_batch(engine: Engine, rows: &[PendingRow]) -> Result<String
     }
 }
 
-pub(crate) fn sql_update_batch(spec: &EngineSpec, rows: &[PendingRow]) -> Result<String, String> {
-    if rows.is_empty() {
-        return Err("There are no edits to apply.".into());
+/// [`update_batch`] for a session that already has a transaction of the
+/// user's open: no brackets of its own, so the batch runs inside that
+/// transaction and is committed or rolled back with it. Bracketed, its
+/// `COMMIT` would end the user's transaction, and on MySQL and MariaDB its
+/// `START TRANSACTION` would commit it first.
+pub(crate) fn update_batch_joining(engine: Engine, rows: &[PendingRow]) -> Result<String, String> {
+    match engine.syntax() {
+        Syntax::Sql => sql_statements(engine.spec(), rows, false),
+        _ => update_batch(engine, rows),
     }
+}
 
-    fn borrowed(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
-        pairs
-            .iter()
-            .map(|(column, value)| (column.as_str(), value.as_str()))
-            .collect()
+pub(crate) fn sql_update_batch(spec: &EngineSpec, rows: &[PendingRow]) -> Result<String, String> {
+    sql_statements(spec, rows, true)
+}
+
+fn sql_statements(spec: &EngineSpec, rows: &[PendingRow], bracket: bool) -> Result<String, String> {
+    if rows.is_empty() {
+        return Err(NO_EDITS.into());
     }
-    fn borrowed_sets(pairs: &[(String, NewValue)]) -> Vec<(&str, NewValue)> {
-        pairs
-            .iter()
-            .map(|(column, value)| (column.as_str(), value.clone()))
-            .collect()
-    }
-    let statements: Option<Vec<String>> = rows
+    let statements = update_statements(spec, rows).ok_or(NO_KEY)?;
+    let batch = statements.join("\n");
+    Ok(match bracket {
+        true => bracketed(spec, batch, statements.len()),
+        false => batch,
+    })
+}
+
+const NO_EDITS: &str = "There are no edits to apply.";
+const NO_KEY: &str = "dbdelve cannot name an edited row by its primary key.";
+
+fn borrowed(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
+    pairs
         .iter()
+        .map(|(column, value)| (column.as_str(), value.as_str()))
+        .collect()
+}
+
+fn borrowed_sets(pairs: &[(String, NewValue)]) -> Vec<(&str, NewValue)> {
+    pairs
+        .iter()
+        .map(|(column, value)| (column.as_str(), value.clone()))
+        .collect()
+}
+
+fn borrowed_names(names: &[String]) -> Vec<&str> {
+    names.iter().map(String::as_str).collect()
+}
+
+/// Each row's `UPDATE`, or `None` when any row cannot be named by its key.
+///
+/// Terminated, not separated: the last statement carries its semicolon too, so
+/// appending to a buffer cannot fuse it onto whatever the user writes next.
+fn update_statements(spec: &EngineSpec, rows: &[PendingRow]) -> Option<Vec<String>> {
+    rows.iter()
         .map(|row| {
             sql_update_statement(
                 spec,
@@ -2334,26 +3106,117 @@ pub(crate) fn sql_update_batch(spec: &EngineSpec, rows: &[PendingRow]) -> Result
                 &borrowed_sets(&row.sets),
                 Match {
                     keys: &borrowed(&row.keys),
-                    nulls: &row.null_keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                    nulls: &borrowed_names(&row.null_keys),
                 },
                 row.update,
                 &row.types,
             )
-            // Terminated, not separated: the last statement carries its
-            // semicolon too, so appending to a buffer cannot fuse it onto
-            // whatever the user writes next.
             .map(|statement| format!("{statement};"))
         })
-        .collect();
+        .collect()
+}
 
-    let batch = statements
-        .ok_or("dbdelve cannot name an edited row by its primary key.")?
-        .join("\n");
-    let bracket = spec.sql.transaction_opening().filter(|_| rows.len() > 1);
-    Ok(match bracket {
+/// `batch` inside the engine's own transaction words, when it holds more than
+/// one statement. Postgres has no words: one submission is already atomic
+/// there.
+fn bracketed(spec: &EngineSpec, batch: String, statements: usize) -> String {
+    let opening = spec.sql.transaction_opening().filter(|_| statements > 1);
+    match opening {
         Some(start) => format!("{start};\n{batch}\nCOMMIT;"),
         None => batch,
-    })
+    }
+}
+
+/// A marked row, named by the key it was fetched with: what the grid hands over
+/// for a draft's `DELETE`. `null_keys` are the columns of a row named by every
+/// value that read NULL, as on [`PendingRow`].
+pub(crate) struct DraftDelete {
+    pub schema: String,
+    pub table: String,
+    pub keys: Vec<(String, String)>,
+    pub null_keys: Vec<String>,
+    pub types: Vec<(String, String)>,
+}
+
+/// An added row's touched cells, which is every column its `INSERT` names: an
+/// untouched column is left out, so the server's default applies to it. `None`
+/// is `NULL`.
+pub(crate) struct DraftInsert {
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<(String, Option<String>)>,
+    pub types: Vec<(String, String)>,
+}
+
+/// A draft's `DELETE`s, `UPDATE`s and `INSERT`s as one string, in that order,
+/// each group in the order given.
+///
+/// Brackets as [`update_batch`] has them, from the engine's own words: more
+/// than one statement. Postgres writes none.
+///
+/// An error when the draft is empty, and when any row cannot be written, so a
+/// draft is never sent shorter than it was made. MongoDB's is written by
+/// [`crate::mql::draft_batch`], which has no bracket. A draft that adds or deletes rows is not written for Redis,
+/// which never offers one.
+///
+/// The text is not trusted for being written here: the apply passes it through
+/// [`is_generated_write_on`] and [`draft_deletes_match`] before it is shown.
+// ponytail: the order is fixed, deletes then updates then inserts, and not
+// dependency-sorted. A parent marked above its child under an immediate
+// foreign key, an existing row re-pointed at a new parent, and a two-row unique
+// swap fail with the server's own error; the bracket rolls the batch back and
+// the draft is kept. The upgrade is ordering by the relation's keys.
+pub(crate) fn draft_batch(
+    engine: Engine,
+    deletes: &[DraftDelete],
+    updates: &[PendingRow],
+    inserts: &[DraftInsert],
+) -> Result<String, String> {
+    match engine.syntax() {
+        Syntax::Sql => sql_draft_batch(engine.spec(), deletes, updates, inserts),
+        Syntax::Mongo => crate::mql::draft_batch(deletes, updates, inserts),
+        Syntax::Redis => {
+            Err("A draft that adds or deletes rows is not written for this engine.".into())
+        }
+    }
+}
+
+/// [`draft_batch`] for a spec of its own, which `src/sql_snapshots` writes.
+pub(crate) fn sql_draft_batch(
+    spec: &EngineSpec,
+    deletes: &[DraftDelete],
+    updates: &[PendingRow],
+    inserts: &[DraftInsert],
+) -> Result<String, String> {
+    if deletes.is_empty() && updates.is_empty() && inserts.is_empty() {
+        return Err(NO_EDITS.into());
+    }
+    let mut statements = Vec::new();
+    for row in deletes {
+        let statement = sql_delete_row(
+            spec,
+            &row.schema,
+            &row.table,
+            Match {
+                keys: &borrowed(&row.keys),
+                nulls: &borrowed_names(&row.null_keys),
+            },
+            &row.types,
+        )
+        .ok_or(NO_KEY)?;
+        statements.push(format!("{statement};"));
+    }
+    statements.extend(update_statements(spec, updates).ok_or(NO_KEY)?);
+    for row in inserts {
+        let columns: Vec<(&str, Option<&str>)> = row
+            .columns
+            .iter()
+            .map(|(column, value)| (column.as_str(), value.as_deref()))
+            .collect();
+        let statement = sql_insert_row(spec, &row.schema, &row.table, &columns, &row.types)?;
+        statements.push(format!("{statement};"));
+    }
+    Ok(bracketed(spec, statements.join("\n"), statements.len()))
 }
 
 /// One row's `UPDATE`: every column in `sets` assigned, every column in `keys`
@@ -4382,9 +5245,42 @@ pub(crate) fn leaves(engine: Engine, sql: &str) -> Leaves {
         return leaves;
     };
     match SqlParser::parse_sql(dialect.as_ref(), sql) {
-        Ok(statements) => statements
-            .iter()
-            .for_each(|statement| leaves.add(statement)),
+        Ok(statements) => {
+            // The savepoints this submission opened outside a transaction it
+            // began itself, and what the transaction read before the first:
+            // releasing that one ends what it opened, and leaves the
+            // transaction as the submission found it, open or not.
+            let mut savepoints: Vec<&str> = Vec::new();
+            let mut before = None;
+            for statement in &statements {
+                match statement {
+                    Statement::Savepoint { name } if savepoint_opens_transaction(engine) => {
+                        if savepoints.is_empty() {
+                            before = leaves.transaction;
+                        }
+                        savepoints.push(&name.value);
+                    }
+                    Statement::ReleaseSavepoint { name } => {
+                        if let Some(at) = savepoints
+                            .iter()
+                            .rposition(|open| open.eq_ignore_ascii_case(&name.value))
+                        {
+                            savepoints.truncate(at);
+                            if savepoints.is_empty() {
+                                leaves.transaction = before;
+                            }
+                        }
+                    }
+                    Statement::StartTransaction { .. }
+                    | Statement::Commit { .. }
+                    | Statement::Rollback {
+                        savepoint: None, ..
+                    } => savepoints.clear(),
+                    _ => {}
+                }
+                leaves.add(engine, statement);
+            }
+        }
         Err(_) => {
             let tokens = Tokenizer::new(dialect.as_ref(), sql)
                 .tokenize()
@@ -4398,17 +5294,59 @@ pub(crate) fn leaves(engine: Engine, sql: &str) -> Leaves {
                 Some(Keyword::PRAGMA) => tokens.contains(&Token::Eq),
                 _ => false,
             };
+            if defines_stored_program(engine, &tokens) {
+                leaves.transaction = Some(false);
+            }
         }
     }
     leaves.settings |= touches_session(engine, sql);
     leaves
 }
 
+/// MySQL's `autocommit` as the last assignment of it in `sql` leaves it:
+/// `Some(true)` on, `Some(false)` off, `None` where no statement assigns it.
+pub(crate) fn autocommit_assigned(engine: Engine, sql: &str) -> Option<bool> {
+    if !implicitly_commits(engine) {
+        return None;
+    }
+    let dialect = dialect(engine)?;
+    let statements = SqlParser::parse_sql(dialect.as_ref(), sql).ok()?;
+    (statements.iter().rev()).find_map(|statement| match statement {
+        Statement::Set(set) => transaction_by_setting(&set.to_string()).map(|open| !open),
+        _ => None,
+    })
+}
+
+/// Whether the end [`leaves`] reads in `sql` rests on `autocommit` turned on
+/// alone: the last statement of it that opens or ends a transaction is that
+/// assignment, which commits only where `autocommit` was off.
+pub(crate) fn ends_by_autocommit_alone(engine: Engine, sql: &str) -> bool {
+    if !implicitly_commits(engine) {
+        return false;
+    }
+    let Some(dialect) = dialect(engine) else {
+        return false;
+    };
+    let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) else {
+        return false;
+    };
+    let last = (statements.iter().rev()).find_map(|statement| {
+        let mut one = Leaves::default();
+        one.add(engine, statement);
+        one.transaction.map(|open| (open, statement))
+    });
+    matches!(
+        last,
+        Some((false, Statement::Set(set))) if transaction_by_setting(&set.to_string()) == Some(false)
+    )
+}
+
 /// Whether `sql` may leave a transaction open where [`leaves`] cannot say:
-/// text sqlparser cannot read that names a `BEGIN` or `START TRANSACTION`
-/// the server may well read, or transaction control among other statements,
-/// which an error part way through stops short of a `COMMIT` that would end
-/// it.
+/// text sqlparser cannot read with a statement that starts `BEGIN` or
+/// `START TRANSACTION` (or, where [`Engine::opens_transactions_mid_batch`],
+/// with a `BEGIN TRAN` anywhere), which the server may well read, or
+/// transaction control among other statements, which an error part way
+/// through stops short of a `COMMIT` that would end it.
 pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
     let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
         return false;
@@ -4432,45 +5370,398 @@ pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
     let tokens = Tokenizer::new(dialect.as_ref(), sql)
         .tokenize()
         .unwrap_or_default();
-    let keywords: Vec<Keyword> = tokens
+    if defines_stored_program(engine, &tokens) {
+        return false;
+    }
+    if engine.opens_transactions_mid_batch() {
+        return !defines_module(&tokens) && opens_transaction_anywhere(&tokens);
+    }
+    // Only where a statement starts: a `BEGIN` inside one is a compound
+    // block's, which opens no transaction.
+    statement_heads(&tokens).any(|keywords| match keywords.first() {
+        Some(Keyword::BEGIN) => true,
+        Some(Keyword::START) => keywords.get(1) == Some(&Keyword::TRANSACTION),
+        _ => false,
+    })
+}
+
+/// Whether `tokens` hold a `BEGIN TRAN`, `BEGIN TRANSACTION` or `BEGIN
+/// DISTRIBUTED TRAN[SACTION]` anywhere, the only `BEGIN`s that open one where
+/// [`Engine::opens_transactions_mid_batch`].
+fn opens_transaction_anywhere(tokens: &[Token]) -> bool {
+    let words: Vec<&Word> = tokens
         .iter()
         .filter_map(|token| match token {
-            Token::Word(word) => Some(word.keyword),
+            Token::Word(word) => Some(word),
             _ => None,
         })
         .collect();
-    keywords
+    let is_tran = |word: Option<&&Word>| {
+        word.is_some_and(|word| matches!(word.keyword, Keyword::TRAN | Keyword::TRANSACTION))
+    };
+    (0..words.len()).any(|at| {
+        words[at].keyword == Keyword::BEGIN
+            && (is_tran(words.get(at + 1))
+                || words
+                    .get(at + 1)
+                    .is_some_and(|word| word.value.eq_ignore_ascii_case("DISTRIBUTED"))
+                    && is_tran(words.get(at + 2)))
+    })
+}
+
+/// Whether unreadable `tokens` create or alter a T-SQL procedure, function
+/// or trigger, which stands alone in its batch: the `BEGIN TRAN` its body
+/// holds runs only when it is called. sqlparser reads no `PROC`.
+fn defines_module(tokens: &[Token]) -> bool {
+    let words: Vec<String> = (tokens.iter())
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    match words
         .iter()
-        .enumerate()
-        .any(|(at, keyword)| match keyword {
-            Keyword::BEGIN => true,
-            Keyword::START => keywords.get(at + 1) == Some(&Keyword::TRANSACTION),
-            _ => false,
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["CREATE", "OR", "ALTER", kind, ..] | ["CREATE" | "ALTER", kind, ..] => {
+            matches!(*kind, "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER")
+        }
+        _ => false,
+    }
+}
+
+/// The first two keywords of each `;`-separated piece of `tokens`, which is
+/// as near to where a statement starts as text the grammar cannot read gets.
+fn statement_heads(tokens: &[Token]) -> impl Iterator<Item = Vec<Keyword>> + '_ {
+    tokens
+        .split(|token| *token == Token::SemiColon)
+        .map(|piece| {
+            piece
+                .iter()
+                .filter_map(|token| match token {
+                    Token::Word(word) => Some(word.keyword),
+                    _ => None,
+                })
+                .take(2)
+                .collect()
         })
 }
 
+/// Whether unreadable `tokens` define a stored program on MySQL or MariaDB:
+/// a `CREATE` naming a `PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT` before
+/// its body. The `BEGIN … END` that body holds runs only when the program
+/// does, and the `CREATE` commits the open transaction as any DDL there does.
+fn defines_stored_program(engine: Engine, tokens: &[Token]) -> bool {
+    let mut keywords = tokens.iter().filter_map(|token| match token {
+        Token::Word(word) => Some(word.keyword),
+        _ => None,
+    });
+    implicitly_commits(engine)
+        && keywords.next() == Some(Keyword::CREATE)
+        && keywords
+            .take_while(|keyword| !matches!(keyword, Keyword::BEGIN | Keyword::DO))
+            .any(|keyword| {
+                matches!(
+                    keyword,
+                    Keyword::PROCEDURE | Keyword::FUNCTION | Keyword::TRIGGER | Keyword::EVENT
+                )
+            })
+}
+
+/// Whether `sql` ends a transaction somewhere in it. A submission can end the
+/// open transaction and open the next in one go (`COMMIT;` then `BEGIN;`), and
+/// [`Leaves`] only says where it lands.
+pub(crate) fn ends_transaction(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+        return false;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
+        statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Commit { .. }
+                    | Statement::Rollback {
+                        savepoint: None,
+                        ..
+                    }
+            )
+        })
+    })
+}
+
+/// Whether `sql` ends a transaction at any depth: [`ends_transaction`], but
+/// also inside a T-SQL `BEGIN … END` block or an `IF` branch, which
+/// [`leaves`] reads as ending the transaction just the same.
+pub(crate) fn ends_transaction_at_any_depth(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+        return false;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
+        visit_statements(&statements, |statement| match statement {
+            Statement::Commit { .. }
+            | Statement::Rollback {
+                savepoint: None, ..
+            } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    })
+}
+
+/// How many levels `sql` leaves open by `BEGIN TRANSACTION`, its own or ones
+/// in a T-SQL `BEGIN … END` block, as [`leaves`] reads its transaction but
+/// counting each level and no `SET`: `SET IMPLICIT_TRANSACTIONS ON` adds no
+/// level to `@@TRANCOUNT`.
+pub(crate) fn levels_opened(engine: Engine, sql: &str) -> u64 {
+    fn add(level: u64, statement: &Statement) -> u64 {
+        match statement {
+            Statement::StartTransaction {
+                has_end_keyword: true,
+                statements,
+                ..
+            } => statements.iter().fold(level, add),
+            Statement::StartTransaction { .. } => level.saturating_add(1),
+            Statement::Commit { chain, .. } => level.saturating_sub(1) + u64::from(*chain),
+            Statement::Rollback {
+                chain,
+                savepoint: None,
+            } => u64::from(*chain),
+            _ => level,
+        }
+    }
+    let Some(dialect) = dialect(engine) else {
+        return 0;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql)
+        .map_or(0, |statements| statements.iter().fold(0, add))
+}
+
+/// What SQL Server's `@@TRANCOUNT` reads once `sql` ran whole from `before`,
+/// with implicit transactions on or not: a `BEGIN TRANSACTION` adds a level,
+/// two at zero with implicit transactions on (the one they open, and its own),
+/// a `COMMIT` takes one off and a `ROLLBACK` every one. A statement that opens
+/// a level implicitly needs no counting, since the `BEGIN` or `COMMIT` behind
+/// it lands the same either way. `None` where `sql` cannot be read whole, or
+/// holds transaction control in a block or a branch, which may not run.
+pub(crate) fn trancount_after(
+    engine: Engine,
+    sql: &str,
+    before: u64,
+    implicit: bool,
+) -> Option<u64> {
+    let dialect = dialect(engine)?;
+    let statements = SqlParser::parse_sql(dialect.as_ref(), sql).ok()?;
+    statements
+        .iter()
+        .try_fold(before, |level, statement| match statement {
+            Statement::StartTransaction {
+                has_end_keyword: false,
+                ..
+            } => Some(level.saturating_add(if implicit && level == 0 { 2 } else { 1 })),
+            Statement::Commit { .. } => Some(level.saturating_sub(1)),
+            Statement::Rollback {
+                savepoint: None, ..
+            } => Some(0),
+            Statement::Rollback { .. } => Some(level),
+            _ => visit_statements(statement, |inner| match inner {
+                Statement::StartTransaction {
+                    has_end_keyword: false,
+                    ..
+                }
+                | Statement::Commit { .. }
+                | Statement::Rollback { .. } => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+            .is_continue()
+            .then_some(level),
+        })
+}
+
+/// Whether `sql` may commit somewhere in it: a `COMMIT` it parses to, at
+/// any depth (a `BEGIN … END` block, an `IF` branch), or,
+/// where the text cannot be read whole, the word anywhere in it, the side
+/// that never says a transaction was rolled back when it may have
+/// committed.
+pub(crate) fn may_commit(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+        return false;
+    };
+    match SqlParser::parse_sql(dialect.as_ref(), sql) {
+        Ok(statements) => visit_statements(&statements, |statement| match statement {
+            Statement::Commit { .. } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break(),
+        Err(_) => Tokenizer::new(dialect.as_ref(), sql)
+            .tokenize()
+            .unwrap_or_default()
+            .iter()
+            .any(|token| matches!(token, Token::Word(word) if word.keyword == Keyword::COMMIT)),
+    }
+}
+
+/// Whether the last statement of `sql` that ends a transaction commits it,
+/// rather than rolling it back.
+pub(crate) fn last_end_commits(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+        return false;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
+        statements
+            .iter()
+            .rev()
+            .find(|statement| {
+                matches!(
+                    statement,
+                    Statement::Commit { .. }
+                        | Statement::Rollback {
+                            savepoint: None,
+                            ..
+                        }
+                )
+            })
+            .is_some_and(|statement| matches!(statement, Statement::Commit { .. }))
+    })
+}
+
+/// Whether `sql` rolls back to a savepoint, which takes a failed Postgres
+/// transaction back to before its failure.
+pub(crate) fn rolls_back_to_savepoint(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+        return false;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
+        statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Rollback {
+                    savepoint: Some(_),
+                    ..
+                }
+            )
+        })
+    })
+}
+
+/// What `sql` runs after the last statement that ends a transaction: all of
+/// it when none does or the text cannot be read, nothing when it ends on the
+/// end. What a submission leaves inside the transaction it opens, for a
+/// `COMMIT;` and `BEGIN;` sent as one is not part of the transaction after it.
+///
+/// Cut by [`Buffer::for_engine`], the same boundaries a run is cut at, with
+/// each piece read as [`ends_transaction`] reads a submission.
+pub(crate) fn after_last_end(engine: Engine, sql: &str) -> &str {
+    let buffer = Buffer::for_engine(engine, sql);
+    let statements = buffer.statements();
+    match statements
+        .iter()
+        .rposition(|range| ends_transaction(engine, &sql[range.clone()]))
+    {
+        Some(last) => statements
+            .get(last + 1)
+            .map_or("", |next| sql[next.start..].trim()),
+        None => sql,
+    }
+}
+
+/// Whether a `SAVEPOINT` outside a transaction opens one, as SQLite's does.
+fn savepoint_opens_transaction(engine: Engine) -> bool {
+    matches!(engine, Engine::Sqlite | Engine::Turso)
+}
+
 impl Leaves {
-    fn add(&mut self, statement: &Statement) {
+    fn add(&mut self, engine: Engine, statement: &Statement) {
         match statement {
             // A T-SQL `BEGIN … END` block, which opens no transaction itself.
             Statement::StartTransaction {
                 has_end_keyword: true,
                 statements,
                 ..
-            } => statements.iter().for_each(|statement| self.add(statement)),
+            } => statements
+                .iter()
+                .for_each(|statement| self.add(engine, statement)),
             Statement::StartTransaction { .. } => self.transaction = Some(true),
+            // SQLite opens a transaction at a `SAVEPOINT` outside one, which
+            // stays open until its `RELEASE`. One released in the submission
+            // that opened it is settled in [`leaves`]; one opened by an
+            // earlier submission is read as nothing here, so a transaction
+            // it may have ended is still read as open, the side an idle close
+            // cannot lose work on, until the engine says otherwise once the
+            // run lands (`QueryResult::transaction_open`).
+            Statement::Savepoint { .. } if savepoint_opens_transaction(engine) => {
+                self.transaction = Some(true)
+            }
             // `AND CHAIN` opens the next one as it ends this one.
             Statement::Commit { chain, .. }
             | Statement::Rollback {
                 chain,
                 savepoint: None,
             } => self.transaction = Some(*chain),
-            Statement::Set(_)
-            | Statement::Use(_)
+            // Turning MySQL's `autocommit` off, or SQL Server's implicit
+            // transactions on, leaves every later statement inside one.
+            Statement::Set(set) => {
+                self.settings = true;
+                if let Some(open) = transaction_by_setting(&set.to_string()) {
+                    self.transaction = Some(open);
+                }
+            }
+            // MySQL and MariaDB commit the open transaction before these
+            // run, and `LOCK TABLES` does as well.
+            Statement::LockTables { .. } if implicitly_commits(engine) => {
+                self.settings = true;
+                self.transaction = Some(false);
+            }
+            // `UNLOCK TABLES` commits only where `LOCK TABLES` took a lock,
+            // which nothing here can see: read as ending nothing, so a
+            // transaction it may have ended is still read as open, the side
+            // an idle close cannot lose work on.
+            Statement::Use(_)
             | Statement::LockTables { .. }
+            | Statement::UnlockTables
             | Statement::Pragma { is_eq: true, .. } => self.settings = true,
             Statement::CreateTable(table) => {
                 self.settings |= table.temporary || table.name.to_string().starts_with('#');
+                if !table.temporary && implicitly_commits(engine) {
+                    self.transaction = Some(false);
+                }
+            }
+            Statement::Drop { temporary, .. } if !temporary && implicitly_commits(engine) => {
+                self.transaction = Some(false)
+            }
+            Statement::CreateView(_)
+            | Statement::CreateIndex(_)
+            | Statement::CreateRole(_)
+            | Statement::CreateSchema { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::CreateFunction(_)
+            | Statement::CreateProcedure { .. }
+            | Statement::CreateTrigger(_)
+            | Statement::CreateServer(_)
+            | Statement::CreateUser(_)
+            | Statement::CreateSequence { .. }
+            | Statement::AlterTable(_)
+            | Statement::AlterSchema(_)
+            | Statement::AlterIndex { .. }
+            | Statement::AlterView { .. }
+            | Statement::AlterFunction(_)
+            | Statement::AlterRole { .. }
+            | Statement::AlterUser(_)
+            | Statement::DropFunction(_)
+            | Statement::DropProcedure { .. }
+            | Statement::DropTrigger(_)
+            | Statement::RenameTable(_)
+            | Statement::Truncate(_)
+            | Statement::Grant(_)
+            | Statement::Revoke(_)
+            | Statement::Analyze(_)
+            | Statement::OptimizeTable { .. }
+            | Statement::Flush { .. }
+                if implicitly_commits(engine) =>
+            {
+                self.transaction = Some(false)
             }
             Statement::Query(query) => {
                 if let SetExpr::Select(select) = query.body.as_ref()
@@ -4485,6 +5776,39 @@ impl Leaves {
             }
             _ => {}
         }
+    }
+}
+
+/// Whether `engine` commits the open transaction at a data definition
+/// statement, a table lock or an account statement: MySQL and MariaDB do,
+/// so the transaction a Manual switch is holding ends with one.
+pub(crate) fn implicitly_commits(engine: Engine) -> bool {
+    matches!(engine, Engine::MySql | Engine::MariaDb)
+}
+
+/// What a `SET` does to the session's transaction, read off its text:
+/// `Some(true)` for MySQL's `autocommit` turned off or SQL Server's
+/// `IMPLICIT_TRANSACTIONS` turned on, which leave the next statement inside a
+/// transaction, and `Some(false)` for `autocommit` turned on, which commits
+/// the one open. `None` for any other `SET`, or one assigning more than this.
+fn transaction_by_setting(set: &str) -> Option<bool> {
+    let spelled: String = set
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '@')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let setting = spelled.strip_prefix("SET")?;
+    let setting = setting
+        .strip_prefix("SESSION.")
+        .or_else(|| setting.strip_prefix("SESSION"))
+        .or_else(|| setting.strip_prefix("LOCAL."))
+        .or_else(|| setting.strip_prefix("LOCAL"))
+        .unwrap_or(setting);
+    match setting {
+        "AUTOCOMMIT=0" | "AUTOCOMMIT=OFF" | "AUTOCOMMIT=FALSE" => Some(true),
+        "AUTOCOMMIT=1" | "AUTOCOMMIT=ON" | "AUTOCOMMIT=TRUE" => Some(false),
+        "IMPLICIT_TRANSACTIONSON" => Some(true),
+        _ => None,
     }
 }
 
@@ -4867,6 +6191,68 @@ pub(crate) fn gate_own_run(
     gate(verdict, mode, confirmed).filter(|stop| !(run_unreadable && *stop == Stop::RunOnce))
 }
 
+/// The statements of a profile's startup script, judged as the statements of
+/// any other submission are, or why the script may not run. Called at the
+/// form's save and again at every connect, under the profile's mode as it
+/// stands, so a script written under one mode and a profile since lowered
+/// does not run on trust.
+///
+/// All of it or none of it: every unit passes [`gate`] under `mode`, and the
+/// whole leaves no transaction open, which a session that replays the script
+/// on every connection it opens could not close. No dialog is raised -- a
+/// script has no one to ask -- so a statement the gate would stop at a
+/// confirmation fails the script the same way one it refuses does. A blank
+/// script is no script and returns no statements; one holding only comments
+/// is refused, as it was written to do something.
+///
+/// The messages say what the gate found and never repeat the script.
+pub(crate) fn startup_statements(
+    engine: Engine,
+    mode: Mode,
+    confirmed: &[Destructive],
+    script: &str,
+) -> Result<Vec<String>, String> {
+    if script.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let refused = |reason: String| format!("The startup script was not run: {reason}");
+    batch_counts(engine, script).map_err(refused)?;
+    let units: Vec<String> = queued_statements(engine, script, None)
+        .into_iter()
+        .map(|range| script[range].to_string())
+        .collect();
+    if units.is_empty() {
+        return Err("The startup script holds no statement.".into());
+    }
+    for unit in &units {
+        match gate(&classify(engine, unit), mode, confirmed) {
+            None => {}
+            Some(Stop::Upgrade(needed)) => {
+                return Err(refused(format!(
+                    "it holds a statement that needs {}, and this connection is {}.",
+                    needed.label(),
+                    mode.label()
+                )));
+            }
+            Some(Stop::Confirm(kind)) => {
+                return Err(refused(format!(
+                    "it holds a {} statement, which this connection asks about first.",
+                    kind.label()
+                )));
+            }
+            Some(Stop::RunOnce) => {
+                return Err(refused(
+                    "DBDelve could not read one of its statements.".into(),
+                ));
+            }
+        }
+    }
+    if leaves(engine, script).transaction == Some(true) || transaction_uncertain(engine, script) {
+        return Err(refused("it would leave a transaction open.".into()));
+    }
+    Ok(units)
+}
+
 /// `sql` laid out over several lines: the same tokens, indented. Refused when
 /// the buffer holds a dollar-quoted body, which this cannot reflow safely.
 ///
@@ -5136,6 +6522,422 @@ fn has_dollar_quote(sql: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_role_gate_admits_what_db_roles_writes() {
+        use crate::db::roles::{NewRole, create_role, reset_password, set_login};
+        let pg = Engine::Postgres;
+        let create = create_role(&NewRole {
+            name: "ana".into(),
+            login: true,
+            password: Some("pw".into()),
+            connection_limit: Some(5),
+            password_expires: Some("2027-01-31".into()),
+            member_of: vec!["reporting".into()],
+        });
+        for sql in [
+            create.as_str(),
+            "CREATE ROLE app_rw NOLOGIN;",
+            &reset_password("ana", "pw"),
+            &set_login("ana", false),
+            "ALTER ROLE ana WITH CONNECTION LIMIT 3 VALID UNTIL 'infinity';",
+        ] {
+            assert!(is_generated_role_change(pg, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_role_gate_refuses_anything_else() {
+        let pg = Engine::Postgres;
+        for sql in [
+            "CREATE ROLE ana LOGIN PASSWORD 'in the clear';",
+            // Shaped like a verifier only at its start: the server would
+            // store it as the password.
+            "ALTER ROLE ana WITH PASSWORD 'SCRAM-SHA-256$hunter2';",
+            "ALTER ROLE ana WITH PASSWORD 'SCRAM-SHA-256$4096:c2FsdA==$a2V5 :c2VydmVy';",
+            // Well formed, but the keys are not 32 bytes: the server would
+            // store the whole string as the password.
+            "ALTER ROLE ana WITH PASSWORD 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:c2VydmVy';",
+            "CREATE ROLE ana LOGIN SUPERUSER;",
+            // Ways into superuser, by membership.
+            "CREATE ROLE ana LOGIN IN ROLE postgres;",
+            "CREATE ROLE ana LOGIN IN ROLE \"postgres\";",
+            "CREATE ROLE ana LOGIN IN ROLE POSTGRES;",
+            "CREATE ROLE ana LOGIN IN ROLE reporting, pg_execute_server_program;",
+            "CREATE ROLE ana NOLOGIN IN ROLE \"pg_write_server_files\";",
+            "CREATE ROLE ana NOLOGIN IN ROLE pg_read_server_files;",
+            "CREATE ROLE ana NOLOGIN IN ROLE pg_signal_backend;",
+            "CREATE ROLE ana NOLOGIN IN ROLE pg_checkpoint;",
+            // Every option `db::roles` never writes.
+            "CREATE ROLE ana LOGIN PASSWORD NULL;",
+            "ALTER ROLE ana WITH PASSWORD NULL;",
+            "CREATE ROLE ana LOGIN ENCRYPTED PASSWORD 'in the clear';",
+            "CREATE ROLE ana LOGIN IN GROUP reporting;",
+            "CREATE ROLE ana LOGIN ROLE bo;",
+            "CREATE ROLE ana LOGIN ADMIN bo;",
+            "CREATE ROLE ana LOGIN USER bo;",
+            "CREATE ROLE ana LOGIN INHERIT;",
+            "CREATE ROLE ana LOGIN CREATEDB;",
+            "CREATE ROLE ana LOGIN CREATEROLE;",
+            "CREATE ROLE ana LOGIN REPLICATION;",
+            "CREATE ROLE ana LOGIN BYPASSRLS;",
+            "ALTER ROLE ana WITH CREATEDB;",
+            "ALTER ROLE ana WITH BYPASSRLS;",
+            "ALTER ROLE ana WITH INHERIT;",
+            "ALTER ROLE ana RESET search_path;",
+            "ALTER ROLE ana RESET ALL;",
+            "CREATE ROLE ana;",
+            "ALTER ROLE ana SUPERUSER;",
+            "ALTER ROLE ana RENAME TO bo;",
+            // sqlparser cannot read a negative limit, so neither could the
+            // mode check: no limit is never written back.
+            "ALTER ROLE ana WITH CONNECTION LIMIT -1;",
+            "ALTER ROLE ana SET search_path = x;",
+            "GRANT SELECT ON t TO ana;",
+            "GRANT ALL ON t TO ana;",
+            // sqlparser cannot read a membership grant, so the mode check
+            // could not either: refused rather than run unread.
+            "GRANT reporting TO ana;",
+            "DROP ROLE ana;",
+            "CREATE ROLE ana NOLOGIN; DROP TABLE t;",
+            "",
+        ] {
+            assert!(!is_generated_role_change(pg, sql), "{sql}");
+        }
+        assert!(!is_generated_role_change(
+            Engine::MySql,
+            "CREATE ROLE app_rw NOLOGIN;"
+        ));
+    }
+
+    #[test]
+    fn the_grant_gate_admits_what_db_roles_writes() {
+        use crate::db::roles::{
+            GrantAction, GrantChange, GrantObject, PRIVILEGE_ORDER, grant_applies, grant_statements,
+        };
+        let pg = Engine::Postgres;
+        let objects = [
+            GrantObject::Database("shop".into()),
+            GrantObject::Schema("sa\"les".into()),
+            GrantObject::Relation {
+                schema: "Sales".into(),
+                name: "or ders".into(),
+                sequence: false,
+            },
+            GrantObject::Relation {
+                schema: "sales".into(),
+                name: "orders_id_seq".into(),
+                sequence: true,
+            },
+        ];
+        // Every privilege on every kind, applicable or not: the gate admits
+        // exactly the ones the builder writes, so the two cannot drift.
+        let mut written = 0;
+        for object in &objects {
+            for privilege in PRIVILEGE_ORDER {
+                for action in [GrantAction::Grant, GrantAction::Revoke] {
+                    let change = GrantChange {
+                        database: None,
+                        object: object.clone(),
+                        grantee: "An\"a".into(),
+                        privilege: privilege.into(),
+                        action,
+                    };
+                    let batches = grant_statements(&[change]);
+                    let applies = grant_applies(object, privilege);
+                    assert_eq!(batches.len(), usize::from(applies));
+                    for batch in batches {
+                        written += 1;
+                        assert!(is_generated_grant_change(pg, &batch.sql), "{}", batch.sql);
+                    }
+                }
+            }
+        }
+        assert!(written > 0);
+        let both = grant_statements(&[
+            GrantChange {
+                database: None,
+                object: objects[2].clone(),
+                grantee: "ana".into(),
+                privilege: "INSERT".into(),
+                action: GrantAction::Grant,
+            },
+            GrantChange {
+                database: None,
+                object: objects[2].clone(),
+                grantee: "ana".into(),
+                privilege: "SELECT".into(),
+                action: GrantAction::Revoke,
+            },
+        ]);
+        assert!(
+            is_generated_grant_change(pg, &both[0].sql),
+            "{}",
+            both[0].sql
+        );
+        assert!(is_generated_grant_change(
+            pg,
+            "GRANT SELECT, INSERT ON TABLE \"s\".\"t\" TO \"r\"; REVOKE USAGE ON SEQUENCE \"s\".\"q\" FROM \"r\";"
+        ));
+    }
+
+    #[test]
+    fn the_grant_gate_refuses_everything_else() {
+        let pg = Engine::Postgres;
+        for sql in [
+            "DROP TABLE \"s\".\"t\";",
+            "ALTER ROLE \"r\" WITH LOGIN;",
+            "SELECT 1;",
+            "GRANT ALL ON TABLE \"s\".\"t\" TO \"r\";",
+            "GRANT ALL PRIVILEGES ON TABLE \"s\".\"t\" TO \"r\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO PUBLIC;",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"public\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO public;",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\" WITH GRANT OPTION;",
+            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\" CASCADE;",
+            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\" RESTRICT;",
+            "REVOKE GRANT OPTION FOR SELECT ON TABLE \"s\".\"t\" FROM \"r\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\" GRANTED BY \"o\";",
+            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\" GRANTED BY \"o\";",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA \"s\" TO \"r\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\", \"q\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\", \"s\".\"u\" TO \"r\";",
+            "GRANT SELECT (\"c\") ON TABLE \"s\".\"t\" TO \"r\";",
+            "GRANT USAGE ON DATABASE \"d\" TO \"r\";",
+            "GRANT SELECT ON SCHEMA \"s\" TO \"r\";",
+            "GRANT INSERT ON SEQUENCE \"s\".\"q\" TO \"r\";",
+            "GRANT SELECT ON TABLE \"t\" TO \"r\";",
+            "GRANT CONNECT ON DATABASE \"a\".\"d\" TO \"r\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO GROUP \"r\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\"@\"h\";",
+            "GRANT EXECUTE ON FUNCTION f() TO \"r\";",
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\"; DROP TABLE x;",
+            "GRANT reporting TO ana;",
+            "",
+        ] {
+            assert!(!is_generated_grant_change(pg, sql), "{sql}");
+        }
+        assert!(!is_generated_grant_change(
+            Engine::MySql,
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\";"
+        ));
+    }
+
+    #[test]
+    fn a_generated_grant_is_never_read_as_a_read() {
+        for sql in [
+            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\";",
+            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\";",
+        ] {
+            assert!(is_generated_grant_change(Engine::Postgres, sql));
+            assert_eq!(classify(Engine::Postgres, sql).mode, Mode::Full, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_verifier_is_one_only_once_its_parts_decode_as_the_server_reads_them() {
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let key = b64(&[7; 32]);
+        let short = b64(&[7; 31]);
+        let salt = b64(b"saltsaltsaltsalt");
+        let real = postgres_protocol::password::scram_sha_256(b"pw");
+        assert!(is_scram_verifier(&real), "{real}");
+        assert!(is_scram_verifier(&format!(
+            "SCRAM-SHA-256$4096:{salt}${key}:{key}"
+        )));
+        // The server reads the count into an `int`.
+        assert!(is_scram_verifier(&format!(
+            "SCRAM-SHA-256$2147483647:{salt}${key}:{key}"
+        )));
+        for bad in [
+            format!("SCRAM-SHA-256$2147483648:{salt}${key}:{key}"),
+            format!("SCRAM-SHA-256$4294967295:{salt}${key}:{key}"),
+            format!("SCRAM-SHA-256$+4096:{salt}${key}:{key}"),
+            format!("SCRAM-SHA-256$-4096:{salt}${key}:{key}"),
+            format!("SCRAM-SHA-256$0:{salt}${key}:{key}"),
+            format!("SCRAM-SHA-256$:{salt}${key}:{key}"),
+            format!("SCRAM-SHA-256$99999999999:{salt}${key}:{key}"),
+            format!("SCRAM-SHA-256$4096:c2Fsd===${key}:{key}"),
+            format!("SCRAM-SHA-256$4096:${key}:{key}"),
+            format!("SCRAM-SHA-256$4096:{salt}${short}:{key}"),
+            format!("SCRAM-SHA-256$4096:{salt}${key}:{short}"),
+            format!("SCRAM-SHA-256$4096:{salt}${key}A:{key}"),
+        ] {
+            assert!(!is_scram_verifier(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_engine_that_opens_a_transaction_spells_one_the_gate_reads() {
+        use crate::db::Engine;
+
+        for engine in Engine::ALL {
+            let Some(begin) = engine.begins_transaction() else {
+                continue;
+            };
+            // The buffer gets this text and the user may run it again, so it
+            // has to read back as a bracket rather than as a statement the
+            // gate cannot place.
+            assert!(is_transaction_bracket(begin), "{engine:?}: {begin}");
+            assert!(
+                is_transaction_bracket(&format!("{begin};")),
+                "{engine:?}: {begin};"
+            );
+            // Transaction control runs in every mode: asking for Read-write
+            // to end a transaction would teach people to live in Full.
+            assert_eq!(classify(engine, begin).mode, Mode::ReadOnly, "{engine:?}");
+            for verb in ["COMMIT", "ROLLBACK"] {
+                assert_eq!(classify(engine, verb).mode, Mode::ReadOnly, "{engine:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_reads_a_statement_that_commits_implicitly_as_ending_the_transaction() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "CREATE TABLE u (id INT)",
+                "ALTER TABLE t ADD COLUMN b INT",
+                "DROP TABLE t",
+                "TRUNCATE TABLE t",
+                "CREATE INDEX i ON t (a)",
+                "RENAME TABLE t TO u",
+                "LOCK TABLES t WRITE",
+                "LOCK TABLES t WRITE; UNLOCK TABLES",
+                "GRANT SELECT ON d.* TO 'ana'@'%'",
+                "INSERT INTO t VALUES (1); CREATE TABLE u (id INT)",
+            ] {
+                assert_eq!(
+                    leaves(engine, sql).transaction,
+                    Some(false),
+                    "{engine:?}: {sql}"
+                );
+            }
+            for sql in [
+                // It commits only where `LOCK TABLES` took a lock, which an
+                // open transaction may never have.
+                "UNLOCK TABLES",
+                "CREATE TEMPORARY TABLE u (id INT)",
+                "DROP TEMPORARY TABLE u",
+                "INSERT INTO t VALUES (1)",
+                "SELECT 1",
+            ] {
+                assert_eq!(leaves(engine, sql).transaction, None, "{engine:?}: {sql}");
+            }
+            // One that opens the next transaction after it leaves one open.
+            assert_eq!(
+                leaves(engine, "CREATE TABLE u (id INT); BEGIN").transaction,
+                Some(true)
+            );
+        }
+        // Postgres runs DDL inside the transaction.
+        assert_eq!(
+            leaves(Engine::Postgres, "CREATE TABLE u (id INT)").transaction,
+            None
+        );
+    }
+
+    #[test]
+    fn a_savepoint_opens_a_transaction_on_sqlite_and_turso_only() {
+        use crate::db::Engine;
+
+        for engine in [Engine::Sqlite, Engine::Turso] {
+            assert_eq!(
+                leaves(engine, "SAVEPOINT s").transaction,
+                Some(true),
+                "{engine:?}"
+            );
+            assert_eq!(
+                leaves(engine, "SAVEPOINT s; UPDATE t SET a = 1").transaction,
+                Some(true),
+                "{engine:?}"
+            );
+            // A startup script would start every session inside it.
+            let refused = startup_statements(engine, Mode::Full, &[], "SAVEPOINT s")
+                .expect_err("a savepoint leaves a transaction open");
+            assert!(refused.contains("transaction"), "{refused}");
+        }
+        // Postgres refuses one outside a transaction; inside one it ends
+        // nothing.
+        assert_eq!(leaves(Engine::Postgres, "SAVEPOINT s").transaction, None);
+    }
+
+    #[test]
+    fn a_savepoint_released_where_it_was_opened_leaves_the_transaction_as_it_was() {
+        use crate::db::Engine;
+
+        for engine in [Engine::Sqlite, Engine::Turso] {
+            let left = |sql| leaves(engine, sql).transaction;
+            // Outside a transaction it opened one, and the release ended it;
+            // inside one it left the enclosing one open. Either way, as the
+            // submission found it.
+            assert_eq!(left("SAVEPOINT s; UPDATE t SET a = 1; RELEASE s"), None);
+            assert_eq!(left("SAVEPOINT s; RELEASE SAVEPOINT S"), None);
+            assert_eq!(left("SAVEPOINT a; SAVEPOINT b; RELEASE a"), None);
+            // A release of an inner one keeps the outer one open.
+            assert_eq!(left("SAVEPOINT a; SAVEPOINT b; RELEASE b"), Some(true));
+            // One the submission's own `BEGIN` encloses.
+            assert_eq!(left("BEGIN; SAVEPOINT s; RELEASE s"), Some(true));
+            assert_eq!(left("COMMIT; SAVEPOINT s; RELEASE s"), Some(false));
+            // Opened by an earlier submission: whether its release ends the
+            // transaction cannot be told, so it is still read as open.
+            assert_eq!(left("RELEASE s"), None);
+            assert_eq!(left("SAVEPOINT a; RELEASE s"), Some(true));
+        }
+    }
+
+    #[test]
+    fn an_engine_whose_requests_keep_no_session_offers_no_manual() {
+        use crate::db::Engine;
+
+        // A `BEGIN` there ends with its request, so a switch reading Manual
+        // would sit over writes that each commit on their own.
+        for engine in Engine::ALL {
+            if engine.spec().sql.stateless_requests {
+                assert_eq!(engine.begins_transaction(), None, "{engine:?}");
+            }
+        }
+        assert_eq!(Engine::Snowflake.begins_transaction(), None);
+    }
+
+    #[test]
+    fn opening_a_transaction_is_not_the_same_question_as_bracketing_a_batch() {
+        use crate::db::Engine;
+
+        // The one engine the two answer differently, and the reason
+        // `begins_transaction` exists at all: collapsing them into one method
+        // would stop Postgres ever opening a transaction.
+        assert_eq!(Engine::Postgres.transaction_start(), None);
+        assert_eq!(Engine::Postgres.begins_transaction(), Some("BEGIN"));
+
+        // Where neither has a transaction to offer, both say so.
+        for engine in [Engine::MongoDb, Engine::Redis] {
+            assert_eq!(engine.transaction_start(), None, "{engine:?}");
+            assert_eq!(engine.begins_transaction(), None, "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn ending_a_transaction_and_opening_the_next_leaves_one_open() {
+        use crate::db::Engine;
+
+        // What Commit sends while auto-commit is off. `leaves` reading the
+        // pair as closed would leave the switch saying "off" over a session
+        // that is autocommitting again.
+        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+            let begin = engine.begins_transaction().expect("opens one");
+            let sent = format!("COMMIT;\n\n{begin};");
+            assert_eq!(leaves(engine, &sent).transaction, Some(true), "{engine:?}");
+            assert_eq!(
+                leaves(engine, "COMMIT;").transaction,
+                Some(false),
+                "{engine:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_mode_cycle_runs_read_only_to_full_and_back() {
@@ -5494,6 +7296,85 @@ mod tests {
         let selection = second..third + "SELECT 3".len() / 2;
         let ranges = queued_statements(Engine::Postgres, sql, Some(selection));
         assert_eq!(queued_texts(sql, &ranges), vec!["SELECT 2", "SELECT 3"]);
+    }
+
+    /// Issue #298: a selection of the INSERT ran every statement after it.
+    #[test]
+    fn a_mysql_selection_stops_at_its_last_statement_past_a_backslash_escape() {
+        let sql = "SELECT 1;\nINSERT INTO t (a) VALUES ('O\\'Brien');\nSELECT 2;\nSELECT 3;";
+        let insert = sql.find("INSERT").unwrap();
+        let selection = insert - 3..sql.find("SELECT 2").unwrap();
+        let ranges = queued_statements(Engine::MySql, sql, Some(selection));
+        assert_eq!(
+            queued_texts(sql, &ranges),
+            vec!["SELECT 1", "INSERT INTO t (a) VALUES ('O\\'Brien')"]
+        );
+    }
+
+    #[test]
+    fn a_mysql_hash_comment_holds_no_quote_and_no_statement() {
+        let sql = "SELECT 1;\n# it's a comment; still one\nSELECT 2;\nSELECT 3;";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let ranges = queued_statements(engine, sql, None);
+            assert_eq!(
+                queued_texts(sql, &ranges),
+                vec!["SELECT 1", "SELECT 2", "SELECT 3"],
+                "{engine:?}"
+            );
+        }
+    }
+
+    /// Blanking is for finding boundaries only: what runs is the buffer's own
+    /// text, comment and escape included.
+    #[test]
+    fn a_mysql_statement_runs_with_its_comment_and_escapes_as_typed() {
+        let sql = "SELECT 'a\\\\', \"b\\\"c\", # it's\n  2;\nSELECT 3;";
+        let ranges = queued_statements(Engine::MySql, sql, None);
+        assert_eq!(
+            queued_texts(sql, &ranges),
+            vec!["SELECT 'a\\\\', \"b\\\"c\", # it's\n  2", "SELECT 3"]
+        );
+    }
+
+    #[test]
+    fn a_backslash_in_a_dollar_quoted_body_leaves_its_delimiters_alone() {
+        let sql = "SELECT 0;\nSELECT $$'C:\\tmp'$$;\nDELETE FROM t;";
+        let ranges = queued_statements(Engine::Postgres, sql, None);
+        assert_eq!(
+            queued_texts(sql, &ranges),
+            vec!["SELECT 0", "SELECT $$'C:\\tmp'$$", "DELETE FROM t"]
+        );
+    }
+
+    /// sqlparser places what it expands from a `/*! … */` at the comment's
+    /// own start, so blanking by those spans would open the comment up.
+    #[test]
+    fn a_mysql_executable_comment_stays_closed() {
+        let sql = "SELECT 0;\nSELECT /*! # don't\n1 */;\nSELECT 2;";
+        let ranges = queued_statements(Engine::MySql, sql, None);
+        assert_eq!(
+            queued_texts(sql, &ranges),
+            vec!["SELECT 0", "SELECT /*! # don't\n1 */", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn a_snowflake_slash_comment_holds_no_quote() {
+        let sql = "SELECT 1;\n// don't\nSELECT 2;";
+        let ranges = queued_statements(Engine::Snowflake, sql, None);
+        assert_eq!(queued_texts(sql, &ranges), vec!["SELECT 1", "SELECT 2"]);
+    }
+
+    /// Postgres reads neither: a backslash is a plain character in a standard
+    /// string and `#` is an operator.
+    #[test]
+    fn a_postgres_buffer_reads_backslashes_and_hashes_as_postgres_does() {
+        let sql = "SELECT 'a\\';\nSELECT 1 # 2;\nSELECT 3;";
+        let ranges = queued_statements(Engine::Postgres, sql, None);
+        assert_eq!(
+            queued_texts(sql, &ranges),
+            vec!["SELECT 'a\\'", "SELECT 1 # 2", "SELECT 3"]
+        );
     }
 
     #[test]
@@ -6256,6 +8137,20 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_is_not_admitted_the_draft_shapes_its_grid_never_writes() {
+        let draft = "INSERT INTO \"s\".\"t\" (\"a\") VALUES ('1'); \
+                     INSERT INTO \"s\".\"t\" (\"a\") VALUES ('2')";
+        assert!(generated_writes(Engine::Postgres, draft).is_some());
+        assert_eq!(plugin_generated_writes(Engine::Postgres, draft), None);
+        let update = "UPDATE \"s\".\"t\" SET \"a\" = '1' WHERE \"id\" = '2'";
+        let batch = format!("BEGIN;\n{update};\nCOMMIT;");
+        assert!(plugin_generated_writes(Engine::Postgres, &batch).is_some());
+        let null = "DELETE FROM \"s\".\"t\" WHERE \"id\" = '2' AND \"b\" IS NULL";
+        assert!(generated_writes(Engine::Postgres, null).is_some());
+        assert_eq!(plugin_generated_writes(Engine::Postgres, null), None);
+    }
+
+    #[test]
     fn a_gated_batch_splits_into_its_writes_without_the_bracket() {
         let update = "UPDATE \"s\".\"t\" SET \"a\" = '1' WHERE \"id\" = '2'";
         assert_eq!(
@@ -6306,16 +8201,19 @@ mod tests {
 
     #[test]
     fn the_gate_refuses_an_insert_carrying_something_else() {
-        // One insert, alone. A batch of them is a shape nothing generates, and
-        // a `DELETE` riding along in a CTE is the shape an injected value takes.
+        // One insert, alone, or one row each in a reviewed draft. A `DELETE`
+        // riding along in a CTE is the shape an injected value takes.
         for sql in [
             "INSERT INTO t (a) VALUES ('1'); DROP TABLE t",
             "INSERT INTO t (a) VALUES ('1'); TRUNCATE t",
             "WITH x AS (DELETE FROM t RETURNING *) INSERT INTO u (a) VALUES ('1')",
-            "INSERT INTO t (a) VALUES ('1'); INSERT INTO t (a) VALUES ('2')",
+            "INSERT INTO t (a) VALUES ('1'), ('2'); INSERT INTO t (a) VALUES ('3')",
+            "INSERT INTO t (a) VALUES ('1') ON CONFLICT DO NOTHING; INSERT INTO t (a) VALUES ('2')",
         ] {
             assert!(!is_generated_write(sql), "{sql} passed the gate");
         }
+        let draft = "INSERT INTO t (a) VALUES ('1'); INSERT INTO t (a) VALUES ('2')";
+        assert!(is_generated_write(draft), "{draft} was refused");
     }
 
     #[test]
@@ -7125,15 +9023,23 @@ mod tests {
             "WITH x AS (SELECT 1) DELETE FROM t WHERE id = '1'",
             "DELETE FROM t WHERE id = '1' LIMIT 1",
             "DELETE FROM t WHERE id = '1' RETURNING *",
-            "DELETE FROM t WHERE id = '1'; DELETE FROM t WHERE id = '2'",
             "DELETE FROM t WHERE id = '1'; DROP TABLE t",
-            "UPDATE t SET a = '1' WHERE id = '2'; DELETE FROM t WHERE id = '3'",
+            "DELETE FROM t WHERE id = '1'; DELETE FROM t WHERE id = '2' OR id = '3'",
+            "UPDATE t SET a = '1' WHERE id = '2'; DELETE FROM t",
             r#"DELETE FROM t WHERE "id" = "other""#,
             "DELETE FROM t WHERE t.id = '1'",
             "WITH x AS (DROP TABLE u) DELETE FROM t WHERE id = '1'",
             "WITH x AS (DROP TABLE u) UPDATE t SET a = '1' WHERE id = '2'",
         ] {
             assert!(!is_generated_write(sql), "{sql:?} passed the gate");
+        }
+        // Each of several is one named row, which is what a reviewed draft
+        // holds: one `DELETE` per marked row, never one predicate over several.
+        for sql in [
+            "DELETE FROM t WHERE id = '1'; DELETE FROM t WHERE id = '2'",
+            "UPDATE t SET a = '1' WHERE id = '2'; DELETE FROM t WHERE id = '3'",
+        ] {
+            assert!(is_generated_write(sql), "{sql:?} was refused");
         }
     }
 
@@ -7166,19 +9072,40 @@ mod tests {
 
     #[test]
     fn only_an_engine_naming_rows_by_every_value_reads_the_row_terms() {
-        let terms = [
+        // `IS NULL` names a NULL cell on ClickHouse and on the six engines whose
+        // drafts are verified; `toString` and `ALTER TABLE … UPDATE` are
+        // ClickHouse's alone.
+        let null_term = "DELETE FROM t WHERE c IS NULL";
+        let clickhouse_only = [
             "DELETE FROM t WHERE toString(c) = '1.5'",
-            "DELETE FROM t WHERE c IS NULL",
             "ALTER TABLE t UPDATE a = '1' WHERE b = '2' SETTINGS mutations_sync = 2",
         ];
+        let six = [
+            Engine::Postgres,
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::Sqlite,
+            Engine::DuckDb,
+            Engine::SqlServer,
+        ];
         for engine in Engine::ALL {
-            for sql in terms {
+            assert_eq!(
+                is_generated_write_on(engine, null_term),
+                engine == Engine::ClickHouse || six.contains(&engine),
+                "{engine:?} {null_term}"
+            );
+            for sql in clickhouse_only {
                 assert_eq!(
                     is_generated_write_on(engine, sql),
                     engine == Engine::ClickHouse,
                     "{engine:?} {sql}"
                 );
             }
+            // Never `IS NOT NULL`: it names no value.
+            assert!(
+                !is_generated_write_on(engine, "DELETE FROM t WHERE c IS NOT NULL"),
+                "{engine:?}"
+            );
         }
     }
 
@@ -7222,6 +9149,377 @@ mod tests {
         assert_eq!(row_guard(Engine::MongoDb, "db.t.deleteOne({_id: 1})"), None);
     }
 
+    #[test]
+    fn a_row_read_after_an_update_names_the_row_by_the_values_it_now_holds() {
+        use crate::db::Target;
+
+        let engines: Vec<_> = Engine::ALL
+            .into_iter()
+            .filter(|engine| Target::built_in(*engine).row_edits() && engine.spec().sql.null_terms)
+            .collect();
+        assert_eq!(engines.len(), 6, "{engines:?}");
+        for engine in engines {
+            let q = engine.spec().qualified("public", "accounts");
+            let (id, bird, place) = (
+                engine.quote_identifier("id"),
+                engine.quote_identifier("bird"),
+                engine.quote_identifier("place"),
+            );
+            let read = |update: String| row_read(engine, &update);
+            let select = |predicate: &str| Some(format!("SELECT * FROM {q} WHERE {predicate}"));
+
+            // A key column is never assigned, so a keyed read is what it was.
+            assert_eq!(
+                read(format!("UPDATE {q} SET {bird} = 'x' WHERE {id} = '7'")),
+                select(&format!("{id} = '7'")),
+                "{engine:?}"
+            );
+            // A column the `SET` assigns is read by the value it now holds.
+            assert_eq!(
+                read(format!(
+                    "UPDATE {q} SET {bird} = 'finch' WHERE {bird} = 'wren' AND {place} IS NULL"
+                )),
+                select(&format!("{bird} = 'finch' AND {place} IS NULL")),
+                "{engine:?}"
+            );
+            assert_eq!(
+                read(format!(
+                    "UPDATE {q} SET {place} = NULL WHERE {bird} = 'wren' AND {place} = 'oak'"
+                )),
+                select(&format!("{bird} = 'wren' AND {place} IS NULL")),
+                "{engine:?}"
+            );
+            assert_eq!(
+                read(format!(
+                    "UPDATE {q} SET {place} = 'elm', {bird} = NULL \
+                     WHERE {place} IS NULL AND {bird} = 'wren'"
+                )),
+                select(&format!("{place} = 'elm' AND {bird} IS NULL")),
+                "{engine:?}"
+            );
+            // A column set to DEFAULT has no value to name the row by, when the
+            // predicate names it; when it does not, the predicate stands.
+            assert_eq!(
+                read(format!(
+                    "UPDATE {q} SET {place} = DEFAULT WHERE {bird} = 'wren' AND {place} IS NULL"
+                )),
+                None,
+                "{engine:?}"
+            );
+            assert_eq!(
+                read(format!("UPDATE {q} SET {place} = DEFAULT WHERE {id} = '7'")),
+                select(&format!("{id} = '7'")),
+                "{engine:?}"
+            );
+            for text in [
+                format!(
+                    "UPDATE {q} SET {bird} = 'finch' WHERE {bird} = 'wren' AND {place} IS NULL"
+                ),
+                format!("UPDATE {q} SET {place} = NULL WHERE {bird} = 'wren' AND {place} = 'oak'"),
+            ] {
+                let read = row_read(engine, &text).expect("a read");
+                assert!(is_generated_select(engine, &read), "{engine:?} {read}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_read_is_cut_from_the_gated_update() {
+        use crate::db::Target;
+
+        let engines: Vec<_> = Engine::ALL
+            .into_iter()
+            .filter(|engine| Target::built_in(*engine).row_edits())
+            .collect();
+        assert!(engines.len() > 1, "{engines:?}");
+        for engine in engines {
+            for sets in [
+                vec![("name", set("wren")), ("note", set("it's"))],
+                vec![("name", set("wren")), ("note", NewValue::Default)],
+                vec![("name", NewValue::Null), ("note", set("x"))],
+            ] {
+                for keys in [vec![("id", "7")], vec![("id", "7"), ("rev", "2")]] {
+                    let row = pending_row(&sets, &keys);
+                    let update = update_batch(engine, std::slice::from_ref(&row)).unwrap();
+                    let predicate = update
+                        .trim_end_matches(';')
+                        .rsplit_once(" WHERE ")
+                        .unwrap()
+                        .1
+                        .to_string();
+                    let table = engine.spec().qualified("public", "accounts");
+                    let read = row_read(engine, &update)
+                        .unwrap_or_else(|| panic!("{engine:?} read nothing of {update}"));
+                    assert_eq!(
+                        read,
+                        format!("SELECT * FROM {table} WHERE {predicate}"),
+                        "{engine:?}"
+                    );
+                    assert!(is_generated_select(engine, &read), "{engine:?} {read}");
+                }
+            }
+        }
+
+        let engine = Engine::Postgres;
+        let one = pending_row(&[("name", set("a"))], &[("id", "1")]);
+        let two = pending_row(&[("name", set("b"))], &[("id", "2")]);
+        let batch = update_batch(engine, &[one, two]).unwrap();
+        let delete = delete_row(engine, "public", "accounts", &[("id", "1")], &[]).unwrap();
+        let insert = insert_row(engine, "public", "accounts", &[("name", Some("a"))], &[]).unwrap();
+        for refused in [
+            batch.as_str(),
+            delete.as_str(),
+            insert.as_str(),
+            "UPDATE t SET a = a + 1 WHERE id = 1",
+            "UPDATE t SET a = '1' WHERE id > '7'",
+            "SELECT * FROM t WHERE id = '7'",
+            "BEGIN",
+        ] {
+            assert_eq!(row_read(engine, refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_mongo_row_send_is_read_back_by_its_id() {
+        let oid = "ObjectId('65a4f1c0ffffffffffffff03')";
+        let row = PendingRow {
+            table: "accounts".into(),
+            sets: vec![("name".into(), set("Ada"))],
+            keys: vec![("_id".into(), oid.into())],
+            types: vec![
+                ("_id".into(), "objectId".into()),
+                ("name".into(), "string".into()),
+            ],
+            ..Default::default()
+        };
+        let update = update_batch(Engine::MongoDb, std::slice::from_ref(&row)).unwrap();
+        let read = row_read(Engine::MongoDb, &update).expect("a read");
+        assert_eq!(Some(read.clone()), crate::mql::browse::row_reread(&update));
+        assert!(is_generated_select(Engine::MongoDb, &read), "{read}");
+        assert!(read.contains("65a4f1c0ffffffffffffff03"), "{read}");
+
+        let insert = insert_row(
+            Engine::MongoDb,
+            "dbdelve_dev",
+            "accounts",
+            &[("name", Some("Cy"))],
+            &[("name".to_string(), "string".to_string())],
+        )
+        .unwrap();
+        assert_eq!(row_read(Engine::MongoDb, &insert), None, "{insert}");
+        // A batch of two documents is read one statement at a time.
+        let other = PendingRow {
+            table: "accounts".into(),
+            sets: vec![("name".into(), set("Bo"))],
+            keys: vec![("_id".into(), "ObjectId('65a4f1c0ffffffffffffff04')".into())],
+            types: vec![("_id".into(), "objectId".into())],
+            ..PendingRow::default()
+        };
+        let two = update_batch(Engine::MongoDb, &[row, other]).unwrap();
+        assert_eq!(row_read(Engine::MongoDb, &two), None, "{two}");
+    }
+
+    #[test]
+    fn a_row_reread_is_cut_from_the_gated_update_or_delete_and_refuses_anything_else() {
+        use crate::db::Target;
+
+        let engines: Vec<_> = Engine::ALL
+            .into_iter()
+            .filter(|engine| Target::built_in(*engine).row_edits())
+            .collect();
+        assert!(engines.len() > 1, "{engines:?}");
+        for engine in engines {
+            let table = engine.spec().qualified("public", "accounts");
+            for keys in [vec![("id", "7")], vec![("id", "7"), ("rev", "2")]] {
+                let row = pending_row(&[("name", set("wren")), ("note", NewValue::Default)], &keys);
+                let update = update_batch(engine, std::slice::from_ref(&row)).unwrap();
+                let delete = delete_row(engine, "public", "accounts", &keys, &[]).unwrap();
+                for statement in [update, delete] {
+                    let predicate = statement
+                        .trim_end_matches(';')
+                        .rsplit_once(" WHERE ")
+                        .unwrap()
+                        .1
+                        .to_string();
+                    let reread = row_reread(engine, &statement)
+                        .unwrap_or_else(|| panic!("{engine:?} read nothing of {statement}"));
+                    assert_eq!(
+                        reread,
+                        format!("SELECT * FROM {table} WHERE {predicate} LIMIT 2"),
+                        "{engine:?}: two rows already prove it names more than one"
+                    );
+                    assert!(is_generated_select(engine, &reread), "{engine:?} {reread}");
+                    // The apply sends a draft's statements one at a time, so
+                    // the unbracketed text of one is its own single statement.
+                    assert_eq!(
+                        generated_writes(engine, &statement),
+                        Some(vec![statement.trim_end_matches(';').to_string()]),
+                        "{engine:?}"
+                    );
+                }
+            }
+        }
+
+        let engine = Engine::Postgres;
+        let one = pending_row(&[("name", set("a"))], &[("id", "1")]);
+        let two = pending_row(&[("name", set("b"))], &[("id", "2")]);
+        let batch = update_batch(engine, &[one, two]).unwrap();
+        let insert = insert_row(engine, "public", "accounts", &[("name", Some("a"))], &[]).unwrap();
+        for refused in [
+            batch.as_str(),
+            insert.as_str(),
+            "BEGIN",
+            "COMMIT",
+            "DELETE FROM t",
+            "DELETE FROM t WHERE id > '7'",
+            "UPDATE t SET a = a + 1 WHERE id = 1",
+            "SELECT * FROM t WHERE id = '7'",
+        ] {
+            assert_eq!(row_reread(engine, refused), None, "{refused}");
+        }
+        // Two statements of a bracketed batch are two rows, never one read.
+        let bracketed = update_batch(
+            Engine::Sqlite,
+            &[
+                pending_row(&[("name", set("a"))], &[("id", "1")]),
+                pending_row(&[("name", set("b"))], &[("id", "2")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(row_reread(Engine::Sqlite, &bracketed), None, "{bracketed}");
+        assert_eq!(row_reread(Engine::Redis, "DEL k"), None);
+    }
+
+    #[test]
+    fn a_mongo_draft_is_written_key_checked_and_reread_through_the_sql_entry_points() {
+        let oid = |n: u8| format!("ObjectId('65a4f1c0ffffffffffffff{n:02x}')");
+        let delete = |n: u8| DraftDelete {
+            schema: "dbdelve_dev".into(),
+            table: "accounts".into(),
+            keys: vec![("_id".into(), oid(n))],
+            null_keys: Vec::new(),
+            types: vec![("_id".into(), "objectId".into())],
+        };
+        let deletes = [delete(1), delete(2)];
+        let updates = [PendingRow {
+            table: "accounts".into(),
+            sets: vec![("name".into(), set("Ada"))],
+            keys: vec![("_id".into(), oid(3))],
+            types: vec![
+                ("_id".into(), "objectId".into()),
+                ("name".into(), "string".into()),
+            ],
+            ..Default::default()
+        }];
+        let inserts = [DraftInsert {
+            schema: "dbdelve_dev".into(),
+            table: "accounts".into(),
+            columns: vec![("name".into(), Some("Cy".into()))],
+            types: vec![("name".into(), "string".into())],
+        }];
+
+        assert_eq!(
+            draft_batch(Engine::MongoDb, &deletes, &updates, &inserts),
+            crate::mql::draft_batch(&deletes, &updates, &inserts),
+        );
+        let batch = draft_batch(Engine::MongoDb, &deletes, &updates, &inserts)
+            .expect("a mongo draft is written");
+        assert!(is_generated_write_on(Engine::MongoDb, &batch), "{batch}");
+        assert_eq!(
+            draft_deletes_match(Engine::MongoDb, &batch, &["_id"], "dbdelve_dev", "accounts"),
+            Some(2)
+        );
+        assert_eq!(
+            draft_deletes_match(Engine::MongoDb, &batch, &["_id"], "dbdelve_dev", "other"),
+            None,
+            "a delete of another collection is not the marked documents'"
+        );
+
+        let statements = generated_writes(Engine::MongoDb, &batch).expect("a draft splits");
+        assert_eq!(statements.len(), 4, "{statements:?}");
+        for (statement, method) in
+            statements
+                .iter()
+                .zip(["deleteOne", "deleteOne", "updateOne", "insertOne"])
+        {
+            assert!(statement.contains(method), "{statement}");
+            assert!(!statement.ends_with(';'), "{statement}");
+            assert!(
+                is_generated_write_on(Engine::MongoDb, statement),
+                "{statement}"
+            );
+        }
+        for (statement, wanted) in statements.iter().zip([true, true, true, false]) {
+            assert_eq!(
+                row_reread(Engine::MongoDb, statement),
+                crate::mql::browse::row_reread(statement)
+            );
+            assert_eq!(
+                row_reread(Engine::MongoDb, statement).is_some(),
+                wanted,
+                "{statement}"
+            );
+        }
+        for refused in [
+            "db.getCollection(\"accounts\").deleteMany({})",
+            "db.getCollection(\"accounts\").find({})",
+            "db.getCollection(\"accounts\").deleteOne({_id: 1});\ndb.dropDatabase();",
+            "SELECT 1",
+            "",
+        ] {
+            assert_eq!(
+                generated_writes(Engine::MongoDb, refused),
+                None,
+                "{refused}"
+            );
+        }
+
+        // Redis writes no draft of this shape.
+        assert!(draft_batch(Engine::Redis, &deletes, &updates, &inserts).is_err());
+        assert_eq!(
+            draft_deletes_match(Engine::Redis, &batch, &["_id"], "d", "accounts"),
+            None
+        );
+        assert_eq!(row_reread(Engine::Redis, &statements[0]), None);
+        assert_eq!(generated_writes(Engine::Redis, &statements[0]), None);
+    }
+
+    /// `"id"` is a string on MySQL and MariaDB, so `WHERE "id" = 'id'` holds on
+    /// every row there; ClickHouse quotes with backticks too but reads it as a
+    /// name, as Postgres does.
+    #[test]
+    fn a_double_quoted_name_is_a_string_on_mysql_and_mariadb_only() {
+        for (engine, name) in [
+            (Engine::MySql, false),
+            (Engine::MariaDb, false),
+            (Engine::Postgres, true),
+            (Engine::ClickHouse, true),
+        ] {
+            let q = engine.qualified("s", "t");
+            let delete = format!("DELETE FROM {q} WHERE \"id\" = 'id'");
+            assert_eq!(
+                is_generated_write_on(engine, &delete),
+                name,
+                "{engine:?}: {delete}"
+            );
+            assert_eq!(
+                delete_matches_key_on(engine, &delete, &["id"]),
+                name,
+                "{engine:?}: {delete}"
+            );
+            if engine != Engine::ClickHouse {
+                let id = engine.quote_identifier("id");
+                let insert = format!("INSERT INTO {q} ({id}) VALUES ('9')");
+                let draft = format!("{delete};\n{insert};");
+                assert_eq!(
+                    draft_deletes_match(engine, &draft, &["id"], "s", "t").is_some(),
+                    name,
+                    "{engine:?}: {draft}"
+                );
+            }
+        }
+    }
+
     fn set(value: &str) -> NewValue {
         NewValue::Value(value.into())
     }
@@ -7247,6 +9545,386 @@ mod tests {
         }
     }
 
+    fn draft_row_edit_engines() -> Vec<Engine> {
+        use crate::db::Target;
+
+        let engines: Vec<_> = Engine::ALL
+            .into_iter()
+            .filter(|engine| Target::built_in(*engine).row_edits())
+            .collect();
+        assert!(engines.len() > 1, "{engines:?}");
+        engines
+    }
+
+    #[test]
+    fn a_draft_refuses_a_hidden_delete_a_second_insert_row_and_a_comment_between_statements() {
+        for engine in draft_row_edit_engines() {
+            let q = engine.qualified("public", "accounts");
+            let id = engine.quote_identifier("id");
+            let name = engine.quote_identifier("Name");
+            let upd = format!("UPDATE {q} SET {name} = 'x' WHERE {id} = '8'");
+            let del = format!("DELETE FROM {q} WHERE {id} = '7'");
+            let ins = format!("INSERT INTO {q} ({id}) VALUES ('9')");
+            let cte_delete = format!("WITH d AS (DELETE FROM {q} WHERE {id} = '8' RETURNING *)");
+            let cases: Vec<(&str, Vec<String>)> = vec![
+                (
+                    "a CTE delete beside an update",
+                    vec![upd.clone(), format!("{cte_delete} SELECT 1")],
+                ),
+                (
+                    "an update carrying a CTE delete, beside an insert",
+                    vec![
+                        format!("{cte_delete} UPDATE {q} SET {name} = 'x' WHERE {id} = '8'"),
+                        ins.clone(),
+                    ],
+                ),
+                (
+                    "an update carrying a CTE delete, beside an update",
+                    vec![
+                        format!("{cte_delete} UPDATE {q} SET {name} = 'x' WHERE {id} = '8'"),
+                        upd.clone(),
+                    ],
+                ),
+                (
+                    "a delete beside a two-row insert",
+                    vec![del.clone(), format!("{ins}, ('10')")],
+                ),
+                (
+                    "a delete beside an insert from a select",
+                    vec![del.clone(), format!("INSERT INTO {q} SELECT * FROM {q}")],
+                ),
+                (
+                    "a delete beside an insert returning",
+                    vec![del.clone(), format!("{ins} RETURNING *")],
+                ),
+                (
+                    "a comment line between a delete and an insert",
+                    vec![del.clone(), "-- note".into(), ins.clone()],
+                ),
+                (
+                    "an executable comment between a delete and an insert",
+                    vec![del.clone(), "/*! SELECT 1 */".into(), ins.clone()],
+                ),
+                (
+                    "a delete matching more than its row, beside an insert",
+                    vec![format!("{del} OR 1 = 1"), ins.clone()],
+                ),
+                (
+                    "a delete with no where, beside an insert",
+                    vec![format!("DELETE FROM {q}"), ins.clone()],
+                ),
+            ];
+            for (case, statements) in &cases {
+                let body = statements
+                    .iter()
+                    .map(|statement| match statement.starts_with("--") {
+                        true => statement.clone(),
+                        false => format!("{statement};"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for text in [body.clone(), format!("BEGIN;\n{body}\nCOMMIT;")] {
+                    assert!(
+                        !is_generated_write_on(engine, &text),
+                        "{engine:?} admitted {case}: {text}"
+                    );
+                }
+            }
+            let unclosed = format!("BEGIN;\n{del};\n{ins};");
+            assert!(
+                !is_generated_write_on(engine, &unclosed),
+                "{engine:?} admitted a bracket never closed: {unclosed}"
+            );
+        }
+    }
+
+    fn draft_delete(id: &str) -> DraftDelete {
+        DraftDelete {
+            schema: "public".into(),
+            table: "accounts".into(),
+            keys: vec![("id".into(), id.into())],
+            null_keys: Vec::new(),
+            types: Vec::new(),
+        }
+    }
+
+    fn draft_insert(id: &str, name: Option<&str>) -> DraftInsert {
+        DraftInsert {
+            schema: "public".into(),
+            table: "accounts".into(),
+            columns: vec![
+                ("id".into(), Some(id.into())),
+                ("Name".into(), name.map(Into::into)),
+            ],
+            types: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_mixed_draft_is_admitted_with_or_without_its_brackets_on_every_row_edit_engine() {
+        for engine in draft_row_edit_engines() {
+            let shapes = [
+                (
+                    "delete, update, insert",
+                    vec![draft_delete("7")],
+                    vec![pending_row(&[("Name", set("x"))], &[("id", "8")])],
+                    vec![draft_insert("9", None)],
+                ),
+                (
+                    "delete, delete",
+                    vec![draft_delete("7"), draft_delete("8")],
+                    vec![],
+                    vec![],
+                ),
+                (
+                    "insert, insert",
+                    vec![],
+                    vec![],
+                    vec![draft_insert("9", None), draft_insert("10", Some("y"))],
+                ),
+                (
+                    "update, insert",
+                    vec![],
+                    vec![pending_row(&[("Name", set("x"))], &[("id", "8")])],
+                    vec![draft_insert("9", None)],
+                ),
+                (
+                    "delete, insert",
+                    vec![draft_delete("7")],
+                    vec![],
+                    vec![draft_insert("9", None)],
+                ),
+                (
+                    "delete, update",
+                    vec![draft_delete("7")],
+                    vec![pending_row(&[("Name", set("x"))], &[("id", "8")])],
+                    vec![],
+                ),
+            ];
+            for (shape, deletes, updates, inserts) in &shapes {
+                let batch = draft_batch(engine, deletes, updates, inserts)
+                    .unwrap_or_else(|error| panic!("{engine:?} {shape}: {error}"));
+                assert!(
+                    is_generated_write_on(engine, &batch),
+                    "{engine:?} refused {shape}: {batch}"
+                );
+                match engine.transaction_start() {
+                    Some(word) => {
+                        assert!(batch.starts_with(&format!("{word};\n")), "{batch}");
+                        assert!(batch.ends_with("\nCOMMIT;"), "{batch}");
+                    }
+                    None => assert!(
+                        !batch.contains("BEGIN") && !batch.contains("COMMIT"),
+                        "{engine:?} {shape}: {batch}"
+                    ),
+                }
+            }
+        }
+
+        // ClickHouse names a row by every value, which a sequence cannot count.
+        let engine = Engine::ClickHouse;
+        let typed = DraftDelete {
+            types: vec![("id".into(), "Int32".into())],
+            ..draft_delete("7")
+        };
+        let batch = draft_batch(
+            engine,
+            std::slice::from_ref(&typed),
+            &[],
+            &[draft_insert("9", None)],
+        )
+        .unwrap();
+        assert!(!is_generated_write_on(engine, &batch), "{batch}");
+    }
+
+    #[test]
+    fn a_draft_sets_bytes_in_the_engines_literal_and_no_value_a_lone_update_refuses() {
+        for engine in draft_row_edit_engines() {
+            let Some(literal) = engine.binary_literal(b"hi") else {
+                continue;
+            };
+            let batch = draft_batch(
+                engine,
+                &[draft_delete("7")],
+                &[pending_row(
+                    &[("Name", NewValue::Bytes(b"hi".to_vec()))],
+                    &[("id", "8")],
+                )],
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
+            assert!(batch.contains(&literal), "{engine:?}: {batch}");
+            assert!(is_generated_write_on(engine, &batch), "{engine:?}: {batch}");
+
+            let q = engine.qualified("public", "accounts");
+            let id = engine.quote_identifier("id");
+            let name = engine.quote_identifier("Name");
+            let del = format!("DELETE FROM {q} WHERE {id} = '7';");
+            for value in ["now()", "'a' || 'b'", "(SELECT 1)", "'x' /*! , 1 */"] {
+                let draft = format!("{del}\nUPDATE {q} SET {name} = {value} WHERE {id} = '8';");
+                assert!(
+                    !is_generated_write_on(engine, &draft),
+                    "{engine:?} admitted {value}: {draft}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_setting_bytes_is_cut_into_steps_and_re_read_as_any_other() {
+        for engine in draft_row_edit_engines() {
+            if engine.binary_literal(b"hi").is_none() {
+                continue;
+            }
+            let update = pending_row(&[("Name", NewValue::Bytes(b"hi".to_vec()))], &[("id", "8")]);
+            let lone = update_batch(engine, std::slice::from_ref(&update))
+                .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
+            let draft = draft_batch(engine, &[draft_delete("7")], &[update], &[])
+                .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
+            for (batch, steps) in [(lone, 1), (draft, 2)] {
+                let statements = generated_writes(engine, &batch)
+                    .unwrap_or_else(|| panic!("{engine:?}: not cut: {batch}"));
+                assert_eq!(statements.len(), steps, "{engine:?}: {batch}");
+                for statement in &statements {
+                    assert!(
+                        row_reread(engine, statement).is_some(),
+                        "{engine:?}: no re-read of {statement}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_batch_keeps_its_statements_recoverable_in_delete_update_insert_order() {
+        for engine in draft_row_edit_engines() {
+            let updates = [
+                pending_row(&[("Name", set("a"))], &[("id", "8")]),
+                pending_row(&[("Name", set("b"))], &[("id", "4")]),
+            ];
+            let batch = draft_batch(
+                engine,
+                &[draft_delete("5"), draft_delete("2")],
+                &updates,
+                &[draft_insert("11", Some("k")), draft_insert("10", None)],
+            )
+            .unwrap();
+            let statements = generated_writes(engine, &batch)
+                .unwrap_or_else(|| panic!("{engine:?} recovered nothing of {batch}"));
+            let delete = |id| delete_row(engine, "public", "accounts", &[("id", id)], &[]).unwrap();
+            let insert = |id, name: Option<&str>| {
+                insert_row(
+                    engine,
+                    "public",
+                    "accounts",
+                    &[("id", Some(id)), ("Name", name)],
+                    &[],
+                )
+                .unwrap()
+            };
+            let update = |row: &PendingRow| {
+                update_batch(engine, std::slice::from_ref(row))
+                    .unwrap()
+                    .trim_end_matches(';')
+                    .to_string()
+            };
+            assert_eq!(
+                statements,
+                [
+                    delete("5"),
+                    delete("2"),
+                    update(&updates[0]),
+                    update(&updates[1]),
+                    insert("11", Some("k")),
+                    insert("10", None),
+                ],
+                "{engine:?}: {batch}"
+            );
+            for statement in &statements {
+                assert!(
+                    is_generated_write_on(engine, statement),
+                    "{engine:?} refused alone: {statement}"
+                );
+            }
+
+            // One statement is never bracketed, whichever kind it is.
+            for one in [
+                draft_batch(engine, &[draft_delete("5")], &[], &[]),
+                draft_batch(engine, &[], &updates[..1], &[]),
+                draft_batch(engine, &[], &[], &[draft_insert("11", None)]),
+            ] {
+                let one = one.unwrap();
+                assert!(
+                    !one.contains("BEGIN") && !one.contains("COMMIT") && one.ends_with(';'),
+                    "{engine:?}: {one}"
+                );
+            }
+            assert_eq!(
+                draft_batch(engine, &[], &[], &[]),
+                Err("There are no edits to apply.".to_string()),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_check_of_a_draft_reads_kinds_and_table_from_the_tree() {
+        for engine in [Engine::Sqlite, Engine::Postgres, Engine::SqlServer] {
+            let update = pending_row(&[("Name", set("x"))], &[("id", "8")]);
+            let batch =
+                |deletes: &[DraftDelete], updates: &[PendingRow], inserts: &[DraftInsert]| {
+                    draft_batch(engine, deletes, updates, inserts).unwrap()
+                };
+            let key = |keys: &[&str], batch: &str| {
+                draft_deletes_match(engine, batch, keys, "public", "accounts")
+            };
+
+            let two = batch(
+                &[draft_delete("1"), draft_delete("2")],
+                std::slice::from_ref(&update),
+                &[draft_insert("9", None)],
+            );
+            assert_eq!(key(&["id"], &two), Some(2), "{engine:?}: {two}");
+            assert_eq!(key(&["Region", "id"], &two), None, "half a key: {two}");
+            assert_eq!(key(&["Region"], &two), None, "{two}");
+
+            let elsewhere = DraftDelete {
+                table: "other".into(),
+                ..draft_delete("3")
+            };
+            let other = batch(&[draft_delete("1"), elsewhere], &[], &[]);
+            assert_eq!(key(&["id"], &other), None, "{engine:?}: {other}");
+
+            let none = batch(
+                &[],
+                std::slice::from_ref(&update),
+                &[draft_insert("9", None)],
+            );
+            assert_eq!(key(&["id"], &none), Some(0), "{engine:?}: {none}");
+            assert_eq!(key(&["id"], "DELETE FROM WHERE (((;"), None);
+            assert_eq!(key(&["id"], ""), None);
+            // A delete whose predicate is not a one-row key is no delete to count.
+            let (table, id) = (
+                engine.qualified("public", "accounts"),
+                engine.quote_identifier("id"),
+            );
+            let wide = format!(
+                "DELETE FROM {table} WHERE {id} = '1';\nDELETE FROM {table} WHERE {id} = '1' OR 1 = 1;"
+            );
+            assert_eq!(key(&["id"], &wide), None, "{engine:?}: {wide}");
+        }
+        assert_eq!(
+            draft_deletes_match(
+                Engine::Redis,
+                "db.t.deleteOne({_id: 1})",
+                &["_id"],
+                "d",
+                "t"
+            ),
+            None
+        );
+    }
+
     #[test]
     fn a_nulled_cell_reaches_the_batch_as_the_keyword() {
         let rows = vec![pending_row(&[("name", NewValue::Null)], &[("id", "1")])];
@@ -7254,6 +9932,26 @@ mod tests {
             update_batch(Engine::Postgres, &rows).unwrap(),
             "UPDATE \"public\".\"accounts\" SET \"name\" = NULL WHERE \"id\" = '1';"
         );
+    }
+
+    #[test]
+    fn only_a_batch_that_brackets_itself_ends_the_transaction_it_runs_in() {
+        let rows = vec![
+            pending_row(&[("name", set("a"))], &[("id", "1")]),
+            pending_row(&[("name", set("b"))], &[("id", "2")]),
+        ];
+        for (engine, brackets) in [
+            (Engine::MySql, true),
+            (Engine::MariaDb, true),
+            (Engine::Sqlite, true),
+            (Engine::SqlServer, true),
+            (Engine::Postgres, false),
+        ] {
+            let batch = update_batch(engine, &rows).unwrap();
+            assert_eq!(ends_transaction(engine, &batch), brackets, "{engine:?}");
+            let lone = update_batch(engine, &rows[..1]).unwrap();
+            assert!(!ends_transaction(engine, &lone), "{engine:?}: one row");
+        }
     }
 
     #[test]
@@ -7300,6 +9998,30 @@ mod tests {
 
         let postgres = update_batch(Engine::Postgres, &rows).unwrap();
         assert!(!postgres.contains("BEGIN"), "{postgres}");
+    }
+
+    #[test]
+    fn a_batch_joining_an_open_transaction_carries_no_brackets_and_passes_the_gate() {
+        // Its own COMMIT would end the user's transaction, and MySQL's
+        // START TRANSACTION would commit it first.
+        let rows = vec![
+            pending_row(&[("name", set("Ada"))], &[("id", "1")]),
+            pending_row(&[("name", set("Bo"))], &[("id", "2")]),
+        ];
+        for engine in [
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::Sqlite,
+            Engine::SqlServer,
+            Engine::Postgres,
+        ] {
+            let batch = update_batch_joining(engine, &rows).unwrap();
+            assert_eq!(batch.matches("UPDATE").count(), 2, "{engine:?} {batch}");
+            assert!(!ends_transaction(engine, &batch), "{engine:?} {batch}");
+            assert!(!batch.contains("BEGIN"), "{engine:?} {batch}");
+            assert!(!batch.contains("START TRANSACTION"), "{engine:?} {batch}");
+            assert!(is_generated_write_on(engine, &batch), "{engine:?} {batch}");
+        }
     }
 
     #[test]
@@ -9869,6 +12591,145 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_program_body_unread_on_mysql_ends_the_transaction() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for statement in [
+                "CREATE PROCEDURE p() BEGIN SELECT 1; END",
+                "CREATE DEFINER = CURRENT_USER PROCEDURE p()\nBEGIN\n  DECLARE x INT;\n  \
+                 BEGIN\n    SET x = 1;\n  END;\n  SELECT x;\nEND",
+                "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET NEW.b = 1; END",
+                "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN DELETE FROM a; END",
+            ] {
+                assert!(
+                    !transaction_uncertain(engine, statement),
+                    "{engine:?} {statement}"
+                );
+                assert_eq!(
+                    leaves(engine, statement).transaction,
+                    Some(false),
+                    "{engine:?} {statement}"
+                );
+            }
+        }
+        // A `BEGIN` that starts a statement the grammar cannot read still
+        // counts, at the head of the text or after a `;`.
+        for statement in ["BEGIN WORK\nselec 1", "selec 1;\nBEGIN"] {
+            assert!(
+                transaction_uncertain(Engine::MySql, statement),
+                "{statement}"
+            );
+        }
+        assert!(!transaction_uncertain(Engine::MySql, "selec begin"));
+    }
+
+    #[test]
+    fn a_begin_tran_mid_batch_unread_on_sql_server_may_open_a_transaction() {
+        for batch in [
+            "SET XACT_ABORT ON BEGIN TRY BEGIN TRAN UPDATE t SET a = 1 END TRY \
+             BEGIN CATCH END CATCH",
+            "SET XACT_ABORT ON\nbegin distributed transaction\nUPDATE t SET a = 1",
+        ] {
+            assert!(transaction_uncertain(Engine::SqlServer, batch), "{batch}");
+        }
+        for batch in [
+            "BEGIN TRY UPDATE t SET a = 1 END TRY BEGIN CATCH SELECT 1 END CATCH",
+            "SET NOCOUNT ON IF 1 = 1 BEGIN UPDATE t SET a = 1 END",
+        ] {
+            assert!(!transaction_uncertain(Engine::SqlServer, batch), "{batch}");
+        }
+        assert!(!transaction_uncertain(
+            Engine::Postgres,
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC selec 1; END"
+        ));
+        // A module's body runs only when it is called.
+        for batch in [
+            "CREATE PROC dbo.p AS BEGIN TRAN; COMMIT;",
+            "create or alter proc p as begin tran update t set a = 1",
+            "ALTER PROC dbo.p AS BEGIN TRAN; COMMIT;",
+        ] {
+            assert!(
+                SqlParser::parse_sql(&MsSqlDialect {}, batch).is_err(),
+                "{batch}"
+            );
+            assert!(!transaction_uncertain(Engine::SqlServer, batch), "{batch}");
+        }
+    }
+
+    #[test]
+    fn a_commit_or_rollback_anywhere_in_a_submission_ends_its_transaction() {
+        for (engine, statement) in [
+            (Engine::Postgres, "COMMIT"),
+            (Engine::Postgres, "ROLLBACK"),
+            (Engine::Postgres, "COMMIT;\n\nBEGIN;"),
+            (Engine::Postgres, "ROLLBACK;\n\nBEGIN;"),
+            (Engine::MySql, "COMMIT;\n\nBEGIN;"),
+            (Engine::SqlServer, "COMMIT TRANSACTION"),
+        ] {
+            assert!(ends_transaction(engine, statement), "{statement}");
+        }
+        for (engine, statement) in [
+            (Engine::Postgres, "BEGIN"),
+            (Engine::Postgres, "ROLLBACK TO SAVEPOINT a"),
+            (Engine::Postgres, "SELECT 1"),
+            (Engine::Postgres, "COMMIT\nselec 1"),
+            (Engine::Redis, "EXEC"),
+            (Engine::Snowflake, "COMMIT"),
+        ] {
+            let ended = ends_transaction(engine, statement);
+            // Snowflake's requests are stateless: no session holds a
+            // transaction there for a submission to end.
+            assert!(!ended, "{statement}");
+        }
+    }
+
+    #[test]
+    fn an_end_inside_a_block_is_seen_at_any_depth_but_not_at_the_top_level() {
+        let nested = "BEGIN UPDATE t SET a = 1; COMMIT; END";
+        assert!(!ends_transaction(Engine::SqlServer, nested));
+        assert!(ends_transaction_at_any_depth(Engine::SqlServer, nested));
+        assert_eq!(
+            leaves(Engine::SqlServer, nested).transaction,
+            Some(false),
+            "leaves reads the nested COMMIT as ending the transaction"
+        );
+        for statement in ["SELECT 1", "BEGIN SELECT 1; END", "ROLLBACK TRANSACTION a"] {
+            assert!(
+                !ends_transaction_at_any_depth(Engine::SqlServer, statement),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_what_follows_the_last_end_belongs_to_the_next_transaction() {
+        for (engine, sql, rest) in [
+            (Engine::Postgres, "COMMIT;\n\nBEGIN;", "BEGIN;"),
+            (Engine::Postgres, "ROLLBACK;\n\nBEGIN;", "BEGIN;"),
+            (Engine::MySql, "COMMIT;\n\nBEGIN;", "BEGIN;"),
+            (Engine::MariaDb, "COMMIT;\n\nBEGIN;", "BEGIN;"),
+            (Engine::Sqlite, "COMMIT;\n\nBEGIN;", "BEGIN;"),
+            (Engine::DuckDb, "COMMIT;\n\nBEGIN;", "BEGIN;"),
+            (
+                Engine::SqlServer,
+                "COMMIT;\n\nBEGIN TRANSACTION;",
+                "BEGIN TRANSACTION;",
+            ),
+            (
+                Engine::Postgres,
+                "INSERT INTO t VALUES (1); COMMIT; BEGIN; INSERT INTO t VALUES (2);",
+                "BEGIN; INSERT INTO t VALUES (2);",
+            ),
+            (Engine::Postgres, "COMMIT", ""),
+            (Engine::Postgres, "INSERT INTO t VALUES (1); COMMIT;", ""),
+            (Engine::Postgres, "BEGIN", "BEGIN"),
+            (Engine::Postgres, "SELECT 1; SELECT 2", "SELECT 1; SELECT 2"),
+            (Engine::Postgres, "selec 1", "selec 1"),
+        ] {
+            assert_eq!(after_last_end(engine, sql), rest, "{engine:?}: {sql}");
+        }
+    }
+
+    #[test]
     fn only_an_open_transaction_or_a_changed_session_is_left_behind() {
         let open = Leaves {
             transaction: Some(true),
@@ -9898,7 +12759,11 @@ mod tests {
                 &closed,
             ),
             (Engine::Postgres, "SET search_path TO other", &settings),
-            (Engine::MySql, "SET autocommit = 0", &settings),
+            (
+                Engine::MySql,
+                "SET autocommit = 1, transaction_read_only = 0",
+                &settings,
+            ),
             (Engine::MySql, "SET @x = 1", &settings),
             (Engine::MySql, "USE other", &settings),
             (Engine::SqlServer, "SET NOCOUNT ON", &settings),
@@ -9929,7 +12794,7 @@ mod tests {
             (Engine::Postgres, "EXPLAIN SELECT 1"),
             (Engine::Postgres, "SELEC 1"),
             (Engine::Postgres, "INSERT INTO t VALUES (1)"),
-            (Engine::MySql, "CREATE TABLE t (a int)"),
+            (Engine::Postgres, "CREATE TABLE t (a int)"),
             (Engine::Postgres, "SELECT * INTO t2 FROM t"),
             (Engine::Postgres, "ROLLBACK TO SAVEPOINT a"),
             (Engine::Sqlite, "PRAGMA table_info(t)"),
@@ -9938,6 +12803,219 @@ mod tests {
         ] {
             assert_eq!(leaves(engine, statement), Leaves::default(), "{statement}");
         }
+    }
+
+    /// A row named by every value, over hostile names and values, is written
+    /// on each of the six engines that verify as statements the gate admits,
+    /// each read again by a read cut from it that the read gate admits too.
+    #[test]
+    fn a_keyless_rows_writes_with_hostile_names_and_values_pass_the_gates_and_read_back() {
+        let engines = [
+            Engine::Postgres,
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::Sqlite,
+            Engine::DuckDb,
+            Engine::SqlServer,
+        ];
+        // Each hostile part alone, over an otherwise plain row, so a refusal
+        // names what it refused.
+        let tables = ["birds", "we\"ird", "back`tick", "it's", "dou\"\"bled"];
+        let columns = ["bird", "we\"ird", "back`tick", "it's", "dou\"\"bled", "[b]"];
+        let values = [
+            "wren",
+            "we\"ird",
+            "it's",
+            "x''y",
+            "back`tick",
+            "a\\b",
+            "a\\'b",
+            "N'x'",
+        ];
+        let (mut admitted, mut unread) = (Vec::new(), Vec::new());
+        for engine in engines {
+            let schema = match engine {
+                Engine::Sqlite => "main",
+                Engine::SqlServer => "dbo",
+                _ => "public",
+            };
+            let cases = tables
+                .iter()
+                .map(|table| (*table, "bird", "wren"))
+                .chain(columns.iter().map(|column| ("birds", *column, "wren")))
+                .chain(values.iter().map(|value| ("birds", "bird", *value)));
+            for (table, column, value) in cases {
+                let keys = [(column, value), ("place", "oak")];
+                let delete = delete_row_matching(engine, schema, table, &keys, &["gone"], &[])
+                    .unwrap_or_else(|| panic!("{engine:?}: no DELETE"));
+                let update = update_batch(
+                    engine,
+                    &[PendingRow {
+                        schema: schema.into(),
+                        table: table.into(),
+                        sets: vec![("place".into(), NewValue::Value(value.into()))],
+                        keys: keys
+                            .iter()
+                            .map(|(column, value)| (column.to_string(), value.to_string()))
+                            .collect(),
+                        null_keys: vec!["gone".into()],
+                        ..PendingRow::default()
+                    }],
+                )
+                .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
+                for statement in [delete, update] {
+                    // Refusing is the gate's right: such a table is read-only.
+                    // What it admits must be read again by its own predicate.
+                    if !is_generated_write_on(engine, &statement) {
+                        assert_eq!(row_reread(engine, &statement), None, "{statement}");
+                        continue;
+                    }
+                    admitted.push((engine, table, column, value));
+                    let written = generated_writes(engine, &statement);
+                    let Some([one]) = written.as_deref() else {
+                        panic!("{engine:?}: not one statement: {statement}");
+                    };
+                    // No re-read leaves the draft unreviewed, which fails closed.
+                    let Some(reread) = row_reread(engine, one) else {
+                        unread.push(one.to_string());
+                        continue;
+                    };
+                    assert!(is_generated_select(engine, &reread), "{engine:?}: {reread}");
+                    let predicate = one.trim_end_matches(';').rsplit_once(" WHERE ").unwrap().1;
+                    assert!(
+                        reread.ends_with(&format!(" WHERE {predicate} LIMIT 2")),
+                        "{engine:?}: {reread}"
+                    );
+                    if one.starts_with("UPDATE") {
+                        let read = row_read(engine, one)
+                            .unwrap_or_else(|| panic!("{engine:?}: no read back of {one}"));
+                        assert!(is_generated_select(engine, &read), "{engine:?}: {read}");
+                    }
+                    if matches!(engine, Engine::MySql | Engine::MariaDb) {
+                        assert_eq!(
+                            written_table(engine, one),
+                            Some(vec![schema.to_string(), table.to_string()]),
+                            "{engine:?}: {one}"
+                        );
+                    }
+                }
+            }
+        }
+        // Every hostile value is written, admitted and read back on all six:
+        // a value is quoted, never refused.
+        for engine in engines {
+            for value in values {
+                let both = admitted
+                    .iter()
+                    .filter(|case| **case == (engine, "birds", "bird", value))
+                    .count();
+                assert!(both >= 2, "{engine:?}: {value}");
+            }
+        }
+        // ponytail: the grammar splits a table name holding a doubled quote in
+        // an `UPDATE` (not a `DELETE`), so such a draft has no re-read and is
+        // refused at review. It fails closed; reading the name whole is the fix.
+        assert!(
+            unread
+                .iter()
+                .all(|statement| statement.contains("\"we\"\"ird\"")),
+            "{unread:#?}"
+        );
+    }
+
+    /// The table a generated write names is read whole, quoting and all, so
+    /// the apply can ask the catalog about the very table it writes.
+    #[test]
+    fn a_generated_writes_table_is_read_off_its_parse() {
+        let names = |engine: Engine, statement: &str| written_table(engine, statement);
+        let parts = |parts: &[&str]| Some(parts.iter().map(|part| part.to_string()).collect());
+        assert_eq!(
+            names(
+                Engine::MySql,
+                "UPDATE `dev`.`we``ird` SET `a` = 'it\\'s' WHERE `id` = '1'"
+            ),
+            parts(&["dev", "we`ird"])
+        );
+        assert_eq!(
+            names(Engine::MariaDb, "DELETE FROM `dev`.`t` WHERE `id` = '1'"),
+            parts(&["dev", "t"])
+        );
+        assert_eq!(
+            names(Engine::MySql, "INSERT INTO `dev`.`t` (`id`) VALUES ('1')"),
+            parts(&["dev", "t"])
+        );
+        assert_eq!(names(Engine::MySql, "SELECT * FROM `dev`.`t`"), None);
+        assert_eq!(
+            names(
+                Engine::MySql,
+                "DELETE FROM `a` WHERE 1; DELETE FROM `b` WHERE 1"
+            ),
+            None
+        );
+    }
+
+    /// MySQL's `autocommit` off and SQL Server's implicit transactions on
+    /// leave the session inside a transaction from the next statement on.
+    #[test]
+    fn a_set_that_leaves_every_statement_in_a_transaction_opens_one() {
+        let left = |open| Leaves {
+            transaction: Some(open),
+            settings: true,
+        };
+        for (engine, statement, expected) in [
+            (Engine::MySql, "SET autocommit = 0", left(true)),
+            (Engine::MySql, "set autocommit=OFF", left(true)),
+            (Engine::MySql, "SET SESSION autocommit = 0", left(true)),
+            (Engine::MySql, "SET @@session.autocommit = 0", left(true)),
+            (Engine::MariaDb, "SET autocommit = 0", left(true)),
+            (Engine::MySql, "SET autocommit = 1", left(false)),
+            (
+                Engine::SqlServer,
+                "SET IMPLICIT_TRANSACTIONS ON",
+                left(true),
+            ),
+            (
+                Engine::SqlServer,
+                "SET IMPLICIT_TRANSACTIONS OFF",
+                Leaves {
+                    transaction: None,
+                    settings: true,
+                },
+            ),
+        ] {
+            assert_eq!(leaves(engine, statement), expected, "{statement}");
+        }
+    }
+
+    /// `SET autocommit = 1` commits only from off, so whether it ended the
+    /// transaction depends on what the session held before it.
+    #[test]
+    fn an_autocommit_on_alone_is_told_apart_from_a_commit() {
+        for (sql, alone) in [
+            ("SET autocommit = 1", true),
+            ("SET SESSION autocommit = 1", true),
+            ("UPDATE t SET a = 1; SET autocommit = ON", true),
+            ("SET autocommit = 1; COMMIT", false),
+            ("COMMIT", false),
+            ("SET autocommit = 0", false),
+            ("SET autocommit = 1; START TRANSACTION", false),
+        ] {
+            assert_eq!(ends_by_autocommit_alone(Engine::MySql, sql), alone, "{sql}");
+        }
+        assert!(!ends_by_autocommit_alone(Engine::Postgres, "COMMIT"));
+        assert_eq!(
+            autocommit_assigned(Engine::MySql, "SET autocommit = 0"),
+            Some(false)
+        );
+        assert_eq!(
+            autocommit_assigned(Engine::MariaDb, "SET autocommit = 0; SET autocommit = 1"),
+            Some(true)
+        );
+        assert_eq!(autocommit_assigned(Engine::MySql, "SELECT 1"), None);
+        assert_eq!(
+            autocommit_assigned(Engine::SqlServer, "SET IMPLICIT_TRANSACTIONS ON"),
+            None
+        );
     }
 
     #[test]
@@ -10072,5 +13150,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A startup script is judged by the gate every statement is, one unit at
+    /// a time under the profile's mode, and refused whole: a refusal runs none
+    /// of it, and what it says never repeats the script.
+    #[test]
+    fn a_startup_script_is_gated_like_any_statement() {
+        let read_only =
+            |engine, script: &str| startup_statements(engine, Mode::ReadOnly, &[], script);
+        let full = |script: &str| startup_statements(Engine::Postgres, Mode::Full, &[], script);
+
+        assert_eq!(
+            read_only(Engine::Postgres, "SET search_path TO app, public"),
+            Ok(vec!["SET search_path TO app, public".to_string()])
+        );
+        let two = read_only(
+            Engine::Postgres,
+            "SET search_path TO a;\nSET search_path TO b",
+        )
+        .expect("two settings are two units");
+        assert_eq!(two.len(), 2);
+        assert!(
+            two[0].starts_with("SET search_path TO a") && two[1] == "SET search_path TO b",
+            "{two:?}"
+        );
+
+        assert_eq!(read_only(Engine::Postgres, "   \n"), Ok(vec![]));
+        for script in [
+            "-- nothing\n/* here */",
+            "SELEC nonsense ??",
+            "SET GLOBAL x = 1;;;;( ",
+        ] {
+            let refused = read_only(Engine::Postgres, script).expect_err(script);
+            assert!(refused.starts_with("The startup script"), "{refused}");
+        }
+        let write = read_only(Engine::MySql, "INSERT INTO secret_table VALUES (1)")
+            .expect_err("a write needs more");
+        assert!(write.starts_with("The startup script"), "{write}");
+        assert!(!write.contains("secret_table"), "{write}");
+
+        for script in ["BEGIN", "BEGIN; SET search_path TO app; COMMIT"] {
+            let refused = full(script).expect_err(script);
+            assert!(refused.starts_with("The startup script"), "{refused}");
+            assert!(refused.contains("transaction"), "{refused}");
+        }
+
+        let dropped = full("DROP TABLE secret_table").expect_err("a drop asks first");
+        assert!(dropped.starts_with("The startup script"), "{dropped}");
+        assert!(!dropped.contains("secret_table"), "{dropped}");
+        assert!(
+            startup_statements(
+                Engine::Postgres,
+                Mode::Full,
+                &[Destructive::Drop],
+                "DROP TABLE secret_table"
+            )
+            .is_ok()
+        );
+
+        // A mix is refused whole, the permitted statement included.
+        let mixed = read_only(
+            Engine::Postgres,
+            "SELECT 1;\nDELETE FROM secret_table WHERE id = 1",
+        )
+        .expect_err("a write is not a read");
+        assert!(mixed.starts_with("The startup script"), "{mixed}");
+        assert!(!mixed.contains("secret_table"), "{mixed}");
+
+        let counted = startup_statements(Engine::SqlServer, Mode::Full, &[], "SELECT 1;\nGO 2")
+            .expect_err("a counted GO repeats its batch");
+        assert!(counted.starts_with("The startup script"), "{counted}");
     }
 }

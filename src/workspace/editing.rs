@@ -4,9 +4,30 @@
 //! impl live in as many modules as it has concerns; they moved out whole.
 
 use super::*;
-use crate::session::{ReviewSlot, StaleEdit, StaleResume, insert_placeholder, refreshing};
+use crate::actions::StepPastEdge;
+use crate::db::{StepKind, VerifiedStep};
+use crate::result_grid::{DraftRow, RowDeletes};
+use crate::session::{
+    APPLY_IN_TRANSACTION, AfterEdits, ReviewSlot, StaleEdit, StaleResume, Verification,
+    insert_placeholder, refreshing,
+};
 
 impl Workspace {
+    /// Whether a verified write is refused, with the notice Apply gives, because
+    /// the user's transaction is open: the write's own `BEGIN` and `COMMIT`
+    /// would end it. Asked before a form or a review opens, so nothing is
+    /// filled in or read only to be refused at Run.
+    fn refuses_in_transaction(&mut self, cx: &mut Context<Self>) -> bool {
+        let refused = self.target().verifies_applies()
+            && self
+                .profile()
+                .is_some_and(|profile| profile.transaction_open_for(profile.session.active));
+        if refused {
+            self.note(APPLY_IN_TRANSACTION.into(), cx);
+        }
+        refused
+    }
+
     /// Open the "Insert" form over the preview in front, one field per column
     /// of the relation's loaded structure (spec §4).
     ///
@@ -57,11 +78,14 @@ impl Workspace {
                 let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
                     return;
                 };
-                let structure = match &tab.body {
-                    ObjectBody::Relation { structure, .. } => structure,
+                let (structure, results) = match &tab.body {
+                    ObjectBody::Relation {
+                        structure, results, ..
+                    } => (structure, results),
                     ObjectBody::Structure { .. }
                     | ObjectBody::Routine(_)
-                    | ObjectBody::Diagram { .. } => return,
+                    | ObjectBody::Diagram { .. }
+                    | ObjectBody::Users { .. } => return,
                 };
                 if !tab.takes_inserts(self.target()) {
                     self.note("This view takes no inserts.".into(), cx);
@@ -76,6 +100,18 @@ impl Workspace {
                     );
                     return;
                 };
+                // A Draft view of a table whose rows are written back keeps
+                // the row in the grid, where it is typed in place and read in
+                // the draft's review; every other view takes the form.
+                if matches!(active, Tab::Object(_))
+                    && profile.session.edit_mode(active) == EditMode::Draft
+                    && self.target().keeps_edits()
+                    && results.read(cx).delegate().insert_target().is_some()
+                {
+                    let results = results.clone();
+                    self.add_grid_row(active, results, cx);
+                    return;
+                }
                 let columns: Vec<(String, String)> = structure
                     .columns
                     .iter()
@@ -94,6 +130,9 @@ impl Workspace {
                 target
             }
         };
+        if self.refuses_in_transaction(cx) {
+            return;
+        }
         let mut fields = Vec::with_capacity(columns.len());
         for (index, (column, data_type)) in columns.into_iter().enumerate() {
             let sends_empty = engine.new_row_sends_empty(&column);
@@ -136,6 +175,41 @@ impl Workspace {
             profile.session.reveal_results(active);
         }
         cx.notify();
+    }
+
+    /// Insert in a Draft view: a new row at the end of the grid, the ring on
+    /// its first cell. Nothing is sent and nothing is asked; the row is part of
+    /// the draft, and `apply_edits` writes it.
+    ///
+    /// Held back as staging a cell is: not while a review holds the draft, and
+    /// not while the tab's rows are still being read, which would put the row
+    /// above rows that have not arrived.
+    fn add_grid_row(
+        &mut self,
+        tab: Tab,
+        results: Entity<gpui_component::table::TableState<ResultGrid>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        if !profile.session.may_stage_into(tab) {
+            return;
+        }
+        if profile.session.running(tab) {
+            self.note(
+                "The rows are still being read, so no row was added.".into(),
+                cx,
+            );
+            return;
+        }
+        if !self.confirm_stale(StaleResume::NewRow, cx) {
+            return;
+        }
+        results.update(cx, |table, cx| {
+            crate::result_grid::add_row_at_end(table, cx);
+            cx.notify();
+        });
     }
 
     /// Typing is the latest word, so it turns a NULL off.
@@ -263,6 +337,22 @@ impl Workspace {
             );
             return;
         }
+        // A form opened before the user's transaction began.
+        if self.refuses_in_transaction(cx) {
+            return;
+        }
+        // The `INSERT` must count the one row it adds.
+        let verify = if self.target().verifies_applies() {
+            match lone_verification(engine, &statement, StepKind::Insert, None, None) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if !self.review_slot_free(tab, false, window, cx) {
             return;
         }
@@ -275,6 +365,12 @@ impl Workspace {
                 title: "Insert",
                 notes,
                 sql: statement,
+                error: None,
+                edits: false,
+                verify,
+                ran_on: None,
+                joining: false,
+                grants: None,
             });
         }
         cx.notify();
@@ -491,13 +587,29 @@ impl Workspace {
             .and_then(Sorting::client_keys)
             .is_some()
         {
+            // A Row view's edited row is saved before the rows move under it,
+            // as a sort on the server would (`requery_relation`); a Draft view
+            // keeps its edits through a sort in memory.
+            if profile.session.edit_mode(tab) == EditMode::Row
+                && self.held_for_edits(tab, AfterEdits::Sort(column), cx)
+            {
+                return;
+            }
             self.sort_held_rows(tab, column, cx);
             return;
         }
 
         match tab {
+            // Already guarded inside `requery_relation`, which asks of copies.
             Tab::Object(id) => self.relation_sort(id, column, cx),
-            Tab::Query(_) => self.query_sort(column, window, cx),
+            Tab::Query(_) => {
+                // Before `query_sort` rewrites the buffer: a prompt asked after
+                // it would leave a cancelled sort written into the user's SQL.
+                if self.held_for_edits(tab, AfterEdits::Sort(column), cx) {
+                    return;
+                }
+                self.query_sort(column, window, cx)
+            }
         }
     }
 
@@ -542,10 +654,29 @@ impl Workspace {
     ) {
         self.clear_notice();
         let engine = self.engine();
-        let Some(profile) = self.profile_mut() else {
+        let Some(profile) = self.profile() else {
             return;
         };
         let tab = profile.session.active;
+        // A kept send's landing (a Row send's, or an apply that leaves the
+        // grid in place) names its rows by an index into the rows as they
+        // were sent: reordered under it, the sent edits would stay staged and
+        // be refused as drift on the next apply. So in every mode the switch
+        // waits for what the tab is running.
+        if client
+            && profile.session.running(tab)
+            && profile
+                .session
+                .sorting(tab)
+                .is_some_and(|sorting| sorting.client_keys().is_none())
+        {
+            let said = match profile.session.edit_mode(tab) {
+                EditMode::Row => "The previous row is still being saved.",
+                _ => "Wait for the statement running in this tab to finish.",
+            };
+            self.note(said.into(), cx);
+            return;
+        }
         // Either way the result in front: `reorder_query` splices into the
         // statement behind it.
         let Some(results) = profile.session.active_results().cloned() else {
@@ -564,6 +695,23 @@ impl Workspace {
                 })
                 .collect();
             (grid.sort().to_vec(), shown)
+        };
+        // Only a switch that runs the statement again can lose a draft: into
+        // memory nothing runs, and out of it with no sort on screen there is
+        // nothing to ask the server for. Before `switch` moves the sorting.
+        let leaves_memory = !client
+            && profile
+                .session
+                .sorting(tab)
+                .is_some_and(|sorting| sorting.client_keys().is_some());
+        if leaves_memory
+            && !shown.is_empty()
+            && self.held_for_edits(tab, AfterEdits::ViewSorting(client), cx)
+        {
+            return;
+        }
+        let Some(profile) = self.profile_mut() else {
+            return;
         };
         let Some(sorting) = profile.session.sorting_mut(tab) else {
             return;
@@ -840,16 +988,17 @@ impl Workspace {
         // and one it can has this column alone refused.
         // A snapshot written before edit targets were kept has none, so it
         // would read as untraceable too.
-        let (traced, snapshot, reason, bytes) = {
+        let (marked, traced, snapshot, reason, bytes) = {
             let grid = results.read(cx).delegate();
             (
+                grid.is_marked(row),
                 grid.row_editable(row),
                 grid.captured().is_some(),
                 grid.read_only_reason().map(str::to_string),
                 grid.bytes_refusal(row, col),
             )
         };
-        if let Some(bytes) = bytes {
+        if let Some(bytes) = bytes.filter(|_| !marked) {
             self.note(bytes.into(), cx);
             return;
         }
@@ -866,6 +1015,7 @@ impl Workspace {
             });
         self.note(
             match (traced, reason, wrote, snapshot) {
+                _ if marked => "This row is marked for deletion.".into(),
                 (true, _, _, _) => "This column cannot be edited.".into(),
                 // The engine's own word on why, where it gave one.
                 (false, Some(reason), _, _) => reason,
@@ -895,8 +1045,9 @@ impl Workspace {
     }
 
     /// The empty string, which is a different write from a `NULL` and the one
-    /// an input cannot produce: committing an emptied input on a cell that came
-    /// back empty is the no-op `set_pending` drops.
+    /// an input cannot produce: an input closed as it opened records nothing
+    /// (`ResultGrid::commit_text`), and a NULL or a staged keyword opens empty,
+    /// so this action is the one way to write the empty string over them.
     pub(crate) fn set_empty(&mut self, _: &SetEmpty, window: &mut Window, cx: &mut Context<Self>) {
         self.stage_value(NewValue::Value(gpui::SharedString::default()), window, cx);
     }
@@ -999,19 +1150,23 @@ impl Workspace {
     /// Stage what a row panel input holds, if it is not what it was filled
     /// with: focus passing through an input is not an edit, and an input on a
     /// NULL holds the empty string, which committing would write.
+    ///
+    /// `false` when the text was refused (bytes it does not spell, or the
+    /// stale-rows prompt raised for it), so a row leave sends nothing without
+    /// it; `true` when it was staged or there was nothing to stage.
     pub(crate) fn commit_row_input(
         &mut self,
         input: &Entity<gpui_component::input::TextareaState>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(inputs) = &self.row_panel.inputs else {
-            return;
+            return true;
         };
         let Some((col, seed)) = inputs.fields.iter().enumerate().find_map(|(col, field)| {
             let field = field.as_ref().filter(|field| field.input == *input)?;
             Some((col, field.seed.clone()))
         }) else {
-            return;
+            return true;
         };
         let (grid, row, rows) = (inputs.grid.clone(), inputs.row, inputs.rows);
         let owner = (inputs.profile.clone(), inputs.tab);
@@ -1019,7 +1174,7 @@ impl Workspace {
         // Rows replaced or reordered since: another record is at `row` now,
         // and the text goes the way the grid's own open input does.
         if text == seed || grid.read(cx).delegate().rows_id() != rows {
-            return;
+            return true;
         }
         let in_front = self
             .profile()
@@ -1039,6 +1194,7 @@ impl Workspace {
         {
             field.seed = text;
         }
+        staged
     }
 
     /// Stage typed text on a grid no longer in front, which is where a blur
@@ -1231,6 +1387,7 @@ impl Workspace {
                 None => self.stage_and_refocus(cell, value, window, cx),
             },
             StaleResume::Delete => self.delete_row(&DeleteRow, window, cx),
+            StaleResume::NewRow => self.new_row(&NewRow, window, cx),
         }
         cx.notify();
     }
@@ -1262,12 +1419,14 @@ impl Workspace {
         self.note(action.reason.clone(), cx);
     }
 
-    /// Generate the one-row `DELETE` and show it. **Nothing runs here** — Run in
-    /// the review panel is the ask (`AGENTS.md` rule 1, spec §5).
+    /// Generate the active row's `DELETE`, or one per row where several are
+    /// selected ([`Workspace::delete_rows`]), and show it. **Nothing runs
+    /// here** — Run in the review panel is the ask (`AGENTS.md` rule 1, spec §5).
     ///
     /// Deliberately not on a keybinding, for the reason [`Workspace::apply_edits`]
     /// is not: a destructive write one fat finger from a navigation key is a
-    /// write nobody asked for. The palette row is how it is reached.
+    /// write nobody asked for. The palette row and the grid's row menu are how
+    /// it is reached.
     pub(crate) fn delete_row(
         &mut self,
         _: &DeleteRow,
@@ -1305,36 +1464,72 @@ impl Workspace {
             self.note("Close the new row form before deleting a row.".into(), cx);
             return;
         }
+        let deletes = queries::row_deletes(target, tab, profile.session.edit_mode(tab));
+        // In a Draft view of a table whose rows are written back, Delete row
+        // marks the rows in the grid, where the mark is part of the draft and
+        // `apply_edits` writes it. Every other view reviews its `DELETE`s.
+        if deletes == RowDeletes::Marks
+            && let Some(results) = profile.session.active_results().cloned()
+            && results.read(cx).delegate().insert_target().is_some()
+        {
+            self.toggle_row_marks(tab, results, cx);
+            return;
+        }
         // Browsing surfaces only. A query tab's grid is a view of the user's own
         // statement, and a delete there would be dbdelve writing into a buffer to
         // destroy rows -- bar an engine that takes them there
         // (`Target::edits_query_rows`), where the delete is reviewed as a
         // relation's is and the buffer is left be.
-        if !matches!(tab, Tab::Object(_)) && !target.edits_query_rows() {
+        if deletes == RowDeletes::Not {
             self.note(
                 "Deleting a row is offered on a table's rows, not on a query's results.".into(),
                 cx,
             );
             return;
         }
-        let Some(results) = profile.session.active_results() else {
+        let Some(results) = profile.session.active_results().cloned() else {
             return;
         };
+        if self.refuses_in_transaction(cx) {
+            return;
+        }
         let grid = results.read(cx);
-        let unnameable = grid.delegate().read_only_reason().map_or_else(
-            || {
-                "dbdelve cannot name this row by its primary key, so it will not delete it."
-                    .to_string()
-            },
-            str::to_string,
-        );
-        let key = grid.delegate().active().and_then(|(row, _)| {
-            Some((
-                grid.delegate().row_key(row)?,
-                grid.delegate().row_types(row),
-            ))
-        });
-        let Some(((schema, table, keys, null_keys), types)) = key else {
+        let unnameable = grid
+            .delegate()
+            .read_only_reason()
+            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
+        // The rows the selection says, as the row menu reads them: the active
+        // cell's row only where no row has been picked.
+        let rows = grid.delegate().selected_row_indices();
+        let row = match (rows.as_slice(), deletes) {
+            ([], _) => {
+                self.note("Select the row to delete.".into(), cx);
+                return;
+            }
+            ([row], _) => *row,
+            (_, RowDeletes::Selected) => {
+                self.delete_rows(tab, &results, &rows, unnameable, window, cx);
+                return;
+            }
+            (_, RowDeletes::One) => {
+                self.note(
+                    "Select one row to delete it: this connection deletes one row at a time."
+                        .into(),
+                    cx,
+                );
+                return;
+            }
+            // A Draft view with no edit target, whose rows cannot be named.
+            (_, RowDeletes::Marks | RowDeletes::Not) => {
+                self.note(unnameable, cx);
+                return;
+            }
+        };
+        let key = grid
+            .delegate()
+            .row_key(row)
+            .map(|key| (row, key, grid.delegate().row_types(row)));
+        let Some((row, (schema, table, keys, null_keys), types)) = key else {
             self.note(unnameable, cx);
             return;
         };
@@ -1374,6 +1569,25 @@ impl Workspace {
             );
             return;
         }
+        // The row read again before the `DELETE`, which must count one.
+        let verify = if target.verifies_applies() {
+            let grid = results.read(cx).delegate();
+            match lone_verification(
+                engine,
+                &statement,
+                StepKind::Delete,
+                Some((grid.fetched_cells(row), grid.row_label(row))),
+                None,
+            ) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if !self.review_slot_free(tab, false, window, cx) {
             return;
         }
@@ -1384,9 +1598,146 @@ impl Workspace {
                 title: "Delete row",
                 notes: target.review_notes(&statement),
                 sql: statement,
+                error: None,
+                edits: false,
+                verify,
+                ran_on: None,
+                joining: false,
+                grants: None,
             });
         }
         cx.notify();
+    }
+
+    /// Delete row over several selected rows in a Classic or Row view: one
+    /// `DELETE` per row, each naming its own key, written, gated and verified
+    /// as a draft's marked rows are (`sql::draft_batch`,
+    /// `sql::draft_deletes_match`), so they run in its `BEGIN`/`COMMIT` and
+    /// each re-read must count one. Shown in a review; nothing runs here.
+    ///
+    /// All or nothing: a row that cannot be named refuses the whole delete,
+    /// since the rest would be a subset of what was asked.
+    fn delete_rows(
+        &mut self,
+        tab: Tab,
+        results: &Entity<gpui_component::table::TableState<ResultGrid>>,
+        rows: &[usize],
+        unnameable: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine();
+        let target = self.target();
+        let (deletes, keys, relation) = {
+            let grid = results.read(cx).delegate();
+            (
+                grid.deletes_of(rows),
+                grid.key_columns(),
+                grid.insert_target(),
+            )
+        };
+        let (Some(deletes), Some((schema, table, _))) = (deletes, relation) else {
+            self.note(unnameable, cx);
+            return;
+        };
+        if !self.confirm_stale(StaleResume::Delete, cx) {
+            return;
+        }
+        let batch = match sql::draft_batch(engine, &deletes, &[], &[]) {
+            Ok(batch) => batch,
+            Err(message) => {
+                self.note(message, cx);
+                return;
+            }
+        };
+        // Failing either check is dbdelve disagreeing with itself, a bug in
+        // dbdelve rather than a user error, so it is said and not run.
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if !sql::is_generated_write_on(engine, &batch)
+            || sql::draft_deletes_match(engine, &batch, &keys, &schema, &table) != Some(rows.len())
+        {
+            self.note(
+                "dbdelve refused to run a statement it wrote itself: it is not one DELETE of \
+                 each selected row by its primary key."
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        let verify = if target.verifies_applies() {
+            let order = rows.iter().copied().map(DraftRow::Marked).collect();
+            match verification_of(
+                engine,
+                results.read(cx).delegate(),
+                &batch,
+                false,
+                order,
+                false,
+            ) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if !self.review_slot_free(tab, false, window, cx) {
+            return;
+        }
+        if let Some(profile) = self.profile_mut() {
+            profile.session.apply_review = Some(ApplyReview {
+                tab,
+                title: "Delete rows",
+                notes: target.review_notes(&batch),
+                sql: batch,
+                error: None,
+                edits: false,
+                verify,
+                ran_on: None,
+                joining: false,
+                grants: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Delete row in a Draft view: toggle the deletion mark of the rows picked.
+    /// Nothing is sent and nothing is asked; the mark is part of the draft.
+    ///
+    /// Held back as staging a cell is: not while a review holds the draft, whose
+    /// statement a mark would no longer describe.
+    fn toggle_row_marks(
+        &mut self,
+        tab: Tab,
+        results: Entity<gpui_component::table::TableState<ResultGrid>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        if !profile.session.may_stage_into(tab) {
+            return;
+        }
+        if !self.confirm_stale(StaleResume::Delete, cx) {
+            return;
+        }
+        let unnameable = results
+            .read(cx)
+            .delegate()
+            .read_only_reason()
+            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
+        let marked = results.update(cx, |table, cx| {
+            let grid = table.delegate_mut();
+            let rows = grid.selected_draft_rows();
+            let marked = grid.toggle_marks(&rows);
+            table.refresh(cx);
+            marked
+        });
+        if !marked {
+            self.note(unnameable, cx);
+        }
     }
 
     /// `cmd+c` on the active cell, whole value and all.
@@ -1448,10 +1799,11 @@ impl Workspace {
             return;
         };
         let result = grid.result();
-        let (rows, cell_types) = (
-            &result.rows[row..=row],
-            result.cell_types.get(row..=row).unwrap_or_default(),
-        );
+        // An added row is not in the result; it has no read value to copy.
+        let Some(rows) = result.rows.get(row..=row) else {
+            return;
+        };
+        let (rows, cell_types) = (rows, result.cell_types.get(row..=row).unwrap_or_default());
         let text = export::render_rows(Format::Tsv, &result.columns, rows, cell_types);
         cx.write_to_clipboard(result_grid::copied_row_slice(
             text,
@@ -1658,9 +2010,556 @@ impl Workspace {
         .detach();
     }
 
+    /// Puts the table in front into `mode`, when its target offers it
+    /// (`EditMode::on`). Nothing changes, and nothing is said, for a mode the
+    /// view already has or a tab that has none to choose.
+    ///
+    /// Switching into Row is refused while the grid holds staged edits: they
+    /// are a batch for one review, and one switch must not turn them into
+    /// sends, one row at a time, that nobody reviewed. Switching into Classic
+    /// is refused while the grid holds an added row or a delete mark, which a
+    /// Classic view has no way to show or apply. Cell edits carry between
+    /// Classic and Draft with no prompt, since both review the same `UPDATE`s.
+    /// Switching into Row is refused while the user's transaction is open,
+    /// where a Row view sends nothing. Leaving Row over edited rows sends them first, as any action
+    /// that leaves them would (`held_for_edits`), and does not switch if one is
+    /// refused.
+    pub(crate) fn pick_edit_mode(
+        &mut self,
+        action: &crate::actions::SetEditMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_edit_mode(action.mode, cx);
+    }
+
+    pub(crate) fn set_edit_mode(&mut self, mode: EditMode, cx: &mut Context<Self>) {
+        let mode = mode.on(self.target());
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let tab = profile.session.active;
+        let Some(results) = profile.session.results(tab).cloned() else {
+            return;
+        };
+        let current = profile.session.edit_mode(tab);
+        let in_transaction = profile.transaction_open_for(tab);
+        if !matches!(tab, Tab::Object(_)) || current == mode {
+            return;
+        }
+        let staged = results.read(cx).delegate().pending_count();
+        let holds_rows = results.read(cx).delegate().holds_rows();
+        // Leaving Row sends the dirty row first and switches when it lands.
+        if current == EditMode::Row && self.held_for_edits(tab, AfterEdits::EditMode(mode), cx) {
+            return;
+        }
+        if (mode == EditMode::Row && staged > 0) || (mode == EditMode::Classic && holds_rows) {
+            // Cells alone are edits; a row added makes the draft's size a
+            // count of changes.
+            let noun = if holds_rows { "change" } else { "edit" };
+            let size = match staged {
+                1 => format!("1 {noun}"),
+                count => format!("{count} {noun}s"),
+            };
+            self.note(
+                format!(
+                    "The draft has {size}{}{} mode.",
+                    Self::DRAFT_REFUSAL,
+                    mode.label()
+                ),
+                cx,
+            );
+            return;
+        }
+        // A Row view sends nothing while the user's transaction is open, so
+        // it would only hold every row it was asked to leave.
+        if mode == EditMode::Row && in_transaction {
+            self.note(
+                format!(
+                    "A transaction is open on this connection{}{} mode.",
+                    Self::DRAFT_REFUSAL,
+                    mode.label()
+                ),
+                cx,
+            );
+            return;
+        }
+        if let Some(slot) = self
+            .profile_mut()
+            .and_then(|profile| profile.session.edit_mode_mut(tab))
+        {
+            *slot = mode;
+            let deletes = queries::row_deletes(self.target(), tab, mode);
+            results.update(cx, |table, cx| {
+                let grid = table.delegate_mut();
+                grid.set_row_washes(mode != EditMode::Classic);
+                grid.set_row_deletes(deletes);
+                table.refresh(cx);
+            });
+            self.clear_draft_refusal();
+            cx.notify();
+        }
+    }
+
+    /// What the notice says between how many edits the draft holds and the
+    /// mode a refused switch was headed for.
+    const DRAFT_REFUSAL: &str = ", so the view was not switched to ";
+
+    /// Takes the draft's refusal down once what it reported is over: the draft
+    /// is gone or the view is in the mode it asked for. Only that notice goes;
+    /// whatever else the bar says, such as the row a Row send just wrote, is
+    /// not this call's.
+    fn clear_draft_refusal(&mut self) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        if profile.session.notice.as_deref().is_some_and(|notice| {
+            notice.starts_with("The draft has ")
+                && notice.contains(Self::DRAFT_REFUSAL)
+                && notice.ends_with(" mode.")
+        }) {
+            profile.session.notice = None;
+        }
+    }
+
+    /// Sends the staged edits of `row` of relation tab `tab` as the one
+    /// `UPDATE` of a Row-mode view, with no review. True when the statement was
+    /// handed to [`Self::execute_and_then`], which judges it under the mode in
+    /// force as it is sent; false when nothing was sent.
+    ///
+    /// The one writer of a Row send: the statement is written as a draft's
+    /// batch is, over one row, and passes the same gate before anything runs
+    /// (`AGENTS.md` rule 2). It carries the read of the row by its key, which
+    /// is cut from the gated statement (`sql::row_read`), so what the grid shows
+    /// afterwards is what the server holds. A tab already sending sends nothing
+    /// more: a second Save while the first is out would be the same `UPDATE`
+    /// twice.
+    ///
+    /// `to` is the row the ring moved to when a row leave started the send, and
+    /// `None` for Save, which does not move it. A send that fails, or is stopped
+    /// by the mode, puts the ring back from `to` onto `row`.
+    ///
+    /// `then` is the action the user asked for that the row had to be saved
+    /// before (`held_for_edits`): carried out when the send lands, dropped on
+    /// every other outcome, which puts back what it had changed
+    /// (`Session::put_back`).
+    pub(crate) fn save_row(
+        &mut self,
+        tab: u64,
+        row: usize,
+        to: Option<usize>,
+        then: Option<AfterEdits>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tab = Tab::Object(tab);
+        let Some(profile) = self.profile() else {
+            return false;
+        };
+        let Some(results) = profile.session.results(tab).cloned() else {
+            return false;
+        };
+        if profile.session.running(tab) {
+            return false;
+        }
+        // A statement waiting in review is the user's to run or close first:
+        // this send's outcome would be written into it, and a success would
+        // drop it unread.
+        if profile.session.apply_review_covers(tab) {
+            self.note(
+                "The row was not sent: a statement is waiting in review.".into(),
+                cx,
+            );
+            return false;
+        }
+        let target = self.target();
+        if let Some(reason) = target.unwritable() {
+            self.note(reason, cx);
+            return false;
+        }
+        let (pending, rows_id, sent) = {
+            let grid = results.read(cx).delegate();
+            (
+                grid.pending_row(row),
+                grid.rows_id(),
+                grid.pending_cells(row),
+            )
+        };
+        let Some(pending) = pending else {
+            return false;
+        };
+        // The row's edits stay as they are: the last apply may have landed.
+        if results.read(cx).delegate().outcome_unknown() {
+            results.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .set_send_failure(row, OUTCOME_UNKNOWN_REFUSAL.into());
+                cx.notify();
+            });
+            self.snap_back_to(tab, row, to, cx);
+            return false;
+        }
+        // The send is verified inside a transaction of its own, whose `BEGIN`
+        // and `COMMIT` would end one the user opened, so nothing is sent while
+        // one is open.
+        if profile.transaction_open_for(tab) {
+            results.update(cx, |table, cx| {
+                table.delegate_mut().set_send_failure(
+                    row,
+                    "A transaction is open on this connection; the row was not sent.".into(),
+                );
+                cx.notify();
+            });
+            self.snap_back_to(tab, row, to, cx);
+            return false;
+        }
+        let defaulted = pending
+            .sets
+            .iter()
+            .any(|(_, value)| matches!(value, NewValue::Default));
+        let update = match update_batch(self.engine(), &[pending]) {
+            Ok(update) => update,
+            Err(message) => {
+                self.note(message, cx);
+                return false;
+            }
+        };
+        // The gate admits any one-row `WHERE` on any table; the key check reads
+        // which table and which columns, as a draft's statements are held to.
+        let names_its_row = {
+            let grid = results.read(cx).delegate();
+            let keys = grid.key_columns();
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            grid.insert_target().is_some_and(|(schema, table, _)| {
+                sql::draft_deletes_match(self.engine(), &update, &keys, &schema, &table) == Some(0)
+            })
+        };
+        if !sql::is_generated_write_on(self.engine(), &update) || !names_its_row {
+            self.note(
+                "dbdelve refused to run a statement it wrote itself: it is not an UPDATE.".into(),
+                cx,
+            );
+            return false;
+        }
+        let Some(read) = sql::row_read(self.engine(), &update) else {
+            // A row named by every value is read back by the values it now
+            // holds, and one set to DEFAULT holds none the statement spells.
+            if defaulted && names_rows_by_every_column(results.read(cx).delegate()) {
+                results.update(cx, |table, cx| {
+                    table.delegate_mut().set_send_failure(
+                        row,
+                        "The row was not sent: a value set to DEFAULT \
+                         cannot be read back on a row named by every value."
+                            .into(),
+                    );
+                    cx.notify();
+                });
+                self.snap_back_to(tab, row, to, cx);
+                return false;
+            }
+            self.note(
+                "dbdelve refused to run a statement it wrote itself: it is not the read of one \
+                 row."
+                    .into(),
+                cx,
+            );
+            return false;
+        };
+        // The send is one step: the row read again and compared before the
+        // `UPDATE`, the write counted, and `read` taken inside the same
+        // transaction. Row is offered only where every apply is verified
+        // (`Target::keeps_edits`), so there is no send of the text alone.
+        let verify = {
+            let grid = results.read(cx).delegate();
+            match lone_verification(
+                self.engine(),
+                &update,
+                StepKind::Update,
+                Some((grid.fetched_cells(row), grid.row_label(row))),
+                Some(read),
+            ) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return false;
+                }
+            }
+        };
+        self.execute_and_then(
+            update,
+            tab,
+            Some(Refresh::Row {
+                row,
+                rows_id,
+                sent,
+                to,
+                then,
+                verify,
+            }),
+            false,
+            None,
+            cx,
+        );
+        let running = self
+            .profile()
+            .is_some_and(|profile| profile.session.running(tab));
+        // Not sent: the mode stopped it and raised its prompt, or the
+        // connection was gone. Nothing went, the row is still dirty, and the
+        // ring the user moved off it goes back (`to` is where it moved to).
+        if to.is_some() && !running {
+            self.snap_back_to(tab, row, to, cx);
+        }
+        true
+    }
+
+    /// Esc on a Row view's grid: puts the ring's row back as it was fetched,
+    /// its staged values and the mark of a refused send gone, the other rows'
+    /// edits kept. True when it reverted something; false leaves the key to
+    /// whatever it did before.
+    ///
+    /// Only while the grid itself holds the keyboard, so never while a cell's
+    /// input does: that Esc cancels the input. Never on a row whose send is
+    /// out, which keeps its values until the server answers.
+    pub(crate) fn revert_active_row(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(profile) = self.profile() else {
+            return false;
+        };
+        let tab = profile.session.active;
+        if !matches!(tab, Tab::Object(_)) || profile.session.edit_mode(tab) != EditMode::Row {
+            return false;
+        }
+        let Some(results) = profile.session.results(tab).cloned() else {
+            return false;
+        };
+        if !results.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let row = {
+            let grid = results.read(cx).delegate();
+            // The server is writing a row whose send is out, so dropping its
+            // values would show it as fetched over what the landing reads back.
+            grid.active().map(|(row, _)| row).filter(|row| {
+                grid.sending_row() != Some(*row)
+                    && (grid.row_has_pending(*row)
+                        || grid
+                            .send_failure()
+                            .is_some_and(|(refused, _)| refused == *row))
+            })
+        };
+        let Some(row) = row else {
+            return false;
+        };
+        results.update(cx, |table, cx| {
+            table.delegate_mut().discard_row(row);
+            table.refresh(cx);
+        });
+        if let Some(profile) = self.profile_mut() {
+            profile
+                .session
+                .tab_notice
+                .take_if(|(noticed, _)| *noticed == tab);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Puts the ring of relation tab `tab` back on `row` when it is still on
+    /// `to`, the row it moved to as `row` was left, and `to` holds no edits: a
+    /// ring the user has moved on, or into a row of edits, is theirs. Hands the
+    /// keyboard back to the grid when an input of `to`'s went with the move.
+    pub(crate) fn snap_back_to(
+        &mut self,
+        tab: Tab,
+        row: usize,
+        to: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(to) = to else {
+            return;
+        };
+        let Some(results) = self
+            .profile()
+            .and_then(|profile| profile.session.results(tab))
+            .cloned()
+        else {
+            return;
+        };
+        let stays = results.read(cx).delegate().active().map(|(at, _)| at) == Some(to)
+            && !results.read(cx).delegate().row_has_pending(to);
+        if stays && results.update(cx, |table, cx| result_grid::snap_back(table, row, cx)) {
+            self.refocus_front();
+        }
+        cx.notify();
+    }
+
+    /// What a ring move does about the input it closed and the row it left,
+    /// called after every move the grid made ([`ResultGrid::take_left_row`]).
+    /// The closed input is staged first, in every view and on every grid
+    /// ([`ResultGrid::commit_closed_input`]); a Row view then sends the row
+    /// left, and a Draft view sends nothing and says nothing. The one caller of
+    /// [`Self::save_row`] besides Save.
+    ///
+    /// A grid that is not a relation tab's of the profile in front (a query
+    /// tab's, or one of a profile behind) has no mode to ask: what was typed is
+    /// staged and the mark dropped.
+    pub(crate) fn flush_left_row(
+        &mut self,
+        grid: &Entity<gpui_component::table::TableState<ResultGrid>>,
+        cx: &mut Context<Self>,
+    ) {
+        // The input is staged and the left row taken first and whatever comes
+        // of them, so a grid with no Row view to ask does not hold either for a
+        // later move.
+        let (refused, left, ring) = grid.update(cx, |table, cx| {
+            let refused = table.delegate_mut().commit_closed_input(cx);
+            if let Some((row, _)) = refused {
+                table.set_selected_row(row, cx);
+            }
+            let grid = table.delegate_mut();
+            (
+                refused,
+                grid.take_left_row(),
+                grid.active().map(|(row, _)| row),
+            )
+        });
+        // The ring is back on the input the text was refused in, and the row
+        // is not sent without it.
+        if let Some((_, reason)) = refused {
+            self.note(reason.into(), cx);
+            return;
+        }
+        // Text typed in the row panel is part of the row the ring left: its
+        // inputs are put away only on the next render, after this leave has
+        // decided what to send, and a row with nothing staged yet would not
+        // have been marked as left.
+        let panel = self
+            .row_panel
+            .inputs
+            .as_ref()
+            .filter(|inputs| inputs.grid == *grid && Some(inputs.row) != ring)
+            .map(|inputs| {
+                let fields: Vec<_> = inputs
+                    .fields
+                    .iter()
+                    .flatten()
+                    .map(|field| field.input.clone())
+                    .collect();
+                (inputs.row, fields)
+            });
+        let left = match panel {
+            Some((row, fields)) => {
+                // Every input is staged, then a refused one keeps the row
+                // from going without it, as a refused grid input does above.
+                // The ring goes back to the row too: the panel follows the
+                // selection, and would put its inputs away, the refused text
+                // with them, on the next render.
+                let mut refused = false;
+                for input in &fields {
+                    refused |= !self.commit_row_input(input, cx);
+                }
+                if refused {
+                    if grid.update(cx, |table, cx| result_grid::snap_back(table, row, cx)) {
+                        self.refocus_front();
+                    }
+                    return;
+                }
+                left.or(Some(row))
+            }
+            None => left,
+        };
+        let Some(row) = left.filter(|row| Some(*row) != ring) else {
+            return;
+        };
+        let Some((tab, mode)) = self.profile().and_then(|profile| {
+            profile
+                .session
+                .objects
+                .iter()
+                .find_map(|tab| match &tab.body {
+                    ObjectBody::Relation {
+                        results, edit_mode, ..
+                    } if results == grid => Some((tab.id, *edit_mode)),
+                    _ => None,
+                })
+        }) else {
+            return;
+        };
+        if mode != EditMode::Row {
+            return;
+        }
+        self.send_row_if_idle(tab, grid, row, ring, cx);
+    }
+
+    /// The send both ways of leaving a Row view's row end in: nothing when the
+    /// row holds no edit, and a note, the row staying staged, while the tab's
+    /// last send is still running.
+    fn send_row_if_idle(
+        &mut self,
+        tab: u64,
+        grid: &Entity<gpui_component::table::TableState<ResultGrid>>,
+        row: usize,
+        to: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if !grid.read(cx).delegate().row_has_pending(row) {
+            return;
+        }
+        // One send a tab at a time: this row stays staged, which is as visible
+        // as it was, and is sent by the next leave or by Save.
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.running(Tab::Object(tab)))
+        {
+            self.note("The previous row is still being saved.".into(), cx);
+            return;
+        }
+        self.save_row(tab, row, to, None, cx);
+    }
+
+    /// A step key at the grid's edge with a cell's input open
+    /// ([`result_grid::commit_and_step`] found no cell to step to). In a Row view
+    /// the key is the row losing the keyboard, which there is leaving the row:
+    /// the input commits by Enter's rule and the row is sent as a ring move off
+    /// it sends it, with no `to` because the ring did not move. The ring stays
+    /// on the cell and the grid has the keyboard; the cell is not reopened. A
+    /// mode that refuses the write raises the Read-write prompt as Enter does
+    /// and sends nothing.
+    ///
+    /// A Classic or Draft view (a query tab is Draft) returns before any
+    /// commit: the input stays open and nothing is staged. Click-away is what
+    /// keeps that text.
+    pub(crate) fn step_past_edge(
+        &mut self,
+        _: &StepPastEdge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab, grid)) = self.profile().and_then(|profile| {
+            let tab = profile.session.active_object()?;
+            match &tab.body {
+                ObjectBody::Relation {
+                    results,
+                    edit_mode: EditMode::Row,
+                    ..
+                } => Some((tab.id, results.clone())),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let Some(row) = grid.read(cx).delegate().active().map(|(row, _)| row) else {
+            return;
+        };
+        if !grid.update(cx, |table, cx| {
+            result_grid::commit_from_input(table, window, cx)
+        }) {
+            return;
+        }
+        self.send_row_if_idle(tab, &grid, row, None, cx);
+    }
+
     /// Turn the grid's pending edits into SQL and put it where the user can read
     /// it: the query tab's buffer, or the review modal on a relation tab and on
-    /// a query tab whose target reviews them (`Target::reviews_query_edits`).
+    /// a query tab whose target reviews them (`Target::reviews_query_apply`).
     ///
     /// Binds to `cmd+s` -- a deliberate departure from `cmd+enter` ("run the
     /// statement under the cursor"), which stays unrelated so neither
@@ -1689,11 +2588,61 @@ impl Workspace {
             self.note(reason, cx);
             return;
         }
+        // A Row view sends one row's edits as they are saved, with no review.
+        // Whichever row Save sends, the ring's first, and none at all when
+        // nothing is staged.
+        if let Tab::Object(object) = tab
+            && profile.session.edit_mode(tab) == EditMode::Row
+        {
+            // The open input's text goes with the row, committed as Enter
+            // commits it; text it refuses keeps the input open and sends nothing.
+            if results.read(cx).delegate().input_open()
+                && !results.update(cx, |table, cx| {
+                    result_grid::commit_from_input(table, window, cx)
+                })
+            {
+                return;
+            }
+            if let Some(row) = results.read(cx).delegate().row_to_send() {
+                self.save_row(object, row, None, None, cx);
+            }
+            return;
+        }
+        // A draft is applied again only once the rows are read: the last
+        // `COMMIT` may have landed, and a second would write it twice.
+        if results.read(cx).delegate().outcome_unknown() {
+            self.note(OUTCOME_UNKNOWN_REFUSAL.into(), cx);
+            return;
+        }
         let own_review = profile.session.apply_review_covers(tab);
+        // A verified apply opens and ends a transaction of its own, whose
+        // `BEGIN` and `COMMIT` would end one the user opened, so nothing is
+        // written while one is open; the draft is kept for when it ends.
+        if self.refuses_in_transaction(cx) {
+            return;
+        }
+        // A draft holding an added row or a marked one is written by the
+        // draft's own writer, for a relation tab alone: only there can a row be
+        // added or marked.
+        if matches!(tab, Tab::Object(_)) && results.read(cx).delegate().holds_rows() {
+            self.apply_draft(tab, &results, window, cx);
+            return;
+        }
         let pending = results.read(cx).delegate().pending_updates();
         // Nothing partial runs: a batch missing one of its rows is not the
         // change the user made.
-        let batch = match update_batch(self.engine(), &pending) {
+        // Inside the user's open transaction the edit joins it, as a single
+        // row's does, rather than bracketing itself and ending it: the one on
+        // the session the edit runs on, which for a bound tab is not the
+        // profile's own.
+        let joining = self
+            .profile()
+            .is_some_and(|profile| profile.transaction_open_for(tab));
+        let written = match joining {
+            true => sql::update_batch_joining(self.engine(), &pending),
+            false => update_batch(self.engine(), &pending),
+        };
+        let batch = match written {
             Ok(batch) => batch,
             Err(message) => {
                 self.note(message, cx);
@@ -1713,8 +2662,35 @@ impl Workspace {
         }
 
         let notes = target.review_notes(&batch);
+        // What the review's run is checked against, where the target verifies
+        // an apply: the rows as the grid fetched them, one step to a statement.
+        // A query tab's is built the same way, by the real column names its
+        // edit target gives the projection. Not where its batch goes to the
+        // buffer, which has nothing to check it against.
+        let verified = target.verifies_applies()
+            && match tab {
+                Tab::Object(_) => true,
+                Tab::Query(_) => target.reviews_query_apply(),
+            };
+        let verify = if verified {
+            let read_back = matches!(tab, Tab::Query(_));
+            match verification(
+                self.engine(),
+                results.read(cx).delegate(),
+                &batch,
+                read_back,
+            ) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         match tab {
-            Tab::Query(_) if !target.reviews_query_edits() => {
+            Tab::Query(_) if !target.reviews_query_apply() => {
                 if !own_review {
                     self.apply_in_buffer(batch, window, cx);
                 }
@@ -1727,6 +2703,12 @@ impl Workspace {
                         title: "Apply edits",
                         notes,
                         sql: batch,
+                        error: None,
+                        edits: true,
+                        verify,
+                        ran_on: None,
+                        joining,
+                        grants: None,
                     });
                     cx.notify();
                 }
@@ -1734,12 +2716,111 @@ impl Workspace {
         }
     }
 
+    /// Write the draft of relation tab `tab`, which holds an added row, as one
+    /// batch and put it in an `Apply draft` review. Nothing runs here: Run in
+    /// the review is the ask (`AGENTS.md` rule 1).
+    ///
+    /// The batch passes both checks a generated draft is held to before it is
+    /// shown: the gate's read of its shape and the key check's read of which
+    /// table and key every `DELETE` names, against the rows marked.
+    fn apply_draft(
+        &mut self,
+        tab: Tab,
+        results: &Entity<gpui_component::table::TableState<ResultGrid>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine();
+        let target = self.target();
+        let (inserts, updates, deletes, marks, keys, relation) = {
+            let grid = results.read(cx).delegate();
+            (
+                grid.draft_inserts(),
+                grid.pending_updates(),
+                grid.draft_deletes(),
+                grid.marked_count(),
+                grid.key_columns(),
+                grid.insert_target(),
+            )
+        };
+        let inserts = match inserts {
+            Ok(inserts) => inserts,
+            Err(row) => {
+                self.note(
+                    format!(
+                        "The added row {} holds no value, so the draft was not applied.",
+                        row + 1
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        let Some((schema, table, _)) = relation else {
+            return;
+        };
+        let batch = match sql::draft_batch(engine, &deletes, &updates, &inserts) {
+            Ok(batch) => batch,
+            Err(message) => {
+                self.note(message, cx);
+                return;
+            }
+        };
+        // Failing either check is dbdelve disagreeing with itself, a bug in
+        // dbdelve rather than a user error, so it is said and not run.
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if !sql::is_generated_write_on(engine, &batch)
+            || sql::draft_deletes_match(engine, &batch, &keys, &schema, &table) != Some(marks)
+        {
+            self.note(
+                "dbdelve refused to run a statement it wrote itself: it is not a draft of \
+                 one-row deletes, updates and inserts."
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        let verify = if target.verifies_applies() {
+            match verification(engine, results.read(cx).delegate(), &batch, false) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if !self.review_slot_free(tab, true, window, cx) {
+            return;
+        }
+        let notes = target.review_notes(&batch);
+        if let Some(profile) = self.profile_mut() {
+            profile.session.apply_review = Some(ApplyReview {
+                tab,
+                title: "Apply draft",
+                notes,
+                sql: batch,
+                error: None,
+                edits: true,
+                verify,
+                ran_on: None,
+                joining: false,
+                grants: None,
+            });
+            cx.notify();
+        }
+    }
+
     /// The query tab: the batch is appended to the user's buffer, runs from
     /// there, and the `SELECT` that produced the grid runs after it.
     ///
-    /// The append is what keeps a failure readable. `execute_sql` clears the
-    /// grid as it starts, so the pending edits are gone either way — but the
-    /// statement that was attempted is still in the buffer.
+    /// The append is what keeps a failure readable: the statement that was
+    /// attempted is still in the buffer. On a transactional target
+    /// (`Target::row_edits`) a failure leaves the edits staged as well;
+    /// elsewhere, MongoDB included, `execute_sql` clears the grid as it starts
+    /// and they go with it, since a batch there that failed part way has
+    /// applied some of them and nothing here says which.
     pub(crate) fn apply_in_buffer(
         &mut self,
         batch: String,
@@ -1778,17 +2859,32 @@ impl Workspace {
         let Some(review) = &profile.session.apply_review else {
             return;
         };
+        // Grant changes run batch by batch on sessions of their own, not
+        // through the tab the review is drawn over.
+        if review.grants.is_some() {
+            self.run_grant_review(cx);
+            return;
+        }
         let (tab, sql) = (review.tab, review.sql.clone());
+        // Cloned, never taken: a refusal leaves the review open and the next
+        // Run reads the rows again.
+        let verify = review.verify.clone();
         // Without the refresh the grid would show the UPDATE's empty result set
         // and the user would watch their table vanish.
         let refresh = match tab {
-            Tab::Object(id) => Refresh::Relation(id),
+            Tab::Object(id)
+                if (profile.session.objects.iter())
+                    .any(|tab| tab.id == id && matches!(tab.body, ObjectBody::Users { .. })) =>
+            {
+                Refresh::Roles
+            }
+            Tab::Object(id) => Refresh::Relation { id, verify },
             Tab::Query(id) => match profile
                 .session
                 .query_tab(id)
                 .and_then(QueryTab::apply_refresh)
             {
-                Some(refresh) => refresh,
+                Some(refresh) => refresh.verified(verify),
                 None => {
                     self.note(
                         "dbdelve does not know which statement produced these rows.".into(),
@@ -1798,6 +2894,14 @@ impl Workspace {
                 }
             },
         };
+        // A second Run starts clean: what the first came to is not this one's.
+        if let Some(profile) = self.profile_mut() {
+            let generation = profile.generation;
+            if let Some(review) = &mut profile.session.apply_review {
+                review.error = None;
+                review.ran_on = Some(generation);
+            }
+        }
         self.execute_and_then(sql, tab, Some(refresh), false, None, cx);
     }
 
@@ -1814,6 +2918,42 @@ impl Workspace {
         };
         if !profile.session.apply_review_covers(profile.session.active) {
             return false;
+        }
+        if (profile.session.apply_review.as_ref()).is_some_and(|review| review.grants.is_some()) {
+            return self.close_grant_review(cx);
+        }
+        // While its batch runs, Cancel and Esc stop it first, and close the
+        // review only once a cancel is out or a reconnect has moved the
+        // profile on, whose landing is dropped. The grid then still takes no
+        // edit until the run lands (`Session::draft_out`): a success clears the
+        // draft, and would drop one staged meanwhile unsaid.
+        if let Some(review) = &profile.session.apply_review
+            && profile.session.running(review.tab)
+        {
+            let tab = review.tab;
+            let moved_on = review
+                .ran_on
+                .is_some_and(|ran_on| ran_on != profile.generation);
+            let asked = matches!(
+                profile.session.slot(tab),
+                Some((
+                    QueryState::Running {
+                        cancelling: Some(_),
+                        ..
+                    },
+                    _
+                ))
+            );
+            if !moved_on && !asked {
+                self.cancel_front(cx);
+                return true;
+            }
+            profile.session.apply_review = None;
+            if !profile.session.draft_out.contains(&tab) {
+                profile.session.draft_out.push(tab);
+            }
+            cx.notify();
+            return true;
         }
         let closed = profile.session.apply_review.take().is_some();
         if closed {
@@ -1832,7 +2972,7 @@ impl Workspace {
     ///
     /// Asked last, once the creator has nothing left of its own to refuse:
     /// a creator that would have refused anyway must not move the user.
-    fn review_slot_free(
+    pub(super) fn review_slot_free(
         &mut self,
         from: Tab,
         replaces_own: bool,
@@ -1880,6 +3020,7 @@ impl Workspace {
         if let Some(profile) = self.profile_mut() {
             profile.session.drop_apply_review_of(tab);
         }
+        self.clear_draft_refusal();
         cx.notify();
     }
 
@@ -2010,9 +3151,207 @@ impl Short {
     }
 }
 
+/// What Apply edits, Save and the review's Run say while a grid's last apply
+/// may have landed: the draft is sent again only once the rows are read.
+pub(super) const OUTCOME_UNKNOWN_REFUSAL: &str = "Not applied: whether the last apply reached the server is not known until the rows are read again.";
+
+/// Whether `grid` names the rows it writes back by every column they were read
+/// with, as a table with no primary key does. Asked positively, so a grid with
+/// no edit target says no.
+fn names_rows_by_every_column(grid: &ResultGrid) -> bool {
+    grid.result()
+        .edit
+        .as_ref()
+        .is_some_and(|edit| matches!(edit.row_match, db::RowMatch::EveryColumn { .. }))
+}
+
+/// Why Delete row refuses a row its grid gives no other reason for.
+const UNNAMEABLE: &str =
+    "dbdelve cannot name this row by its primary key, so it will not delete it.";
+
+/// The sentence for a draft whose statements cannot be paired with its rows.
+const UNPAIRED: &str = "dbdelve refused to run a statement it wrote itself: the draft and its statements do not match.";
+
+/// What a reviewed draft's run is verified against: `batch`'s statements, cut
+/// from the text the gate admitted, each paired with the row it was written for
+/// ([`ResultGrid::draft_order`]), the row as the grid fetched it, and the read
+/// that brings it back ([`sql::row_reread`]).
+///
+/// Refused, so nothing is reviewed, when the statements and the draft do not
+/// pair up, or when a row an `UPDATE` or `DELETE` names has no re-read or no
+/// name: an apply that cannot be verified is not offered for a target that
+/// verifies.
+pub(super) fn verification(
+    engine: Engine,
+    grid: &ResultGrid,
+    batch: &str,
+    read_back: bool,
+) -> Result<Verification, String> {
+    verification_of(engine, grid, batch, read_back, grid.draft_order(), true)
+}
+
+/// [`verification`] against `order`, the row each statement was written for,
+/// where that is not the draft's own: Delete row over several selected rows,
+/// which leaves no draft (`leaves_draft`).
+fn verification_of(
+    engine: Engine,
+    grid: &ResultGrid,
+    batch: &str,
+    read_back: bool,
+    order: Vec<DraftRow>,
+    leaves_draft: bool,
+) -> Result<Verification, String> {
+    let statements = sql::generated_writes(engine, batch).ok_or(UNPAIRED)?;
+    let identities = grid.identities_of(order.clone());
+    if statements.len() != order.len() || identities.len() != order.len() {
+        return Err(UNPAIRED.into());
+    }
+    let (mut steps, mut rows) = (Vec::new(), Vec::new());
+    for (statement, row) in statements.into_iter().zip(order) {
+        let (kind, fetched) = match row {
+            DraftRow::Marked(row) => (StepKind::Delete, Some(row)),
+            DraftRow::Updated(row) => (StepKind::Update, Some(row)),
+            DraftRow::Added(_) => (StepKind::Insert, None),
+        };
+        let (reread, before, label) = match (row, fetched) {
+            (DraftRow::Added(index), _) => (None, Vec::new(), format!("added row {}", index + 1)),
+            (_, Some(fetched)) => (
+                Some(sql::row_reread(engine, &statement).ok_or(UNPAIRED)?),
+                grid.fetched_cells(fetched),
+                grid.row_label(fetched).ok_or(UNPAIRED)?,
+            ),
+            (_, None) => return Err(UNPAIRED.into()),
+        };
+        // Each updated row read back inside the apply, where `read_back`: a
+        // query tab whose apply keeps its rows holds what the server stored.
+        let read_back = match (read_back, kind) {
+            (true, StepKind::Update) => sql::row_read(engine, &statement),
+            _ => None,
+        };
+        steps.push(VerifiedStep {
+            sql: statement,
+            kind,
+            reread,
+            before,
+            read_back,
+            by_key: !names_rows_by_every_column(grid),
+        });
+        rows.push(label);
+    }
+    Ok(Verification {
+        steps,
+        rows,
+        identities,
+        leaves_draft,
+    })
+}
+
+/// The sentence for a statement whose write cannot be checked against the
+/// server: it is not one statement of the kind it was written as.
+const UNCHECKABLE: &str =
+    "dbdelve refused to run a statement it wrote itself: it cannot be checked against the server.";
+
+/// [`verification`] for the one statement of a Row send, a New row form's
+/// `INSERT` or a lone Delete row's `DELETE`: one step, cut from the text the
+/// gate admitted. An `UPDATE` or a `DELETE` is paired with `row`, the row as
+/// it was fetched (`ResultGrid::fetched_cells`) and what it is called
+/// (`ResultGrid::row_label`), and with the read that brings it back; an
+/// `INSERT` has no row to read and is called `new row` in what the apply says
+/// of it.
+/// `read_back` is the read a Row send takes of its row inside the transaction.
+///
+/// Refused, so nothing is sent, when the statement is not exactly one of the
+/// kind named or its row cannot be read again or named: an apply that cannot
+/// be verified is not offered for a target that verifies.
+fn lone_verification(
+    engine: Engine,
+    statement: &str,
+    kind: StepKind,
+    row: Option<(Vec<db::FetchedCell>, Option<String>)>,
+    read_back: Option<String>,
+) -> Result<Verification, String> {
+    let written = sql::generated_writes(engine, statement);
+    let Some([one]) = written.as_deref() else {
+        return Err(UNCHECKABLE.into());
+    };
+    let (reread, before, label) = match (kind, row) {
+        (StepKind::Insert, None) => (None, Vec::new(), "new row".to_string()),
+        (StepKind::Update | StepKind::Delete, Some((before, label))) => (
+            Some(sql::row_reread(engine, one).ok_or(NOT_ONE_ROW)?),
+            before,
+            label.ok_or(NOT_ONE_ROW)?,
+        ),
+        (StepKind::Insert | StepKind::Update | StepKind::Delete, _) => {
+            return Err(UNCHECKABLE.into());
+        }
+    };
+    Ok(Verification {
+        steps: vec![VerifiedStep {
+            sql: one.clone(),
+            kind,
+            reread,
+            before,
+            read_back,
+            // One step has no earlier one to take its row along, so a
+            // `DELETE` of it that counts none is never taken as gone.
+            by_key: false,
+        }],
+        rows: vec![label],
+        identities: Vec::new(),
+        leaves_draft: false,
+    })
+}
+
+/// The sentence for a row write whose row cannot be read by its key.
+const NOT_ONE_ROW: &str =
+    "dbdelve refused to run a statement it wrote itself: it is not the read of one row.";
+
 #[cfg(test)]
 mod tests {
-    use super::typed_page;
+    use super::{lone_verification, typed_page};
+    use crate::{db::Engine, db::StepKind, sql};
+
+    /// A lone `INSERT` and a lone `DELETE` the writers produce are accepted by
+    /// `lone_verification` on every engine that verifies an apply, since a
+    /// refusal there is a New row form or a Delete row that stops working.
+    #[test]
+    fn the_new_row_insert_and_the_delete_rows_delete_are_accepted_as_one_step() {
+        for (engine, types) in [
+            (Engine::Sqlite, [("id", "integer"), ("name", "text")]),
+            (Engine::DuckDb, [("id", "INTEGER"), ("name", "VARCHAR")]),
+            (Engine::Postgres, [("id", "int4"), ("name", "text")]),
+        ] {
+            let types: Vec<(String, String)> = types
+                .iter()
+                .map(|(column, kind)| (column.to_string(), kind.to_string()))
+                .collect();
+            let insert = sql::insert_row(
+                engine,
+                "public",
+                "birds",
+                &[("id", Some("3")), ("name", Some("robin"))],
+                &types,
+            )
+            .expect("the form's INSERT is written");
+            let verify = lone_verification(engine, &insert, StepKind::Insert, None, None)
+                .unwrap_or_else(|why| panic!("{engine:?}: {insert}: {why}"));
+            assert_eq!(verify.rows, ["new row"]);
+
+            let delete =
+                sql::delete_row_matching(engine, "public", "birds", &[("id", "2")], &[], &types)
+                    .expect("Delete row's DELETE is written");
+            let verify = lone_verification(
+                engine,
+                &delete,
+                StepKind::Delete,
+                Some((Vec::new(), Some("id = 2".into()))),
+                None,
+            )
+            .unwrap_or_else(|why| panic!("{engine:?}: {delete}: {why}"));
+            assert_eq!(verify.steps.len(), 1);
+            assert!(verify.steps[0].reread.is_some(), "{engine:?}: {delete}");
+        }
+    }
 
     #[test]
     fn a_typed_page_is_the_offset_it_names() {

@@ -1,7 +1,7 @@
 # First in the file: the release scripts read the version from the first line
 # that starts with `version`, and the plugin crates under plugins/ share it.
 [workspace.package]
-version = "0.7.3"
+version = "0.8.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -70,6 +70,12 @@ blocking = "=1.6.2"
 # `postgres` crate, whose `simple_query` collects every row before returning
 # one, which leaves nothing to stop at a row limit. See AGENTS.md.
 tokio-postgres = "0.7"
+
+# The SCRAM-SHA-256 verifier a new or reset password is sent as, so a role
+# change carries the hash and never the password itself, as psql's
+# `\password` does. Already in the graph under tokio-postgres; pinned to the
+# version locked there, so `Cargo.lock` gains no package.
+postgres-protocol = "=0.6.12"
 
 # SQLite. Blocking like the Postgres driver, and for the same reason.
 #

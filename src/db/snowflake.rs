@@ -1574,7 +1574,7 @@ fn foreign_keys(imported: &QueryResult, relation: &str, database: &str) -> Vec<F
 }
 
 #[cfg(test)]
-mod mock;
+pub(crate) mod mock;
 
 #[cfg(test)]
 mod tests {
@@ -2199,7 +2199,7 @@ mod tests {
             .expect("the probe sequence should be created");
 
         let second = crate::db::Connection::Snowflake(connection.clone())
-            .routines()
+            .routines(&crate::db::Shown::everything())
             .expect("the second half should read");
         let listed: Vec<_> = second
             .schemas

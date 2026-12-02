@@ -82,8 +82,77 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   takes the Read-only hold inside the open, before it is stored; a mode change
   reaches every one, each ordered on a hold line of its own
   (`Profile::sessions_to_hold`, `Bound::holds`, `set_mode`); all of them end
-  with the connection they were opened from (`Profile::drop_sessions`). The
-  agent keeps its own lanes and reaches none of them.
+  with the connection they were opened from (`Profile::drop_sessions`), and
+  so does the Users and roles tab's kept session (`RolesSide::release`, which
+  never waits on a read under way: the read lets it go as it ends), reopened
+  by the tab's next read. The agent keeps its own lanes and reaches none of
+  them.
+- **A profile keeps one include list per filtered level** (`Profile::include`,
+  `db::Include`; `include_databases` and `include_schemas` in `profiles.toml`,
+  each left out when empty, and `[[profiles.include_tables]]`, below). An entry is an exact name or a `*`/`?` glob,
+  matched in Rust ignoring case (`db::include::matches`) and never sent as
+  `LIKE`; empty means everything. `Target::levels` says which list a target
+  uses, and a list its level does not use is kept and ignored. The
+  connection's own database and active schema always show. The lists sit
+  outside `ConnectionConfig`, so changing them never reconnects. A list is
+  narrowed where each answer is read (`Connection::databases(.., &Shown)`),
+  so nothing stores an unnarrowed answer, and a database it hides is neither
+  drawn nor opened. Completion and Go to Object read that narrowed catalog,
+  so they offer nothing the filter hides, though a statement still reaches
+  it: an unnarrowed copy for them would cost the whole-server read the
+  filter exists to avoid on MySQL, MariaDB and ClickHouse, which push it
+  into the catalog SQL. A tab, a pin or a saved query on a hidden object
+  survives: a restored routine tab whose schema is hidden stays pending
+  (`Profile::filter_hides`), and so does one whose catalog, its own
+  database's or another's, was read under lists saved over since
+  (`Profile::catalog_under_saved_filter`, `catalog_include`,
+  `database_catalogs_shown`), until the read under the saved ones lands; a
+  pin there is drawn hidden, not missing
+  (`Shortcut::Member::hidden`), a relation's opening by its name. `Databases::left_out` carries how many it hid, which
+  `SidebarTree::totals` turns into the connection row's `1 of 2` while no
+  search text is typed.
+  Save and load both pass the lists through `Include::from_stored` (entries
+  trimmed, blanks dropped, at most `ENTRIES_CAP`, 500, per list), so what a
+  profile holds is what its file holds and the picker's preview counts only
+  what Save keeps. A table list is the exception: each tick is an entry, so
+  one past the cap is refused at Save, with the reason in the preview line,
+  rather than cut short.
+  Where the catalog lists databases as schemas (MySQL, MariaDB, ClickHouse),
+  the hidden count comes from the listing the picker reads
+  (`Connection::catalog_databases`: on MySQL and MariaDB every database but
+  the system ones, as the catalog draws them; on ClickHouse the databases
+  holding a relation), so shown plus hidden is the unfiltered count.
+  `include_tables` is one list per schema (`db::TableFilter`: `database`,
+  `schema`, `tables`, left out when none): the relations of that schema the
+  tree shows, matched like the other lists. Its key is the database that
+  holds the schema where the tree draws databases over schemas
+  (`DatabaseThenSchema`, `DatabaseHoldsObjects`: the real database name and
+  the schema's), and no database where it does not (`Flat`: the schema;
+  `DatabaseIsSchema`, MySQL, MariaDB and ClickHouse: the database's name as
+  the schema). On a keyed shape whose own database is unknown no list
+  applies. It covers every relation kind the tree lists under a schema,
+  because the sidebar lists them all there; routines and sequences are never
+  filtered, and a partition follows its parent. Narrowing drops the unlisted
+  relations and keeps their names in `Catalog::hidden_relations`, the
+  deliberate exception to "nothing stores an unnarrowed answer": a schema's
+  relations are read whole on every engine anyway, so the names cost no read,
+  and the filter picker lists them so a hidden table can be ticked again
+  without a second one. They live apart from `schemas`, so nothing that
+  offers objects can see them: the tree, completion, Go to Object and the
+  diagrams all read the narrowed catalog. A tab, a pin or a saved query on a
+  hidden table survives as for a hidden schema (`Shown::lists_object` takes
+  the relation).
+- **A profile's `introspection_depth` chooses which connect-time loads run**
+  (`Profile::behaviour.depth`, `session::Depth`; `relations`, `routines` or
+  `sizes`, left out at the default `sizes`, which is every load): relations
+  always, then routines and sequences, then sizes, which also need Show sizes.
+  It lives on `Profile::behaviour`, outside `ConnectionConfig`, so changing it
+  re-reads over the open session (`Workspace::set_behaviour`) and never
+  reconnects. The one rule governs the connection's own catalog, every other
+  database's and Refresh. A skipped routines read lands `Routines::Skipped`,
+  which is not an error: no notice is written, and a restored routine tab
+  stays pending as it does for `Failed`. A slug this build cannot read reads
+  as `sizes`, costing that one field.
 - **New Query Here opens a tab bound to a database** (`QueryTab::binding`,
   `session::Binding`), from the connections tree's menu. A database row binds
   that database; a schema row binds by its connection's levels
@@ -294,6 +363,61 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   a connection of its own, on threads the scheduler does not own, so a test
   that runs more than one statement calls `cx.executor().allow_parking()`
   first. Focus moves that wait for the next frame need `settle`.
+- **Per-profile timers are one-shot tasks on the profile**
+  (`src/workspace/timers.rs`). Keep-alive is the first: `Profile.keep_alive_task`
+  holds a `background_executor().timer`, replaced to re-arm and dropped to
+  cancel, and it is re-armed after each round lands rather than repeating. It
+  is off unless the profile sets `keep_alive_seconds` (10 to 3600; the form refuses
+  outside it and a stored value outside it restores as off), so a
+  profile that never asked arms nothing. A round pings every session in
+  `Profile::sessions_to_ping` (its own and each one open for another database)
+  through `spawn_blocking`, each by `try_lock`, so a session a statement holds
+  is skipped and never waited on; it is skipped whole while
+  `Profile::any_transaction_open` holds; and a failed
+  ping stops the keep-alive until the next connect without a word, the lost
+  session being found on its next use. Only engines with `EngineSpec.keeps_alive`
+  are pinged (Postgres, MySQL, MariaDB, SQL Server, Redis); each ping is
+  `try_lock`, leaves a session never logged in or dialled alone, and a Redis
+  session with a `MULTI` open too, where a `PING` would be queued. A Postgres
+  or Redis ping with no answer within `db::PING_WITHIN` closes its session
+  before letting go of it, so the next statement finds it lost instead of
+  waiting behind the ping. A MySQL or MariaDB `COM_PING` gets the same bound
+  and the same close by setting its socket's timeouts for the ping alone, on
+  Unix only: the driver exposes no socket on Windows, where the ping has no
+  bound. A ping writes no profile field: it is not
+  the user's activity. In the e2e harness `run_until_parked` does not jump to
+  timers but `advance_clock` fires them, and a test that then blocks on a
+  future must drop an armed timer first (`set_behaviour` with `keep_alive:
+  None`), because the scheduler jumps to the next timer when it would park.
+  `advance_clock` also runs every task that is ready, so a test that needs a
+  call still in flight when a timer fires holds it open on something that
+  only the clock or the test releases, never on the scheduler's order.
+  The idle close (`idle_timeout_minutes`, 1 to 1440 by the same rule,
+  `Profile.idle_task`) is the second:
+  it shares `disconnect`'s state change (`close_sessions`) but keeps the tabs,
+  the buffers and the profile's place in front. Idle time counts from `Profile.last_activity`, read from
+  `background_executor().now()` so `advance_clock` moves it, and only the user's
+  own work moves it (`mark_activity`: a statement's start and landing in
+  `execute_unchecked`, `run_routed`, the catalog reads, a connect landing);
+  keep-alive pings never do. The timer sleeps to the deadline
+  and checks it then, so use moves it with no re-arm per event, and the deadline
+  closes only a connected profile: one whose session was lost keeps its failure
+  and drops the timer, as `keep_alive_due` does. The deadline
+  passing does not close a profile that has work unfinished, front or not
+  (`idle_blocked`): a transaction, a bound session's transaction, a running
+  statement, a queue awaiting or holding statements, an import into it, an
+  export from it, a grid with unapplied edits (`unapplied_edits_of`, of that
+  profile, not the front-only helper). A
+  blocked profile waits a whole timeout more, counted from then: re-arming
+  from `last_activity` would be a wait already over and fire at once, for ever.
+  An idle-closed profile comes back by use: a plain Run in its query tab is
+  parked on `runs_on_connect` and `begin_connect` starts, the landing's
+  `run_waiting_files` then hands the statement to `execute_sql`, so the mode
+  gate judges it when it runs; a connect that fails drops it and the text stays
+  in its tab. A relation tab visited on it (`load_relation`) and a tree expand
+  connect it too, and the status bar offers Reconnect as it does for a failed
+  connection. An explain, a refresh or an edit's read-back is not parked: on an
+  idle profile it fails with `The connection is not open.`.
 - **A dialog's keyboard is its ring** (`Workspace::dialog_layer`): the layer
   holds focus, and `left`/`right`/`tab` step a ring across its buttons and
   then its one other control, the "Don't ask again" box (`enter` or `space`
@@ -386,8 +510,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   carrying the `Tab` it was issued for, and an id that no longer resolves drops
   the result rather than landing it somewhere. Indexing would put a slow query's
   rows into whatever tab had slid into that slot.
-- **A `QueryTab` owns its own editor, grid, `QueryState`, saved-query name
-  (`open_query`) and `last_query`.** Do not reintroduce a single shared editor
+- **A `QueryTab` owns its own editor, grid, `QueryState`, file binding
+  (`file`) and `last_query`.** Do not reintroduce a single shared editor
   for anything.
   Results visibility is per tab and not persisted. The first streamed result
   reveals a hidden pane; hiding it again lasts through later batches while
@@ -430,7 +554,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   no `$out` or `$merge`. And only while `Profile::in_turn` is `None`: what the
   user's statements left on the session (`sql::leaves`) -- a transaction
   still open (`in_transaction`, opened by `BEGIN`, ended by `COMMIT` or
-  `ROLLBACK`, read off what was sent rather than asked of the server), or a
+  `ROLLBACK`, read off what was sent rather than asked of the server; an end
+  is marked only once it lands, and not at all when a Cancel dropped it
+  unsent, `Profile::end_landed`), or a
   `SET`, `USE`, temporary table or one of those session calls
   (`session_changed`, until the next connect)
   -- which a fresh connection would not see. A read, a `SHOW`, an `EXPLAIN`,
@@ -496,8 +622,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   while typing; Slowest and Most rows put unmeasured runs last). `secondary-k f`
   and `secondary-k o` cycle them, scoped to `Palette > Input`: an Option
   chord types a character on macOS and would take it from the field, and the
-  unscoped `secondary-shift-f` (Format Query), `secondary-shift-s` and
-  `secondary-k s` would each win over a scoped binding. Both
+  unscoped `secondary-shift-f` (Format Query) and `secondary-shift-s` would
+  each win over a scoped binding. Both
   reset when the palette opens, so a filter left on cannot hide a run later.
 - **`showing_messages` is a tab flag beside `showing_plan`, not a value of
   `Queue::showing`.** Selecting Messages leaves the selected result to return
@@ -527,6 +653,249 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   must not reach the server unasked. Rows are reordered in place rather than
   through a display permutation, so every row index in the grid names the row
   on screen; pending edits move with their rows.
+- **A view's edit mode is its own (`session::EditMode`).** `Classic`, the
+  default, is how editing worked before a view had a mode: cell edits are held
+  until Save shows their `UPDATE`s (the review on a table, and on a query tab
+  whose apply is verified; the buffer on a query tab whose apply is not,
+  `Target::reviews_query_apply`). `Draft` holds every edit until Apply goes through the review; `Row`
+  sends a row's `UPDATE` as the row is left (a ring move off it, or a step key
+  past the grid's edge from a cell's input) or saved, with no dialog
+  (`AGENTS.md` hard rule 1 says what that send still passes). The send is
+  re-read and compared before its `UPDATE` (`Refresh::Row::verify`, the one
+  step of `lone_verification`). It lives on a relation tab beside `sorting`, is
+  switched from the status bar's `Edit: <mode>` menu (`actions::SetEditMode`)
+  or the palette, starts from the Default edit mode setting
+  (`StoredSettings::edit_mode`, `Classic` unless chosen, and the only part of
+  this that is persisted; a slug this build cannot read is `Classic`), and the
+  menu is offered on every target whose relations are edited
+  (`Target::edits_relations()`, `views::view_edit_mode`). Row is among its
+  modes only where `Target::keeps_edits()` holds (`EditMode::on` turns Row
+  into Draft anywhere else, and `EditMode::offered` is what it leaves):
+  Postgres, MySQL, MariaDB, SQLite, DuckDB, SQL Server and a MongoDB
+  collection (the verified send is one `updateOne` re-read by its `_id`,
+  `sql::row_read`'s MongoDB arm). Every target that offers Row verifies its
+  applies, so a Row send has one path: a `Refresh::Row` with no
+  `Verification` is refused in `execute_unchecked` and nothing is sent. A
+  Snowflake or Turso table has no menu, for the reason in the next bullet, and
+  neither has a MongoDB query tab, which never offers Row. A profile saved
+  onto another target puts each open table in a mode that target offers
+  (`Workspace::save_profile`). Staged edits are never turned into Row sends by
+  a switch: a switch into Row is refused while the grid holds edits, so a
+  multi-row draft is not sent unreviewed one row at a time
+  (`Workspace::set_edit_mode`). Cell edits carry between Classic and Draft.
+
+  A Row send that is refused, whether its row drifted, was gone, or its
+  `UPDATE` counted other than one row, keeps the row's edits and the ring,
+  says what happened (`Nothing was applied. Row id = 1 does not match the row
+  as it was read.`) before `ROW_KEPT`'s sentence, and Esc puts the row back as
+  it was read. A success replaces the row from the read-back taken inside the
+  transaction.
+
+  The one writer of a Row send is `Workspace::save_row`; Save and the funnel
+  are its callers. The funnel is `ResultGrid::take_left_row`, which marks the
+  row the ring leaves while it holds edits or an input, and
+  `Workspace::flush_left_row`, which runs on the grid's `SelectRow`,
+  `ClearSelection` and `SelectColumn` events. It first stages the text of an
+  input the move closed (`ResultGrid::commit_closed_input`) in every view and on
+  a query tab's grid alike, and sends only in a Row view. Every close of a
+  cell's input (Enter, Tab, Shift-Tab, Up or Down, a Row view's edge key, a click
+  away) commits by `ResultGrid::commit_text`, where text equal to the input's
+  seed (`edit_seed`) is nothing typed, on every row: an untouched input leaves a
+  NULL, a staged NULL or DEFAULT (each seeds empty) and an added row's untouched
+  cell alone, stages nothing, sends nothing in a Row view and asks nothing of
+  the mode. The empty string over a NULL is written by `SetEmpty`
+  (`Set Value to Empty` in the cell menu where `offers_empty` holds,
+  `Set cell to empty` in the palette). A step key
+  at the grid's edge with an input open is handed to the workspace as
+  `StepPastEdge`: in a Row view it commits the input and sends the row, the ring
+  left on the cell, and in a Draft view or on a query tab it leaves the input
+  open. The send is `Refresh::Row`: it writes
+  the `UPDATE` and, in the same verified step, reads the row back by its key
+  (`sql::row_read`). The landing replaces that row where it stands
+  (`ResultGrid::replace_row`) and clears the cells that were sent
+  (`clear_sent`), so a cell staged while the send was out stays staged. The
+  grid knows the cells that are out (`ResultGrid::begin_send` to `end_send`):
+  one put back to its fetched value meanwhile stays staged, since the landing
+  writes the sent value over it, and is dropped if the send is refused; Esc
+  leaves that row alone until the server answers. A vanished or unreadable
+  row has its sent cells cleared all the same and reads the table again
+  instead, unless a row of the tab still holds edits: that read would send
+  them, and nothing is sent without the user's act, so those rows are kept,
+  the tab is marked stale and the status line says the rows were not read
+  again. A step's read-back
+  is checked with `sql::is_generated_select` before anything is sent; one that
+  fails the gate refuses the whole step, so the `UPDATE` does not run either. A send is refused while a review
+  covers the tab, and a tab sends one row at a time.
+
+  A refused send (the server's, the gate's, or a mode that stopped it) never
+  sets `Failed`. The row keeps its edits and is marked with the message
+  (`ResultGrid::send_failure`, drawn on its number), the ring goes back to it
+  (`result_grid::snap_back`) unless the user has moved on, and Esc puts the row
+  back as fetched (`Workspace::revert_active_row`).
+
+  Every action that would replace or leave the rows saves the dirty row first
+  and goes ahead only when that save lands: a page turn, row limit, sort,
+  filter, refresh, tab switch, tab close, a switch to Draft. This is
+  `Workspace::held_for_edits`' Row branch, so a Row view meets the discard
+  prompt the next bullets describe only over a row the server has refused. The
+  action travels with the send as data (`Refresh::Row::then`, an `AfterEdits`)
+  and is released by the landing into `Session::resume_after`, which render
+  drains through `Workspace::resume_released`; only a write that landed releases
+  it, and every other way it can be dropped (a refused or stopped send, a
+  closed connection, a landing behind another connection, an action already
+  waiting, the prompts being cleared) restores what the action had already
+  changed (`Session::put_back`).
+
+  A row the server refused stays marked until it is edited, reverted or sent,
+  so an action that meets the mark does not send the row again: it raises the
+  Discard / Cancel prompt (`PendingDiscard::row`). Discard drops that row's
+  edits alone and carries the action out, which sends any other dirty row
+  first; Cancel keeps everything. The refusal's notice says Esc puts the row
+  back.
+
+  An `UPDATE` matches on the key alone, in both modes, but the apply that
+  sends it first reads the row again and compares it with the row as it was
+  fetched, so a row changed on the server since is refused and not overwritten
+  (`Verification`). A stale edit (`StaleEdit`) is a different check, on a
+  restored grid.
+- **A draft holds added rows and marks.** In a Draft view of a relation tab on a
+  `Target::keeps_edits()` target (`row_edits()`, or MongoDB below), `NewRow` (Insert) adds a grid row and
+  `DeleteRow` toggles a mark on the selected rows (the palette's `Mark row for
+  deletion`, offered while `has_markable_row` holds, else `Delete row…`). A
+  Classic view keeps the insert form and the `DELETE` review: one row's, or
+  with several rows selected a `Delete rows` review of one `DELETE` each,
+  written and checked as marks are (`Workspace::delete_rows`); Row mode
+  reviews the same. What Delete row does on a grid
+  (`queries::row_deletes`, a `RowDeletes`) is pushed into it beside its row
+  washes, so the row menu offers it last, in a group of its own, under the
+  name of what it does there (`ResultGrid::delete_label`: `Delete Row…`,
+  `Delete N Rows…`, `Mark N Rows for Deletion`, `Unmark N Rows for
+  Deletion`, `Remove N Added Rows`, each singular for one), and leaves it
+  out where several rows are picked and only one is deleted at a time. The
+  palette counts the same rows (`Workspace::nameable_rows`: `Delete row…` or
+  `Delete N rows…`). A Delete row reads the selection, and the active cell's
+  row only where no row has been picked. A
+  Classic view paints no whole-row washes (`ResultGrid::set_row_washes`); a
+  switch into
+  Classic is refused while the grid holds an added row or a mark. Added
+  rows live beside `pending` (`ResultGrid`'s added rows) and are never sorted
+  or written into a `sort`; marks follow their rows through a sort. Deleting an
+  added row removes it. The count is cells, added rows and marks together, and
+  it drives the Apply/Discard cluster and the status bar's `N pending changes`,
+  the palette, the switch refusals and the requery prompt. Apply opens one
+  review titled `Apply draft`, whose text is `DELETE`s before `UPDATE`s before
+  `INSERT`s (`sql::draft_batch`), gated as a whole and checked for key and table
+  by `sql::draft_deletes_match` and against `marked_count`, so a dropped mark
+  refuses the draft. A successful reviewed relation-tab apply clears the whole
+  draft and re-reads; a failure keeps all of it and applies nothing (a MongoDB
+  one keeps what did not apply, below). While a transaction the user opened is
+  open on the connection, a verified apply is refused with a notice and the
+  draft kept (`session::APPLY_IN_TRANSACTION`, see `docs/agents/gates.md`), as
+  are a New row form and a Delete row review, before either opens, and a switch
+  into Row, which sends nothing while it is open.
+  A row is washed by its state in the theme's added, updated and deleted
+  tokens, and its gutter carries the `debug_selector` `row-added-N`,
+  `row-updated-N` or `row-deleted-N` for a test to find.
+- **A MongoDB collection has a Draft view too (`ordered_edits`).** On a
+  built-in MongoDB target that edits rows (`Target::ordered_edits()`, and so
+  `Target::keeps_edits()`, which is `row_edits() || ordered_edits()`), a Draft
+  view of a collection takes added documents (`NewRow`), marked documents
+  (`DeleteRow`) and staged cells like a table's, and Apply opens the same
+  `Apply draft` review, written by `mql::draft_batch` through
+  `sql::draft_batch` and checked by `sql::draft_deletes_match` against the
+  marks. The four call sites that decided by `row_edits()` (`kept` in
+  `execute_unchecked`, `has_markable_row`, `new_row`'s in-grid row, `delete_row`'s
+  marks) ask `keeps_edits()`, and so do `EditMode::on` and the Row control
+  (a MongoDB `updateOne` is read back by its `_id`); only the
+  conformance filters stay on `row_edits()`. The review carries a
+  `Verification` (`Engine::verifies_applies` is true for MongoDB): each fetched
+  cell with its `$type` tag, each `updateOne` and `deleteOne` with the `find` of
+  its `_id`, applied by `Connection::apply_verified`'s MongoDB arm, which has no
+  transaction. The apply is therefore ordered and not atomic: `deleteOne`s,
+  `updateOne`s, `insertOne`s, one at a time, stopping at the first the server
+  refuses or counts other than one. A MongoDB send no longer blanks the grid;
+  a removal by identity takes its place: a send keeps the grid, a
+  success clears the draft and reads the collection again, and a stop part way
+  has the statements before the failed one on the server, so those rows leave
+  the draft (`ResultGrid::drop_applied`, by the `_id` a marked or edited
+  document was fetched with, or by the place of an added row among the added
+  ones, since inserts run last and the applied ones are a prefix) and the rest
+  is kept. The identities are taken when the review is written
+  (`Verification::identities`), so a sort in memory while the apply was out
+  cannot point the removal at another row. The review is dropped with them,
+  because its text still holds the statements that applied; Apply writes the
+  rest afresh. The error says which applied and which did not: `Statements 1 to
+  2 were applied and have left the draft. Statement 3 (added row 1) failed:
+  <server text>. Statements 4 to 5 were not sent.`, `INSERT`, `UPDATE` or
+  `DELETE` and the count for a wrong count, and `Nothing was applied.` when the
+  first stopped it. A drift wrote nothing and says what a SQL draft's does. The
+  grid still shows an applied document as it was fetched until the collection is
+  read again. A MongoDB query tab's Apply is unchanged
+  (`reviews_query_apply()` is false there) and is appended to its buffer, but
+  its send now keeps its grid and staged cells on a failure, as `kept` is the
+  target's.
+- **An edit send keeps the grid, on a transactional SQL engine.** Where the
+  target answers `Target::row_edits()`, a statement dbdelve sends for a grid
+  edit (an Apply edits batch, an Insert, a Delete row) leaves the rows, the
+  ring and the pending edits where they are until the server answers, because
+  the error pane that `QueryState::Failed` draws would cover the rows the
+  edits are staged on. A failure or a refusal puts the tab's state back and is
+  shown in the review (`ApplyReview::error`) or, with none over the tab, in the
+  tab's notice, never as `Failed`. A success clears the cells it sent, read off
+  the grid when it was sent (`ApplyReview::edits` says whether a reviewed send
+  carried the draft), and re-reads; when edits remain (a query tab's Insert or
+  Delete over a draft, an edit staged while the batch was in flight) it keeps
+  them and does not re-read. On a relation tab an Insert or Delete row over a
+  draft is Row mode's case, or a Draft view's added row or mark (the next
+  bullet), never a send. A reviewed relation-tab apply clears the whole draft.
+  A query tab's Apply and New row on a target answering
+  `Target::reviews_query_apply()` are reviewed and, where the target verifies
+  applies, sent through the same verified apply (the manifest is built from the
+  query's projection by real column name); nothing is appended to the buffer and
+  the history leaves out that generated run, where a recalled copy would run
+  unverified. On every other target (ClickHouse, Redis, Generic SQL, a plugin,
+  Snowflake, Turso) an edit send clears the grid as it starts and a failure
+  is `QueryState::Failed`: a batch with no transaction that failed part way has
+  already applied some of a draft, and keeping it would send those rows again.
+  MongoDB's is the exception the bullet above describes.
+  Snowflake and Turso are out of the Row-mode set (no Draft or Row control on
+  their tables) because their results are never editable: Snowflake's keys are
+  not enforced, and Turso's driver names no column's table.
+- **A grant review is over the tab, not run by it.** Show Grants' Review
+  changes… (`Workspace::review_grant_changes`) puts an `ApplyReview` whose
+  `grants` is set over whatever tab is in front, since a Show Grants opened
+  from the explorer has no Users and roles tab, and through
+  `review_slot_free` like any other. Its Run (`run_grant_review`) never goes
+  through `execute_and_then` or the tab's `QueryState`: each database's
+  batch goes to that database's session (`route_in`, `run_routed`) and runs
+  on a session of its own (`generated_apart`), one after another, so the tab
+  shows no spinner, its own failure is never the review's, and the history
+  keeps none of it, as a role change's. `GrantRun::running` holds the run's
+  Cancel: a second Run waits for it, and Cancel or Esc while it is out sends
+  the cancel first (what was not sent is not sent) and closes on the second
+  press.
+- **A requery over a draft asks first.** An action that would replace a grid's
+  rows over cell edits nobody has applied asks Discard / Cancel and does
+  nothing until answered. `Workspace::held_for_edits` is the one guard,
+  `session::AfterEdits` what it parks on `PendingDiscard` (the action's own
+  values, as data, never a closure), and `resume_after_edits` runs it once
+  Discard has emptied every grid the question read (`Session::tab_grids`: the
+  slot, a lent slot and each finished result of a queue). It stands in
+  `requery_relation` (page turn, Go to page, row limit, a relation's header
+  sort, the filter bars), `refresh_relation` (Refresh, Run on an object tab,
+  the palette), `apply_filter`, `set_view_sorting`, a query tab's header sort,
+  `run_query` and `rerun_queued`. It is asked on every target whatever the send
+  does there, because a requery replaces a draft the same way on all of them,
+  and it is asked before any state moves: `requery_relation` asks its `change`
+  of copies, the others at their own entry, and a filter bar changed by its
+  caller is put back on Cancel (`AfterEdits::Filter { before }`, also when
+  `clear_prompts` drops the prompt). An action that would change nothing, or a
+  sort done in memory, asks nothing. While the tab's edits are in flight the
+  action is neither run nor parked and the status line says so. A stale or
+  restored tab with edits is not reloaded on a visit (`load_relation` returns,
+  leaving `stale` set). `execute_and_then` is the fallback: a run with no
+  refresh and no explain over a grid holding edits is not sent and the tab's
+  notice says so, so a path nobody guarded costs a notice, not a draft.
 - **`queries` can be empty.** Any buffer can be closed, the last one
   included, and a profile with no tab open shows an empty pane and relaunches
   that way. A new connection, and one written before buffers were tabs, opens
@@ -534,24 +903,223 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   then name a tab that is gone, which every lookup by id already answers with
   `None`, and focus falls back to the window so the bindings that open a tab
   still work.
-- **Closing a tab never deletes a saved query.** The strip holds open tabs
-  only; every query file a profile has is listed in the sidebar's Queries
-  group and the palette, open or not (`Session::saved_queries`). Closing a
-  saved query's tab writes its text to its file and keeps the file; only an
-  explicit Delete (the sidebar row's menu, or "Delete saved query…" in the
-  palette, both through one dialog) removes it. Deleting a query whose tab is
-  open closes that tab, its text with it; a tab holding cell edits nobody
-  applied asks first, as any close does (`PendingDiscard::deleting`), and the
-  file stays until it is told. A file already removed outside the app counts
-  as deleted, so its stale library row and open tab can still be removed.
-  Rename… on a sidebar row turns the row into a field
-  (`Session::query_rename`) that renames through `store::save_query_as`,
-  the tab's own path, so an open tab follows the name. A rename is one native
-  atomic no-overwrite move, never a write under the new name and a delete of
-  the old one: on a case-insensitive filesystem `daily` and `Daily` are one
-  file. A name taken in any case is refused. New saves also install their
-  target without replacing an existing entry; a missed directory listing is
-  not permission to overwrite it. Staging files are private to each writer.
+- **A query tab is untitled or bound to a `.sql` file** (`QueryTab::file`,
+  a `FileBinding`: the path, the text as last read or written, whether
+  the file began with a byte order mark, and its `sql_file::Stamp`, the
+  modification time and length that read or write left). The path is resolved through every
+  link (`sql_file::canonical`), and one file has one tab across the whole
+  app: opening a path already open brings that tab and its connection
+  forward (`Workspace::bring_up_file`), and Save As refuses a path another
+  tab holds. A tab is dirty while its text differs from the saved text
+  (`session::is_dirty`), compared rather than flagged so an undo back clears
+  it; `QueryTab::dirty` caches it from the editor's change event, because the
+  strip and the window's edited mark read it every frame. An untitled tab is
+  never dirty. The chip names the file, extension and all, with its folder
+  beside it while another open file shares the name (`explorer::file_label`,
+  as the Files group names it; a saved query reads as `name.sql` there and in
+  the palette), the full path on hover, and a dot
+  in the close button's place that gives way to it under the pointer.
+  **Save writes the buffer as it is** (`sql_file::write`): no formatting, no
+  added newline, line endings as the editor holds them (the input keeps
+  CRLF), the byte order mark put back, staged beside the file and renamed
+  over it, the file's permissions kept and a link written through to its
+  target. A read-only file and a link that leads nowhere are refused rather
+  than replaced, which the rename alone would do. Save on an untitled tab is Save As, which asks with the save panel
+  (`.sql` added when no extension was typed, refused when that names a file
+  already there, since the panel asked only about the name typed), writes,
+  and binds the tab there;
+  the old file of a file tab is left as it was. Open SQL File, the palette and
+  a drop open each file in a tab bound to it, under the 4 MB cap and UTF-8
+  check (`sql_file::read`). Every bound path is resolved
+  (`sql_file::canonical`): at open, at adoption, in the sidebar and at
+  restore, so a link and its file are one tab; two restored tabs that meet
+  leave the later one untitled with its text (`Session::unbind_duplicates`).
+- **Closing a file tab with unsaved changes asks Save / Don't Save /
+  Cancel** (`PendingDiscard::unsaved`), after the
+  unapplied-edits question and only once it is answered Discard. It and the
+  Overwrite question are the window's own prompt (`window.prompt`, through
+  `Workspace::ask`), not a DBDelve dialog: an NSAlert sheet on macOS and a
+  task dialog on Windows, Save the default that takes Return and Cancel the
+  one that takes Escape. Linux has no native one, so DBDelve draws its own
+  (`src/prompt.rs`, installed by `main` as GPUI's prompt builder only off
+  macOS and Windows, since a builder replaces a native dialog too): the
+  dialog card over the window, holding its mouse, with the message and the
+  answers stacked full width, the `ok` one primary, taking the keyboard
+  while it is up and handing it back after. GPUI's own stand-in ignores the
+  theme and the keyboard and lets clicks through. The answer calls the same
+  handlers a button did, each of which hands the keyboard back; a prompt
+  dropped unanswered changes nothing. Tests answer it with
+  `simulate_prompt_answer`. Close All
+  Tabs closes everything else first and asks once about every dirty file
+  tab, its Save saving each; with cell edits too, the edits question holds
+  the dirty file tabs as well and the Save question follows it. Don't Save
+  closes, which deletes the scratch file. Save writes each file and closes
+  only the ones written: a refused write keeps its tab and says why, last,
+  so the notices of the saves after it do not hide it
+  (`Workspace::save_each`), and a
+  file changed on disk goes to the Overwrite question first, whose
+  Overwrite then closes it. An untitled tab never asks, being kept anyway.
+  A clean file tab is stat'ed before a close decides
+  (`Workspace::look_before_closing`): one behind another is looked at only
+  when it comes forward, so a file deleted behind it would otherwise close
+  with the only copy of its text. A file changed rather than gone leaves
+  nothing of the user's in a clean buffer, so that closes unasked. Quit
+  never asks: that is hot exit, below. Deleting a saved query closes its tab
+  without this question, the Delete having been asked, and its dialog says
+  so wherever the tab is.
+- **A file changed on disk is noticed on focus, not watched.** The front
+  tab's file is stat'ed when the window becomes active
+  (`observe_window_activation`) and when a tab reaches the front, which
+  render notices (`Workspace::file_looked_at`) since a tab gets there by
+  more paths than `activate_tab`: one stat per look, none per frame, on the
+  window's thread. A stamp that differs from the binding's
+  (`FileBinding::settle`) reloads a clean tab silently, keeping the cursor
+  offset, and refreshes its dirty mark by hand, since `set_value` emits no
+  change; under unsaved text it raises a bar on the tab, "Changed on disk",
+  with Reload and Keep Mine, either of which hands the keyboard back to the
+  buffer, since a button pressed from the keyboard goes with the bar. Keep
+  Mine takes the file as the saved text and its stamp but leaves
+  `Conflict::KeptMine`, so the next Save asks. Save asks Overwrite / Cancel
+  whenever the file's stamp is not the one the tab last read or wrote, its
+  text and byte order mark are not the saved ones, or Keep Mine was chosen
+  (`FileBinding::overwrites`). The text is compared because an equal stamp
+  is no proof: a coarse clock, or a tool that keeps timestamps, leaves a
+  same-length edit with the old one. A file that has gone has nothing to
+  overwrite, Keep Mine or not; one that will not stat asks only over a known
+  conflict, and the write says what is wrong. The look on focus trusts the
+  stamp alone, and an edit made outside while DBDelve keeps focus is missed
+  until the next look (a `ponytail:` on `check_front_file`); Save's
+  comparison is what keeps either from being overwritten unasked.
+- **A conflict outlives a relaunch.** A dirty file tab stores the hash of
+  the text its edits were written against (`StoredQueryTab::saved_hash`,
+  `sql_file::text_hash`, FNV-1a because std's hasher may change between
+  releases), whether Keep Mine was chosen (`kept_mine`) and whether the bar
+  was up unanswered (`asking`), its own flag because a tab that came back
+  asking holds the file's new text as its saved text. A file that reads
+  differently at relaunch raises the bar, as does one left asking; Keep
+  Mine comes back as it was, so Save still asks (`restored_conflict`). Either flips with the
+  dirty mark or an answer to the bar, which marks the profiles unsaved so a
+  quit writes them.
+- **A file deleted on disk keeps its tab bound and dirty**, its saved
+  text `None`, and the tab says "Deleted on disk" in the same bar. Save
+  writes the file again. A file missing at relaunch comes back the same
+  way, so the label needs nothing of its own there. One written again
+  while its tab holds unsaved text says "Changed on disk" with Reload and
+  Keep Mine, as any change does.
+- **Saved queries are files where they already are.** A profile's saved
+  queries stay under `queries/<profile id>/` until moved, and are listed in the
+  sidebar's Files group and the palette (`Session::saved_queries`), which a Save As
+  into that directory refreshes; opening one opens
+  a file tab on that path, and a tab stored by a build before file tabs, with
+  a `name` and no `path`, is bound to it at load (`session::adopted`).
+  `Session::query_directory` is that directory resolved as a tab's path is, so
+  `Session::saved_query_of` can tell a tab on one. Closing a tab never deletes
+  a file. Only an explicit Delete (the sidebar row's menu, or "Delete saved
+  query…" in the palette, both through one dialog) removes a saved query, and
+  closes a tab bound to it on whichever connection holds it, brought to the
+  front first; a tab holding cell edits nobody applied asks first,
+  as any close does (`AfterEdits::Close { deleting }`), and the file stays until it
+  is told. A query that is a link goes alone, leaving the file it led to
+  and any tab on that (`Session::deleted_with`). A file already removed outside the app counts as deleted, so its
+  stale library row and open tab can still be removed. Rename… on a sidebar row
+  turns the row into a field (`Session::query_rename`) that moves the file
+  (`store::rename_saved_query`), its bytes and permissions untouched, and
+  repoints a tab bound to it on any connection, whose unsaved text stays
+  unsaved, and redraws that connection's Files group. A name another tab
+  holds, one left on a query deleted on disk, is refused, or two tabs would
+  share a file. A rename is one native atomic
+  no-overwrite move, never a write under the new name and a delete of the old
+  one: on a case-insensitive filesystem `daily` and `Daily` are one file. A
+  name taken in any case is refused. Staging files are private to each writer.
+- **The Files group lists a connection's files and its saved queries.**
+  Its row id is still `queries` (`explorer::FILES_GROUP`), so the fold
+  stored for the old Queries group applies. Its files are the profile's
+  recent files, then any file open in a tab they no longer hold, by name
+  (`Profile::listed_files`); a saved query's file is listed as the query
+  instead. Opening a file in a tab, Save and Save As put its resolved path
+  first in the connection's list (`session::remember_recent`: most recently
+  used first, once, at most 20, the least recently used evicted); so does
+  the move, for the connection each query was on. A launch reads the stored
+  list the same way (`session::restored_recent`), compared as written
+  rather than resolved, so no path is statted on the window's thread.
+  Whatever changes what a connection lists redraws its group, a tab closing
+  on a file it alone kept listed included. A row is named by its file,
+  with its folder beside it where two listed share a name, and shows the
+  full path on hover; its id is `file:` and the path's `Debug` spelling,
+  which keeps bytes that are not UTF-8 apart where `display` would merge
+  them, matched against the listed paths rather than parsed back.
+  Open brings a file already open forward; otherwise the file is read off
+  the window's thread and opens in a file tab whatever its extension, since
+  Save As binds any name typed. Reveal is named as each platform names it: Reveal in Finder,
+  Reveal in File Explorer, and Open Containing Folder elsewhere. Remove from List takes the path off the list and never touches
+  the file; deleting stays the file manager's. Which listed files are gone
+  is looked at off the window's thread at launch and whenever the window
+  comes forward (`Workspace::look_at_recent_files`), never per frame or
+  per rebuild; a gone row is greyed, and opening it asks whether to remove
+  it from the list (the "forget-file" dialog). A look carries the profile's
+  `recent_generation`, bumped by every change to the list or to what is
+  known of a file, and lands only if it still matches
+  (`Profile::take_missing`), so a slow look never greys a file opened after
+  it set out. The palette's Queries scope lists the same files beside the
+  saved queries, named as the sidebar names them (`explorer::file_labels`),
+  with the full path beside each.
+- **The Files group's order is stable and the user's.** Its row's menu, in
+  either tree, offers Sort by Name (the default: every row by its label,
+  without case) and Sort by Date Added (the recent files in the order each
+  entered the list, oldest first, then the open files and the saved queries
+  by name), app-wide as `files_order` in `[settings]`, written only when
+  not by name (`explorer::FilesOrder`). Neither moves a row when a file is
+  opened or saved again, since a list that reorders on use moves rows under
+  the pointer mid-click. A file's dates on disk are not offered: a save
+  replaces the file, which resets its creation time and moves its
+  modification time. Recency, which only eviction reads, and the order of
+  adding are stored apart: `StoredProfile::recent_files` stays most
+  recently used first, as an older build reads and evicts it, and
+  `recent_added` holds the same paths in the order they were added (both
+  left out when empty). A path
+  `recent_added` lacks, which is every one of a list an older build wrote,
+  counts as added in the order it was last used, so that list comes up
+  oldest first.
+- **The saved queries move to a folder only when asked.** A launch where a
+  connection has saved queries left shows one line under the titlebar ("Your
+  N saved queries are now files."), washed in the accent so it is not missed,
+  with Move to Folder… (the accent button), Reveal and Not Now,
+  until it is turned down or the move is made (`queries_move_dismissed` in
+  `[settings]`); "Move saved queries to a folder…" stays in the palette
+  while any are left, with or without a connection in front. The move asks for the folder with the system picker,
+  directories only, so macOS asks for access to that folder and never to
+  Documents at launch, and `Workspace::move_saved_queries` is the seam the
+  tests call with the folder. Each connection gets `<folder>/<name>/`, its
+  name made one safe folder name on every platform (a name Windows reads as
+  a device before its first dot, `CON.reports` or `COM²`, gets a leading
+  `_`) and suffixed ` 2`, ` 3`
+  where two meet without case (`store::connection_folders`), over every
+  loaded connection in list order so the suffixes do not move with which
+  ones have queries left. Each folder the move makes is synced into its
+  parent as it is made (`sql_file::create_dirs`), so no original goes while
+  the path to its copy could still vanish in a crash. Each query is copied,
+  never renamed, since a rename fails across volumes (`sql_file::copy_new`):
+  the copy is made with create-new semantics, so a name taken there is
+  skipped and reported and its query stays, as is a name a tab on a file
+  deleted on disk still holds; the bytes are copied as they
+  are and synced with their directory entry. Only once every copy has
+  landed is any original removed (`sql_file::remove_moved`), and only those
+  whose copy did. A copy that fails is removed and the original kept, as is
+  one whose original will not go. A
+  copy takes the folder's default permissions rather than the support
+  directory's 0600: it is the user's file now. A query that is a link moves
+  as the text it reads, and the file it led to stays. A tab bound to a moved
+  file, on any connection, is rebound where its chip stands, its unsaved
+  text and scratch file untouched; it takes the copy's stamp only if it had
+  seen the original as it was, so a change it had missed still settles on
+  the next look. A connection whose tab or recent files followed a moved
+  file redraws its Files group too. The moved queries leave their folders
+  and pins. The move
+  runs on the window's thread (`ponytail:` on `move_saved_queries`), which
+  is also what keeps a Save to an old file from landing between its copy
+  and its removal. It ends on the same line: moved, skipped and failed
+  counts and a Reveal of the folder. A profile this build cannot read is not
+  touched.
 - **Folders and pins are shortcuts** (`explorer::Shortcuts` on `Profile`,
   stored as the profile's `folders` and `pins`, left out when empty). Adding
   an object or a saved query to a folder, or pinning it, leaves its row where
@@ -559,7 +1127,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   several folders and deleting a folder loses only the grouping. Folders are
   flat and their names unique per connection in any case. The sidebar lists
   Pinned (in the user's order; a pinned folder moves there with what it
-  holds), then the other folders by name, then Queries, then the schemas. A
+  holds), then the other folders by name, then Files, then the schemas. A
   shortcut's row id is everything it is named by (database, kind and the row
   it repeats) behind `pinned/` or its folder's `folder:{len}:{name}/`, the
   length keeping a name with a `/` from running into its members' ids, so no
@@ -593,7 +1161,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   Any object, saved query or folder row drags (`DragShortcut`, a static
   label for its preview); the state change is `Shortcuts::drop_on`. Dropped
   on a folder's row, a member taken out of another folder moves, and one from
-  anywhere else (the schemas, Queries, Pinned) is added and stays where it
+  anywhere else (the schemas, Files, Pinned) is added and stays where it
   was: a folder is shortcuts, so taking a row out of the schema tree is never
   what a drop does, while a folder-to-folder drag is the one place a copy
   would leave behind something nobody asked to keep. On the Pinned group's
@@ -614,9 +1182,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   neither names a listed row, the only schema there is opens. So a database
   of many schemas is not a wall of open trees, and one of a single schema is
   not a lone closed row. Every other schema starts closed, and every row
-  that is not a schema (Pinned, folders, Queries) open
+  that is not a schema (Pinned, folders, Files) open
   (`explorer::root_folds`). Opening or closing a top-level row (a schema, a
-  folder, Pinned, Queries) is recorded from the tree's own `TreeEvent` (`Workspace::remember_fold`), keyboard, click and
+  folder, Pinned, Files) is recorded from the tree's own `TreeEvent` (`Workspace::remember_fold`), keyboard, click and
   `reveal_item` alike, in the profile's `folds`, row id to open, saved as
   `[profiles.folds]` and left out when empty. A row it does not name gets the
   default, so a schema created since stays closed and a new folder opens.
@@ -633,17 +1201,40 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   Category folds are kept across a refresh but not saved. Stale ids are left
   in `folds`: harmless, and a dropped schema may come back. A duplicate takes
   the folds with the folders.
-- **A named buffer persists to its query file, an unnamed one to its own
-  `.scratch-{id}.sql`.** Edits stay in memory until Save, a connection switch,
-  opening another query, or normal quit/window close persists the buffers.
-  Closing a saved query's tab also writes it before the tab is removed.
+- **Every buffer persists to its own `.scratch-{id}.sql`; only Save writes a
+  file tab's file.** A connection switch, opening another query, and quit or
+  window close write each untitled buffer, and each file tab's text while it
+  is dirty, to the tab's scratch file, and remove a clean file tab's (`write_buffer`).
+  That is hot exit: quitting asks nothing and loses nothing, and on relaunch a
+  file tab reads its file as the saved text and its scratch, when there is
+  one, as its buffer, so it comes back dirty (`stored_text`, which reads a
+  file tab's scratch without the legacy fallback below). A file gone at
+  relaunch leaves its tab bound, holding its last scratch text or nothing,
+  dirty and saying "Deleted on disk"; one that cannot be read unbinds the tab, since Save would write
+  over text nobody has seen. A scratch file that cannot be read back is
+  renamed aside to `.scratch-<id>.unread-<n>.sql`, which nothing writes or
+  deletes, and the restore notice names it; the tab then keeps its unsaved
+  text as any other. A rename needs only the directory, so it works where
+  the file will not read. Where even that fails the file is left alone
+  (`QueryTab::scratch_unread`) for the tab's life: never written, and
+  removed by neither Save nor a close, while the tab still asks on close.
+  A file tab left dirty always stores `saved_hash` (of nothing, its file
+  gone), so a scratch beside a file tab stored without one, over a file that
+  reads, is not the tab's: a build before file tabs ignores `path`, shows
+  the tab untitled and empty, and writes that buffer on quit, and taken as
+  unsaved text it would come back dirty and a Save would empty the file. The
+  tab comes back clean from its file; that scratch is deleted when empty or
+  the file's own text, and otherwise set aside to an `.unread-<n>.sql` name
+  with a notice, as one that will not read is. A tab adopted from `name` is
+  not one: that build showed it holding the saved query, so its scratch is
+  its buffer, and the adopted tab keeps `name` for the check. A tab's path is `StoredQueryTab::path`, left out
+  for an untitled tab, and `name` is read for the adoption and never written.
   Writes are synchronous at those boundaries; typing schedules no disk
-  writes, timers or retries. There are no background buffer writes to order
-  against rename or deletion, so neither needs a per-tab write gate.
-  A crash or forced termination can lose edits since the last write.
-  Giving an unnamed tab a query name removes that tab's old scratch only
-  after the query write succeeds. A cleanup error stays visible without
-  undoing the saved query, and a failed query write keeps the scratch.
+  writes, timers or retries. A crash or forced termination can lose edits
+  since the last write. Closing a tab deletes its scratch, once a file
+  tab's unsaved text has been asked about. A successful Save or Save As
+  removes the tab's scratch. Save runs on the window's thread, as quit's
+  writes do, so a quit cannot land part way through one.
   `store::read_scratch(id, 0)` migrates the single `.scratch.sql` an older
   build left behind, and `StoredProfile::open_query` is still read for the same
   reason and never written.
@@ -710,6 +1301,36 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   streaming pass reproduces the old split/trim/drop-empty/join-with-space
   flattening and stops one character past the limit. The cost follows the
   number of cells drawn, not their size.
+- **A grid selection is rows, or cells and columns for a copy.** The gutter
+  picks whole rows, and a cmd-click (Ctrl elsewhere) or shift-click on a cell
+  then toggles or extends those rows, as the gutter would. Otherwise a
+  cmd-click on a cell adds or removes that cell, and a shift-click adds the
+  rectangle from the anchor. The same clicks on a header pick whole columns,
+  and a plain header click still sorts. The library holds one row or column
+  at a time, so the grid keeps the set (`cell_picks`, `selected_cols`, by
+  result index, carried in `GridSelection`). A pick is one click's row range
+  under its columns, never an entry per cell, so a rectangle down half a
+  million rows is one entry.
+
+  A copy (`cmd+c`, Copy Rows As) takes the values where the covered rows and
+  columns cross (`ResultGrid::covered`). The rows are each row with a picked
+  cell, or every row once a column is picked. The columns are each shown
+  column with a picked cell or picked whole. INSERT SQL keeps its rows
+  whole, because an `INSERT` that names some columns fails on a `NOT NULL`
+  column without a default. The grid paints the same cells that a copy
+  takes (`ResultGrid::cell_picked`), including the crossings nobody clicked.
+  So a cmd-click on a painted cell takes it out, and where that cell would
+  still be covered (inside a rectangle, or a crossing), its row goes with it
+  (`ResultGrid::unpick`). Under picked columns a cmd-click starts a cell pick
+  instead: the columns drop, and the ring's cell and the clicked one remain.
+
+  The rows of picked cells are the row selection, so Delete row and marks
+  act on the rows the gutter tints. Picked columns pick no row. While cells
+  are picked, the library holds no row, because its highlight paints the
+  whole row. So `up`, `down` and the page keys first get the ring's row
+  (`result_grid::ring_to_library`) and step from it. `left`, `right` and
+  `tab` drop the picks and leave the ring's row selected, as `up` and `down`
+  do; rows the gutter picked stay picked.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's
@@ -871,6 +1492,13 @@ one waiting on a column ignores whatever is typed into it.
   Collision checks compare parsed keystrokes (`secondary-m` and `cmd-m` are
   equivalent there), and Settings reads the same effective chords as startup,
   so a suppressed Minimize default is shown as unbound, not as a conflict.
+  `secondary-s` is Save in the query editor (`Editor > Input`) and Apply Edits
+  everywhere else. Apply Edits is scoped to the workspace's root
+  (`Workspace`) rather than left global, because a global binding outranks
+  every scoped one and Save could never take the chord; the conflict check
+  treats `Workspace` as on every path and lists the pair in `INERT_IN`. Save
+  As has no default chord, since `secondary-shift-s` is Toggle Sidebar's;
+  Open SQL File is `secondary-o`.
 
 ## The connection form
 
