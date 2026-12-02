@@ -390,16 +390,26 @@ impl Route {
     }
 }
 
-/// The proxy's own name is resolved here, as any server's is. Every address
-/// it resolves to shares the one deadline.
+/// The proxy's own name is resolved here, as any server's is.
 fn connect(proxy: &Proxy, deadline: Instant) -> io::Result<TcpStream> {
+    let addresses: Vec<_> = (unbracketed(&proxy.host), proxy.port)
+        .to_socket_addrs()?
+        .collect();
+    connect_any(&addresses, deadline)
+}
+
+/// Each address gets an even share of what is left of the deadline, not all
+/// of it, so a first address that drops packets (an AAAA record behind a
+/// firewall, a dead node in a round-robin name) cannot starve the rest.
+fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let mut last = None;
-    for address in (unbracketed(&proxy.host), proxy.port).to_socket_addrs()? {
+    for (tried, address) in addresses.iter().enumerate() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        match TcpStream::connect_timeout(&address, left) {
+        let remaining = u32::try_from(addresses.len() - tried).unwrap_or(u32::MAX);
+        match TcpStream::connect_timeout(address, left / remaining) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = Some(error),
         }
@@ -878,6 +888,17 @@ mod tests {
             script.read_to_end(&mut database).unwrap();
             assert_eq!(database, b"db", "{reply:?}");
         }
+    }
+
+    #[test]
+    fn an_address_that_drops_packets_leaves_time_for_the_next() {
+        // TEST-NET-1 (RFC 5737) routes nowhere: with a default route its SYNs
+        // are dropped, and without one it fails at once.
+        let dropped = SocketAddr::from(([192, 0, 2, 1], 1080));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listening = listener.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(connect_any(&[dropped, listening], deadline).is_ok());
     }
 
     #[test]

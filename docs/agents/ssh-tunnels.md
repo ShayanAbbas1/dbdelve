@@ -322,7 +322,12 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
   timeout can fire before the relay has written why.
 - **8 s to reach the proxy and finish its handshake** (`REACHED_WITHIN`), one
   deadline over every address the proxy's name resolves to and every read
-  and write, so a proxy trickling bytes cannot hold a connect. It sits inside
+  and write, so a proxy trickling bytes cannot hold a connect. Each address
+  gets an even share of what is left (`connect_any`), not all of it: a first
+  address that drops packets, an AAAA record behind a firewall, would
+  otherwise spend the 8 s and leave the working one untried. The lookup
+  itself counts against the deadline but cannot be bounded, so a slow DNS
+  answer can overrun it. The 8 s sits inside
   the 10 s SQL Server, MongoDB and Redis give a whole connect, so the proxy's
   reason surfaces before a bare driver timeout. Everything through a proxy
   gets 8 s to reach it even when a longer `connect_timeout` is set.
