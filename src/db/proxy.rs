@@ -741,7 +741,7 @@ pub(super) fn live_socks5() -> LiveSocks {
         .and_then(|listener| listener.local_addr())
         .expect("a free local port")
         .port();
-    let mut ssh = Command::new("ssh")
+    let ssh = Command::new("ssh")
         .args(["-F", &config, "-N", "-o", "BatchMode=yes"])
         .args(["-o", "ExitOnForwardFailure=yes", "-D"])
         .arg(format!("127.0.0.1:{port}"))
@@ -750,15 +750,7 @@ pub(super) fn live_socks5() -> LiveSocks {
         .stdout(Stdio::null())
         .spawn()
         .expect("ssh should start");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
-        if let Some(status) = ssh.try_wait().expect("ssh should be waitable") {
-            panic!("ssh -D exited before it listened: {status}");
-        }
-        assert!(Instant::now() < deadline, "ssh -D never listened");
-        thread::sleep(Duration::from_millis(50));
-    }
-    LiveSocks {
+    let mut live = LiveSocks {
         ssh,
         proxy: Proxy {
             kind: ProxyKind::Socks5,
@@ -766,7 +758,16 @@ pub(super) fn live_socks5() -> LiveSocks {
             port,
             ..Proxy::default()
         },
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+        if let Some(status) = live.ssh.try_wait().expect("ssh should be waitable") {
+            panic!("ssh -D exited before it listened: {status}");
+        }
+        assert!(Instant::now() < deadline, "ssh -D never listened");
+        thread::sleep(Duration::from_millis(50));
     }
+    live
 }
 
 #[cfg(test)]
@@ -1035,13 +1036,27 @@ mod tests {
             Tunnel::open(&proxy(ProxyKind::Socks5, port, "", ""), "db.internal", 5432).unwrap();
         let _stream = TcpStream::connect(tunnel.dial().unwrap()).unwrap();
         in_flight.recv().unwrap();
+        let (explained, answer) = std::sync::mpsc::channel();
+        let explaining = thread::spawn(move || {
+            explained
+                .send(tunnel.explain(plain_error("timed out".into())).message)
+                .unwrap();
+        });
+        // The proxy is still holding its answer, so an explain that returned
+        // now did not wait for it.
+        assert!(
+            answer
+                .recv_timeout(Duration::from_millis(200))
+                .is_err_and(|error| error == std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
         release.send(()).unwrap();
         assert_eq!(
-            tunnel.explain(plain_error("timed out".into())).message,
+            answer.recv().unwrap(),
             format!(
                 "timed out\nThe SOCKS5 proxy 127.0.0.1:{port} requires a username and password."
             )
         );
+        explaining.join().unwrap();
     }
 
     #[test]
