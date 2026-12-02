@@ -20,6 +20,11 @@ network knows works, and the name does not reach your local DNS.
 **Test** goes through the proxy exactly as **Connect** does. Editing or
 duplicating a connection keeps its proxy, password included.
 
+Importing from DBeaver brings a connection's SOCKS proxy in as SOCKS5, with
+its user and saved password. One DBDelve cannot take, such as a proxy beside
+an SSH tunnel or one in a network profile, is named in the import's summary
+rather than dropped silently.
+
 ## Which connections
 
 PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, ClickHouse, and ODBC

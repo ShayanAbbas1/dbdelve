@@ -2442,6 +2442,10 @@ impl Workspace {
                 .password_mut()
                 .map(std::mem::take)
                 .filter(|password| !password.is_empty());
+            let proxy_password = config
+                .proxy_mut()
+                .and_then(|proxy| proxy.password.take())
+                .filter(|password| !password.is_empty());
             let index = self.create_profile(
                 imported.name.clone(),
                 config,
@@ -2460,6 +2464,17 @@ impl Workspace {
                 }
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
+                }
+            }
+            if let Some(password) = proxy_password {
+                let profile = &mut self.profiles[index];
+                if let Err(message) = store::set_proxy_password(&profile.id, &password)
+                    && !added.notes.contains(&message)
+                {
+                    added.notes.push(message);
+                }
+                if let Some(proxy) = profile.config.proxy_mut() {
+                    proxy.password = Some(password);
                 }
             }
             added.imported.push(imported);
