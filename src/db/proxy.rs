@@ -691,6 +691,76 @@ fn header_end(bytes: &[u8]) -> Option<usize> {
     })
 }
 
+/// The dev stack's HTTP proxy, from `dbdelve_HTTP_PROXY_URL`
+/// (`http://user:password@host:port`), for the `live_proxy_` tests.
+#[cfg(test)]
+pub(super) fn live_http_connect() -> Proxy {
+    let url = std::env::var("dbdelve_HTTP_PROXY_URL").expect("dbdelve_HTTP_PROXY_URL is required");
+    let url = url::Url::parse(&url).expect("dbdelve_HTTP_PROXY_URL should parse");
+    Proxy {
+        kind: ProxyKind::HttpConnect,
+        host: url.host_str().expect("a proxy host").to_owned(),
+        port: url.port().expect("a proxy port"),
+        user: url.username().to_owned(),
+        password: url.password().map(str::to_owned),
+    }
+}
+
+/// `ssh -D` to the dev bastion, the SOCKS5 proxy the `live_proxy_` tests
+/// connect through, for as long as this is held.
+#[cfg(test)]
+pub(super) struct LiveSocks {
+    ssh: std::process::Child,
+    pub(super) proxy: Proxy,
+}
+
+#[cfg(test)]
+pub(super) fn live_socks5() -> LiveSocks {
+    use std::process::{Command, Stdio};
+
+    let config = std::env::var("dbdelve_SSH_CONFIG").expect("dbdelve_SSH_CONFIG is required");
+    // Freed for ssh to bind, which leaves a moment for anything else to take
+    // it: a test that loses that race fails, it never connects elsewhere.
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free local port")
+        .port();
+    let mut ssh = Command::new("ssh")
+        .args(["-F", &config, "-N", "-o", "BatchMode=yes"])
+        .args(["-o", "ExitOnForwardFailure=yes", "-D"])
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("dbdelve-bastion")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("ssh should start");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+        if let Some(status) = ssh.try_wait().expect("ssh should be waitable") {
+            panic!("ssh -D exited before it listened: {status}");
+        }
+        assert!(Instant::now() < deadline, "ssh -D never listened");
+        thread::sleep(Duration::from_millis(50));
+    }
+    LiveSocks {
+        ssh,
+        proxy: Proxy {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port,
+            ..Proxy::default()
+        },
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveSocks {
+    fn drop(&mut self) {
+        let _ = self.ssh.kill();
+        let _ = self.ssh.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

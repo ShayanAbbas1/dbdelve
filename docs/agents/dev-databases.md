@@ -5,8 +5,8 @@ on its welcome surface, where New connection takes one of the development
 database URLs listed in `AGENTS.md`.
 
 The ports can be moved with `DBDELVE_POSTGRES_PORT`, `DBDELVE_MYSQL_PORT`,
-`DBDELVE_MARIADB_PORT`, `DBDELVE_MSSQL_PORT`, `DBDELVE_REDIS_PORT`, `DBDELVE_MONGO_PORT` and
-`DBDELVE_CLICKHOUSE_PORT`. The SQL Server image is
+`DBDELVE_MARIADB_PORT`, `DBDELVE_MSSQL_PORT`, `DBDELVE_REDIS_PORT`, `DBDELVE_MONGO_PORT`,
+`DBDELVE_CLICKHOUSE_PORT` and `DBDELVE_HTTP_PROXY_PORT`. The SQL Server image is
 `linux/amd64` only, so on Apple silicon it runs under emulation and takes a
 while to come up.
 
@@ -80,7 +80,7 @@ reseeds from scratch instead of colliding with what it left behind.
 
 The `live_` tests are `#[ignore]`d and read `PGHOST`, `PGPORT`, `PGDATABASE`,
 `PGUSER`, `PGPASSWORD`, `dbdelve_MYSQL_URL`, `dbdelve_MARIADB_URL`,
-`dbdelve_MSSQL_URL`, `dbdelve_REDIS_URL`, `dbdelve_MONGO_URL`, `dbdelve_CLICKHOUSE_URL`, `dbdelve_SQLITE_PATH`, `dbdelve_TURSO_PATH` and `dbdelve_SSH_CONFIG` (the
+`dbdelve_MSSQL_URL`, `dbdelve_REDIS_URL`, `dbdelve_MONGO_URL`, `dbdelve_CLICKHOUSE_URL`, `dbdelve_SQLITE_PATH`, `dbdelve_TURSO_PATH`, `dbdelve_HTTP_PROXY_URL` and `dbdelve_SSH_CONFIG` (the
 lowercase prefix is what they read; the last points `live_ssh_*` at the
 config `dev/ssh/setup.sh` generates, an `ssh -F` rather than a connection
 string); the `linux` job in `ci.yml` has the values
@@ -114,6 +114,22 @@ image's default `pg_hba` trusts `local`, so peer authentication itself is not
 exercised, only the bridge. A stack created before the volume existed needs
 `docker compose up -d --build --force-recreate postgres bastion bastion2` to
 pick it up.
+
+## Proxies, for the live_proxy_ tests
+
+The SOCKS5 proxy is the bastion itself: `proxy::live_socks5` runs
+`ssh -F $dbdelve_SSH_CONFIG -N -D 127.0.0.1:<free port> dbdelve-bastion`,
+waits for the port, and kills ssh on drop, so it needs nothing beyond what the
+`live_ssh_*` tests do. The HTTP proxy is compose's `http-proxy`, tinyproxy
+built from `dev/proxy/` on alpine with its config baked in, on 58888, behind
+Basic credentials `dbdelve`/`dbdelve`: `dbdelve_HTTP_PROXY_URL` is
+`http://dbdelve:dbdelve@127.0.0.1:58888`. tinyproxy allows `CONNECT` to 443
+and 563 alone unless told otherwise, so its config allows exactly 5432, the
+port the tests reach `postgres` on; a test through it to another engine adds
+that engine's port there. Both proxies reach the databases by service name,
+which this machine cannot resolve, so the tests also prove the name is sent
+unresolved. `cargo test live_proxy_ -- --ignored` runs them with the stack up
+and `dev/ssh/setup.sh` run.
 
 ## Postgres through psqlODBC
 

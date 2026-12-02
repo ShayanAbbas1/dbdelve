@@ -6651,6 +6651,65 @@ mod tests {
         assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
     }
 
+    /// The compose database as a proxy beyond this machine reaches it, by its
+    /// service name, which nothing here can resolve.
+    fn live_proxied(proxy: crate::db::proxy::Proxy) -> ServerConfig {
+        ServerConfig {
+            host: "postgres".into(),
+            port: Some(5432),
+            proxy: Some(proxy),
+            ..live_config()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the dev bastion and Postgres configured through dbdelve_SSH_CONFIG and PG*"]
+    fn live_proxy_a_query_and_a_cancel_run_through_socks5() {
+        let socks = crate::db::proxy::live_socks5();
+        let connection =
+            Connection::open(&live_proxied(socks.proxy.clone())).expect("connection should open");
+        let sizes = connection
+            .sizes()
+            .expect("sizes should load through the proxy");
+        assert!(sizes["public"].contains_key("accounts"));
+        let canceller = connection.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            canceller.cancel().expect("the cancel request should send");
+        });
+        let error = connection
+            .query("SELECT pg_sleep(30)", Fetch::default())
+            .expect_err("the statement should be cancelled");
+        assert!(error.message.contains("cancel"), "{}", error.message);
+        assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires the dev HTTP proxy and Postgres configured through dbdelve_HTTP_PROXY_URL and PG*"]
+    fn live_proxy_a_query_runs_through_http_connect() {
+        let connection = Connection::open(&live_proxied(crate::db::proxy::live_http_connect()))
+            .expect("connection should open");
+        let result = connection
+            .query("SELECT 1 AS one", Fetch::default())
+            .expect("query should succeed");
+        assert_eq!(result.rows, vec![vec![Some("1".into())]]);
+    }
+
+    #[test]
+    #[ignore = "requires the dev HTTP proxy and Postgres configured through dbdelve_HTTP_PROXY_URL and PG*"]
+    fn live_proxy_a_wrong_proxy_password_fails_with_the_proxy_s_reason() {
+        let mut proxy = crate::db::proxy::live_http_connect();
+        proxy.password = Some("not the password".into());
+        let said = format!(
+            "\nThe HTTP proxy {}:{} refused the username and password (407).",
+            proxy.host, proxy.port
+        );
+        let Err(error) = Connection::open(&live_proxied(proxy)) else {
+            panic!("a wrong proxy password connected");
+        };
+        assert!(error.message.ends_with(&said), "{}", error.message);
+    }
+
     #[test]
     #[ignore = "requires the dev bastions and Postgres configured through dbdelve_SSH_CONFIG and PG*"]
     fn live_ssh_a_query_runs_over_the_socket_as_the_user_sudo_opens_it_as() {

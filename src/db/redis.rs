@@ -4319,6 +4319,20 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "requires the dev bastion and Redis configured through dbdelve_SSH_CONFIG and dbdelve_REDIS_URL"]
+    fn live_proxy_a_command_runs_through_socks5() {
+        let socks = crate::db::proxy::live_socks5();
+        let connection = Connection::open(&ServerConfig {
+            host: "redis".into(),
+            port: Some(DEFAULT_PORT),
+            proxy: Some(socks.proxy.clone()),
+            ..live_config()
+        })
+        .expect("connection should open");
+        assert_eq!(cells(&ran(&connection, "GET counter")), [some(&["42"])]);
+    }
+
     fn conformance_subject() -> crate::db::conformance::Subject {
         crate::db::conformance::Subject {
             connection: crate::db::Connection::open(crate::db::ConnectionConfig::Redis(
