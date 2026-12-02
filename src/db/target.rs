@@ -140,9 +140,11 @@ impl Target {
         )
     }
 
-    /// SSM forwards what a proxy does, never MongoDB: its driver may redial
-    /// without rechecking the tunnel, which a proxy's in-process forward has
-    /// no need to.
+    /// SSM forwards what a proxy does, never MongoDB: its driver redials the
+    /// forward without asking `Tunnel::dial`, and the session manager can
+    /// exit and free the port while the tunnel is still held. A proxy's
+    /// forward is a listener in this process that keeps its port until the
+    /// tunnel drops, which a MongoDB connection does after its runtime.
     pub fn takes_ssm_tunnel(self) -> bool {
         self.takes_proxy() && self.engine != Engine::MongoDb
     }

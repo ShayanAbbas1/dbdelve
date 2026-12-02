@@ -34,6 +34,10 @@ const EXPLAINED_WITHIN: Duration = Duration::from_millis(500);
 /// How long a drop waits to wake the accept loop with a connection of its own.
 const WAKE_WITHIN: Duration = Duration::from_secs(1);
 
+/// The pause after a failed accept, so a lasting one (no file descriptors
+/// left) cannot spin.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 /// The most of an HTTP proxy's response header read before giving up on it.
 const HEADER_LIMIT: usize = 16 * 1024;
 
@@ -174,8 +178,9 @@ fn target_error(host: &str, port: u16) -> Option<String> {
 }
 
 /// A loopback listener whose every connection is relayed through the proxy.
-/// Dropping it stops accepting; relays already running end when either side
-/// closes.
+/// It accepts until dropped, through any error, so the port stays its own for
+/// as long as an engine may dial it. Relays already running end when either
+/// side closes.
 pub struct Tunnel {
     local: SocketAddr,
     route: Arc<Route>,
@@ -246,11 +251,10 @@ impl Tunnel {
         {
             return Ok(self.local);
         }
-        let named = self.route.proxy.named();
-        Err(plain_error(match self.route.failure() {
-            Some(failure) => format!("{named} stopped forwarding: {failure}"),
-            None => format!("{named} stopped forwarding."),
-        }))
+        Err(plain_error(format!(
+            "{} stopped forwarding.",
+            self.route.proxy.named()
+        )))
     }
 
     /// `error`, from an engine that dialled through this proxy, followed by why
@@ -286,26 +290,42 @@ impl Drop for Tunnel {
 }
 
 impl Route {
+    /// Returning frees the port, which MongoDB's driver redials without asking
+    /// [`Tunnel::dial`], so nothing but a drop returns: an accept or a thread
+    /// that fails (out of file descriptors, say) is waited out and retried.
     fn accept(self: Arc<Self>, listener: TcpListener) {
+        let mut failing = false;
         for client in listener.incoming() {
             if self.stopped.load(Ordering::SeqCst) {
                 return;
             }
-            match client {
-                Ok(client) => {
-                    self.reaching.fetch_add(1, Ordering::SeqCst);
-                    let route = self.clone();
-                    thread::spawn(move || route.relay(client));
-                }
+            let spawned = client.and_then(|client| {
+                self.reaching.fetch_add(1, Ordering::SeqCst);
+                let route = self.clone();
+                thread::Builder::new()
+                    .name("dbdelve-proxy-relay".into())
+                    .spawn(move || route.relay(client))
+                    .inspect_err(|_| {
+                        self.reaching.fetch_sub(1, Ordering::SeqCst);
+                    })
+            });
+            match spawned {
+                Ok(_) => failing = false,
                 Err(error)
                     if matches!(
                         error.kind(),
                         io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
                     ) => {}
                 Err(error) => {
-                    tracing::warn!(kind = ?error.kind(), "proxy forward stopped accepting");
-                    *self.lock_failure() = Some(error.to_string());
-                    return;
+                    if !failing {
+                        tracing::warn!(kind = ?error.kind(), "proxy forward could not accept");
+                    }
+                    failing = true;
+                    *self.lock_failure() = Some(format!(
+                        "{} could not take a connection: {error}.",
+                        self.proxy.named()
+                    ));
+                    thread::sleep(ACCEPT_RETRY);
                 }
             }
         }
