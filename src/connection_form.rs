@@ -202,7 +202,6 @@ impl Transport {
         }
     }
 
-    /// Whether `target` offers it.
     pub(crate) fn offered(self, target: Target) -> bool {
         match self {
             Self::Direct | Self::Ssh => true,
@@ -1791,9 +1790,8 @@ pub(crate) fn proxy_password_to_persist(config: &ConnectionConfig) -> Option<&st
 }
 
 /// A saved password is for a proxy with a username that was not given one
-/// typed; with no username `Proxy::validate` refuses a password, and the form
-/// has no way to clear it.
-pub(crate) fn wants_saved_proxy_password(proxy: &crate::db::proxy::Proxy) -> bool {
+/// typed; with no username `Proxy::validate` refuses a password.
+pub(crate) fn wants_saved_proxy_password(proxy: &Proxy) -> bool {
     !proxy.user.is_empty() && proxy.password.as_deref().is_none_or(str::is_empty)
 }
 
@@ -2544,7 +2542,7 @@ mod tests {
     fn a_typed_proxy_password_goes_to_the_keychain_and_blank_is_none() {
         let proxied = |password: Option<&str>| {
             ConnectionConfig::MySql(ServerConfig {
-                proxy: Some(crate::db::proxy::Proxy {
+                proxy: Some(Proxy {
                     host: "proxy".into(),
                     port: 1080,
                     user: "relay".into(),
@@ -2568,7 +2566,7 @@ mod tests {
 
     #[test]
     fn a_saved_proxy_password_is_filled_only_for_a_proxy_with_a_user() {
-        let proxy = |user: &str, password: Option<&str>| crate::db::proxy::Proxy {
+        let proxy = |user: &str, password: Option<&str>| Proxy {
             host: "proxy".into(),
             port: 1080,
             user: user.into(),
@@ -2585,7 +2583,7 @@ mod tests {
     fn a_saved_proxy_password_is_orphaned_without_a_proxy_or_its_user() {
         let proxied = |user: &str| {
             ConnectionConfig::MySql(ServerConfig {
-                proxy: Some(crate::db::proxy::Proxy {
+                proxy: Some(Proxy {
                     host: "proxy".into(),
                     port: 1080,
                     user: user.into(),
