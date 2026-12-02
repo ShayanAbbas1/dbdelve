@@ -197,7 +197,7 @@ Third-party font and theme licenses are in [NOTICES.md](NOTICES.md).
 
 ## Sponsors
 
-Support DBDelve on [Patreon](https://www.patreon.com/membership/30003257). Sponsors are listed here and on the site.
+Support DBDelve on [Patreon](https://www.patreon.com/membership/30003257).
 
 <a href="https://dbdelve.github.io/#sponsors"><img src="https://dbdelve.github.io/sponsors/sponsors.svg" alt="DBDelve's sponsors"></a>
 
