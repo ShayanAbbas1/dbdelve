@@ -263,11 +263,15 @@ impl Tunnel {
     pub fn explain(&self, mut error: DbError) -> DbError {
         let deadline = Instant::now() + EXPLAINED_WITHIN;
         loop {
+            // Read before the failure: a relay stores its failure before it
+            // stops counting itself, so the other order could miss a failure
+            // stored between the two reads.
+            let reaching = self.route.reaching.load(Ordering::SeqCst);
             if let Some(failure) = self.route.failure() {
                 error.message = format!("{}\n{failure}", error.message);
                 return error;
             }
-            if self.route.reaching.load(Ordering::SeqCst) == 0 || Instant::now() >= deadline {
+            if reaching == 0 || Instant::now() >= deadline {
                 return error;
             }
             thread::sleep(Duration::from_millis(20));
