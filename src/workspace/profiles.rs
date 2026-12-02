@@ -4156,6 +4156,17 @@ fn restored_config(
     sslmode: SslMode,
     plugins: &[&'static Plugin],
 ) -> Result<(ConnectionConfig, Option<String>), String> {
+    if stored.proxy.is_some() {
+        if stored.ssh.is_some() || stored.ssm.is_some() {
+            return Err("Choose one of SSH, AWS SSM or a proxy, not more than one.".into());
+        }
+        if let Some(tag) = stored.engine.as_deref()
+            && !tag.starts_with(store::PLUGIN_TAG)
+            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_proxy())
+        {
+            return Err("A proxy needs a supported TCP database connection.".into());
+        }
+    }
     if stored.ssm.is_some() {
         if stored.ssh.is_some() {
             return Err("Choose either SSH or AWS SSM, not both.".into());
@@ -4184,7 +4195,7 @@ fn restored_config(
                 password: String::new(),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
-                proxy: None,
+                proxy: stored.proxy.clone(),
                 ssh: stored.ssh.clone(),
             }),
             None,
@@ -4280,7 +4291,7 @@ fn stored_config(
                 root_certificate: stored.root_certificate.clone(),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
-                proxy: None,
+                proxy: stored.proxy.clone(),
                 ssh: stored.ssh.clone(),
                 schema: stored.schema.clone(),
                 time_zone,
@@ -4527,6 +4538,11 @@ mod tests {
             assert_eq!(config.ssh(), server, "{id}");
         }
         assert!(configs.iter().any(|(_, config)| config.ssh().is_some()));
+        for (id, config) in &configs {
+            let server = config.server().and_then(|server| server.proxy.as_ref());
+            assert_eq!(config.proxy(), server, "{id}");
+        }
+        assert!(configs.iter().any(|(_, config)| config.proxy().is_some()));
         let sqlite = configs
             .iter()
             .find(|(_, config)| config.engine() == Engine::Sqlite)
@@ -4562,6 +4578,56 @@ region = 'ap-northeast-1'
         stored.ssh = None;
         stored.engine = Some("sqlite".into());
         assert!(restored_config(&stored, SslMode::VerifyFull, &[]).is_err());
+    }
+
+    #[test]
+    fn proxy_restore_preserves_the_proxy_and_refuses_ambiguous_routes() {
+        let text = r#"[[profiles]]
+id = 'proxied'
+name = 'Behind a proxy'
+engine = { proxy = { engine = 'mysql' } }
+host = 'db.internal'
+port = 3306
+database = 'app'
+user = 'reader'
+[profiles.proxy]
+kind = 'http'
+host = 'proxy.example.test'
+port = 3128
+user = 'relay'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::MySql);
+        assert_eq!(config.proxy(), stored.proxy.as_ref());
+        assert_eq!(config.server().unwrap().host, "db.internal");
+        let odbc = store::tests::odbc_plugin();
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection = Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db;PORT=50000".into());
+        let (config, _) = restored_config(&external, SslMode::Prefer, &[odbc]).unwrap();
+        assert!(matches!(config, ConnectionConfig::External(_)));
+        assert_eq!(config.proxy(), stored.proxy.as_ref());
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssh = None;
+        stored.ssm = Some(crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssm = None;
+        for engine in ["sqlite", "duckdb", "snowflake"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Prefer, &[]).is_err(),
+                "{engine}"
+            );
+        }
     }
 
     #[test]
