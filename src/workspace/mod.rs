@@ -58,7 +58,7 @@ pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
 use crate::channel::Channel;
 use crate::connection_form::{
-    Origin, passphrase_to_persist, password_to_persist, proxy_password_is_orphaned,
+    Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
     proxy_password_to_persist,
 };
 use crate::session::{catalog_relation, write_buffer, write_grids};

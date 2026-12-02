@@ -1376,10 +1376,7 @@ impl Workspace {
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
-        // Only a profile that had a proxy can have a password saved for it, so
-        // every other edit stays clear of the keychain.
-        let orphaned_proxy_password =
-            profile.config.proxy().is_some() && proxy_password_is_orphaned(&config);
+        let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);

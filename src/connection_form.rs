@@ -1795,10 +1795,13 @@ pub(crate) fn wants_saved_proxy_password(proxy: &Proxy) -> bool {
     !proxy.user.is_empty() && proxy.password.as_deref().is_none_or(str::is_empty)
 }
 
-/// Whether a saved proxy password has nothing left to authenticate: the
-/// config has no proxy, or one with no username.
-pub(crate) fn proxy_password_is_orphaned(config: &ConnectionConfig) -> bool {
-    config.proxy().is_none_or(|proxy| proxy.user.is_empty())
+/// Whether an edit from `old` to `new` leaves a saved proxy password nothing
+/// to authenticate. Only a proxy with a username can have had one saved, so
+/// every other edit stays clear of the Keychain, which on a Linux desktop
+/// without a Secret Service fails even a delete of nothing.
+pub(crate) fn drops_saved_proxy_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.proxy().is_some_and(|proxy| !proxy.user.is_empty())
+        && new.proxy().is_none_or(|proxy| proxy.user.is_empty())
 }
 
 /// The password that earns a Keychain entry, if any.
@@ -2580,7 +2583,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_proxy_password_is_orphaned_without_a_proxy_or_its_user() {
+    fn only_an_edit_that_drops_a_proxy_user_deletes_its_saved_password() {
         let proxied = |user: &str| {
             ConnectionConfig::MySql(ServerConfig {
                 proxy: Some(Proxy {
@@ -2592,11 +2595,32 @@ mod tests {
                 ..ServerConfig::default()
             })
         };
-        assert!(!proxy_password_is_orphaned(&proxied("relay")));
-        assert!(proxy_password_is_orphaned(&proxied("")));
-        assert!(proxy_password_is_orphaned(&ConnectionConfig::MySql(
-            ServerConfig::default()
-        )));
+        let direct = ConnectionConfig::MySql(ServerConfig::default());
+        let ssh = ConnectionConfig::MySql(ServerConfig {
+            ssh: Some(SshTunnel {
+                host: "bastion".into(),
+                ..Default::default()
+            }),
+            ..ServerConfig::default()
+        });
+        for (old, new, drops) in [
+            (&direct, &proxied("relay"), false),
+            (&direct, &direct, false),
+            (&proxied("relay"), &ssh, true),
+            (&proxied("relay"), &direct, true),
+            (&proxied("relay"), &proxied("relay"), false),
+            (&proxied("relay"), &proxied(""), true),
+            (&proxied(""), &direct, false),
+            (&proxied(""), &proxied(""), false),
+        ] {
+            assert_eq!(
+                drops_saved_proxy_password(old, new),
+                drops,
+                "{:?} -> {:?}",
+                old.proxy(),
+                new.proxy()
+            );
+        }
     }
 
     #[test]
