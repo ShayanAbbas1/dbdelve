@@ -819,6 +819,10 @@ pub struct StoredSettings {
     /// at all. Absent reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_show_sizes: Option<bool>,
+    /// Whether the results grid's headers show each column's type. Absent
+    /// reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_show_types: Option<bool>,
     /// Whether the offer to move the saved queries out of the support
     /// directory was turned down or taken. Absent until either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5315,6 +5319,7 @@ open_objects = []
                 sidebar_density: Some("compact".into()),
                 sidebar_show_host: Some(false),
                 sidebar_show_sizes: Some(false),
+                grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
                 files_order: Some("added".into()),
@@ -5532,6 +5537,28 @@ open_objects = []
             !encode_profiles(&old)
                 .expect("it encodes")
                 .contains("listing_scope")
+        );
+    }
+
+    #[test]
+    fn the_grid_type_labels_setting_round_trips_and_an_old_file_reads_none() {
+        let list =
+            decode_profiles("[settings]\ngrid_show_types = false\n", &[]).expect("the file loads");
+        let settings = list.settings.as_ref().expect("settings");
+        assert_eq!(settings.grid_show_types, Some(false));
+        let text = encode_profiles(&list).expect("the file encodes");
+        assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
+
+        let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
+            .expect("the file loads");
+        assert_eq!(
+            old.settings.as_ref().expect("settings").grid_show_types,
+            None
+        );
+        assert!(
+            !encode_profiles(&old)
+                .expect("it encodes")
+                .contains("grid_show_types")
         );
     }
 
