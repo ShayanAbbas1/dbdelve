@@ -205,10 +205,10 @@ impl Connection {
         // Before the tunnel, which may have cost a hardware-key touch.
         if server.has_tunnel() && server.sslmode == SslMode::VerifyFull {
             return Err(plain_error(format!(
-                "sslmode=verify-full cannot be honoured through an {} tunnel on Redis: the \
-                 driver checks the certificate against the address it dials, which is the \
-                 tunnel's loopback address rather than {}.",
-                if server.ssm.is_some() { "SSM" } else { "SSH" },
+                "sslmode=verify-full cannot be honoured through {} on Redis: the driver \
+                 checks the certificate against the address it dials, which is the \
+                 forward's loopback address rather than {}.",
+                server.transport(),
                 server.host
             )));
         }
@@ -1992,6 +1992,30 @@ mod tests {
     use crate::filter::{FilterBar, Operator, derived_filter};
     use crate::redis_cmd::browse::KEYS;
     use crate::sql::is_generated_select;
+
+    #[test]
+    fn a_proxy_does_not_weaken_redis_hostname_verification() {
+        let server = ServerConfig {
+            host: "cache.example.test".into(),
+            sslmode: SslMode::VerifyFull,
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Err(error) = Connection::open(&server) else {
+            panic!("verify-full through a proxy connected");
+        };
+        assert!(
+            error
+                .message
+                .starts_with("sslmode=verify-full cannot be honoured through a proxy on Redis"),
+            "{}",
+            error.message
+        );
+    }
 
     #[test]
     fn the_scheme_says_whether_to_use_tls_and_the_path_is_the_database() {

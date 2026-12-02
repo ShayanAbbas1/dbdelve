@@ -891,14 +891,22 @@ fn socket_path(server: &ServerConfig) -> String {
     )
 }
 
-/// Why `server` cannot be reached over SSH as it says, if it cannot. Asked as
-/// a connection opens, so a profile edited by hand meets it too.
+/// Why `server` cannot be reached over SSH as it says, if it cannot, or a
+/// socket through a proxy, which only SSH can bridge. Asked as a connection
+/// opens, so a profile edited by hand meets it too.
 ///
 /// A Host starting with `/` is the socket directory on the SSH host, libpq's
 /// convention. Postgres offers TLS only over TCP, so a socket cannot honour a
 /// mode that insists on it (AGENTS.md, hard rule 6); SSH is what encrypts
 /// the way there.
 pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
+    if server.proxy.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
+             proxy."
+                .into(),
+        );
+    }
     let ssh_tunnel = server.ssh.as_ref()?;
     if !server.host.starts_with('/') {
         return ssh::run_as_needs_a_socket(ssh_tunnel);
@@ -4809,6 +4817,21 @@ mod tests {
             parsed.get_hosts(),
             [Host::Unix("/var/run/postgresql".into())]
         );
+    }
+
+    #[test]
+    fn a_socket_directory_through_a_proxy_is_refused() {
+        let server = ServerConfig {
+            host: "/var/run/postgresql".into(),
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            }),
+            ..config()
+        };
+        let error = ssh_socket_error(&server).unwrap();
+        assert!(error.contains("never through a proxy"), "{error}");
     }
 
     #[test]

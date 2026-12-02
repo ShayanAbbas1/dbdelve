@@ -1430,6 +1430,17 @@ impl ServerConfig {
         self.ssh.is_some() || self.ssm.is_some() || self.proxy.is_some()
     }
 
+    /// What a refusal calls the way in, where [`Self::has_tunnel`].
+    pub(super) fn transport(&self) -> &'static str {
+        if self.proxy.is_some() {
+            "a proxy"
+        } else if self.ssm.is_some() {
+            "an SSM tunnel"
+        } else {
+            "an SSH tunnel"
+        }
+    }
+
     pub fn endpoint(&self) -> String {
         match self.port {
             Some(port) => format!("{}:{port}", self.host),
@@ -6652,6 +6663,37 @@ mod tests {
             path: "/tmp/dbdelve.db".into(),
             statement_timeout: 0
         }));
+    }
+
+    #[test]
+    fn a_proxy_retargets_but_its_blank_password_does_not_reconnect() {
+        let proxied = |password: Option<&str>| {
+            ConnectionConfig::postgres(ServerConfig {
+                host: "db.example.test".into(),
+                proxy: Some(proxy::Proxy {
+                    host: "proxy.example.test".into(),
+                    port: 1080,
+                    user: "ada".into(),
+                    password: password.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let stored = proxied(Some("secret"));
+        assert!(!stored.needs_reconnect(&proxied(None)));
+        assert!(!stored.needs_reconnect(&proxied(Some(""))));
+        assert!(stored.needs_reconnect(&proxied(Some("typed"))));
+        assert!(!stored.retargets(&proxied(Some("typed"))));
+        let mut elsewhere = stored.clone();
+        elsewhere.proxy_mut().unwrap().port = 3128;
+        assert!(stored.retargets(&elsewhere));
+        assert!(
+            proxied(None).retargets(&ConnectionConfig::postgres(ServerConfig {
+                host: "db.example.test".into(),
+                ..ServerConfig::default()
+            }))
+        );
     }
 
     #[test]
