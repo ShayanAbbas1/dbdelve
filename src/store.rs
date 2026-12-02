@@ -244,6 +244,10 @@ pub struct StoredProfile {
     pub ssh: Option<SshTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssm: Option<crate::db::SsmTunnel>,
+    /// The proxy this profile dials through. Its password is skipped here and
+    /// kept in the Keychain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<crate::db::proxy::Proxy>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -271,19 +275,23 @@ pub struct StoredProfile {
     pub folds: BTreeMap<String, bool>,
 }
 
-/// Older readers ignore unknown fields, including `ssm`, but their engine
-/// field is a string. A table makes them hold this profile back (or refuse
-/// the file), even on their plain-reader fallback, before any connection.
+/// Older readers ignore unknown fields, including `ssm` and `proxy`, but
+/// their engine field is a string. A table makes them hold this profile back
+/// (or refuse the file), even on their plain-reader fallback, before any
+/// connection. A proxy's guard is a key no SSM-aware build knows, so one of
+/// those holds a proxied profile back too, SSM or not, rather than connecting
+/// around the proxy.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoredEngine {
     Plain(String),
-    Ssm { ssm: SsmEngine },
+    Ssm { ssm: GuardedEngine },
+    Proxy { proxy: GuardedEngine },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct SsmEngine {
+pub struct GuardedEngine {
     engine: Option<String>,
 }
 
@@ -293,7 +301,9 @@ impl std::ops::Deref for StoredEngine {
     fn deref(&self) -> &str {
         match self {
             Self::Plain(engine) => engine,
-            Self::Ssm { ssm } => ssm.engine.as_deref().unwrap_or("postgres"),
+            Self::Ssm { ssm: guarded } | Self::Proxy { proxy: guarded } => {
+                guarded.engine.as_deref().unwrap_or("postgres")
+            }
         }
     }
 }
@@ -310,17 +320,31 @@ impl From<&str> for StoredEngine {
     }
 }
 
+impl StoredEngine {
+    /// `engine` behind the guard a profile with these transports is written
+    /// with, or `None` for one that needs none.
+    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool) -> Option<Self> {
+        let guarded = GuardedEngine {
+            engine: engine.map(str::to_owned),
+        };
+        if proxy {
+            Some(Self::Proxy { proxy: guarded })
+        } else if ssm {
+            Some(Self::Ssm { ssm: guarded })
+        } else {
+            None
+        }
+    }
+}
+
 impl StoredProfile {
     fn persisted_engine(&self) -> Option<StoredEngine> {
-        if self.ssm.is_some() {
-            Some(StoredEngine::Ssm {
-                ssm: SsmEngine {
-                    engine: self.engine.as_deref().map(str::to_owned),
-                },
-            })
-        } else {
-            self.engine.clone()
-        }
+        StoredEngine::guarded(
+            self.engine.as_deref(),
+            self.ssm.is_some(),
+            self.proxy.is_some(),
+        )
+        .or_else(|| self.engine.clone())
     }
 }
 
@@ -335,15 +359,19 @@ impl Serialize for StoredProfile {
 impl<'de> Deserialize<'de> for StoredProfile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut profile = Self::deserialize(deserializer)?;
-        if let Some(StoredEngine::Ssm { ssm }) = &profile.engine {
-            if profile.ssm.is_none() {
-                return Err(serde::de::Error::custom(
-                    "SSM engine requires an SSM tunnel",
-                ));
+        match &profile.engine {
+            Some(StoredEngine::Ssm { .. }) if profile.ssm.is_none() => Err(
+                serde::de::Error::custom("SSM engine requires an SSM tunnel"),
+            ),
+            Some(StoredEngine::Proxy { .. }) if profile.proxy.is_none() => {
+                Err(serde::de::Error::custom("proxy engine requires a proxy"))
             }
-            profile.engine = ssm.engine.clone().map(StoredEngine::Plain);
+            Some(StoredEngine::Ssm { ssm: guarded } | StoredEngine::Proxy { proxy: guarded }) => {
+                profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
+                Ok(profile)
+            }
+            _ => Ok(profile),
         }
-        Ok(profile)
     }
 }
 
@@ -901,7 +929,8 @@ pub struct ProfileList {
 /// [`StoredProfile`], since the keys it needs may be ones this build has
 /// never heard of; only what the palette shows is read out of its table, and
 /// the table is written back with its keys sorted. The only migration here
-/// is the downgrade guard for an earlier development build's SSM profile.
+/// is the downgrade guard for an earlier development build's SSM profile
+/// and a hand-written proxied one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnavailableProfile {
     pub id: String,
@@ -971,22 +1000,19 @@ impl UnavailableProfile {
 
 impl Serialize for UnavailableProfile {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // A development SSM profile can be held back because its plugin is
-        // absent. It still needs the guard before an older build with that
-        // plugin installed sees it. Change only its legacy engine spelling;
-        // unknown fields and already-guarded/future engine tables stay whole.
-        if self.table.contains_key("ssm")
-            && self.table.get("engine").is_none_or(toml::Value::is_str)
+        // A development SSM profile, or a hand-written proxied one, can be
+        // held back because its plugin is absent. It still needs the guard
+        // before an older build with that plugin installed sees it. Change
+        // only its legacy engine spelling; unknown fields and
+        // already-guarded/future engine tables stay whole.
+        let spelled = self.table.get("engine");
+        if spelled.is_none_or(toml::Value::is_str)
+            && let Some(engine) = StoredEngine::guarded(
+                spelled.and_then(toml::Value::as_str),
+                self.table.contains_key("ssm"),
+                self.table.contains_key("proxy"),
+            )
         {
-            let engine = StoredEngine::Ssm {
-                ssm: SsmEngine {
-                    engine: self
-                        .table
-                        .get("engine")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned),
-                },
-            };
             let mut table = self.table.clone();
             table.insert(
                 "engine".into(),
@@ -3666,6 +3692,7 @@ user = "shayan"
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
                 ssm: None,
+                proxy: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
                 recent_added: Vec::new(),
@@ -3738,6 +3765,7 @@ user = "shayan"
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -3898,6 +3926,7 @@ open_objects = []
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4665,6 +4694,138 @@ folder = "Hot"
         );
     }
 
+    fn a_proxy() -> crate::db::proxy::Proxy {
+        crate::db::proxy::Proxy {
+            kind: crate::db::proxy::ProxyKind::HttpConnect,
+            host: "proxy.example.test".into(),
+            port: 3128,
+            user: "relay".into(),
+            password: None,
+        }
+    }
+
+    #[test]
+    fn proxied_profiles_are_unreadable_by_readers_without_the_proxy() {
+        // v0.1.0 and v0.7.2 decode engine as Option<String>, and the builds
+        // since SSM as a string or an `ssm` guard. Spelled out here, like the
+        // SSM check above, so a change to StoredProfile cannot move them.
+        #[derive(Debug, Deserialize)]
+        struct LegacyProfile {
+            #[serde(default)]
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum SsmAwareEngine {
+            Plain(String),
+            Ssm { ssm: SsmAwareGuard },
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct SsmAwareGuard {
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct SsmAwareProfile {
+            #[serde(default)]
+            engine: Option<SsmAwareEngine>,
+        }
+        let direct = toml::to_string(&a_stored_profile()).unwrap();
+        let legacy: LegacyProfile = toml::from_str(&direct).unwrap();
+        assert_eq!(legacy.engine.as_deref(), Some("postgres"));
+        let aware: SsmAwareProfile = toml::from_str(&direct).unwrap();
+        assert!(matches!(aware.engine, Some(SsmAwareEngine::Plain(_))));
+        let ssm = crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        };
+        for engine in [None, Some("postgres"), Some("mysql"), Some("plugin:odbc")] {
+            for ssm in [None, Some(ssm.clone())] {
+                let mut profile = a_stored_profile();
+                profile.engine = engine.map(Into::into);
+                profile.ssm = ssm;
+                profile.proxy = Some(a_proxy());
+                let text = toml::to_string(&profile).unwrap();
+                assert!(toml::from_str::<LegacyProfile>(&text).is_err(), "{text}");
+                assert!(toml::from_str::<SsmAwareProfile>(&text).is_err(), "{text}");
+                assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_guard_requires_its_proxy_even_on_the_plain_reader_fallback() {
+        let profile = stub("proxied", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { proxy = { engine = 'postgres' } }",
+        );
+        for payload in [
+            "",
+            "proxy = {}\n",
+            "proxy = false\n",
+            "ssm = { target = 'i-0123456789abcdef0' }\n",
+        ] {
+            for extra in ["", "odd = { '$__toml_private_datetime' = 'not a date' }\n"] {
+                let text = format!("{profile}{payload}{extra}");
+                assert!(decode_profiles(&text, &[]).is_err(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_guard_survives_an_old_readers_unavailable_profile_round_trip() {
+        let mut profile = a_stored_profile();
+        profile.proxy = Some(a_proxy());
+        let mut list = decode_profiles(&written_alone(a_stored_profile()), &[]).unwrap();
+        list.profiles[0].id = "direct".into();
+        list.profiles.push(profile.clone());
+        let text = encode_profiles(&list).unwrap();
+        let tags: Tags = toml::from_str(&text).unwrap();
+        assert!(matches!(
+            tags.profiles[1].engine,
+            Some(toml::Value::Table(_))
+        ));
+        let old = decode_mixed(&text, &[false, true]).unwrap();
+        assert_eq!(old.profiles, [list.profiles[0].clone()]);
+        assert_eq!(old.unavailable.len(), 1);
+        let upgraded = decode_profiles(&encode_profiles(&old).unwrap(), &[]).unwrap();
+        assert!(upgraded.unavailable.is_empty());
+        assert_eq!(upgraded, list);
+        let held = UnavailableProfile::held_back(&profile, std::iter::empty()).unwrap();
+        assert!(held.table["engine"]["proxy"].is_table());
+    }
+
+    #[test]
+    fn an_unavailable_proxied_profile_acquires_the_guard_on_save() {
+        let text = ODBC.split("[profiles.ssh]").next().unwrap().to_owned()
+            + "proxy = { kind = 'socks5', host = 'proxy.example.test', port = 1080 }\n";
+        let unavailable = decode_profiles(&text, &[]).unwrap();
+        assert!(unavailable.profiles.is_empty());
+        let saved = encode_profiles(&unavailable).unwrap();
+        let written: toml::Table = toml::from_str(&saved).unwrap();
+        assert!(written["profiles"][0]["engine"]["proxy"].is_table());
+        let plugins = [odbc_plugin()];
+        let upgraded = decode_profiles(&saved, &plugins).unwrap();
+        assert_eq!(upgraded, decode_profiles(&text, &plugins).unwrap());
+        assert!(upgraded.profiles[0].proxy.is_some());
+    }
+
+    #[test]
+    fn a_proxy_password_is_never_written() {
+        let mut profile = a_stored_profile();
+        profile.proxy = Some(crate::db::proxy::Proxy {
+            password: Some("correct horse".into()),
+            ..a_proxy()
+        });
+        let text = toml::to_string(&profile).unwrap();
+        assert!(!text.contains("correct horse"), "{text}");
+        assert!(!text.contains("password"), "{text}");
+        let decoded: StoredProfile = toml::from_str(&text).unwrap();
+        assert_eq!(decoded.proxy, Some(a_proxy()));
+    }
+
     #[test]
     fn an_ssh_tunnel_with_every_field_survives_the_round_trip_through_toml() {
         let profile = StoredProfile {
@@ -4899,6 +5060,7 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4998,6 +5160,7 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5083,6 +5246,7 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5214,6 +5378,7 @@ open_objects = []
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5376,6 +5541,7 @@ open_objects = []
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
+                    proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -5428,6 +5594,7 @@ open_objects = []
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
+                    proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -6319,6 +6486,7 @@ active = true
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6959,6 +7127,7 @@ name = \"accounts\"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -7100,6 +7269,7 @@ name = \"accounts\"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
