@@ -208,7 +208,8 @@ const TRANSACTION_BLOCKS_SWITCH: &str = "The database was not switched: a transa
      this connection. Commit or roll it back first.";
 
 impl Workspace {
-    /// Whether `profiles.toml` was written; a failure is noted.
+    /// Whether nothing failed, which includes a save [`Self::save_profiles`]
+    /// skipped on purpose; a failure is noted.
     pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) -> bool {
         match self.save_profiles(cx) {
             Ok(()) => {
