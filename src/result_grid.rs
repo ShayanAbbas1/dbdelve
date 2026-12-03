@@ -3219,12 +3219,20 @@ impl ResultGrid {
         }
     }
 
-    /// Swaps the cells of `row` for `fetched`, the row as the server now holds
-    /// it. `false`, with nothing changed, when there is no such row or
-    /// `fetched` has another number of cells. The ring, the scroll, the
-    /// selection, the other rows and every staged edit stay: the caller clears
-    /// the edits it sent. The `Workspace` landing of a Row send is the caller.
+    #[cfg(test)]
     pub fn replace_row(&mut self, row: usize, fetched: db::Row) -> bool {
+        self.replace_row_with_types(row, fetched, Vec::new())
+    }
+
+    /// Swaps the values and per-cell types of `row` for what the server now
+    /// holds. The caller clears the edits it sent.
+    fn replace_row_with_types(
+        &mut self,
+        row: usize,
+        fetched: db::Row,
+        types: Vec<&'static str>,
+    ) -> bool {
+        let rows = self.result.rows.len();
         let Some(held) = self.result.rows.get_mut(row) else {
             return false;
         };
@@ -3232,6 +3240,10 @@ impl ResultGrid {
             return false;
         }
         *held = fetched;
+        if !types.is_empty() {
+            self.result.cell_types.resize_with(rows, Vec::new);
+            self.result.cell_types[row] = types;
+        }
         self.replaced += 1;
         self.forget_failure(row);
         // A value may now be longer or shorter than the width fitted to it.
@@ -3242,8 +3254,8 @@ impl ResultGrid {
     /// Puts the one row `read` holds, a read-back of `row` after `sent` was
     /// written to it, where `row` stands: the read is the table's `SELECT *`,
     /// so each of the grid's columns takes the read's column of the same real
-    /// name, never the one at its position. `false`, with nothing changed,
-    /// when the read is not one row or lacks a column the grid shows.
+    /// name, including its type tag. `false`, with nothing changed, when the
+    /// read is not one row, lacks a column the grid shows, or loses type tags.
     ///
     /// A row named by every value is read back by the values it was sent, and
     /// a trigger that stored others leaves that read finding another row that
@@ -3262,8 +3274,17 @@ impl ResultGrid {
         ) else {
             return false;
         };
+        if fetched.len() != read.columns.len() {
+            return false;
+        }
+        let read_types = match read.cell_types.as_slice() {
+            [] if self.result.cell_types.get(row).is_none_or(Vec::is_empty) => None,
+            [types] if types.len() == fetched.len() => Some(types),
+            _ => return false,
+        };
         let documents = self.engine.syntax() == db::Syntax::Mongo;
         let mut cells: Vec<db::Cell> = Vec::with_capacity(self.result.columns.len());
+        let mut types = Vec::new();
         for (col, column) in self.result.columns.iter().enumerate() {
             let name = match edit.columns.get(col) {
                 Some(Some(name)) => name,
@@ -3279,6 +3300,9 @@ impl ResultGrid {
                 return false;
             };
             cells.push(fetched.get(at).map(str::to_owned));
+            if let Some(read_types) = read_types {
+                types.push(read_types[at]);
+            }
         }
         if matches!(edit.row_match, db::RowMatch::EveryColumn { .. }) {
             let as_sent = cells.iter().enumerate().all(|(col, cell)| {
@@ -3299,7 +3323,7 @@ impl ResultGrid {
             }
         }
         match db::Row::try_from(cells) {
-            Ok(placed) => self.replace_row(row, placed),
+            Ok(placed) => self.replace_row_with_types(row, placed, types),
             Err(_) => false,
         }
     }
@@ -6303,6 +6327,110 @@ mod tests {
         assert!(grid.set_pending(0, 0, value("9")));
         let next = grid.pending_row(0).expect("row 0 is edited");
         assert_eq!(next.keys, vec![("id".to_string(), "1".to_string())]);
+    }
+
+    #[test]
+    fn a_document_read_back_puts_an_explicit_null_in_json() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: ["_id", "extra", "payload"].map(column).into(),
+                rows: vec![
+                    db::Row::new([Some("1"), None, Some("7")]).unwrap(),
+                    db::Row::new([Some("2"), None, Some("7")]).unwrap(),
+                ],
+                cell_types: vec![
+                    vec!["int", db::MISSING, "long"],
+                    vec!["int", db::MISSING, "string"],
+                ],
+                edit: Some(EditTarget {
+                    columns: vec![
+                        Some("_id".into()),
+                        Some("extra".into()),
+                        Some("payload".into()),
+                    ],
+                    keys: vec![0],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Mode::ReadWrite,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let json = |grid: &ResultGrid| {
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap()
+        };
+        let revision = grid.fetched_revision();
+        let before = serde_json::json!([
+            {"_id": 1, "payload": {"$numberLong": "7"}},
+            {"_id": 2, "payload": "7"}
+        ]);
+        assert_eq!(grid.cell_type(0, 1), Some(db::MISSING));
+        assert_eq!(json(&grid), before);
+
+        let sent = [(1, NewValue::Null)];
+        let short = QueryResult {
+            columns: ["_id", "extra"].map(column).into(),
+            rows: vec![db::Row::new([Some("1"), None]).unwrap()],
+            cell_types: vec![vec!["int", "null"]],
+            ..Default::default()
+        };
+        assert!(!grid.place_read_back(0, &short, &sent));
+        assert_eq!(json(&grid), before);
+        assert_eq!(grid.fetched_revision(), revision);
+
+        let read = QueryResult {
+            columns: ["_id", "payload", "extra"].map(column).into(),
+            rows: vec![db::Row::new([Some("1"), Some("7"), None]).unwrap()],
+            cell_types: vec![vec!["int", "long", "null"]],
+            ..Default::default()
+        };
+        assert!(grid.place_read_back(0, &read, &sent));
+
+        assert_eq!(
+            json(&grid),
+            serde_json::json!([
+                {"_id": 1, "extra": null, "payload": {"$numberLong": "7"}},
+                {"_id": 2, "payload": "7"}
+            ])
+        );
+        assert_eq!(grid.cell_type(0, 1), Some("null"));
+        assert_eq!(grid.fetched_revision(), (revision.0, revision.1 + 1));
+    }
+
+    #[test]
+    fn a_typed_read_back_can_land_in_a_grid_without_cell_types() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![typed("_id", "int"), typed("payload", "string")],
+                rows: vec![
+                    db::Row::new([Some("1"), Some("7")]).unwrap(),
+                    db::Row::new([Some("2"), Some("8")]).unwrap(),
+                ],
+                edit: Some(EditTarget {
+                    columns: vec![Some("_id".into()), Some("payload".into())],
+                    keys: vec![0],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Mode::ReadWrite,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let read = QueryResult {
+            columns: ["_id", "payload"].map(column).into(),
+            rows: vec![db::Row::new([Some("2"), Some("9")]).unwrap()],
+            cell_types: vec![vec!["int", "long"]],
+            ..Default::default()
+        };
+        assert!(grid.place_read_back(1, &read, &[(1, value("9"))]));
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([
+                {"_id": 1, "payload": "7"},
+                {"_id": 2, "payload": {"$numberLong": "9"}}
+            ])
+        );
     }
 
     #[test]
