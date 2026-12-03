@@ -35,7 +35,7 @@ use super::{
     ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
-    optional_cell, plain_error, required_cell,
+    optional_cell, plain_error, required_cell, schema_literals,
 };
 
 /// Without this the driver waits out the OS SYN retry budget, so a host that
@@ -427,10 +427,11 @@ const CONSTRAINT_COLUMNS_SQL: &str = "COALESCE((
       AND key_column.TABLE_NAME = table_constraint.TABLE_NAME
 ), '')";
 
-// The ER diagram's three reads, each over a whole database. A table with no
+// The ER diagram's three reads, each over whole databases. A table with no
 // columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
-SELECT base_table.TABLE_NAME AS table_name,
+SELECT base_table.TABLE_SCHEMA AS table_schema,
+       base_table.TABLE_NAME AS table_name,
        column_entry.COLUMN_NAME AS column_name,
        column_entry.COLUMN_TYPE AS data_type,
        CASE column_entry.IS_NULLABLE WHEN 'YES' THEN 'yes' ELSE 'no' END AS nullable
@@ -438,21 +439,22 @@ FROM information_schema.TABLES AS base_table
 LEFT JOIN information_schema.COLUMNS AS column_entry
     ON column_entry.TABLE_SCHEMA = base_table.TABLE_SCHEMA
     AND column_entry.TABLE_NAME = base_table.TABLE_NAME
-WHERE base_table.TABLE_SCHEMA = {schema}
+WHERE base_table.TABLE_SCHEMA IN ({schemas})
   AND base_table.TABLE_TYPE IN {stored}
-ORDER BY base_table.TABLE_NAME, column_entry.ORDINAL_POSITION
+ORDER BY base_table.TABLE_SCHEMA, base_table.TABLE_NAME, column_entry.ORDINAL_POSITION
 ";
 
 // A functional part (no `COLUMN_NAME`) leaves the columns not unique in
 // themselves. A prefix part (`SUB_PART`) does not: equal values have equal
 // prefixes, so the full columns are unique too.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
-SELECT statistic.TABLE_NAME AS table_name,
+SELECT statistic.TABLE_SCHEMA AS table_schema,
+       statistic.TABLE_NAME AS table_name,
        statistic.INDEX_NAME AS constraint_name,
        statistic.COLUMN_NAME AS column_name,
        CASE WHEN statistic.INDEX_NAME = 'PRIMARY' THEN 'primary' ELSE 'unique' END AS key_kind
 FROM information_schema.STATISTICS AS statistic
-WHERE statistic.TABLE_SCHEMA = {schema}
+WHERE statistic.TABLE_SCHEMA IN ({schemas})
   AND statistic.NON_UNIQUE = 0
   AND NOT EXISTS (
       SELECT 1
@@ -462,20 +464,21 @@ WHERE statistic.TABLE_SCHEMA = {schema}
         AND part.INDEX_NAME = statistic.INDEX_NAME
         AND part.COLUMN_NAME IS NULL
   )
-ORDER BY statistic.TABLE_NAME, statistic.INDEX_NAME, statistic.SEQ_IN_INDEX
+ORDER BY statistic.TABLE_SCHEMA, statistic.TABLE_NAME, statistic.INDEX_NAME, statistic.SEQ_IN_INDEX
 ";
 
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
-SELECT TABLE_NAME AS table_name,
+SELECT TABLE_SCHEMA AS table_schema,
+       TABLE_NAME AS table_name,
        CONSTRAINT_NAME AS constraint_name,
        COLUMN_NAME AS column_name,
        REFERENCED_TABLE_SCHEMA AS referenced_schema,
        REFERENCED_TABLE_NAME AS referenced_table,
        REFERENCED_COLUMN_NAME AS referenced_column
 FROM information_schema.KEY_COLUMN_USAGE
-WHERE TABLE_SCHEMA = {schema}
+WHERE TABLE_SCHEMA IN ({schemas})
   AND REFERENCED_TABLE_NAME IS NOT NULL
-ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
+ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
 ";
 
 /// The storage engine of a table whose engine cannot roll back: no row when
@@ -1807,19 +1810,19 @@ impl Connection {
     /// A Cancel stops it before any of its statements as well as during one:
     /// a `KILL QUERY` that reaches the session while it is idle between them
     /// stops nothing, and would let the rest run.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
             let query = |template| {
                 let held = Fetch {
                     held: Some(held),
                     ..Fetch::default()
                 };
-                self.run(&graph_sql(template, schema), false, held, false)
+                self.run(&graph_sql(template, schemas), false, held, false)
             };
             let columns = query(GRAPH_COLUMNS_SQL)?;
             let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
     }
 
@@ -2060,11 +2063,11 @@ fn resolve_edit_target(
     })
 }
 
-fn graph_sql(template: &str, schema: &str) -> String {
-    // The quoted name goes in last: a database may be called `{stored}`.
+fn graph_sql(template: &str, schemas: &[String]) -> String {
+    // The quoted names go in last: a database may be called `{stored}`.
     template
         .replace("{stored}", STORED_TABLES)
-        .replace("{schema}", &Engine::MySql.quote_literal(schema))
+        .replace("{schemas}", &schema_literals(Engine::MySql, schemas))
 }
 
 /// One column of a table as [`EDIT_COLUMNS_SQL`] describes it.
@@ -4423,7 +4426,7 @@ ORDER BY 1, 2
                 .expect("a session should open");
             other.cancel().expect("the cancel should be asked");
             first
-                .schema_graph("dbdelve_dev")
+                .schema_graph(&["dbdelve_dev".into()])
                 .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
         }
     }
@@ -4649,7 +4652,7 @@ ORDER BY 1, 2
         use crate::db::graph::seed;
 
         let graph = live_profile(engine)
-            .schema_graph("dbdelve_dev")
+            .schema_graph(&["dbdelve_dev".into()])
             .expect("the graph should read");
 
         assert!(
@@ -4666,9 +4669,13 @@ ORDER BY 1, 2
         );
 
         let archive = live_profile(engine)
-            .schema_graph("dbdelve_archive")
+            .schema_graph(&["dbdelve_archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "dbdelve_dev");
+        let both = live_profile(engine)
+            .schema_graph(&["dbdelve_dev".into(), "dbdelve_archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "dbdelve_dev", "dbdelve_archive");
     }
 
     fn live_a_unique_index_on_a_prefix_makes_its_column_unique(engine: Engine) {
@@ -4681,7 +4688,7 @@ ORDER BY 1, 2
                 Fetch::default(),
             )
             .expect("the fixture table should be created");
-        let graph = connection.schema_graph("dbdelve_dev");
+        let graph = connection.schema_graph(&["dbdelve_dev".into()]);
         connection
             .query("DROP TABLE dbdelve_test_prefix", Fetch::default())
             .expect("the fixture table should be cleaned up");
@@ -4691,7 +4698,7 @@ ORDER BY 1, 2
 
     #[test]
     fn a_schema_named_like_a_placeholder_keeps_its_name_in_the_graph_sql() {
-        let sql = graph_sql(GRAPH_COLUMNS_SQL, "tenant{stored}");
+        let sql = graph_sql(GRAPH_COLUMNS_SQL, &["tenant{stored}".into()]);
         assert!(sql.contains("'tenant{stored}'"), "{sql}");
         assert!(
             sql.contains("IN ('BASE TABLE', 'SYSTEM VERSIONED')"),
@@ -4730,11 +4737,11 @@ ORDER BY 1, 2
             .expect("a side connection should open");
         side.cancel().expect("the KILL QUERY should send");
         let error = side
-            .schema_graph("dbdelve_dev")
+            .schema_graph(&["dbdelve_dev".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
         assert!(
-            side.schema_graph("dbdelve_dev").is_ok(),
+            side.schema_graph(&["dbdelve_dev".into()]).is_ok(),
             "kept for one read"
         );
     }

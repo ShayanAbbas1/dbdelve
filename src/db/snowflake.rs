@@ -17,7 +17,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -26,7 +27,7 @@ use super::{
     CancelToken, Cancelling, Catalog, Column, Databases, DbError, Engine, Fetch, ForeignKey,
     NamedDefinition, QueryResult, RelationKind, Row, RowBuilder, SchemaGraph, Stopped, Structure,
     assemble_catalog, assemble_databases, assemble_schema_graph, assemble_sequences,
-    assemble_structure, plain_error, terminated,
+    assemble_structure, plain_error, schema_literals, terminated,
 };
 
 /// What it takes to reach one database in one Snowflake account.
@@ -1162,9 +1163,11 @@ impl Connection {
         Ok(structure)
     }
 
-    /// Four statements at once: the columns of the schema's tables, and the
-    /// three key `SHOW`s [`Connection::structure`] reads, here over the whole
-    /// schema because that is the one place they already are. A key into
+    /// All at once: the columns of the schemas' tables, and for each schema
+    /// the three key `SHOW`s [`Connection::structure`] reads, here over the
+    /// whole schema because that is the one place they already are. A `SHOW`
+    /// per schema rather than one `IN DATABASE`, which would put every
+    /// schema's keys under the one 10 000-row limit below. A key into
     /// another database is left out, as it is there: a [`GraphKey`] names a
     /// schema and a table, and a profile is bound to one database.
     ///
@@ -1175,48 +1178,66 @@ impl Connection {
     /// columns than that loses some keys, as in `structure`. Not cancellable:
     /// `Cancel` reaches only a statement that registered a handle, and the
     /// catalog's do not.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         let database = self.config.stored_database();
-        let within = Engine::Snowflake.qualified(&database, schema);
-        let [columns, primary, unique, imported] = self.at_once([
+        let mut statements = vec![
             GRAPH_COLUMNS_SQL
                 .replace("{type}", TYPE_SQL)
-                .replace("{schema}", &Engine::Snowflake.quote_literal(schema)),
-            format!("SHOW PRIMARY KEYS IN SCHEMA {within}"),
-            format!("SHOW UNIQUE KEYS IN SCHEMA {within}"),
-            format!("SHOW IMPORTED KEYS IN SCHEMA {within}"),
-        ])?;
+                .replace("{schemas}", &schema_literals(Engine::Snowflake, schemas)),
+        ];
+        for schema in schemas {
+            let within = Engine::Snowflake.qualified(&database, schema);
+            statements.extend([
+                format!("SHOW PRIMARY KEYS IN SCHEMA {within}"),
+                format!("SHOW UNIQUE KEYS IN SCHEMA {within}"),
+                format!("SHOW IMPORTED KEYS IN SCHEMA {within}"),
+            ]);
+        }
+        let results = self.all_at_once(&statements)?;
+        let (columns, shows) = results.split_first().unwrap_or_else(|| unreachable!());
 
         let same_columns = [
             ("table_name", "table_name"),
             ("constraint_name", "constraint_name"),
             ("column_name", "column_name"),
+            ("table_schema", "schema_name"),
         ];
-        let unique_keys = appended(
-            graph_keys(
-                &primary,
+        let mut unique_keys = Vec::new();
+        let mut foreign_keys = Vec::new();
+        for [primary, unique, imported] in shows.as_chunks().0 {
+            unique_keys.push(graph_keys(
+                primary,
                 &same_columns,
                 Some(("key_kind", "primary")),
                 |_| true,
-            )?,
-            graph_keys(&unique, &same_columns, Some(("key_kind", "unique")), |_| {
-                true
-            })?,
-        )?;
-        let foreign_keys = graph_keys(
-            &imported,
-            &[
-                ("table_name", "fk_table_name"),
-                ("constraint_name", "fk_name"),
-                ("column_name", "fk_column_name"),
-                ("referenced_schema", "pk_schema_name"),
-                ("referenced_table", "pk_table_name"),
-                ("referenced_column", "pk_column_name"),
-            ],
-            None,
-            |row| shown(&imported, row, "pk_database_name") == Some(database.as_str()),
-        )?;
-        assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            )?);
+            unique_keys.push(graph_keys(
+                unique,
+                &same_columns,
+                Some(("key_kind", "unique")),
+                |_| true,
+            )?);
+            foreign_keys.push(graph_keys(
+                imported,
+                &[
+                    ("table_name", "fk_table_name"),
+                    ("constraint_name", "fk_name"),
+                    ("column_name", "fk_column_name"),
+                    ("referenced_schema", "pk_schema_name"),
+                    ("referenced_table", "pk_table_name"),
+                    ("referenced_column", "pk_column_name"),
+                    ("table_schema", "fk_schema_name"),
+                ],
+                None,
+                |row| shown(imported, row, "pk_database_name") == Some(database.as_str()),
+            )?);
+        }
+        assemble_schema_graph(
+            schemas,
+            columns,
+            &all_appended(unique_keys)?,
+            &all_appended(foreign_keys)?,
+        )
     }
 
     /// Named from the database down, like a `SHOW`, so the answer does not
@@ -1273,28 +1294,64 @@ impl Connection {
         &self,
         statements: [String; N],
     ) -> Result<[QueryResult; N], DbError> {
-        let mut results: [Result<QueryResult, DbError>; N] =
-            std::array::from_fn(|_| Ok(QueryResult::default()));
-        std::thread::scope(|scope| {
-            let mut threads = Vec::with_capacity(N);
-            for sql in &statements {
-                let connection = self.clone();
-                threads.push(scope.spawn(move || connection.internal_query(sql)));
-            }
-            for (slot, thread) in results.iter_mut().zip(threads) {
-                *slot = thread.join().unwrap_or_else(|_| {
-                    Err(plain_error("A catalog query did not finish.".to_string()))
-                });
-            }
-        });
+        Ok(self
+            .all_at_once(&statements)?
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()))
+    }
 
-        let mut done = Vec::with_capacity(N);
-        for result in results {
-            done.push(result?);
-        }
-        Ok(done.try_into().unwrap_or_else(|_| unreachable!()))
+    /// [`Self::at_once`] for however many statements there are, no more than
+    /// [`AT_ONCE`] of them in flight: a graph of many schemas asks three
+    /// `SHOW`s of each.
+    fn all_at_once(&self, statements: &[String]) -> Result<Vec<QueryResult>, DbError> {
+        at_most(AT_ONCE, statements.len(), |at| {
+            self.internal_query(&statements[at])
+        })
     }
 }
+
+/// `run` over `0..count` on at most `limit` threads, each answer in its place
+/// and the first error by position winning. An answer is kept as it comes,
+/// so a run that panics loses only its own.
+fn at_most<T: Send>(
+    limit: usize,
+    count: usize,
+    run: impl Fn(usize) -> Result<T, DbError> + Sync,
+) -> Result<Vec<T>, DbError> {
+    let next = AtomicUsize::new(0);
+    let answers: Mutex<Vec<Option<Result<T, DbError>>>> =
+        Mutex::new((0..count).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..count.min(limit))
+            .map(|_| {
+                scope.spawn(|| {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        if at >= count {
+                            return;
+                        }
+                        let answer = run(at);
+                        answers.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(answer);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            // A run that panicked left its place empty, which says so below.
+            let _ = worker.join();
+        }
+    });
+    (answers.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .into_iter()
+        .map(|answer| {
+            answer
+                .unwrap_or_else(|| Err(plain_error("A catalog query did not finish.".to_string())))
+        })
+        .collect()
+}
+
+/// The most statements [`Connection::all_at_once`] keeps in flight.
+const AT_ONCE: usize = 8;
 
 /// Aliased in double quotes throughout: an unquoted alias comes back folded to
 /// upper case, and the assemblers look these names up exactly.
@@ -1382,6 +1439,13 @@ fn appended(mut first: QueryResult, second: QueryResult) -> Result<QueryResult, 
     Ok(first)
 }
 
+/// [`appended`] over any number of results: none is an empty one.
+fn all_appended(results: Vec<QueryResult>) -> Result<QueryResult, DbError> {
+    let mut results = results.into_iter();
+    let first = results.next().unwrap_or_default();
+    results.try_fold(first, appended)
+}
+
 /// The type is spelled the way a result column's is, lower case with its
 /// precision, so a relation reads the same in its Structure tab and its grid.
 const TYPE_SQL: &str = r#"
@@ -1411,7 +1475,8 @@ ORDER BY ORDINAL_POSITION"#;
 /// table with none. External tables are a kind of their own in the catalog and
 /// are not drawn.
 const GRAPH_COLUMNS_SQL: &str = r#"
-SELECT tables.TABLE_NAME AS "table_name",
+SELECT tables.TABLE_SCHEMA AS "table_schema",
+       tables.TABLE_NAME AS "table_name",
        columns.COLUMN_NAME AS "column_name",
        {type} AS "data_type",
        LOWER(columns.IS_NULLABLE) AS "nullable"
@@ -1419,9 +1484,9 @@ FROM INFORMATION_SCHEMA.TABLES AS tables
 LEFT JOIN INFORMATION_SCHEMA.COLUMNS AS columns
        ON columns.TABLE_SCHEMA = tables.TABLE_SCHEMA
       AND columns.TABLE_NAME = tables.TABLE_NAME
-WHERE tables.TABLE_SCHEMA = {schema}
+WHERE tables.TABLE_SCHEMA IN ({schemas})
   AND tables.TABLE_TYPE NOT IN ('VIEW', 'MATERIALIZED VIEW', 'EXTERNAL TABLE')
-ORDER BY tables.TABLE_NAME, columns.ORDINAL_POSITION"#;
+ORDER BY tables.TABLE_SCHEMA, tables.TABLE_NAME, columns.ORDINAL_POSITION"#;
 
 /// A cell of a `SHOW` result by its column's fixed name.
 fn shown<'a>(result: &'a QueryResult, row: &'a Row, name: &str) -> Option<&'a str> {
@@ -2448,6 +2513,16 @@ mod tests {
                  CREATE VIEW DBDELVE_TEST.RECENT AS SELECT * FROM DBDELVE_TEST.ORDERS",
             )
             .expect("the fixture schema is created");
+        // Not `OR REPLACE`: the fixture owns DBDELVE_TEST alone, so an archive
+        // that is already there fails the test here, before anything that
+        // could drop it.
+        connection
+            .query(
+                "CREATE SCHEMA DBDELVE_TEST_ARCHIVE; \
+                 CREATE TABLE DBDELVE_TEST_ARCHIVE.CLOSED_ORDERS (ORDER_ID NUMBER(38,0) NOT NULL \
+                     REFERENCES DBDELVE_TEST.ORDERS (ID))",
+            )
+            .expect("the archive schema is created where none was");
 
         let catalog = connection.catalog().expect("the catalog loads");
         let schema = catalog
@@ -2490,12 +2565,39 @@ mod tests {
         assert_eq!(view.columns.len(), 2);
         assert!(view.constraints.is_empty());
         let graph = connection
-            .schema_graph("DBDELVE_TEST")
+            .schema_graph(&["DBDELVE_TEST".into()])
             .expect("the graph reads");
         assert_eq!(graph.tables.len(), 2, "the view is not drawn");
         assert_eq!(graph.keys.len(), 1);
         assert!(crate::db::graph::seed::column(&graph, "ORDER_LINES", "ORDER_ID").foreign);
         assert!(crate::db::graph::seed::column(&graph, "ORDERS", "ID").unique);
+        // Read alone, the archive's key into DBDELVE_TEST is a stub; read with
+        // it, the key is drawn to ORDERS.
+        let archive = connection
+            .schema_graph(&["DBDELVE_TEST_ARCHIVE".into()])
+            .expect("the graph reads");
+        crate::db::graph::seed::assert_archive_points_at(&archive, "DBDELVE_TEST", "ORDERS");
+        let both = connection
+            .schema_graph(&["DBDELVE_TEST".into(), "DBDELVE_TEST_ARCHIVE".into()])
+            .expect("the graph reads");
+        let at = |schema: &str, name: &str| {
+            (both.tables.iter())
+                .position(|t| t.schema.as_ref() == schema && t.name.as_ref() == name)
+                .expect("drawn") as u32
+        };
+        let closed = at("DBDELVE_TEST_ARCHIVE", "CLOSED_ORDERS");
+        let key = both
+            .keys
+            .iter()
+            .find(|key| key.table == closed)
+            .expect("read");
+        assert_eq!(
+            key.referenced,
+            crate::db::KeyTarget::Table {
+                table: at("DBDELVE_TEST", "ORDERS"),
+                columns: vec![0]
+            }
+        );
         let ddl = connection
             .ddl("DBDELVE_TEST", "ORDERS", super::super::RelationKind::Table)
             .expect("the table's DDL loads");
@@ -2506,7 +2608,7 @@ mod tests {
         assert!(ddl.to_ascii_lowercase().contains("view"), "{ddl}");
 
         connection
-            .query("DROP SCHEMA DBDELVE_TEST")
+            .query("DROP SCHEMA DBDELVE_TEST_ARCHIVE; DROP SCHEMA DBDELVE_TEST")
             .expect("cleaned up");
     }
 
@@ -3739,7 +3841,7 @@ mod tests {
         }
 
         let graph = connected(&mock)
-            .schema_graph("SALES")
+            .schema_graph(&["SALES".into()])
             .expect("the graph reads");
 
         let mut tables: Vec<_> = graph.tables.iter().map(|t| t.name.as_ref()).collect();
@@ -3767,6 +3869,72 @@ mod tests {
         assert!(order_id.primary && order_id.foreign && !order_id.unique && !order_id.nullable);
         assert!(seed::column(&graph, "CUSTOMERS", "ID").unique);
         assert!(!seed::column(&graph, "ORDER_LINES", "LINE_NO").unique);
+    }
+
+    /// However many statements there are, no more than the limit run at
+    /// once, and each answer comes back in its statement's place.
+    #[test]
+    fn statements_at_once_are_bounded_and_answered_in_order() {
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let answers = at_most(AT_ONCE, AT_ONCE * 3, |at| {
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(at * 10)
+        })
+        .unwrap();
+        assert_eq!(
+            answers,
+            (0..AT_ONCE * 3).map(|at| at * 10).collect::<Vec<_>>()
+        );
+        assert!(most.load(Ordering::SeqCst) <= AT_ONCE);
+    }
+
+    /// An error already in is reported, not lost to a later statement on the
+    /// same thread that panics.
+    #[test]
+    fn an_answer_already_in_survives_a_later_panic_on_its_thread() {
+        let error = at_most(1, 2, |at| match at {
+            0 => Err(plain_error("the first statement's own error".into())),
+            _ => panic!("a later statement panics"),
+        })
+        .map(|_: Vec<()>| ())
+        .unwrap_err();
+        assert_eq!(error.message, "the first statement's own error");
+    }
+
+    /// Each schema has its own three `SHOW`s: a second, empty one asked for
+    /// beside `SALES` adds nothing, and leaves `SALES` read as it is alone.
+    #[test]
+    fn a_schema_graph_of_two_schemas_asks_each_its_own_keys() {
+        let mock = Mock::start();
+        mock.on_statement(
+            "",
+            "INFORMATION_SCHEMA.TABLES AS tables",
+            [Response::fixture(200, "graph_columns_SALES.json")],
+        );
+        for (schema, primary, unique, imported) in [
+            ("SALES", "show_primary", "show_unique", "show_imported"),
+            ("EMPTY", "show_unique", "show_unique", "show_unique"),
+        ] {
+            let within = format!("IN SCHEMA \"DBDELVE_TEST\".\"{schema}\"");
+            for (show, name) in [
+                ("PRIMARY", primary),
+                ("UNIQUE", unique),
+                ("IMPORTED", imported),
+            ] {
+                mock.on_statement(
+                    "",
+                    &format!("SHOW {show} KEYS {within}"),
+                    [Response::fixture(200, &format!("{name}.json"))],
+                );
+            }
+        }
+        let connection = connected(&mock);
+        let alone = connection.schema_graph(&["SALES".into()]).unwrap();
+        let both = (connection.schema_graph(&["SALES".into(), "EMPTY".into()])).unwrap();
+        assert_eq!(both.schemas, ["SALES", "EMPTY"]);
+        assert_eq!((both.tables, both.keys), (alone.tables, alone.keys));
     }
 
     #[test]

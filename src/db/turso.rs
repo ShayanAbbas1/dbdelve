@@ -288,8 +288,8 @@ impl Connection {
         self.schema().ddl(schema, relation)
     }
 
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
-        self.schema().schema_graph(schema)
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        self.schema().schema_graph(schemas)
     }
 }
 
@@ -338,15 +338,98 @@ mod tests {
     #[test]
     fn a_schema_graph_reads_keys_through_the_pragma_functions() {
         let graph = memory(crate::db::sqlite::graph_fixture::GRAPH_FIXTURE)
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
         crate::db::sqlite::graph_fixture::assert_graph_fixture(&graph);
+    }
+
+    /// Turso's pragma functions take no schema and read `temp` first, so a
+    /// `temp` view or table named like a `main` table would answer for it.
+    /// Read through the schema-qualified statements, each keeps its own
+    /// columns and keys, and an ordinary index named alike in both is no
+    /// matter.
+    #[test]
+    fn a_graph_reads_each_schemas_own_table_where_temp_names_one_alike() {
+        let graph = memory(
+            "CREATE TABLE main.t (main_id INTEGER PRIMARY KEY, u_id INT REFERENCES u (id));
+             CREATE TABLE main.u (id INTEGER PRIMARY KEY, code TEXT);
+             CREATE UNIQUE INDEX main.u_code ON u (code);
+             CREATE INDEX main.same_idx ON t (u_id);
+             CREATE TEMP VIEW t AS SELECT 'x' AS view_col;
+             CREATE TEMP TABLE u (temp_col TEXT UNIQUE);
+             CREATE INDEX temp.same_idx ON u (temp_col);",
+        )
+        .schema_graph(&["main".into(), "temp".into()])
+        .expect("the graph should read");
+        let read: Vec<_> = (graph.tables.iter())
+            .map(|table| {
+                let columns = (table.columns.iter())
+                    .map(|c| (c.name.to_string(), c.primary, c.unique, c.foreign));
+                let name = format!("{}.{}", table.schema, table.name);
+                (name, columns.collect::<Vec<_>>())
+            })
+            .collect();
+        let column =
+            |name: &str, primary, unique, foreign| (name.to_string(), primary, unique, foreign);
+        assert_eq!(
+            read,
+            [
+                (
+                    "main.t".to_string(),
+                    vec![
+                        column("main_id", true, true, false),
+                        column("u_id", false, false, true)
+                    ]
+                ),
+                (
+                    "main.u".to_string(),
+                    vec![
+                        column("id", true, true, false),
+                        column("code", false, true, false)
+                    ]
+                ),
+                (
+                    "temp.u".to_string(),
+                    vec![column("temp_col", false, true, false)]
+                ),
+            ]
+        );
+        assert_eq!(
+            graph.keys[0].referenced,
+            crate::db::KeyTarget::Table {
+                table: 1,
+                columns: vec![0]
+            }
+        );
+    }
+
+    /// Turso names an automatic index's part in lower case and an expression
+    /// part after its text, so a part is the table's column by `cid` alone.
+    #[test]
+    fn a_graph_reads_unique_index_parts_by_column_number() {
+        let graph = memory(
+            "CREATE TABLE t (\"Mixed\" TEXT UNIQUE, x TEXT, \"lower (x)\" TEXT);
+             CREATE UNIQUE INDEX by_lower ON t (lower(x));",
+        )
+        .schema_graph(&["main".into()])
+        .expect("the graph should read");
+        let columns: Vec<_> = (graph.tables[0].columns.iter())
+            .map(|c| (c.name.to_string(), c.unique))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("Mixed".to_string(), true),
+                ("x".to_string(), false),
+                ("lower (x)".to_string(), false),
+            ]
+        );
     }
 
     #[test]
     fn a_graph_reads_a_descending_integer_key_as_nullable_and_a_key_beside_an_index_named_alike() {
         let graph = memory(crate::db::sqlite::graph_fixture::EDGE_FIXTURE)
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
         crate::db::sqlite::graph_fixture::assert_edge_fixture(&graph);
     }

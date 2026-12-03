@@ -25,8 +25,8 @@ use super::{
     SchemaGraph, Sending, Sequences, ServerConfig, Sizes, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, create_table,
-    non_utf8_error, optional_cell, plain_error, required_cell, split_foreign_keys, terminated,
-    time_zone_statement,
+    non_utf8_error, optional_cell, plain_error, required_cell, schema_literals, split_foreign_keys,
+    terminated, time_zone_statement,
 };
 
 mod pgpass;
@@ -400,12 +400,13 @@ WHERE referenced_namespace.nspname = {schema}
 ORDER BY namespace.nspname, class.relname, table_constraint.conname, key.key_position
 ";
 
-// The ER diagram's three reads, each over a whole schema. A diagram draws base
+// The ER diagram's three reads, each over whole schemas. A diagram draws base
 // tables, so partitions (`relispartition`) are left out wherever a table is
 // named: they are folded into the parent the diagram draws instead. A table
 // with no columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     attribute.attname AS column_name,
     pg_catalog.format_type(attribute.atttypid, attribute.atttypmod) AS data_type,
@@ -417,10 +418,10 @@ LEFT JOIN pg_catalog.pg_attribute AS attribute
     ON attribute.attrelid = class.oid
     AND attribute.attnum > 0
     AND NOT attribute.attisdropped
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND class.relkind IN ('r', 'p')
     AND NOT class.relispartition
-ORDER BY class.relname, attribute.attnum
+ORDER BY namespace.nspname, class.relname, attribute.attnum
 ";
 
 // From the indexes rather than the constraints, because a unique index makes a
@@ -429,6 +430,7 @@ ORDER BY class.relname, attribute.attnum
 // `indnkeyatts` are `INCLUDE`d, not key.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     index_class.relname AS constraint_name,
     attribute.attname AS column_name,
@@ -444,14 +446,14 @@ CROSS JOIN LATERAL generate_series(0, index_entry.indnkeyatts - 1) AS key(positi
 JOIN pg_catalog.pg_attribute AS attribute
     ON attribute.attrelid = class.oid
     AND attribute.attnum = index_entry.indkey[key.position]
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND class.relkind IN ('r', 'p')
     AND NOT class.relispartition
     AND index_entry.indisunique
     AND index_entry.indisvalid
     AND index_entry.indpred IS NULL
     AND index_entry.indexprs IS NULL
-ORDER BY class.relname, index_class.relname, key.position
+ORDER BY namespace.nspname, class.relname, index_class.relname, key.position
 ";
 
 // `conparentid = 0` keeps a key declared on a partitioned table to the one row
@@ -463,6 +465,7 @@ ORDER BY class.relname, index_class.relname, key.position
 // some of its rows. Drawing it there, marked as partial, is the upgrade.
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     table_constraint.conname AS constraint_name,
     source_attribute.attname AS column_name,
@@ -486,12 +489,12 @@ JOIN pg_catalog.pg_attribute AS source_attribute
 JOIN pg_catalog.pg_attribute AS referenced_attribute
     ON referenced_attribute.attrelid = table_constraint.confrelid
     AND referenced_attribute.attnum = key.referenced_attnum
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND table_constraint.contype = 'f'
     AND table_constraint.conparentid = 0
     AND NOT class.relispartition
     AND NOT referenced_class.relispartition
-ORDER BY class.relname, table_constraint.conname, key.key_position
+ORDER BY namespace.nspname, class.relname, table_constraint.conname, key.key_position
 ";
 
 // Keyed by oid rather than by name: two schemas can hold a table of the same
@@ -2085,19 +2088,23 @@ impl Connection {
     /// A Cancel stops it before any of its statements as well as during one:
     /// one that reaches the session while it is idle between them is dropped
     /// by the server, and would let the rest run.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
-            let query = |template| {
+            let query = |template: &str| {
                 let held = Fetch {
                     held: Some(held),
                     ..Fetch::default()
                 };
-                self.run(&schema_sql(template, schema), false, held, None)
+                let sql = template.replace(
+                    "{schemas}",
+                    &schema_literals(super::Engine::Postgres, schemas),
+                );
+                self.run(&sql, false, held, None)
             };
             let columns = query(GRAPH_COLUMNS_SQL)?;
             let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
     }
 
@@ -2933,10 +2940,6 @@ fn resolve_edit_target(probed: &[ProbedColumn], table: &KeyedTable) -> Option<Ed
         keys,
         ..Default::default()
     })
-}
-
-fn schema_sql(template: &str, schema: &str) -> String {
-    template.replace("{schema}", &super::Engine::Postgres.quote_literal(schema))
 }
 
 /// A relation name is user data and can contain a quote.
@@ -6383,7 +6386,7 @@ mod tests {
         use crate::db::graph::seed;
 
         let graph = live_profile()
-            .schema_graph("public")
+            .schema_graph(&["public".into()])
             .expect("the graph should read");
 
         assert!(
@@ -6400,9 +6403,13 @@ mod tests {
         );
 
         let archive = live_profile()
-            .schema_graph("archive")
+            .schema_graph(&["archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "public");
+        let both = live_profile()
+            .schema_graph(&["public".into(), "archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "public", "archive");
     }
 
     #[test]
@@ -6416,7 +6423,7 @@ mod tests {
             .expect("a side connection should open");
         side.cancel().expect("the cancel request should send");
         let error = side
-            .schema_graph("public")
+            .schema_graph(&["public".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
         // Not read again here: the server can deliver the cancel request late
@@ -6453,7 +6460,7 @@ mod tests {
             )
             .expect("the dev role is a superuser");
         let reader = super::super::Connection::Postgres(side.clone());
-        let read = std::thread::spawn(move || reader.schema_graph("public"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["public".into()]));
         // Cancelled once it waits on the lock, so the cancel stops a running
         // statement rather than refusing the next one unsent.
         let waiting = format!(
