@@ -7254,6 +7254,54 @@ fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn json_preview_hides_and_refuses_row_imports(cx: &mut TestAppContext) {
+    use crate::actions::{ImportRows, MenuImportRowsFromClipboard};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        open_own_table(&workspace, cx, "birds");
+        let offered = |cx: &mut VisualTestContext| {
+            let labels = palette_listing(&workspace, cx);
+            [
+                workspace.read_with(cx, |workspace, _| workspace.menu_imports_rows),
+                cx.debug_bounds("import-rows").is_some(),
+                labels
+                    .iter()
+                    .any(|label| label == "Import Rows into birds…"),
+                labels
+                    .iter()
+                    .any(|label| label == "Import Rows into birds from Clipboard…"),
+            ]
+        };
+        assert_eq!(offered(cx), [true; 4]);
+
+        click_selector(cx, "json-results");
+        assert_eq!(offered(cx), [false; 4]);
+        cx.dispatch_action(ImportRows);
+        settle(cx);
+        assert!(!cx.did_prompt_for_paths());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("name\nfinch\n".into()));
+        cx.dispatch_action(ImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        cx.dispatch_action(MenuImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        click_selector(cx, "table-results");
+        assert_eq!(offered(cx), [true; 4]);
+        cx.dispatch_action(ImportRows);
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        settle(cx);
+        cx.dispatch_action(MenuImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_palette_switches_who_sorts_the_view(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

@@ -4000,7 +4000,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             if tab.takes_inserts(profile.config.target()) {
                 items.push(command("Insert…", icon::PLUS, Command::NewRow, ROWS));
             }
-            if tab.takes_imports(profile.config.target()) {
+            if workspace.importable_object(cx).is_some() {
                 items.push(command(
                     &format!("Import Rows into {}…", tab.name),
                     icon::PLUS,
