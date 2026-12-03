@@ -1094,7 +1094,7 @@ impl Workspace {
                                     } else {
                                         t.text_muted
                                     })
-                                    .child(text),
+                                    .children(ui::lines(&text)),
                             )
                     })),
             )
@@ -5195,10 +5195,10 @@ fn footer_status(
     test: Option<&ConnectionTest>,
 ) -> Option<(Status, String)> {
     if let Some((status, message)) = notice {
-        return Some((*status, one_line(message)));
+        return Some((*status, message.clone()));
     }
     match (error, test) {
-        (Some(error), _) => Some((Status::Failed, one_line(error))),
+        (Some(error), _) => Some((Status::Failed, error.clone())),
         (None, Some(ConnectionTest::Running(_, _))) => {
             Some((Status::Connecting, "Testing connection…".to_string()))
         }
@@ -5208,7 +5208,7 @@ fn footer_status(
                 .as_ref()
                 .map_or_else(|| "Connection succeeded.".to_string(), Reported::sentence),
         )),
-        (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, one_line(message))),
+        (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, message.clone())),
         (None, None) => None,
     }
 }
@@ -5254,6 +5254,18 @@ mod tests {
         assert_eq!(
             footer_status(None, None, Some(&failed)),
             Some((Status::Failed, "timed out".into()))
+        );
+    }
+
+    #[test]
+    fn a_tunnels_reason_keeps_its_own_line_in_the_footer() {
+        // The shape `proxy::Tunnel::explain` and `ssh::Tunnel::explain` build.
+        let message = "Connection reset by peer (os error 54)\n\
+                       The HTTP proxy 127.0.0.1:58888 refused the username and password (401).";
+        let failed = ConnectionTest::Failed(message.into());
+        assert_eq!(
+            footer_status(None, None, Some(&failed)),
+            Some((Status::Failed, message.into()))
         );
     }
 }
