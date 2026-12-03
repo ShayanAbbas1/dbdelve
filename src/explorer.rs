@@ -581,7 +581,7 @@ pub fn files(
     let items = match children.is_empty() {
         true => Vec::new(),
         false => vec![
-            TreeItem::new(FILES_GROUP, "Files")
+            TreeItem::new(FILES_GROUP, crate::i18n::t("sidebar.files"))
                 .expanded(true)
                 .children(children),
         ],
@@ -1205,7 +1205,7 @@ pub fn shortcuts(
     let mut items = Vec::new();
     if !pinned.is_empty() {
         items.push(
-            TreeItem::new(PINNED_GROUP, "Pinned")
+            TreeItem::new(PINNED_GROUP, crate::i18n::t("sidebar.pinned"))
                 .expanded(true)
                 .children(pinned),
         );
@@ -1403,10 +1403,28 @@ fn relation_item(
     )
 }
 
+fn category_display_label(label: &'static str) -> &'static str {
+    match label {
+        "Tables" => crate::i18n::t("sidebar.tables"),
+        "Partitioned Tables" => crate::i18n::t("sidebar.partitioned_tables"),
+        "Views" => crate::i18n::t("sidebar.views"),
+        "Materialized Views" => crate::i18n::t("sidebar.materialized_views"),
+        "Foreign Tables" => crate::i18n::t("sidebar.foreign_tables"),
+        "Dictionaries" => crate::i18n::t("sidebar.dictionaries"),
+        "Functions" => crate::i18n::t("sidebar.functions"),
+        "Procedures" => crate::i18n::t("sidebar.procedures"),
+        "Sequences" => crate::i18n::t("sidebar.sequences"),
+        other => other,
+    }
+}
+
 fn category(label: &'static str, schema: &str, children: Vec<TreeItem>) -> TreeItem {
-    TreeItem::new(format!("category-{label}-{schema}"), label)
-        .expanded(true)
-        .children(children)
+    TreeItem::new(
+        format!("category-{label}-{schema}"),
+        category_display_label(label),
+    )
+    .expanded(true)
+    .children(children)
 }
 
 pub fn preview_sql(

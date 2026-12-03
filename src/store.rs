@@ -838,6 +838,10 @@ pub struct StoredSettings {
     /// while it is name. A scalar, above the tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_order: Option<String>,
+    /// Display language preference: `auto` (absent), `en` or `zh-CN`.
+    /// Unknown slugs fall back to `auto`. A scalar, above the tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// Keybinding overrides, keyed by the action id in
     /// `keybindings::REGISTRY`. Only the ones a user actually changed --
     /// everything else stays on whatever the running build defaults to.
@@ -5323,6 +5327,7 @@ open_objects = []
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
                 files_order: Some("added".into()),
+                language: Some("zh-CN".into()),
                 custom_keybindings: Some(HashMap::from([(
                     "apply_edits".to_string(),
                     "cmd-shift-s".to_string(),

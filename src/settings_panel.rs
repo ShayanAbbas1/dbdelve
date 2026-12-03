@@ -20,6 +20,7 @@ use crate::{
     actions::LimitTarget,
     channel::Channel,
     fuzzy::{Fuzzy, Query},
+    i18n::{self, Language},
     icons::icon,
     keybindings::{self, KeybindingSpec},
     palette::Mode as PaletteMode,
@@ -56,10 +57,10 @@ impl SettingsTab {
 
     fn name(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Fonts => "Fonts",
-            Self::Keyboard => "Keyboard",
+            Self::General => i18n::t("settings.tab.general"),
+            Self::Appearance => i18n::t("settings.tab.appearance"),
+            Self::Fonts => i18n::t("settings.tab.fonts"),
+            Self::Keyboard => i18n::t("settings.tab.keyboard"),
         }
     }
 
@@ -74,28 +75,19 @@ impl SettingsTab {
 
     fn title(self) -> &'static str {
         match self {
-            Self::General => "Results, sorting and updates",
-            Self::Appearance => "Theme, glass and titlebar",
-            Self::Fonts => "Faces and sizes",
-            Self::Keyboard => "Shortcuts",
+            Self::General => i18n::t("settings.tab.general.title"),
+            Self::Appearance => i18n::t("settings.tab.appearance.title"),
+            Self::Fonts => i18n::t("settings.tab.fonts.title"),
+            Self::Keyboard => i18n::t("settings.tab.keyboard.title"),
         }
     }
 
     fn description(self) -> &'static str {
         match self {
-            Self::General => {
-                "How much a query brings back, how a header click sorts, \
-                 whether DBDelve looks for a new release, and how much it logs."
-            }
-            Self::Appearance => {
-                "What DBDelve looks like, and how much of the desktop shows \
-                 through it."
-            }
-            Self::Fonts => "The chrome, the editor and the grid each have their own face and size.",
-            Self::Keyboard => {
-                "Every action you can bind. A change takes effect the next \
-                 time DBDelve starts."
-            }
+            Self::General => i18n::t("settings.tab.general.description"),
+            Self::Appearance => i18n::t("settings.tab.appearance.description"),
+            Self::Fonts => i18n::t("settings.tab.fonts.description"),
+            Self::Keyboard => i18n::t("settings.tab.keyboard.description"),
         }
     }
 
@@ -109,6 +101,7 @@ impl SettingsTab {
 /// One setting, by what it sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingId {
+    Language,
     RowLimit,
     DefaultSorting,
     DefaultEditMode,
@@ -166,54 +159,53 @@ fn setting_rows() -> Vec<SettingRow> {
     };
     let mut rows = vec![
         row(
+            SettingId::Language,
+            SettingsTab::General,
+            i18n::t("settings.group.language"),
+            i18n::t("settings.row.language.title"),
+            i18n::t("settings.row.language.description"),
+            &[
+                "language", "locale", "i18n", "english", "chinese", "中文", "语言",
+            ],
+        ),
+        row(
             SettingId::RowLimit,
             SettingsTab::General,
-            "Results",
-            "Row limit",
-            "The most rows a new tab keeps from one statement. Tabs already \
-             open keep theirs.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.row_limit.title"),
+            i18n::t("settings.row.row_limit.description"),
             &["rows", "limit", "default", "page"],
         ),
         row(
             SettingId::DefaultSorting,
             SettingsTab::General,
-            "Results",
-            "Default sorting",
-            "How a new tab sorts on a header click. Server runs the query \
-             again, sorted by the database; Client reorders the rows already \
-             loaded, so a table sorts only the page on screen. Tabs already \
-             open keep theirs; each can be switched from its status bar.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.default_sorting.title"),
+            i18n::t("settings.row.default_sorting.description"),
             &["sort", "order", "server", "client"],
         ),
         row(
             SettingId::DefaultEditMode,
             SettingsTab::General,
-            "Results",
-            "Default edit mode",
-            "When a new table tab sends its edits. Classic holds cell edits \
-             until Save, which shows the UPDATE statements first; New row \
-             opens a form and Delete row shows the one DELETE. Draft holds \
-             every edit, added row and deleted row until Apply, which shows \
-             the statements first. Row sends a row's UPDATE when the row is \
-             left or saved, with no dialog. Tabs already open keep theirs; \
-             each can be switched from its status bar.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.default_edit_mode.title"),
+            i18n::t("settings.row.default_edit_mode.description"),
             &["edit", "row", "draft", "classic", "save"],
         ),
         row(
             SettingId::ShowColumnTypes,
             SettingsTab::General,
-            "Results",
-            "Show column types",
-            "Column headers show each column's type beside its name.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.show_column_types.title"),
+            i18n::t("settings.row.show_column_types.description"),
             &["data type", "header", "grid", "label", "hide"],
         ),
         row(
             SettingId::QualifyCompletions,
             SettingsTab::General,
-            "Editor",
-            "Qualify table names",
-            "Completing a table name inserts it with its schema, as \
-             schema.table.",
+            i18n::t("settings.group.editor"),
+            i18n::t("settings.row.qualify_completions.title"),
+            i18n::t("settings.row.qualify_completions.description"),
             &[
                 "autocomplete",
                 "completion",
@@ -225,23 +217,17 @@ fn setting_rows() -> Vec<SettingRow> {
         row(
             SettingId::AliasCompletions,
             SettingsTab::General,
-            "Editor",
-            "Alias tables and suggest joins",
-            "Completing a table after FROM or JOIN adds a short alias, and \
-             after JOIN offers the condition its foreign keys imply.",
+            i18n::t("settings.group.editor"),
+            i18n::t("settings.row.alias_completions.title"),
+            i18n::t("settings.row.alias_completions.description"),
             &["autocomplete", "completion", "alias", "join", "foreign key"],
         ),
         row(
             SettingId::RunUnreadable,
             SettingsTab::General,
-            "Queries",
-            "Run statements DBDelve can't parse",
-            "Runs a statement DBDelve can't parse without asking first. \
-             DBDelve can't tell whether such a statement reads, writes or \
-             drops, so it can't check it against the connection's mode: in \
-             Read-write or Full, that includes writes and drops. Where nothing \
-             on the server holds a connection to Read-only, it still asks to \
-             switch to Read-write.",
+            i18n::t("settings.group.queries"),
+            i18n::t("settings.row.run_unreadable.title"),
+            i18n::t("settings.row.run_unreadable.description"),
             &[
                 "parse",
                 "unparseable",
@@ -255,27 +241,25 @@ fn setting_rows() -> Vec<SettingRow> {
         row(
             SettingId::SidebarEveryConnection,
             SettingsTab::General,
-            "Sidebar",
-            "Every connection in the sidebar",
-            "List every connection as a tree under its project. Off, the \
-             sidebar shows the connection in front.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_every_connection.title"),
+            i18n::t("settings.row.sidebar_every_connection.description"),
             &["sidebar", "tree", "connections", "project", "explorer"],
         ),
         row(
             SettingId::SidebarCurrentProject,
             SettingsTab::General,
-            "Sidebar",
-            "Only the current project",
-            "List only the connections of the project in front.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_current_project.title"),
+            i18n::t("settings.row.sidebar_current_project.description"),
             &["sidebar", "tree", "connections", "project", "explorer"],
         ),
         row(
             SettingId::SidebarDensity,
             SettingsTab::General,
-            "Sidebar",
-            "Density",
-            "How tall the rows of the connections tree are. The tree for the \
-             connection in front keeps its own.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_density.title"),
+            i18n::t("settings.row.sidebar_density.description"),
             &[
                 "sidebar",
                 "tree",
@@ -288,40 +272,33 @@ fn setting_rows() -> Vec<SettingRow> {
         row(
             SettingId::SidebarShowHost,
             SettingsTab::General,
-            "Sidebar",
-            "Show host",
-            "Connection rows show the host and port, or the file path.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_show_host.title"),
+            i18n::t("settings.row.sidebar_show_host.description"),
             &["sidebar", "tree", "endpoint", "address", "port", "path"],
         ),
         row(
             SettingId::SidebarShowSizes,
             SettingsTab::General,
-            "Sidebar",
-            "Show sizes",
-            "Rows show each table's size on disk, in this tree and in the tree \
-             for the connection in front. Off, DBDelve does not read sizes at \
-             all.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_show_sizes.title"),
+            i18n::t("settings.row.sidebar_show_sizes.description"),
             &["sidebar", "tree", "bytes", "disk", "statistics"],
         ),
         row(
             SettingId::CheckForUpdates,
             SettingsTab::General,
-            "Updates",
-            "Check for updates",
-            "One request to GitHub at launch to see whether a newer release \
-             exists. Nothing is sent about you or your databases.",
+            i18n::t("settings.group.updates"),
+            i18n::t("settings.row.check_for_updates.title"),
+            i18n::t("settings.row.check_for_updates.description"),
             &["update", "release", "version", "github"],
         ),
         row(
             SettingId::VerboseLogging,
             SettingsTab::General,
-            "Diagnostics",
-            "Verbose logging",
-            "Adds hostnames, database names, connection errors (which \
-             can include the username) and database drivers' own messages \
-             to the log, from the moment it is switched on. Driver messages \
-             aren't filtered and can contain anything the server sends. \
-             Open Logs Folder in the Help menu shows the files.",
+            i18n::t("settings.group.diagnostics"),
+            i18n::t("settings.row.verbose_logging.title"),
+            i18n::t("settings.row.verbose_logging.description"),
             &[
                 "log",
                 "logs",
@@ -335,11 +312,9 @@ fn setting_rows() -> Vec<SettingRow> {
         row(
             SettingId::ImportFromStable,
             SettingsTab::General,
-            "Data",
-            "Import from DBDelve",
-            "Replaces DBDelve Nightly's connections, saved passwords, queries \
-             and settings with DBDelve's, then restarts. What is here now is \
-             kept in a folder beside it.",
+            i18n::t("settings.group.data"),
+            i18n::t("settings.row.import_from_stable.title"),
+            i18n::t("settings.row.import_from_stable.description"),
             &[
                 "import",
                 "stable",
@@ -353,75 +328,73 @@ fn setting_rows() -> Vec<SettingRow> {
         row(
             SettingId::MatchSystemAppearance,
             SettingsTab::Appearance,
-            "Theme",
-            "Match system appearance",
-            "Switch themes when the system turns light or dark.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.match_system_appearance.title"),
+            i18n::t("settings.row.match_system_appearance.description"),
             &["auto", "automatic", "follow", "mode", "dark", "light", "os"],
         ),
         row(
             SettingId::Theme,
             SettingsTab::Appearance,
-            "Theme",
-            "Theme",
-            "Moving through the list previews each theme.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.theme.title"),
+            i18n::t("settings.row.theme.description"),
             &["color", "colour", "dark", "light"],
         ),
         row(
             SettingId::SystemTheme(Appearance::Light),
             SettingsTab::Appearance,
-            "Theme",
-            Appearance::Light.theme_label(),
-            "Used while the system is light.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.light_theme.title"),
+            i18n::t("settings.row.light_theme.description"),
             &["color", "colour", "system", "appearance"],
         ),
         row(
             SettingId::SystemTheme(Appearance::Dark),
             SettingsTab::Appearance,
-            "Theme",
-            Appearance::Dark.theme_label(),
-            "Used while the system is dark.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.dark_theme.title"),
+            i18n::t("settings.row.dark_theme.description"),
             &["color", "colour", "system", "appearance"],
         ),
         row(
             SettingId::Opacity,
             SettingsTab::Appearance,
-            "Theme",
-            "Opacity",
-            "Everything else is relative to this. The chrome, the editor and \
-             the results grid are tints over the frost set here, so they move \
-             with it rather than being set apiece.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.opacity.title"),
+            i18n::t("settings.row.opacity.description"),
             &["transparency", "translucent", "glass", "frost", "blur"],
         ),
         row(
             SettingId::ColorTitlebar,
             SettingsTab::Appearance,
-            "Window",
-            "Color the titlebar",
-            "Paint the titlebar in the connection's color.",
+            i18n::t("settings.group.window"),
+            i18n::t("settings.row.color_titlebar.title"),
+            i18n::t("settings.row.color_titlebar.description"),
             &["colour", "connection", "band", "tint"],
         ),
         row(
             SettingId::Font(FontSlot::Chrome),
             SettingsTab::Fonts,
-            "Faces",
-            "Chrome",
-            "Sidebar, tabs, titlebar and status bar.",
+            i18n::t("settings.tab.fonts.title"),
+            i18n::t("settings.font.chrome"),
+            i18n::t("settings.font.chrome.description"),
             FONT_KEYWORDS,
         ),
         row(
             SettingId::Font(FontSlot::Editor),
             SettingsTab::Fonts,
-            "Faces",
-            "Editor",
-            "The query buffer and the other views that show code.",
+            i18n::t("settings.tab.fonts.title"),
+            i18n::t("settings.font.editor"),
+            i18n::t("settings.font.editor.description"),
             FONT_KEYWORDS,
         ),
         row(
             SettingId::Font(FontSlot::Grid),
             SettingsTab::Fonts,
-            "Faces",
-            "Grid",
-            "Result cells, their headers and the row inspector.",
+            i18n::t("settings.tab.fonts.title"),
+            i18n::t("settings.font.grid"),
+            i18n::t("settings.font.grid.description"),
             FONT_KEYWORDS,
         ),
     ];
@@ -455,12 +428,14 @@ fn setting_rows() -> Vec<SettingRow> {
 /// A binding's context as the place it works, in words.
 fn keyboard_group(context: Option<&'static str>) -> &'static str {
     match context {
-        None => "Everywhere",
-        Some("Palette > Input") => "Palette",
-        Some("DataTable") => "Results grid",
-        Some("Editor > Input" | "Input && mode == editor") => "Editor",
-        Some("ConnectionForm") => "Connection form",
-        Some("Dialog") => "Dialogs",
+        None => i18n::t("settings.keyboard.group.everywhere"),
+        Some("Palette > Input") => i18n::t("settings.keyboard.group.palette"),
+        Some("DataTable") => i18n::t("settings.keyboard.group.results_grid"),
+        Some("Editor > Input" | "Input && mode == editor") => {
+            i18n::t("settings.keyboard.group.editor")
+        }
+        Some("ConnectionForm") => i18n::t("settings.keyboard.group.connection_form"),
+        Some("Dialog") => i18n::t("settings.keyboard.group.dialogs"),
         Some(other) => other,
     }
 }
@@ -675,8 +650,8 @@ pub(crate) fn render_settings_panel(
 fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> impl IntoElement {
     let tile = layout::chrome(layout::PALETTE_TILE_SIZE);
     let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
-        hint if hint.is_empty() => "Close".to_string(),
-        hint => format!("Close ({hint})"),
+        hint if hint.is_empty() => i18n::t("dialog.close").to_string(),
+        hint => format!("{} ({hint})", i18n::t("dialog.close")),
     };
     div()
         .flex_shrink_0()
@@ -705,7 +680,7 @@ fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -
                 .flex_1()
                 .text_size(px(layout::chrome(layout::TEXT_LG)))
                 .font_weight(FontWeight::MEDIUM)
-                .child("Settings"),
+                .child(i18n::t("settings.title")),
         )
         .child(
             icon_button(
@@ -876,7 +851,10 @@ fn render_row(
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
     let description = row.description.map(|description| {
         if glass_only {
-            SharedString::from(format!("{description} Glass themes only."))
+            SharedString::from(format!(
+                "{description} {}",
+                i18n::t("settings.glass_only_note")
+            ))
         } else if nothing_to_import {
             SharedString::from(format!(
                 "{description} DBDelve has no connections on this computer."
@@ -902,6 +880,25 @@ fn render_control(
 ) -> AnyElement {
     let settings = &workspace.settings;
     match id {
+        SettingId::Language => {
+            let active = settings.language;
+            segmented(t)
+                .children(Language::ALL.map(|language| {
+                    segmented_choice(
+                        ("display-language", language as usize),
+                        language.label(),
+                        language == active,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        move |workspace, _: &ClickEvent, _, cx| {
+                            workspace.set_language(language, cx);
+                        },
+                    ))
+                }))
+                .into_any_element()
+        }
         SettingId::RowLimit => row_limit_menu(
             LimitTarget::Default,
             settings.row_limit,
@@ -916,7 +913,11 @@ fn render_control(
             let client_sort = settings.client_sort;
             segmented(t)
                 .children(
-                    [(false, "Server"), (true, "Client")].map(|(client, label)| {
+                    [
+                        (false, i18n::t("settings.sorting.server")),
+                        (true, i18n::t("settings.sorting.client")),
+                    ]
+                    .map(|(client, label)| {
                         segmented_choice(
                             ("default-sorting", client as usize),
                             label,
@@ -966,7 +967,7 @@ fn render_control(
             .into_any_element(),
         SettingId::ImportFromStable => button(
             "import-from-stable",
-            "Import",
+            i18n::t("settings.button.import"),
             Tone::Quiet,
             Control::Compact,
             t,
@@ -1157,11 +1158,17 @@ fn render_opacity(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) 
                 })),
         )
         .child(
-            button("opacity-reset", "Reset", Tone::Quiet, Control::Compact, t)
-                .disabled(!t.is_glass)
-                .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
-                    workspace.set_opacity(default_opacity, window, cx);
-                })),
+            button(
+                "opacity-reset",
+                i18n::t("settings.button.reset"),
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .disabled(!t.is_glass)
+            .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+                workspace.set_opacity(default_opacity, window, cx);
+            })),
         )
         .into_any_element()
 }
@@ -1267,7 +1274,7 @@ fn render_keybinding(
         return div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.accent)
-            .child("Press any key… (Esc to cancel)")
+            .child(i18n::t("settings.keyboard.press_any_key"))
             .into_any_element();
     }
     let overrides = &workspace.settings.custom_keybindings;
@@ -1276,7 +1283,7 @@ fn render_keybinding(
         div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.text_faint)
-            .child("Unbound")
+            .child(i18n::t("settings.keyboard.unbound"))
     } else {
         div()
             .flex()
@@ -1292,7 +1299,7 @@ fn render_keybinding(
         .child(
             button(
                 SharedString::from(format!("keybind-edit-{id}")),
-                "Edit",
+                i18n::t("settings.keyboard.edit"),
                 Tone::Quiet,
                 Control::Compact,
                 t,
@@ -1304,7 +1311,7 @@ fn render_keybinding(
         .children(overrides.contains_key(id).then(|| {
             button(
                 SharedString::from(format!("keybind-reset-{id}")),
-                "Reset",
+                i18n::t("settings.button.reset"),
                 Tone::Quiet,
                 Control::Compact,
                 t,
@@ -1428,7 +1435,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 24);
+        assert_eq!(found("!keyboard").len(), 25);
     }
 
     #[test]
@@ -1511,5 +1518,12 @@ mod tests {
     fn the_eyebrow_numbers_the_category() {
         assert_eq!(SettingsTab::General.eyebrow(), "01 · GENERAL");
         assert_eq!(SettingsTab::Keyboard.eyebrow(), "04 · KEYBOARD");
+    }
+
+    #[test]
+    fn language_setting_is_found_by_english_and_chinese_keywords() {
+        for word in ["language", "locale", "语言", "中文"] {
+            assert!(found(word).contains(&SettingId::Language), "{word}");
+        }
     }
 }

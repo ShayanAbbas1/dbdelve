@@ -50,6 +50,7 @@ use crate::{
     explorer::{ExplorerTarget, ObjectKind},
     export::{ClipboardFormat, FileAs, Format, RowsAs},
     fuzzy::{Fuzzy, Query},
+    i18n::{self, Language},
     icons::{icon, saved_query_icon},
     import::Source,
     session::{
@@ -110,23 +111,23 @@ impl Scope {
 
     pub fn title(self) -> &'static str {
         match self {
-            Scope::All => "All",
-            Scope::Commands => "Commands",
-            Scope::Objects => "Objects",
-            Scope::Queries => "Queries",
-            Scope::History => "History",
-            Scope::Connections => "Connections",
+            Scope::All => i18n::t("palette.scope.all"),
+            Scope::Commands => i18n::t("palette.scope.commands"),
+            Scope::Objects => i18n::t("palette.scope.objects"),
+            Scope::Queries => i18n::t("palette.scope.queries"),
+            Scope::History => i18n::t("palette.scope.history"),
+            Scope::Connections => i18n::t("palette.scope.connections"),
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
-            Scope::All => "Search commands, tables, queries and connections…",
-            Scope::Commands => "Run a command…",
-            Scope::Objects => "Go to a table, view or routine…",
-            Scope::Queries => "Open a saved query…",
-            Scope::History => "Recall a statement you have run…",
-            Scope::Connections => "Switch to a connection…",
+            Scope::All => i18n::t("palette.placeholder.all"),
+            Scope::Commands => i18n::t("palette.placeholder.commands"),
+            Scope::Objects => i18n::t("palette.placeholder.objects"),
+            Scope::Queries => i18n::t("palette.placeholder.queries"),
+            Scope::History => i18n::t("palette.placeholder.history"),
+            Scope::Connections => i18n::t("palette.placeholder.connections"),
         }
     }
 
@@ -159,6 +160,8 @@ pub enum Mode {
     /// a side, only that side's themes, for the theme worn while the system
     /// is light or dark.
     Theme(Option<Appearance>),
+    /// The display language preference.
+    Language,
     /// Every theme one app has on this machine, or one side's, previewed as
     /// the theme list previews, and imported when confirmed.
     ImportTheme(user::Source, Option<Appearance>),
@@ -225,30 +228,33 @@ impl Mode {
     fn placeholder(self) -> &'static str {
         match self {
             Mode::Search(scope) => scope.placeholder(),
-            Mode::Font(_) => "Pick a font…",
-            Mode::Theme(None) => "Pick a theme…",
-            Mode::Theme(Some(Appearance::Light)) => "Pick a light theme…",
-            Mode::Theme(Some(Appearance::Dark)) => "Pick a dark theme…",
-            Mode::ImportTheme(..) => "Import a theme…",
-            Mode::Database => "Switch database…",
-            Mode::Schema(SchemaPick::Activate) => "Switch schema…",
-            Mode::Schema(SchemaPick::Export) => "Export a schema…",
-            Mode::Columns => "Go to a column…",
-            Mode::RowLimit => "Set the row limit…",
-            Mode::Engine => "Pick an engine…",
-            Mode::ImportProject => "Choose the project they join…",
-            Mode::References => "Open a referencing table…",
-            Mode::ConnectionActions(_) | Mode::ProjectActions(_) => "Pick an action…",
-            Mode::MoveToProject(_) => "Move to a project…",
-            Mode::NameProject(None) => "Name the new project…",
-            Mode::NameProject(Some(_)) => "Rename the project…",
-            Mode::Projects(ProjectVerb::Rename) => "Rename a project…",
-            Mode::Projects(ProjectVerb::Delete) => "Delete a project…",
-            Mode::DeleteQuery => "Delete a saved query…",
-            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
-                "Remove this connection?"
+            Mode::Font(_) => i18n::t("palette.placeholder.font"),
+            Mode::Theme(None) => i18n::t("palette.placeholder.theme"),
+            Mode::Theme(Some(Appearance::Light)) => i18n::t("palette.placeholder.theme_light"),
+            Mode::Theme(Some(Appearance::Dark)) => i18n::t("palette.placeholder.theme_dark"),
+            Mode::Language => i18n::t("palette.placeholder.language"),
+            Mode::ImportTheme(..) => i18n::t("palette.placeholder.import_theme"),
+            Mode::Database => i18n::t("palette.placeholder.database"),
+            Mode::Schema(SchemaPick::Activate) => i18n::t("palette.placeholder.schema_activate"),
+            Mode::Schema(SchemaPick::Export) => i18n::t("palette.placeholder.schema_export"),
+            Mode::Columns => i18n::t("palette.placeholder.columns"),
+            Mode::RowLimit => i18n::t("palette.placeholder.row_limit"),
+            Mode::Engine => i18n::t("palette.placeholder.engine"),
+            Mode::ImportProject => i18n::t("palette.placeholder.import_project"),
+            Mode::References => i18n::t("palette.placeholder.references"),
+            Mode::ConnectionActions(_) | Mode::ProjectActions(_) => {
+                i18n::t("palette.placeholder.actions")
             }
-            Mode::Confirm(Target::Project(_)) => "Delete this project?",
+            Mode::MoveToProject(_) => i18n::t("palette.placeholder.move_to_project"),
+            Mode::NameProject(None) => i18n::t("palette.placeholder.name_project"),
+            Mode::NameProject(Some(_)) => i18n::t("palette.placeholder.rename_project"),
+            Mode::Projects(ProjectVerb::Rename) => i18n::t("palette.placeholder.rename_a_project"),
+            Mode::Projects(ProjectVerb::Delete) => i18n::t("palette.placeholder.delete_a_project"),
+            Mode::DeleteQuery => i18n::t("palette.placeholder.delete_query"),
+            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
+                i18n::t("palette.placeholder.confirm_connection")
+            }
+            Mode::Confirm(Target::Project(_)) => i18n::t("palette.placeholder.confirm_project"),
         }
     }
 
@@ -256,11 +262,12 @@ impl Mode {
     fn title(self) -> &'static str {
         match self {
             Mode::Search(scope) => scope.title(),
-            Mode::Font(FontSlot::Chrome) => "Chrome font",
-            Mode::Font(FontSlot::Editor) => "Editor font",
-            Mode::Font(FontSlot::Grid) => "Grid font",
-            Mode::Theme(None) => "Themes",
+            Mode::Font(FontSlot::Chrome) => i18n::t("settings.font.chrome"),
+            Mode::Font(FontSlot::Editor) => i18n::t("settings.font.editor"),
+            Mode::Font(FontSlot::Grid) => i18n::t("settings.font.grid"),
+            Mode::Theme(None) => i18n::t("settings.group.theme"),
             Mode::Theme(Some(side)) => side.theme_label(),
+            Mode::Language => i18n::t("settings.group.language"),
             Mode::ImportTheme(..) => "Import theme",
             Mode::Database => "Databases",
             Mode::Schema(_) => "Schemas",
@@ -287,15 +294,17 @@ impl Mode {
         match self {
             Mode::Search(Scope::Commands)
             | Mode::ConnectionActions(_)
-            | Mode::ProjectActions(_) => "Run",
-            Mode::Search(Scope::Connections) => "Switch",
-            Mode::Search(_) | Mode::Columns | Mode::References => "Open",
-            Mode::MoveToProject(_) => "Move",
-            Mode::NameProject(None) => "Create",
-            Mode::NameProject(Some(_)) => "Rename",
-            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
-            Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
-            _ => "Select",
+            | Mode::ProjectActions(_) => i18n::t("palette.verb.run"),
+            Mode::Search(Scope::Connections) => i18n::t("palette.verb.switch"),
+            Mode::Search(_) | Mode::Columns | Mode::References => i18n::t("palette.verb.open"),
+            Mode::MoveToProject(_) => i18n::t("palette.verb.move"),
+            Mode::NameProject(None) => i18n::t("palette.verb.create"),
+            Mode::NameProject(Some(_)) => i18n::t("palette.verb.rename"),
+            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
+                i18n::t("palette.verb.remove")
+            }
+            Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => i18n::t("palette.verb.delete"),
+            _ => i18n::t("palette.verb.select"),
         }
     }
 }
@@ -438,6 +447,9 @@ pub enum Command {
     SelectTheme,
     /// For the side a light or dark theme list was opened for, if any.
     SetTheme(Option<Appearance>, Box<Theme>),
+    /// Put the palette back up over the display language list.
+    SelectLanguage,
+    SetLanguage(Language),
     /// Put the palette back up over the themes an app has, to import one.
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
@@ -1257,6 +1269,7 @@ impl Palette {
     ) -> Self {
         let mut items = match (mode, workspace.profile()) {
             (Mode::Theme(side), _) => theme_items(side, picked_theme(workspace, side, cx)),
+            (Mode::Language, _) => language_items(workspace.settings.language),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
             (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
             (Mode::ProjectActions(at), _) => workspace
@@ -2492,7 +2505,9 @@ fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'s
             }
         }
         Some(item) if matches!(item.command, Command::Confirm(Target::Unavailable(_))) => "Remove",
-        Some(item) if matches!(item.command, Command::Disconnect) => "Disconnect",
+        Some(item) if matches!(item.command, Command::Disconnect) => {
+            i18n::t("palette.verb.disconnect")
+        }
         _ => mode.verb(),
     }
 }
@@ -2507,6 +2522,7 @@ fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'s
 pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Option<Mode> {
     match mode {
         Mode::Theme(_)
+        | Mode::Language
         | Mode::ImportTheme(..)
         | Mode::Engine
         | Mode::Font(_)
@@ -3278,6 +3294,26 @@ fn theme_items(side: Option<Appearance>, picked: &str) -> Vec<Item> {
     themes.chain(imports).collect()
 }
 
+fn language_items(current: Language) -> Vec<Item> {
+    Language::ALL
+        .into_iter()
+        .map(|language| {
+            let hint = if language == current {
+                "current"
+            } else {
+                language.hint()
+            };
+            Item::new(
+                language.label(),
+                icon::SETTINGS,
+                Command::SetLanguage(language),
+            )
+            .hint(hint)
+            .group(Group::Named(i18n::t("settings.group.language")))
+        })
+        .collect()
+}
+
 pub(crate) fn listed_imports(
     source: user::Source,
     side: Option<Appearance>,
@@ -3636,20 +3672,28 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
 
 /// The theme and font lists, Settings, and the Help menu's two.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
-    let mut items = vec![with_chord(
+    let mut items = vec![
+        with_chord(
+            command(
+                i18n::t("palette.command.select_theme"),
+                icon::THEME,
+                Command::SelectTheme,
+                APPEARANCE,
+            ),
+            "cycle_theme",
+            overrides,
+        ),
         command(
-            "Select theme…",
-            icon::THEME,
-            Command::SelectTheme,
+            i18n::t("palette.command.select_language"),
+            icon::SETTINGS,
+            Command::SelectLanguage,
             APPEARANCE,
         ),
-        "cycle_theme",
-        overrides,
-    )];
+    ];
     for (label, slot) in [
-        ("Chrome font…", FontSlot::Chrome),
-        ("Editor font…", FontSlot::Editor),
-        ("Grid font…", FontSlot::Grid),
+        (i18n::t("settings.font.chrome"), FontSlot::Chrome),
+        (i18n::t("settings.font.editor"), FontSlot::Editor),
+        (i18n::t("settings.font.grid"), FontSlot::Grid),
     ] {
         items.push(command(
             label,
@@ -3659,7 +3703,12 @@ fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         ));
     }
     items.push(with_chord(
-        command("Settings", icon::SETTINGS, Command::OpenSettings, WINDOW),
+        command(
+            i18n::t("settings.title"),
+            icon::SETTINGS,
+            Command::OpenSettings,
+            WINDOW,
+        ),
         "open_settings",
         overrides,
     ));
@@ -4858,6 +4907,8 @@ fn beside_import(command: &Command) -> bool {
             | Command::RefreshConnection
             | Command::Reconnect
             | Command::SelectTheme
+            | Command::SelectLanguage
+            | Command::SetLanguage(_)
             | Command::PickFont(_)
             | Command::OpenSettings
             | Command::ToggleSidebar

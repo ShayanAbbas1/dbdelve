@@ -37,6 +37,7 @@ mod tab_drag;
 mod views;
 mod workspace;
 
+mod i18n;
 mod icons;
 mod keybindings;
 mod logging;
@@ -259,8 +260,14 @@ fn main() {
             // here, rather than reused from `Workspace::new`'s own read of the
             // same file: nothing here can wait for a window and an entity to
             // exist first.
-            let overrides = store::peek_profiles(&plugins)
-                .and_then(|list| list.settings)
+            let peeked_settings = store::peek_profiles(&plugins).and_then(|list| list.settings);
+            let starting_language = i18n::Language::from_slug(
+                peeked_settings
+                    .as_ref()
+                    .and_then(|settings| settings.language.as_deref()),
+            );
+            i18n::set_language(starting_language);
+            let overrides = peeked_settings
                 .and_then(|settings| settings.custom_keybindings)
                 .unwrap_or_default();
             cx.bind_keys(keybindings::build_bindings(&overrides));
@@ -362,18 +369,18 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
             name: name.into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action(i18n::t("menu.settings"), OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action(format!("Quit {name}"), Quit),
+                MenuItem::action(i18n::tf("menu.quit", &[("app", name)]), Quit),
             ],
         },
         Menu {
-            name: "File".into(),
+            name: i18n::t("menu.file").into(),
             disabled: false,
             items: [
-                MenuItem::action("New Query", NewQuery),
-                MenuItem::action("New Connection", NewConnection),
-                MenuItem::action("New Project", NewProject),
+                MenuItem::action(i18n::t("menu.new_query"), NewQuery),
+                MenuItem::action(i18n::t("menu.new_connection"), NewConnection),
+                MenuItem::action(i18n::t("menu.new_project"), NewProject),
             ]
             .into_iter()
             .chain({
@@ -382,7 +389,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                     .filter(|source| source.found())
                     .map(|source| {
                         MenuItem::action(
-                            format!("Import from {}…", source.label()),
+                            i18n::tf("menu.import_from", &[("source", source.label())]),
                             ImportConnections { source },
                         )
                     })
@@ -393,64 +400,67 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
             .chain(
                 [
                     MenuItem::separator(),
-                    MenuItem::action("Import Rows…", ImportRows),
-                    MenuItem::action("Import Rows from Clipboard…", MenuImportRowsFromClipboard),
+                    MenuItem::action(i18n::t("menu.import_rows"), ImportRows),
+                    MenuItem::action(
+                        i18n::t("menu.import_rows_clipboard"),
+                        MenuImportRowsFromClipboard,
+                    ),
                 ]
                 .into_iter()
                 .filter(|_| imports_rows),
             )
             .chain([
                 MenuItem::separator(),
-                MenuItem::action("Open SQL File…", OpenSqlFiles),
-                MenuItem::action("Save", SaveQuery),
-                MenuItem::action("Save As…", SaveQueryAs),
+                MenuItem::action(i18n::t("menu.open_sql_file"), OpenSqlFiles),
+                MenuItem::action(i18n::t("menu.save"), SaveQuery),
+                MenuItem::action(i18n::t("menu.save_as"), SaveQueryAs),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", CloseTab),
-                MenuItem::action("Close All Tabs", CloseAllTabs),
+                MenuItem::action(i18n::t("menu.close_tab"), CloseTab),
+                MenuItem::action(i18n::t("menu.close_all_tabs"), CloseAllTabs),
                 MenuItem::separator(),
-                MenuItem::action("Disconnect", Disconnect),
+                MenuItem::action(i18n::t("menu.disconnect"), Disconnect),
             ])
             .collect(),
         },
         Menu {
-            name: "Query".into(),
+            name: i18n::t("menu.query").into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Run", RunQuery),
-                MenuItem::action("Cancel", CancelQuery),
+                MenuItem::action(i18n::t("menu.run"), RunQuery),
+                MenuItem::action(i18n::t("menu.cancel"), CancelQuery),
             ],
         },
         Menu {
-            name: "View".into(),
+            name: i18n::t("menu.view").into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Toggle Sidebar", ToggleSidebar),
-                MenuItem::action("Toggle Results", ToggleResults),
-                MenuItem::action("Toggle Row Panel", ToggleRowPanel),
-                MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),
-                MenuItem::action("Toggle Data / Structure", ToggleStructure),
+                MenuItem::action(i18n::t("menu.toggle_sidebar"), ToggleSidebar),
+                MenuItem::action(i18n::t("menu.toggle_results"), ToggleResults),
+                MenuItem::action(i18n::t("menu.toggle_row_panel"), ToggleRowPanel),
+                MenuItem::action(i18n::t("menu.toggle_row_panel_edit_mode"), ToggleRowEdit),
+                MenuItem::action(i18n::t("menu.toggle_data_structure"), ToggleStructure),
                 MenuItem::separator(),
-                MenuItem::action("Zoom In", ZoomEditorIn),
-                MenuItem::action("Zoom Out", ZoomEditorOut),
-                MenuItem::action("Reset Zoom", ResetEditorZoom),
+                MenuItem::action(i18n::t("menu.zoom_in"), ZoomEditorIn),
+                MenuItem::action(i18n::t("menu.zoom_out"), ZoomEditorOut),
+                MenuItem::action(i18n::t("menu.reset_zoom"), ResetEditorZoom),
                 MenuItem::separator(),
-                MenuItem::action("Select Database…", SelectDatabase),
-                MenuItem::action("Select Theme…", SelectTheme),
+                MenuItem::action(i18n::t("menu.select_database"), SelectDatabase),
+                MenuItem::action(i18n::t("menu.select_theme"), SelectTheme),
             ],
         },
     ]
     .into_iter()
     .chain(cfg!(target_os = "macos").then(|| Menu {
-        name: "Window".into(),
+        name: i18n::t("menu.window").into(),
         disabled: false,
-        items: vec![MenuItem::action("Minimize", Minimize)],
+        items: vec![MenuItem::action(i18n::t("menu.minimize"), Minimize)],
     }))
     .chain([Menu {
-        name: "Help".into(),
+        name: i18n::t("menu.help").into(),
         disabled: false,
         items: vec![
-            MenuItem::action("Copy Diagnostics", CopyDiagnostics),
-            MenuItem::action("Open Logs Folder", OpenLogsFolder),
+            MenuItem::action(i18n::t("menu.copy_diagnostics"), CopyDiagnostics),
+            MenuItem::action(i18n::t("menu.open_logs_folder"), OpenLogsFolder),
         ],
     }])
     .collect()

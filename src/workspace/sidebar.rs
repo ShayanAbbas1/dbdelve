@@ -149,7 +149,10 @@ pub(crate) struct ConnectionsSidebar {
 impl ConnectionsSidebar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter loaded objects…"));
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("sidebar.filter_loaded_placeholder"))
+        });
         cx.subscribe(&filter, |workspace, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 workspace.rebuild_connections(cx);

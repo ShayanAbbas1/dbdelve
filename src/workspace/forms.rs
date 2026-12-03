@@ -124,8 +124,8 @@ impl Workspace {
         let target = form.target();
         let brand = theme::engine_brand(target.engine, t, &t.logo_planes());
         let title = match form.name.read(cx).value().trim() {
-            "" if form.editing.is_some() => "Edit connection".to_string(),
-            "" => "New connection".to_string(),
+            "" if form.editing.is_some() => crate::i18n::t("form.edit_connection").to_string(),
+            "" => crate::i18n::t("form.new_connection").to_string(),
             name => name.to_string(),
         };
         let mono = fonts(cx).family(FontSlot::Editor).clone();
@@ -191,7 +191,7 @@ impl Workspace {
                     .px(px(layout::SPACE_SM))
                     .border_1()
                     .border_color(t.border)
-                    .tooltip("Change engine")
+                    .tooltip(crate::i18n::t("form.change_engine"))
                     .child(
                         div()
                             .flex()
@@ -252,8 +252,16 @@ impl Workspace {
                     .into_any_element(),
             );
         }
-        connection
-            .push(field_row("name", "Name", &form.name, bare(&form.name), t).into_any_element());
+        connection.push(
+            field_row(
+                "name",
+                crate::i18n::t("form.name"),
+                &form.name,
+                bare(&form.name),
+                t,
+            )
+            .into_any_element(),
+        );
         match fields {
             // An engine that is a file has no host, no credentials and no
             // transport, so those fields are absent rather than present and
@@ -262,7 +270,7 @@ impl Workspace {
             Fields::File => connection.push(
                 field_row(
                     "path",
-                    "Database file",
+                    crate::i18n::t("form.database_file"),
                     &form.path,
                     mono_field(&form.path),
                     t,
@@ -275,15 +283,35 @@ impl Workspace {
             // file is the credential.
             Fields::Account => {
                 for (id, label, input, monospace) in [
-                    ("account", "Account", &form.account, false),
-                    ("user", "User", &form.user, false),
-                    ("private-key", "Private key file", &form.private_key, true),
-                    ("database", "Database", &form.database, false),
-                    ("warehouse", "Warehouse", &form.warehouse, false),
-                    ("role", "Role", &form.role, false),
+                    (
+                        "account",
+                        crate::i18n::t("form.account"),
+                        &form.account,
+                        false,
+                    ),
+                    ("user", crate::i18n::t("form.user"), &form.user, false),
+                    (
+                        "private-key",
+                        crate::i18n::t("form.private_key_file"),
+                        &form.private_key,
+                        true,
+                    ),
+                    (
+                        "database",
+                        crate::i18n::t("form.database"),
+                        &form.database,
+                        false,
+                    ),
+                    (
+                        "warehouse",
+                        crate::i18n::t("form.warehouse"),
+                        &form.warehouse,
+                        false,
+                    ),
+                    ("role", crate::i18n::t("form.role"), &form.role, false),
                     // Last, because it is nearly always blank: the account
                     // names its own host.
-                    ("host", "Host", &form.host, false),
+                    ("host", crate::i18n::t("form.host"), &form.host, false),
                 ] {
                     let control = if monospace {
                         mono_field(input)
@@ -304,14 +332,20 @@ impl Workspace {
                 // own.
                 let srv = form.srv && form.engine.resolves_srv();
                 connection.push(
-                    field_row("host", "Host", &form.host, bare(&form.host), t)
-                        .when(!srv, |row| row.child(port_field(&form.port, t)))
-                        .into_any_element(),
+                    field_row(
+                        "host",
+                        crate::i18n::t("form.host"),
+                        &form.host,
+                        bare(&form.host),
+                        t,
+                    )
+                    .when(!srv, |row| row.child(port_field(&form.port, t)))
+                    .into_any_element(),
                 );
                 if form.engine.resolves_srv() {
                     connection.push(
                         ui::option_row(
-                            "SRV host",
+                            crate::i18n::t("form.srv_host"),
                             Some("The host is a DNS name whose records list the servers (mongodb+srv).".into()),
                             ui::switch("srv-host", form.srv, t).on_click(cx.listener(
                                 |workspace, _, window, cx| {
@@ -341,13 +375,25 @@ impl Workspace {
                     [
                         field_row(
                             "database",
-                            "Database",
+                            crate::i18n::t("form.database"),
                             &form.database,
                             bare(&form.database),
                             t,
                         ),
-                        field_row("user", "User", &form.user, bare(&form.user), t),
-                        field_row("password", "Password", &form.password, password_input, t),
+                        field_row(
+                            "user",
+                            crate::i18n::t("form.user"),
+                            &form.user,
+                            bare(&form.user),
+                            t,
+                        ),
+                        field_row(
+                            "password",
+                            crate::i18n::t("form.password"),
+                            &form.password,
+                            password_input,
+                            t,
+                        ),
                     ]
                     .map(IntoElement::into_any_element),
                 );
@@ -357,7 +403,7 @@ impl Workspace {
                     connection.push(
                         field_row(
                             "password-command",
-                            "Password command",
+                            crate::i18n::t("form.password_command"),
                             &form.password_command,
                             mono_field(&form.password_command),
                             t,
@@ -366,7 +412,7 @@ impl Workspace {
                     );
                     connection.push(
                         ui::option_row(
-                            "Expires after",
+                            crate::i18n::t("form.expires_after"),
                             Some(
                                 "How long the command's password is reused for. 0 runs it \
                                  at every login."
@@ -380,15 +426,21 @@ impl Workspace {
                 }
                 if form.engine.takes_service() {
                     connection.push(
-                        field_row("service", "Service", &form.service, bare(&form.service), t)
-                            .into_any_element(),
+                        field_row(
+                            "service",
+                            crate::i18n::t("form.service"),
+                            &form.service,
+                            bare(&form.service),
+                            t,
+                        )
+                        .into_any_element(),
                     );
                 }
                 if form.engine.takes_options() {
                     connection.push(
                         field_row(
                             "options",
-                            "Options",
+                            crate::i18n::t("form.options"),
                             &form.options,
                             mono_field(&form.options),
                             t,
@@ -403,7 +455,7 @@ impl Workspace {
                 connection.push(
                     field_row(
                         "connection",
-                        "Connection",
+                        crate::i18n::t("form.connection_string"),
                         &form.connection,
                         mono_field(&form.connection),
                         t,
@@ -429,10 +481,16 @@ impl Workspace {
                 }
                 connection.extend(
                     [
-                        field_row("user", "User", &form.user, bare(&form.user), t),
+                        field_row(
+                            "user",
+                            crate::i18n::t("form.user"),
+                            &form.user,
+                            bare(&form.user),
+                            t,
+                        ),
                         field_row(
                             "password",
-                            "Password",
+                            crate::i18n::t("form.password"),
                             &form.password,
                             bare(&form.password).mask_toggle(),
                             t,
@@ -442,7 +500,7 @@ impl Workspace {
                 );
                 connection.push(
                     ui::option_row(
-                        "SQL dialect",
+                        crate::i18n::t("form.sql_dialect"),
                         Some(
                             "How DBDelve writes SQL for this connection: quoting, paging and the \
                              Read-only hold."
@@ -461,7 +519,7 @@ impl Workspace {
         if fields == Fields::Server {
             security.push(
                 ui::option_row(
-                    "Encryption",
+                    crate::i18n::t("form.encryption"),
                     // Five words do not say which ones check who answered,
                     // and that is the whole difference between them.
                     Some(form.encryption_explanation(cx).into()),
@@ -478,7 +536,7 @@ impl Workspace {
                 security.push(
                     field_row(
                         "root-certificate",
-                        "Root certificate",
+                        crate::i18n::t("form.root_certificate"),
                         &form.root_certificate,
                         mono_field(&form.root_certificate),
                         t,
@@ -523,7 +581,7 @@ impl Workspace {
             } else {
                 0
             };
-            let choices = ["None", "SSH", "AWS SSM"]
+            let choices = [crate::i18n::t("form.tunnel_none"), "SSH", "AWS SSM"]
                 .into_iter()
                 .enumerate()
                 .filter(|(index, _)| *index != 2 || form.target().takes_ssm_tunnel())
@@ -561,7 +619,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .child(ui::option_row(
-                        "Tunnel",
+                        crate::i18n::t("form.tunnel"),
                         None,
                         ui::segmented(t).children(choices),
                         t,
@@ -771,7 +829,7 @@ impl Workspace {
         if form.target().takes_startup_script() {
             session.push(
                 ui::stacked_option_row(
-                    "Startup script",
+                    crate::i18n::t("form.startup_script"),
                     Some(
                         "Runs on every session DBDelve opens for this connection, checked \
                          against its access mode first. Stored in profiles.toml as plain \
@@ -796,7 +854,7 @@ impl Workspace {
                 .join(", ");
             session.push(
                 ui::stacked_option_row(
-                    "Driver properties",
+                    crate::i18n::t("form.driver_properties"),
                     Some(
                         format!(
                             "One key = value per line; only {keys} are taken. Applied to \
@@ -831,8 +889,13 @@ impl Workspace {
                     }))
             });
             behaviour.push(
-                ui::option_row("Access", None, ui::segmented(t).children(access), t)
-                    .into_any_element(),
+                ui::option_row(
+                    crate::i18n::t("form.access"),
+                    None,
+                    ui::segmented(t).children(access),
+                    t,
+                )
+                .into_any_element(),
             );
         }
         // The colour only ever labels a connection, so nothing here can make
@@ -852,7 +915,7 @@ impl Workspace {
             });
         behaviour.push(
             ui::option_row(
-                "Color",
+                crate::i18n::t("form.color"),
                 None,
                 div()
                     .flex()
@@ -863,13 +926,20 @@ impl Workspace {
             )
             .into_any_element(),
         );
-        behaviour
-            .push(ui::option_row("Project", None, self.project_dropdown(cx), t).into_any_element());
+        behaviour.push(
+            ui::option_row(
+                crate::i18n::t("form.project"),
+                None,
+                self.project_dropdown(cx),
+                t,
+            )
+            .into_any_element(),
+        );
         // Every engine can stop a statement, and this is the only place a
         // profile has to say for how long.
         behaviour.push(
             ui::option_row(
-                "Statement timeout",
+                crate::i18n::t("form.statement_timeout"),
                 None,
                 seconds_field(&form.statement_timeout, t),
                 t,
@@ -881,7 +951,7 @@ impl Workspace {
         if form.target().keeps_alive() {
             behaviour.push(
                 ui::option_row(
-                    "Keep-alive",
+                    crate::i18n::t("form.keep_alive"),
                     Some(
                         "Pings the connection's open sessions this often so an idle cut-off \
                          between here and the server does not close them. Off when blank."
@@ -896,7 +966,7 @@ impl Workspace {
         // Every engine's connection can be left unused, so every target draws it.
         behaviour.push(
             ui::option_row(
-                "Idle timeout",
+                crate::i18n::t("form.idle_timeout"),
                 Some(
                     "Closes this connection's sessions after this long without use, never \
                      while work is unfinished. Off when blank."
@@ -925,7 +995,7 @@ impl Workspace {
         });
         behaviour.push(
             ui::option_row(
-                "Introspection",
+                crate::i18n::t("form.introspection"),
                 Some(
                     "What a connect reads before the tree is drawn: relations always, then \
                      routines and sequences, then table sizes while Show sizes is on."
@@ -955,14 +1025,17 @@ impl Workspace {
             .gap(px(layout::FORM_SECTION_GAP))
             .px(px(layout::FORM_PADDING))
             .pb(px(layout::FORM_PADDING))
-            .child(section("Connection", connection))
+            .child(section(
+                crate::i18n::t("form.section.connection"),
+                connection,
+            ))
             .when(!security.is_empty(), |body| {
-                body.child(section("Security", security))
+                body.child(section(crate::i18n::t("form.section.security"), security))
             })
             .when(!session.is_empty(), |body| {
-                body.child(section("Session", session))
+                body.child(section(crate::i18n::t("form.section.session"), session))
             })
-            .child(section("Behaviour", behaviour))
+            .child(section(crate::i18n::t("form.section.behaviour"), behaviour))
     }
 
     /// Test and what it last said, then the way out and the way in.
@@ -974,9 +1047,9 @@ impl Workspace {
             form.test.as_ref(),
         );
         let commit = if form.editing.is_some() {
-            "Save"
+            crate::i18n::t("form.save")
         } else {
-            "Connect"
+            crate::i18n::t("form.connect")
         };
         div()
             .flex_shrink_0()
@@ -988,10 +1061,16 @@ impl Workspace {
             .border_t_1()
             .border_color(t.border)
             .child(
-                button("test-connection", "Test", Tone::Quiet, Control::Standard, t)
-                    .border_1()
-                    .border_color(t.border)
-                    .on_click(cx.listener(Self::test_connection)),
+                button(
+                    "test-connection",
+                    crate::i18n::t("form.test_connection"),
+                    Tone::Quiet,
+                    Control::Standard,
+                    t,
+                )
+                .border_1()
+                .border_color(t.border)
+                .on_click(cx.listener(Self::test_connection)),
             )
             .child(
                 div()
@@ -1021,8 +1100,14 @@ impl Workspace {
                     })),
             )
             .child(
-                button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
-                    .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
+                button(
+                    "cancel",
+                    crate::i18n::t("form.cancel"),
+                    Tone::Quiet,
+                    Control::Standard,
+                    t,
+                )
+                .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
                 ui::accent_button("connect", commit, Control::Standard, t, cx)

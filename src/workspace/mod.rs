@@ -136,6 +136,7 @@ pub(crate) struct Settings {
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
+    pub(crate) language: crate::i18n::Language,
 }
 
 impl Settings {
@@ -182,6 +183,7 @@ impl Default for Settings {
             show_sizes: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
+            language: crate::i18n::Language::default(),
         }
     }
 }
@@ -539,7 +541,7 @@ impl Workspace {
     ) -> Self {
         let row_panel_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter columns and values…")
+                .placeholder(crate::i18n::t("row_panel.filter_placeholder"))
                 .clean_on_escape()
         });
         cx.subscribe(
@@ -555,8 +557,10 @@ impl Workspace {
             },
         )
         .detach();
-        let settings_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("settings.search_input_placeholder"))
+        });
         cx.subscribe(&settings_search, |workspace, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 workspace.search_settings(cx);
@@ -565,7 +569,7 @@ impl Workspace {
         .detach();
         let welcome_url = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Paste a connection URL")
+                .placeholder(crate::i18n::t("form.url_placeholder"))
                 .clean_on_escape()
         });
         cx.subscribe_in(
@@ -828,6 +832,9 @@ impl Workspace {
                 ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
+                workspace.settings.language =
+                    crate::i18n::Language::from_slug(stored_settings.language.as_deref());
+                crate::i18n::set_language(workspace.settings.language);
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -1554,6 +1561,25 @@ impl Workspace {
             return;
         }
         self.settings.client_sort = client;
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        crate::i18n::set_language(language);
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
+        let ids: Vec<String> = self
+            .profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect();
+        for id in ids {
+            self.rebuild_explorer(&id, true, cx);
+        }
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -2746,13 +2772,19 @@ impl Render for Workspace {
                         .items_center()
                         .gap(px(layout::SPACE_SM))
                         .child(
-                            button("discard-edits", "Discard", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "discard-edits".into())
-                                .on_click(move |_, window, cx| {
-                                    _ = discard_workspace.update(cx, |workspace, cx| {
-                                        workspace.discard_edits(&DiscardEdits, window, cx);
-                                    });
-                                }),
+                            button(
+                                "discard-edits",
+                                crate::i18n::t("toolbar.discard"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "discard-edits".into())
+                            .on_click(move |_, window, cx| {
+                                _ = discard_workspace.update(cx, |workspace, cx| {
+                                    workspace.discard_edits(&DiscardEdits, window, cx);
+                                });
+                            }),
                         )
                         .child(
                             button(
@@ -3040,7 +3072,7 @@ impl Render for Workspace {
                         Control::Compact,
                         t,
                     )
-                    .tooltip("Settings")
+                    .tooltip(crate::i18n::t("settings.title"))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(OpenSettings), cx);
                     })

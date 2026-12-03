@@ -135,9 +135,9 @@ impl Density {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Density::Compact => "Compact",
-            Density::Standard => "Standard",
-            Density::Comfortable => "Comfortable",
+            Density::Compact => crate::i18n::t("settings.density.compact"),
+            Density::Standard => crate::i18n::t("settings.density.standard"),
+            Density::Comfortable => crate::i18n::t("settings.density.comfortable"),
         }
     }
 
@@ -534,13 +534,13 @@ impl NodeAction {
     /// What a menu and the palette call it.
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            NodeAction::NewQueryHere => "New Query Here",
-            NodeAction::CopyName(_) => "Copy Name",
-            NodeAction::ShowDdl => "Show DDL",
-            NodeAction::ShowGrants => "Show Grants",
-            NodeAction::Refresh => "Refresh",
-            NodeAction::FilterDatabases => "Filter Databases",
-            NodeAction::FilterTables => "Filter Tables",
+            NodeAction::NewQueryHere => crate::i18n::t("sidebar.new_query_here"),
+            NodeAction::CopyName(_) => crate::i18n::t("sidebar.copy_name"),
+            NodeAction::ShowDdl => crate::i18n::t("sidebar.show_ddl"),
+            NodeAction::ShowGrants => crate::i18n::t("sidebar.show_grants"),
+            NodeAction::Refresh => crate::i18n::t("sidebar.refresh"),
+            NodeAction::FilterDatabases => crate::i18n::t("sidebar.filter_databases"),
+            NodeAction::FilterTables => crate::i18n::t("sidebar.filter_tables"),
         }
     }
 }
@@ -639,12 +639,12 @@ impl SelectionAction {
     /// What a menu and the palette call it.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            SelectionAction::OpenAll => "Open All",
-            SelectionAction::CopyNames => "Copy Names",
-            SelectionAction::CopyDdl => "Copy DDL",
-            SelectionAction::ShowDdl => "Show DDL",
-            SelectionAction::Pin => "Pin",
-            SelectionAction::Refresh => "Refresh",
+            SelectionAction::OpenAll => crate::i18n::t("sidebar.open_all"),
+            SelectionAction::CopyNames => crate::i18n::t("sidebar.copy_names"),
+            SelectionAction::CopyDdl => crate::i18n::t("sidebar.copy_ddl"),
+            SelectionAction::ShowDdl => crate::i18n::t("sidebar.show_ddl"),
+            SelectionAction::Pin => crate::i18n::t("sidebar.pin"),
+            SelectionAction::Refresh => crate::i18n::t("sidebar.refresh"),
         }
     }
 }

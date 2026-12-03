@@ -3075,9 +3075,9 @@ impl Depth {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Depth::Relations => "Relations",
-            Depth::Routines => "+ Routines",
-            Depth::Sizes => "+ Sizes",
+            Depth::Relations => crate::i18n::t("form.depth.relations"),
+            Depth::Routines => crate::i18n::t("form.depth.routines"),
+            Depth::Sizes => crate::i18n::t("form.depth.sizes"),
         }
     }
 }
@@ -3425,9 +3425,9 @@ impl EditMode {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Classic",
-            Self::Draft => "Draft",
-            Self::Row => "Row",
+            Self::Classic => crate::i18n::t("edit_mode.classic"),
+            Self::Draft => crate::i18n::t("edit_mode.draft"),
+            Self::Row => crate::i18n::t("edit_mode.row"),
         }
     }
 }
