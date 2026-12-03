@@ -6958,6 +6958,7 @@ fn a_command_without_rows_does_not_restore_the_preceding_read(cx: &mut TestAppCo
         workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
         let explained = store::read_grid("e2e", &key).unwrap();
         assert!(explained.plan.is_some());
+        assert_eq!(explained.last_query.as_deref(), Some(read));
 
         workspace.update(cx, |workspace, cx| {
             workspace.execute_sql("select nonexistent from birds".into(), Tab::Query(id), cx);
@@ -6967,6 +6968,18 @@ fn a_command_without_rows_does_not_restore_the_preceding_read(cx: &mut TestAppCo
             assert!(matches!(tab.query, QueryState::Failed(_)));
             assert!(tab.last_query.is_none());
         });
+
+        // The read again, so the command below starts from it rather than
+        // from the failure that already cleared it.
+        run_in_front(&workspace, cx, read);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan.is_some());
+            assert_eq!(tab.last_query.as_deref(), Some(read));
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let reread = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(reread.last_query.as_deref(), Some(read));
+
         run_in_front(&workspace, cx, "update birds set name = 'tit' where id = 2");
         query_tab(&workspace, cx, |tab, _, _| {
             assert!(tab.plan.is_some());
