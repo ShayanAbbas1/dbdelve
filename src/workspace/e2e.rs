@@ -29095,6 +29095,35 @@ fn editing_form_cancels_in_flight_connection_test(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn editing_a_connection_field_clears_what_save_or_test_refused(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let port = cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                form.error = Some("Proxy port is required.".into());
+                form.proxy_port.clone()
+            })
+        });
+        cx.update(|window, cx| {
+            port.update(cx, |input, cx| input.insert("3128", window, cx));
+        });
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .form
+                .as_ref()
+                .unwrap()
+                .error
+                .clone()),
+            None
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn editing_display_name_preserves_connection_test_results(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);

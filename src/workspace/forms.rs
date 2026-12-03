@@ -322,6 +322,7 @@ impl Workspace {
                                         if form.srv && form.port.focus_handle(cx).is_focused(window) {
                                             form.needs_focus = Some(form.host.clone());
                                         }
+                                        form.error = None;
                                         form.test = None;
                                         cx.notify();
                                     }
@@ -542,6 +543,7 @@ impl Workspace {
                         .on_click(cx.listener(move |workspace, _, _, cx| {
                             if let Some(form) = &mut workspace.form {
                                 form.transport = transport;
+                                form.error = None;
                                 form.test = None;
                                 form.needs_focus = Some(match transport {
                                     Transport::Ssh => form.ssh_host.clone(),
@@ -754,6 +756,7 @@ impl Workspace {
                     .on_click(cx.listener(move |workspace, _, _, cx| {
                         if let Some(form) = &mut workspace.form {
                             form.proxy_kind = kind;
+                            form.error = None;
                             form.test = None;
                             cx.notify();
                         }
@@ -903,6 +906,7 @@ impl Workspace {
                         if let Some(form) = &mut workspace.form {
                             form.mode = mode;
                             // A pass without the Read-only hold did not test it.
+                            form.error = None;
                             form.test = None;
                             cx.notify();
                         }
@@ -1378,6 +1382,7 @@ impl Workspace {
                     input.update(cx, |input, cx| input.set_value(path, window, cx));
                     form.needs_focus = Some(input);
                     // A pass was for the file that was there before.
+                    form.error = None;
                     form.test = None;
                     cx.notify();
                 }

@@ -284,6 +284,7 @@ impl ConnectionForm {
             self.needs_focus = Some(self.password.clone());
         }
         self.sslmode = mode;
+        self.error = None;
         self.test = None;
     }
 
@@ -543,7 +544,8 @@ impl ConnectionForm {
             }
         }));
         // Every field that affects how DBDelve connects invalidates the last
-        // Test result (and cancels an in-flight one by dropping it).
+        // Test result (and cancels an in-flight one by dropping it), and what
+        // Save or Test last refused.
         for input in [
             &path,
             &connection,
@@ -581,6 +583,7 @@ impl ConnectionForm {
             subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     if let Some(form) = &mut workspace.form {
+                        form.error = None;
                         form.test = None;
                     }
                     cx.notify();
