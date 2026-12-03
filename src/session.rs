@@ -4165,6 +4165,26 @@ impl QueryTab {
         apply_refresh(self.queue.as_ref(), &self.results, self.last_query.as_ref())
     }
 
+    /// The statement behind the restored rows in front, and the queue slot
+    /// to lend for its re-read if those rows are in a separate grid.
+    pub(crate) fn snapshot_refresh(&self, engine: Engine) -> Option<(Option<usize>, &str)> {
+        let earlier = self.queue.as_ref().and_then(|queue| {
+            let finished = queue.done.get(queue.showing)?;
+            (finished.grid != self.results).then_some((queue, finished))
+        });
+        let (index, sql) = match earlier {
+            Some((queue, finished)) if queue.lane(finished.start) == Some(queue.showing) => {
+                (Some(queue.showing), finished.sql.as_str())
+            }
+            Some(_) => return None,
+            None => (None, self.last_query.as_deref()?),
+        };
+        (!sql.is_empty()
+            && sql::rerunnable(engine, sql)
+            && sql::typed_explain(engine, sql).is_none())
+        .then_some((index, sql))
+    }
+
     /// Read one stored buffer back off disk.
     ///
     /// Returns the message rather than reporting it: several tabs are restored
@@ -4830,9 +4850,10 @@ pub(crate) enum Refresh {
         sql: String,
         verify: Option<Verification>,
     },
-    /// `Earlier`'s re-read, which gives the slot back once it lands. That run
-    /// is the user's statement and not dbdelve's, so it keeps the row limit.
-    Return,
+    /// A re-read that gives the slot back once it lands. The user's own
+    /// statement keeps the row limit. A snapshot re-read borrows at `index`.
+    /// An edit's re-read already has the slot.
+    Return { index: Option<usize> },
     /// A relation tab, refreshed the way its own controls refresh it — so it
     /// picks up whatever sort and row limit the tab is now set to. `verify` is
     /// what a reviewed draft's run is checked against, which a run held by the
@@ -5207,8 +5228,7 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
 /// Snapshot every tab's grid, so reopening a profile shows the rows it was
 /// showing rather than an empty grid waiting on a re-run.
 ///
-/// Only a `Complete` tab is written: an empty or failed grid is not a result,
-/// and writing one would replace a good snapshot with nothing. Failures are
+/// Only a `Complete` tab or one with a landed Explain is written. Failures are
 /// dropped rather than reported, unlike the buffers this runs beside -- a cache
 /// that did not land costs a re-run, not somebody's unsaved work.
 ///
@@ -5228,18 +5248,22 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
             if !matches!(finished.state, QueryState::Complete { .. }) {
                 continue;
             }
-            let grid = finished.grid.read(cx).delegate().stored();
+            let grid = finished.grid.read(cx).delegate();
             let messages = tab.state_of(finished).messages();
-            if grid.columns.is_empty() && messages.is_empty() {
+            let key = store::queued_grid_key(tab.id, index);
+            if !grid.has_json_rows() && messages.is_empty() {
+                if grid.captured().is_none() {
+                    let _ = store::remove_grid(&profile.id, &key);
+                }
                 continue;
             }
             let _ = store::write_grid(
                 &profile.id,
-                &store::queued_grid_key(tab.id, index),
+                &key,
                 &store::StoredGrid {
                     last_query: Some(finished.sql.clone()),
                     messages: messages.to_vec(),
-                    ..grid
+                    ..grid.stored()
                 },
             );
         }
@@ -5249,18 +5273,19 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
         if !explained && !matches!(tab.query, QueryState::Complete { .. }) {
             continue;
         }
-        let grid = tab.results.read(cx).delegate().stored();
+        let grid = tab.results.read(cx).delegate();
         let messages = tab.query.messages();
-        // A statement that returned no columns produced no grid to keep, only
-        // whatever the server said running it. A write can still return one
-        // (`RETURNING`, or any MongoDB reply), so a restored grid's
-        // `last_query` is not safe to re-run as it stands.
-        if grid.columns.is_empty() && !explained && messages.is_empty() {
+        let key = store::query_grid_key(tab.id);
+        if !grid.has_json_rows() && !explained && messages.is_empty() {
+            // A fresh command supersedes the old cache even without data to save.
+            if grid.captured().is_none() {
+                let _ = store::remove_grid(&profile.id, &key);
+            }
             continue;
         }
         let _ = store::write_grid(
             &profile.id,
-            &store::query_grid_key(tab.id),
+            &key,
             &store::StoredGrid {
                 last_query: tab.last_query.clone(),
                 client_sort: tab.sorting.stored(),
@@ -5269,7 +5294,7 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
                     .as_ref()
                     .map(|explained| explained.stored(tab.showing_plan)),
                 messages: messages.to_vec(),
-                ..grid
+                ..grid.stored()
             },
         );
     }
@@ -5290,8 +5315,8 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
         if !matches!(query, QueryState::Complete { .. }) {
             continue;
         }
-        let grid = results.read(cx).delegate().stored();
-        if grid.columns.is_empty() {
+        let grid = results.read(cx).delegate();
+        if !grid.has_json_rows() {
             continue;
         }
         let _ = store::write_grid(
@@ -5305,7 +5330,7 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
                     .map(|key| (key.expression.clone(), key.ascending))
                     .collect(),
                 client_sort: sorting.stored(),
-                ..grid
+                ..grid.stored()
             },
         );
     }
@@ -5334,8 +5359,8 @@ pub(crate) fn result_pane_is_expanded(query: &QueryState) -> bool {
     !matches!(query, QueryState::Idle)
 }
 
-/// Whether a run that just landed brings a hidden results pane back: rows
-/// (or the columns of an empty set), a plan, an error and what the server
+/// Whether a run that just landed brings a hidden results pane back: a result
+/// set (including an empty one), a plan, an error and what the server
 /// said while running are answers the user would otherwise not know were
 /// there. A statement that returned nothing to read, a `CREATE TABLE` say,
 /// leaves the pane as it was.

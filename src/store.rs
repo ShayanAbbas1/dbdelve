@@ -635,6 +635,9 @@ pub struct StoredFilter {
 pub struct StoredGrid {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,
+    /// Whether a result without columns came from a document row set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_document_rows: bool,
     /// The row count before [`GRID_ROW_CAP`] trimmed it, so the UI can say
     /// "5000 of N" for a result that did not fit whole.
     pub total_rows: usize,
@@ -705,9 +708,7 @@ pub struct StoredGrid {
     /// written before plans were kept, which restores with none.
     #[serde(default)]
     pub plan: Option<StoredPlan>,
-    /// What the server said running the statement behind these rows -- or
-    /// behind no rows at all, which is the one reason a snapshot is written
-    /// with no columns.
+    /// What the server said running the statement, even if it returned no rows.
     #[serde(default)]
     pub messages: Vec<String>,
 }
@@ -1936,6 +1937,7 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
         capped = StoredGrid {
             columns: grid.columns.clone(),
             rows: grid.rows[..GRID_ROW_CAP].to_vec(),
+            empty_document_rows: grid.empty_document_rows,
             total_rows: grid.total_rows,
             stopped: grid.stopped,
             sort: grid.sort.clone(),
@@ -6380,6 +6382,7 @@ active = true
     fn pruning_takes_the_snapshots_no_tab_claims_and_leaves_the_rest() {
         with_home(|| {
             let grid = StoredGrid {
+                empty_document_rows: false,
                 columns: vec!["n".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,
@@ -6434,6 +6437,7 @@ active = true
     fn a_grid_round_trips_caps_its_rows_and_keys_do_not_collide() {
         with_home(|| {
             let small = StoredGrid {
+                empty_document_rows: false,
                 columns: vec!["id".into(), "name".into()],
                 rows: rows(vec![vec![Some("1".into()), None]]),
                 total_rows: 1,
@@ -6474,6 +6478,7 @@ active = true
             // first `GRID_ROW_CAP` rows are on disk -- `total_rows` is what
             // says the rest existed.
             let oversized = StoredGrid {
+                empty_document_rows: false,
                 columns: vec!["n".into()],
                 rows: rows(
                     (0..GRID_ROW_CAP + 10)
@@ -6533,6 +6538,7 @@ active = true
     fn a_snapshot_keeps_the_filter_its_rows_were_read_under() {
         with_home(|| {
             let filtered = StoredGrid {
+                empty_document_rows: false,
                 columns: vec!["id".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,

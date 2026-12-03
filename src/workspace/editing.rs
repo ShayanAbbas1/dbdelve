@@ -8,7 +8,7 @@ use crate::actions::StepPastEdge;
 use crate::db::{StepKind, VerifiedStep};
 use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, ReviewSlot, StaleEdit, StaleResume, Verification,
+    APPLY_IN_TRANSACTION, AfterEdits, Refresh, ReviewSlot, StaleEdit, StaleResume, Verification,
     insert_placeholder, refreshing,
 };
 
@@ -1330,20 +1330,32 @@ impl Workspace {
     /// rows being replaced.
     pub(crate) fn refresh_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_stale_edit(cx);
-        // The statement that produced these rows, not the one under the cursor,
-        // which may be a different statement in the same buffer.
-        let rerun = self.profile().and_then(|profile| {
-            let tab = profile.session.active_query_tab()?;
-            Some((tab.id, tab.last_query.clone()?))
-        });
-        match rerun {
-            Some((_, statement)) if !sql::rerunnable(self.engine(), &statement) => self.note(
-                "These rows came from a statement that writes, and refreshing would run it again."
-                    .into(),
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let Some(query) = profile.session.active_query_tab() else {
+            self.run_query(&RunQuery, window, cx);
+            return;
+        };
+        let tab = Tab::Query(query.id);
+        let Some((index, sql)) = query.snapshot_refresh(profile.config.engine()) else {
+            self.note("There is no read to run again for this result.".into(), cx);
+            return;
+        };
+        if profile.session.running(tab) || self.has_unapplied_edits(tab, cx) {
+            return;
+        }
+        let sql = sql.to_string();
+        match index {
+            Some(index) => self.execute_and_then(
+                sql,
+                tab,
+                Some(Refresh::Return { index: Some(index) }),
+                false,
+                None,
                 cx,
             ),
-            Some((id, select)) => self.execute_sql(select, Tab::Query(id), cx),
-            None => self.run_query(&RunQuery, window, cx),
+            None => self.execute_sql(sql, tab, cx),
         }
     }
 

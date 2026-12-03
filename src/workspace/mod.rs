@@ -2169,16 +2169,12 @@ impl Render for Workspace {
             .map(|captured| relative_age(store::captured_at().saturating_sub(captured)));
         let stale_buffer =
             snapshot_age.is_some() && matches!(profile.session.active, Tab::Query(_));
-        // Only with the statement to show: a snapshot older than `last_query`
-        // would have the prompt's Refresh run whatever the cursor is on. And
-        // only a read, since a write restored from the last session would
-        // write again.
+        // Only when the result in front has a read of its own to run again.
         let refreshable_snapshot = stale_buffer
-            && profile.session.active_query_tab().is_some_and(|tab| {
-                tab.last_query
-                    .as_deref()
-                    .is_some_and(|sql| sql::rerunnable(profile.config.engine(), sql))
-            });
+            && profile
+                .session
+                .active_query_tab()
+                .is_some_and(|tab| tab.snapshot_refresh(profile.config.engine()).is_some());
         // A query tab's own slot rather than the result in front: a queue run
         // in turn can be showing a statement that finished while the next one
         // runs. Run at once, the slot only holds the run open, and each

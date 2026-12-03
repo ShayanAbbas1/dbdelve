@@ -858,7 +858,7 @@ impl Connection {
             })
             .unwrap_or_default();
         databases.sort_by(|a, b| a.get_str("name").ok().cmp(&b.get_str("name").ok()));
-        documents(databases)
+        document_rows(databases)
     }
 
     fn database_call(
@@ -1019,9 +1019,13 @@ impl Connection {
                 }
             }
             Method::Aggregate => {
+                let pipeline = args.pipeline(0)?;
+                let writes = pipeline.last().is_some_and(|stage| {
+                    stage.contains_key("$out") || stage.contains_key("$merge")
+                });
                 let mut sent = doc! {
                     "aggregate": collection,
-                    "pipeline": args.pipeline(0)?,
+                    "pipeline": pipeline,
                     "cursor": {},
                 };
                 let mut options = args.document(1)?.unwrap_or_default();
@@ -1046,7 +1050,13 @@ impl Connection {
                 )?;
                 match chained(&mut sent, cursor, false)? {
                     Some(verbosity) => explained(run, &database, sent, verbosity),
-                    None => read_cursor(run, &database, sent, fetch)?.rows(),
+                    None => {
+                        let mut result = read_cursor(run, &database, sent, fetch)?.rows()?;
+                        if writes {
+                            result.empty_document_rows = false;
+                        }
+                        Ok(result)
+                    }
                 }
             }
             // As the drivers count: a `$group` over the matching documents,
@@ -1109,7 +1119,7 @@ impl Connection {
                     .get_array("values")
                     .cloned()
                     .unwrap_or_default();
-                documents(
+                document_rows(
                     values
                         .into_iter()
                         .map(|value| doc! { key.as_str(): value })
@@ -2149,7 +2159,7 @@ impl Fetched {
     /// the last kept one, for [`Connection::query`] to take off its clock.
     fn rows(self) -> Result<QueryResult, DbError> {
         let past = self.returned > self.documents.len();
-        let mut result = documents(self.documents)?;
+        let mut result = document_rows(self.documents)?;
         result.rows_affected = Some(self.returned as u64);
         result.capped_from = (past && !self.stopped).then_some(self.returned);
         result.stopped = self.stopped.then_some(Stopped::AtLimit);
@@ -2262,7 +2272,7 @@ fn collection_names(run: Run, database: &Database) -> Result<QueryResult, DbErro
         .filter_map(|listed| listed.get_str("name").ok())
         .collect();
     names.sort_unstable();
-    documents(
+    document_rows(
         names
             .into_iter()
             .map(|name| doc! { "name": name })
@@ -2725,6 +2735,12 @@ fn bson(value: &Value) -> Result<Bson, DbError> {
         ),
         Value::Array(values) => Bson::Array(values.iter().map(bson).collect::<Result<_, _>>()?),
     })
+}
+
+fn document_rows(rows: Vec<Document>) -> Result<QueryResult, DbError> {
+    let mut result = documents(rows)?;
+    result.empty_document_rows = result.columns.is_empty();
+    Ok(result)
 }
 
 /// Documents as rows. Every top-level field any of them has is a column, `_id`
@@ -5338,6 +5354,7 @@ mod tests {
             assert!(!crate::sql::rerunnable(Engine::MongoDb, &statement));
             let result = limited(&connection, &statement, 1);
             assert_eq!(result.stopped, None, "{stage}");
+            assert!(!result.has_grid(), "{stage}");
             assert_eq!(count(&connection, &scratch.1), 1_000_000, "{stage}");
         }
     }

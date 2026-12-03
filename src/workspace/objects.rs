@@ -2322,8 +2322,8 @@ impl Workspace {
         };
 
         // Before the tab's own snapshot, and not behind it: a queue whose last
-        // statement returned no columns -- a `DELETE`, an `ALTER` -- wrote no
-        // `q-{id}` for its results to hang off.
+        // statement returned no data or messages wrote no `q-{id}` for its
+        // results to hang off.
         if let Tab::Query(id) = tab {
             self.restore_queue(id, queued_results, window, cx);
         }
@@ -2380,7 +2380,13 @@ impl Workspace {
                             query_tab.show_slot();
                         }
                     }
-                    query_tab.last_query = snapshot.last_query;
+                    // An older command snapshot can carry its preceding read's
+                    // statement beside the plan or messages.
+                    query_tab.last_query = snapshot.last_query.filter(|_| {
+                        !snapshot.columns.is_empty()
+                            || !snapshot.rows.is_empty()
+                            || snapshot.empty_document_rows
+                    });
                 }
             }
             Tab::Object(id) => {
@@ -2452,8 +2458,8 @@ impl Workspace {
         let mut done = Vec::new();
         for index in 0..count {
             let key = store::queued_grid_key(id, index);
-            // A result that wrote no snapshot -- no columns, so nothing to keep
-            // -- leaves a gap rather than ending the strip: the results after
+            // A statement with no data or messages can leave a gap in the
+            // snapshots rather than ending the strip: the results after
             // it are still on disk and still worth showing.
             let Some(snapshot) = store::read_grid(&profile_id, &key) else {
                 continue;

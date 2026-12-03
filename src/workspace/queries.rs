@@ -838,11 +838,10 @@ impl Workspace {
             query.query = last.state.clone();
             query.results = last.grid.clone();
             query.ran_from = Some((last.start, last.sql.clone()));
-            if matches!(last.state, QueryState::Complete { .. })
-                && !last.grid.read(cx).delegate().result().columns.is_empty()
-            {
-                query.last_query = Some(last.sql.clone());
-            }
+            query.last_query = (matches!(last.state, QueryState::Complete { .. })
+                && last.grid.read(cx).delegate().result().has_grid()
+                && sql::typed_explain(engine, &last.sql).is_none())
+            .then(|| last.sql.clone());
         } else {
             query.query = QueryState::Idle;
         }
@@ -2351,7 +2350,11 @@ impl Workspace {
         let generated = matches!(tab, Tab::Object(_))
             || refresh
                 .as_ref()
-                .is_some_and(|refresh| !matches!(refresh, Refresh::Return));
+                .is_some_and(|refresh| !matches!(refresh, Refresh::Return { .. }));
+        let snapshot_index = match refresh {
+            Some(Refresh::Return { index }) => index,
+            _ => None,
+        };
         // One tab's statement that opens or ends the transaction on the
         // profile's own session waits for another's to land: each runs in a
         // job of its own, racing for the session, so the server may run them
@@ -2380,7 +2383,9 @@ impl Workspace {
         }
 
         if !routed.is_available() {
-            if kept {
+            if snapshot_index.is_some() {
+                profile.session.tab_notice = Some((tab, "The connection is not open.".into()));
+            } else if kept {
                 profile
                     .session
                     .edit_failed(tab, "The connection is not open.".into());
@@ -2400,11 +2405,14 @@ impl Workspace {
         }
         // Lent only now the run is certain to start, so nothing refused above
         // leaves it lent.
-        if let (Tab::Query(query), None, Some(Refresh::Earlier { index, .. })) =
-            (tab, &lane, &refresh)
+        let lend = match &refresh {
+            Some(Refresh::Earlier { index, .. }) => Some(*index),
+            _ => snapshot_index,
+        };
+        if let (Tab::Query(query), None, Some(index)) = (tab, &lane, lend)
             && let Some(query) = profile.session.query_tab_mut(query)
         {
-            query.lend(*index);
+            query.lend(index);
         }
         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref()) else {
             return;
@@ -2477,7 +2485,8 @@ impl Workspace {
             tab.showing_plan = false;
             // A typed `EXPLAIN`'s plan is a view of the rows about to be
             // replaced, with no Data of its own to flip back to it from.
-            tab.plan.take_if(|plan| plan.typed);
+            tab.plan
+                .take_if(|plan| snapshot_index.is_none() && plan.typed);
         }
 
         // Rows from the previous statement must not sit under the one now on
@@ -2546,6 +2555,14 @@ impl Workspace {
         };
         // A kept send touches neither: its rows, ring, scroll and edits stay.
         if !kept && !keep_rows && explain.is_none() {
+            if lane.is_none()
+                && lend.is_none()
+                && !matches!(refresh, Some(Refresh::Return { .. }))
+                && let Tab::Query(query) = tab
+                && let Some(query) = profile.session.query_tab_mut(query)
+            {
+                query.last_query = None;
+            }
             results.update(cx, |table, cx| {
                 *table.delegate_mut() = ResultGrid::empty();
                 // Rows dropped from the gutter's multi-row selection too, for
@@ -2608,6 +2625,7 @@ impl Workspace {
             .or(typed.map(|_| sql.clone()));
         if let Tab::Query(query) = tab
             && lane.is_none()
+            && snapshot_index.is_none()
             && let Some(tab) = self
                 .profile_mut()
                 .and_then(|profile| profile.session.query_tab_mut(query))
@@ -3619,7 +3637,7 @@ impl Workspace {
                                     rows_affected: result.rows_affected,
                                     messages: std::mem::take(&mut result.messages),
                                 };
-                                let produced_grid = !result.columns.is_empty();
+                                let produced_grid = result.has_grid();
                                 // Sorted in memory as it lands, the rows move
                                 // out from under any index into them.
                                 let reordered =
@@ -3861,10 +3879,6 @@ impl Workspace {
                         profile.session.tab_notice = Some((tab, reset));
                     }
                     if succeeded && let Some(profile) = workspace.issued_to(&id, generation) {
-                        // A statement that returned no columns produced no grid,
-                        // so it is not the statement to go back to — which is
-                        // what keeps an applied UPDATE from becoming the query
-                        // an apply re-runs.
                         // A lane's is set once the last of the queue lands,
                         // since the order they finish in is not the buffer's.
                         // Nor is a run that carries a refresh: a generated
@@ -3872,8 +3886,7 @@ impl Workspace {
                         // `insertOne`'s does) and would be run again by the
                         // next apply, or a re-read of an earlier result, which
                         // is that result's statement and not the slot's.
-                        if produced_grid
-                            && lane.is_none()
+                        if lane.is_none()
                             && refresh.is_none()
                             && let Some(statement) = statement
                             && let Tab::Query(query) = tab
@@ -3882,7 +3895,11 @@ impl Workspace {
                             // Never a typed `EXPLAIN`: a sort or refresh
                             // re-runs `last_query`, and `ANALYZE` runs the
                             // statement it explains.
-                            tab.last_query = typed.is_none().then_some(statement);
+                            tab.last_query = (produced_grid
+                                && typed.is_none()
+                                && (tab.queue.is_none()
+                                    || sql::typed_explain(engine, &statement).is_none()))
+                            .then_some(statement);
                         }
                         // Shown as soon as it lands: asking for a plan is asking
                         // to read one, so the pane turns to it rather than
@@ -3932,7 +3949,7 @@ impl Workspace {
                     // The lent result's chain ends with its re-read, or with
                     // the batch when that failed, whose error is the result's.
                     let ends_loan = match &refresh {
-                        Some(Refresh::Return) => true,
+                        Some(Refresh::Return { .. }) => true,
                         Some(Refresh::Earlier { .. }) => !succeeded,
                         _ => false,
                     };
@@ -4007,7 +4024,7 @@ impl Workspace {
                                 workspace.execute_and_then(
                                     sql,
                                     tab,
-                                    Some(Refresh::Return),
+                                    Some(Refresh::Return { index: None }),
                                     false,
                                     None,
                                     cx,
@@ -4021,7 +4038,7 @@ impl Workspace {
                                     workspace.give_back(&id, generation, tab);
                                 }
                             }
-                            Refresh::Return => {}
+                            Refresh::Return { .. } => {}
                             // Landed where it stands, above.
                             Refresh::Row { .. } => {}
                             Refresh::Relation { id, .. } => workspace.refresh_relation(id, cx),

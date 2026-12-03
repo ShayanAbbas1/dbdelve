@@ -996,11 +996,6 @@ impl Engine {
         self.spec().syntax
     }
 
-    /// An empty document cursor has no fields from which to infer columns.
-    pub(crate) fn has_json_rows(self, result: &QueryResult) -> bool {
-        self == Self::MongoDb || !result.columns.is_empty() || !result.rows.is_empty()
-    }
-
     /// A fetched value in the JSON result view. Only its reported type can turn
     /// text into JSON: a string containing `[1]` still names a string.
     pub(crate) fn json_cell<'a>(self, text: &'a str, tag: Option<&str>) -> JsonCell<'a> {
@@ -3879,6 +3874,8 @@ pub struct Reference {
 pub struct QueryResult {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
+    /// A document read can have a row set without inferred columns.
+    pub empty_document_rows: bool,
     /// Total bytes of returned cell text. Shown in the status bar so the cost
     /// of a wide or geometry-heavy result is visible rather than mysterious.
     pub bytes: usize,
@@ -4228,6 +4225,11 @@ pub fn render(cells: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String, 
 }
 
 impl QueryResult {
+    /// An empty document result has no fields from which to infer columns.
+    pub(crate) fn has_grid(&self) -> bool {
+        !self.columns.is_empty() || !self.rows.is_empty() || self.empty_document_rows
+    }
+
     /// The rows the statement returned, held or not.
     pub fn total_rows(&self) -> usize {
         self.capped_from.unwrap_or(self.rows.len())

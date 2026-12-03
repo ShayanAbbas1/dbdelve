@@ -2938,7 +2938,8 @@ impl Workspace {
         let refresh_sql = profile
             .session
             .active_query_tab()
-            .and_then(|tab| tab.last_query.as_deref())
+            .and_then(|tab| tab.snapshot_refresh(profile.config.engine()))
+            .map(|(_, sql)| sql)
             .map(|sql| {
                 code_lines(
                     sql,

@@ -858,6 +858,7 @@ impl ResultGrid {
                     })
                     .collect(),
                 rows: stored.rows.clone(),
+                empty_document_rows: stored.empty_document_rows,
                 capped_from: (stored.total_rows > stored.rows.len()).then_some(stored.total_rows),
                 stopped: stored.stopped,
                 // All or none: a snapshot naming a type this build does not
@@ -873,7 +874,6 @@ impl ResultGrid {
             },
             mode,
         );
-
         // The headers say what the rows are ordered by. `sortable` stays false:
         // whether a header click can do anything is a fact about the statement,
         // and a snapshot is not a statement -- the next run settles it.
@@ -1004,6 +1004,7 @@ impl ResultGrid {
     pub fn stored(&self) -> StoredGrid {
         let view = self.column_view();
         StoredGrid {
+            empty_document_rows: self.result.empty_document_rows,
             columns: self
                 .result
                 .columns
@@ -1855,7 +1856,7 @@ impl ResultGrid {
     }
 
     pub(crate) fn has_json_rows(&self) -> bool {
-        self.engine.has_json_rows(&self.result)
+        self.result.has_grid()
     }
 
     /// The fetched row in the grid's current order, including hidden columns.
@@ -5308,9 +5309,18 @@ mod tests {
 
     #[test]
     fn an_empty_document_cursor_still_has_a_json_result() {
-        let grid = ResultGrid::new(QueryResult::default(), Mode::ReadOnly);
+        let grid = ResultGrid::new(QueryResult::default(), Mode::ReadOnly)
+            .with_engine(db::Engine::MongoDb);
         assert!(!grid.has_json_rows());
-        assert!(grid.with_engine(db::Engine::MongoDb).has_json_rows());
+        let grid = ResultGrid::new(
+            QueryResult {
+                empty_document_rows: true,
+                ..QueryResult::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        assert!(grid.has_json_rows());
     }
 
     #[test]
@@ -6692,6 +6702,7 @@ mod tests {
         // from those would collapse the real size to the cap for good.
         let restored = ResultGrid::restored(
             &StoredGrid {
+                empty_document_rows: false,
                 columns: vec!["n".into()],
                 rows: rows(
                     (0..GRID_ROW_CAP)
