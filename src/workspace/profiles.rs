@@ -1441,8 +1441,10 @@ impl Workspace {
             self.note(message, cx);
         }
         // After the write: a delete cannot be undone, and a profiles.toml that
-        // failed to save still names the proxy user the password was for.
+        // failed to save, or was skipped as unreadable, still names the proxy
+        // user the password was for.
         if self.remember_profiles(cx)
+            && !self.store_unreadable
             && orphaned_proxy_password
             && let Err(message) = store::delete_proxy_password(id)
         {
