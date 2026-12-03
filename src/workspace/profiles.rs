@@ -1446,6 +1446,7 @@ impl Workspace {
         if self.remember_profiles(cx)
             && !self.store_unreadable
             && orphaned_proxy_password
+            && !held_by_unavailable(id, &self.unavailable)
             && let Err(message) = store::delete_proxy_password(id)
         {
             self.note(message, cx);
