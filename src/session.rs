@@ -3425,9 +3425,9 @@ impl EditMode {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Classic",
-            Self::Draft => "Draft",
-            Self::Row => "Row",
+            Self::Classic => crate::i18n::t("edit_mode.classic"),
+            Self::Draft => crate::i18n::t("edit_mode.draft"),
+            Self::Row => crate::i18n::t("edit_mode.row"),
         }
     }
 }

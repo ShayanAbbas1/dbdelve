@@ -91,11 +91,13 @@ pub(crate) enum Row {
 impl Row {
     fn label(self) -> String {
         match self {
-            Row::NewProject => "New project".into(),
-            Row::FromStable => "Import from DBDelve".into(),
-            Row::Import(source) => format!("Import from {}", source.label()),
-            Row::Theme => "Theme".into(),
-            Row::Settings => "Settings".into(),
+            Row::NewProject => crate::i18n::t("welcome.new_project").into(),
+            Row::FromStable => crate::i18n::t("settings.row.import_from_stable.title").into(),
+            Row::Import(source) => {
+                crate::i18n::tf("welcome.import_from_source", &[("source", source.label())])
+            }
+            Row::Theme => crate::i18n::t("welcome.theme").into(),
+            Row::Settings => crate::i18n::t("welcome.settings").into(),
         }
     }
 
@@ -367,7 +369,10 @@ impl Workspace {
                     .mb(px(layout::WELCOME_TITLE_GAP))
                     .flex()
                     .justify_center()
-                    .child(posed(heading().relative(), at(Part::Title)).child("Connect a database"))
+                    .child(
+                        posed(heading().relative(), at(Part::Title))
+                            .child(crate::i18n::t("welcome.title")),
+                    )
                     .when(intro, |place| {
                         place.child(
                             posed(
@@ -379,7 +384,7 @@ impl Workspace {
                                     .justify_center(),
                                 at(Part::Greeting),
                             )
-                            .child("Welcome to DBDelve"),
+                            .child(crate::i18n::t("welcome.greeting")),
                         )
                     }),
             )
@@ -466,7 +471,9 @@ impl Workspace {
                     .child(keycaps("enter", t))
                     .into_any_element(),
             ),
-            None if recognised == Recognised::Unknown => Some(hint("Not a URL").into_any_element()),
+            None if recognised == Recognised::Unknown => {
+                Some(hint(crate::i18n::t("welcome.not_a_url")).into_any_element())
+            }
             None => None,
         };
         search_field(leading, &self.welcome_url, t).children(trailing)
@@ -562,7 +569,7 @@ impl Workspace {
             .map(|index| self.welcome_connection(index, t, cx))
             .collect();
         if !loose.is_empty() {
-            sections.push(section("Connections").children(loose));
+            sections.push(section(crate::i18n::t("welcome.recent_connections")).children(loose));
         }
         if self.projects.is_empty() {
             return sections;
@@ -597,7 +604,7 @@ impl Workspace {
                 );
             }
         }
-        sections.push(section("Projects").children(rows));
+        sections.push(section(crate::i18n::t("welcome.projects")).children(rows));
         sections
     }
 
@@ -808,7 +815,7 @@ impl Workspace {
                     .child(
                         button(
                             "create-project",
-                            "Create",
+                            crate::i18n::t("welcome.create"),
                             Tone::Primary,
                             Control::Standard,
                             t,

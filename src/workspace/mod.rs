@@ -136,6 +136,7 @@ pub(crate) struct Settings {
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
+    pub(crate) language: crate::i18n::Language,
 }
 
 impl Settings {
@@ -182,6 +183,7 @@ impl Default for Settings {
             show_sizes: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
+            language: crate::i18n::Language::default(),
         }
     }
 }
@@ -828,6 +830,9 @@ impl Workspace {
                 ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
+                workspace.settings.language =
+                    crate::i18n::Language::from_slug(stored_settings.language.as_deref());
+                crate::i18n::set_language(workspace.settings.language);
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -1554,6 +1559,17 @@ impl Workspace {
             return;
         }
         self.settings.client_sort = client;
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        crate::i18n::set_language(language);
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
         self.remember_profiles(cx);
         cx.notify();
     }

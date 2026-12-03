@@ -124,8 +124,8 @@ impl Workspace {
         let target = form.target();
         let brand = theme::engine_brand(target.engine, t, &t.logo_planes());
         let title = match form.name.read(cx).value().trim() {
-            "" if form.editing.is_some() => "Edit connection".to_string(),
-            "" => "New connection".to_string(),
+            "" if form.editing.is_some() => crate::i18n::t("form.edit_connection").to_string(),
+            "" => crate::i18n::t("form.new_connection").to_string(),
             name => name.to_string(),
         };
         let mono = fonts(cx).family(FontSlot::Editor).clone();
@@ -974,9 +974,9 @@ impl Workspace {
             form.test.as_ref(),
         );
         let commit = if form.editing.is_some() {
-            "Save"
+            crate::i18n::t("form.save")
         } else {
-            "Connect"
+            crate::i18n::t("form.connect")
         };
         div()
             .flex_shrink_0()
@@ -988,10 +988,16 @@ impl Workspace {
             .border_t_1()
             .border_color(t.border)
             .child(
-                button("test-connection", "Test", Tone::Quiet, Control::Standard, t)
-                    .border_1()
-                    .border_color(t.border)
-                    .on_click(cx.listener(Self::test_connection)),
+                button(
+                    "test-connection",
+                    crate::i18n::t("form.test_connection"),
+                    Tone::Quiet,
+                    Control::Standard,
+                    t,
+                )
+                .border_1()
+                .border_color(t.border)
+                .on_click(cx.listener(Self::test_connection)),
             )
             .child(
                 div()
@@ -1021,8 +1027,14 @@ impl Workspace {
                     })),
             )
             .child(
-                button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
-                    .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
+                button(
+                    "cancel",
+                    crate::i18n::t("form.cancel"),
+                    Tone::Quiet,
+                    Control::Standard,
+                    t,
+                )
+                .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
                 ui::accent_button("connect", commit, Control::Standard, t, cx)

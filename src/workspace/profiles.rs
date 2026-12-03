@@ -289,6 +289,8 @@ impl Workspace {
                 .then(|| self.settings.edit_mode.slug().into()),
             files_order: (self.settings.files_order != explorer::FilesOrder::default())
                 .then(|| self.settings.files_order.slug().into()),
+            language: (self.settings.language != crate::i18n::Language::default())
+                .then(|| self.settings.language.slug().into()),
             custom_keybindings: Some(self.settings.custom_keybindings.clone()),
             theme_opacity: Some(self.settings.theme_opacity.clone()),
         };

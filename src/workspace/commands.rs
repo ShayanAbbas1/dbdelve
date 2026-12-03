@@ -508,7 +508,10 @@ impl Workspace {
         };
         let picks_setting = matches!(
             palette.read(cx).mode(),
-            PaletteMode::Theme(_) | PaletteMode::ImportTheme(..) | PaletteMode::Font(_)
+            PaletteMode::Theme(_)
+                | PaletteMode::Language
+                | PaletteMode::ImportTheme(..)
+                | PaletteMode::Font(_)
         );
         self.end_theme_preview(window, cx);
         let to_settings = std::mem::take(&mut self.palette_from_settings)
@@ -805,6 +808,8 @@ impl Workspace {
                 }
             }
             Command::SelectTheme => self.select_theme(&SelectTheme, window, cx),
+            Command::SelectLanguage => self.open_palette(PaletteMode::Language, window, cx),
+            Command::SetLanguage(language) => self.set_language(language, cx),
             Command::SelectDatabase => self.select_database(&SelectDatabase, window, cx),
             Command::FilterDatabases => {
                 if let Some(profile) = self.profile().map(|profile| profile.id.clone()) {

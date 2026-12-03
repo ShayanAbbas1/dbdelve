@@ -2750,8 +2750,14 @@ pub(crate) fn row_limit_menu(
             )
             .into_any_element();
     }
-    let rows_label = |rows: usize| format!("{} rows", group_thousands(rows as u64));
-    let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
+    let rows_label = |rows: usize| {
+        let count = group_thousands(rows as u64);
+        crate::i18n::tf("row_limit.rows", &[("count", &count)])
+    };
+    let label = limit.map_or_else(
+        || crate::i18n::t("row_limit.no_limit").to_string(),
+        rows_label,
+    );
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {
             LimitTarget::Query(_) => Box::new(SetQueryLimit { rows }),
@@ -2772,7 +2778,11 @@ pub(crate) fn row_limit_menu(
         )
         .dropdown_menu(move |menu, _, _| {
             let menu = menu
-                .menu_with_check("No limit", limit.is_none(), pick(None))
+                .menu_with_check(
+                    crate::i18n::t("row_limit.no_limit"),
+                    limit.is_none(),
+                    pick(None),
+                )
                 .separator();
             let custom = limit.filter(|rows| !ROW_LIMITS.contains(rows));
             ROW_LIMITS
@@ -2783,8 +2793,11 @@ pub(crate) fn row_limit_menu(
                 .separator()
                 .menu_with_check(
                     match custom {
-                        Some(rows) => format!("Custom ({})…", group_thousands(rows as u64)),
-                        None => "Custom…".to_string(),
+                        Some(rows) => {
+                            let count = group_thousands(rows as u64);
+                            crate::i18n::tf("row_limit.custom_value", &[("count", &count)])
+                        }
+                        None => crate::i18n::t("row_limit.custom").to_string(),
                     },
                     custom.is_some(),
                     Box::new(CustomRowLimit { target }),
@@ -3969,7 +3982,7 @@ fn render_query_toolbar(
         .children(new_row)
         .children(session.active_query_tab().map(|_| {
             icon_button("save-query", icon::SAVE, Tone::Quiet, Control::Compact, t)
-                .tooltip_with_action("Save", &SaveQuery, None)
+                .tooltip_with_action(crate::i18n::t("toolbar.save"), &SaveQuery, None)
                 .on_click(move |_, window, cx| {
                     _ = save_workspace.update(cx, |workspace, cx| {
                         workspace.save_query(&SaveQuery, window, cx);
@@ -4001,7 +4014,7 @@ fn render_query_toolbar(
                         t,
                     )
                     .tooltip_with_action(
-                        "Explain",
+                        crate::i18n::t("toolbar.explain"),
                         &ExplainQuery {
                             mode: ExplainMode::Plan,
                         },
@@ -4027,7 +4040,7 @@ fn render_query_toolbar(
             // what the surface is for, and the fill is the only hierarchy
             // available without spending a colour on it.
             icon_button("run-query", icon::RUN, Tone::Primary, Control::Compact, t)
-                .tooltip_with_action("Run", &RunQuery, None)
+                .tooltip_with_action(crate::i18n::t("toolbar.run"), &RunQuery, None)
                 .on_click(move |_, window, cx| {
                     _ = run_workspace.update(cx, |workspace, cx| {
                         workspace.run_query(&RunQuery, window, cx);
@@ -4056,21 +4069,24 @@ fn relation_controls(
                 .flex()
                 .gap(px(layout::SPACE_XS))
                 .child(preview_tab(
-                    "Data",
+                    crate::i18n::t("toolbar.data"),
                     icon::TABLE,
                     !structure,
                     Command::ShowStructure(false),
                     cx,
                 ))
                 .child(preview_tab(
-                    "Structure",
+                    crate::i18n::t("toolbar.structure"),
                     icon::STRUCTURE,
                     structure,
                     Command::ShowStructure(true),
                     cx,
                 )),
         )
-        .children(takes_inserts.then(|| insert_button("new-row", "Insert".into(), t)))
+        .children(
+            takes_inserts
+                .then(|| insert_button("new-row", crate::i18n::t("toolbar.insert").into(), t)),
+        )
 }
 
 /// A table's neighbourhood in its schema's diagram, where the profile draws

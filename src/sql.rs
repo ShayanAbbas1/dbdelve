@@ -3357,9 +3357,9 @@ impl Mode {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Mode::ReadOnly => "Read-only",
-            Mode::ReadWrite => "Read-write",
-            Mode::Full => "Full",
+            Mode::ReadOnly => crate::i18n::t("mode.read_only"),
+            Mode::ReadWrite => crate::i18n::t("mode.read_write"),
+            Mode::Full => crate::i18n::t("mode.full"),
         }
     }
 
