@@ -217,8 +217,11 @@ services:
   # into the image, as clickhouse's seed is, rather than mounted.
   http-proxy:
     build: ./dev/proxy
+    # Loopback only, unlike the databases: ConnectPort limits CONNECT, not
+    # plain HTTP, so on every interface it would forward anywhere for anyone
+    # holding the committed login.
     ports:
-      - "${DBDELVE_HTTP_PROXY_PORT:-58888}:8888"
+      - "127.0.0.1:${DBDELVE_HTTP_PROXY_PORT:-58888}:8888"
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8888"]
       interval: 2s
