@@ -19,6 +19,7 @@ use crate::{
         ConnectionConfig, Driver, Engine, ExternalConfig, Fields, MongoConfig, PasswordCommand,
         Plugin, PostgresConfig, Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode,
         SsmTunnel, Target, check_time_zone, odbc_string,
+        proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
     session::{Behaviour, Depth, MAX_IDLE_TIMEOUT, MAX_KEEP_ALIVE, MIN_KEEP_ALIVE, Profile},
@@ -63,10 +64,10 @@ pub(crate) struct ConnectionForm {
     /// Only reachable while the mode consults one, so the field cannot sit
     /// there filled in and doing nothing.
     pub(crate) root_certificate: Entity<InputState>,
-    /// Off, the SSH fields are kept but not read, the way another engine's
-    /// fields are, so turning it back on finds them as they were typed.
-    pub(crate) ssh: bool,
-    pub(crate) ssm: bool,
+    /// The fields of a transport not picked are kept but not read, the way
+    /// another engine's fields are, so picking it again finds them as they
+    /// were typed.
+    pub(crate) transport: Transport,
     pub(crate) ssm_target: Entity<InputState>,
     pub(crate) ssm_profile: Entity<InputState>,
     pub(crate) ssm_region: Entity<InputState>,
@@ -83,6 +84,13 @@ pub(crate) struct ConnectionForm {
     /// read back onto the screen of an edited profile.
     pub(crate) ssh_passphrase: Entity<InputState>,
     pub(crate) ssh_run_as: Entity<InputState>,
+    pub(crate) proxy_kind: ProxyKind,
+    pub(crate) proxy_host: Entity<InputState>,
+    pub(crate) proxy_port: Entity<InputState>,
+    pub(crate) proxy_user: Entity<InputState>,
+    /// Kept in the Keychain and never read back onto an edited profile's
+    /// screen, as the key passphrase is.
+    pub(crate) proxy_password: Entity<InputState>,
     /// What an account has that a server does not. `host`, `database` and
     /// `user` are shared with the server fields: they mean the same thing, and
     /// sharing them is what keeps a value typed under one engine there under the
@@ -170,6 +178,51 @@ pub(crate) struct ConnectionForm {
     _subscriptions: Vec<Subscription>,
 }
 
+/// What carries the connection to the database: one at a time, so a profile
+/// saved from the form never names two ways in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Transport {
+    #[default]
+    Direct,
+    Ssh,
+    Ssm,
+    Proxy,
+}
+
+impl Transport {
+    /// In the selector's order, which its segments' ids are numbered by.
+    pub(crate) const ALL: [Self; 4] = [Self::Direct, Self::Ssh, Self::Ssm, Self::Proxy];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "None",
+            Self::Ssh => "SSH",
+            Self::Ssm => "AWS SSM",
+            Self::Proxy => "Proxy",
+        }
+    }
+
+    pub(crate) fn offered(self, target: Target) -> bool {
+        match self {
+            Self::Direct | Self::Ssh => true,
+            Self::Ssm => target.takes_ssm_tunnel(),
+            Self::Proxy => target.takes_proxy(),
+        }
+    }
+
+    fn of(config: &ConnectionConfig) -> Self {
+        if config.ssm().is_some() {
+            Self::Ssm
+        } else if config.ssh().is_some() {
+            Self::Ssh
+        } else if config.proxy().is_some() {
+            Self::Proxy
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 impl ConnectionForm {
     pub(crate) fn target(&self) -> Target {
         Target {
@@ -231,6 +284,7 @@ impl ConnectionForm {
             self.needs_focus = Some(self.password.clone());
         }
         self.sslmode = mode;
+        self.error = None;
         self.test = None;
     }
 
@@ -389,10 +443,21 @@ impl ConnectionForm {
         let ssh_user = input("Optional", ssh_user);
         let ssh_identity_file = input("SSH agent", ssh_identity_file);
         let ssh_run_as = input("SSH user", ssh_run_as);
+        let proxy = config.and_then(ConnectionConfig::proxy);
+        let [proxy_host, proxy_port, proxy_user] = proxy_fields(proxy);
+        let proxy_host = input("Host name or address", proxy_host);
+        let proxy_port = input("Required", proxy_port);
+        let proxy_user = input("Optional", proxy_user);
         let ssh_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
                 .default_value(value(ssh.map(|ssh| ssh.passphrase.as_str())))
+                .masked(true)
+        });
+        let proxy_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .default_value(value(proxy.and_then(|proxy| proxy.password.as_deref())))
                 .masked(true)
         });
         let account_name = cx.new(|cx| {
@@ -479,7 +544,8 @@ impl ConnectionForm {
             }
         }));
         // Every field that affects how DBDelve connects invalidates the last
-        // Test result (and cancels an in-flight one by dropping it).
+        // Test result (and cancels an in-flight one by dropping it), and what
+        // Save or Test last refused.
         for input in [
             &path,
             &connection,
@@ -502,6 +568,10 @@ impl ConnectionForm {
             &ssh_identity_file,
             &ssh_passphrase,
             &ssh_run_as,
+            &proxy_host,
+            &proxy_port,
+            &proxy_user,
+            &proxy_password,
             &account_name,
             &private_key,
             &warehouse,
@@ -509,15 +579,25 @@ impl ConnectionForm {
             &options,
             &service,
             &statement_timeout,
+            &time_zone,
+            &keep_alive,
+            &idle_timeout,
         ] {
-            subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Some(form) = &mut workspace.form {
-                        form.test = None;
-                    }
-                    cx.notify();
-                }
+            subscriptions.push(cx.subscribe(input, |workspace, _, event, cx| {
+                edited(workspace, event, cx)
             }));
+        }
+        subscriptions.push(cx.subscribe(&properties, |workspace, _, event, cx| {
+            edited(workspace, event, cx)
+        }));
+        fn edited(workspace: &mut Workspace, event: &InputEvent, cx: &mut Context<Workspace>) {
+            if matches!(event, InputEvent::Change) {
+                if let Some(form) = &mut workspace.form {
+                    form.error = None;
+                    form.test = None;
+                }
+                cx.notify();
+            }
         }
 
         for input in [&ssm_aws_cli, &ssm_plugin] {
@@ -549,8 +629,7 @@ impl ConnectionForm {
             password_expires,
             sslmode: server.map(|server| server.sslmode).unwrap_or_default(),
             root_certificate,
-            ssh: ssh.is_some(),
-            ssm: config.and_then(ConnectionConfig::ssm).is_some(),
+            transport: config.map(Transport::of).unwrap_or_default(),
             ssm_target,
             ssm_profile,
             ssm_region,
@@ -565,6 +644,11 @@ impl ConnectionForm {
             ssh_identity_file,
             ssh_passphrase,
             ssh_run_as,
+            proxy_kind: proxy.map(|proxy| proxy.kind).unwrap_or_default(),
+            proxy_host,
+            proxy_port,
+            proxy_user,
+            proxy_password,
             account: account_name,
             private_key,
             warehouse,
@@ -652,7 +736,7 @@ impl ConnectionForm {
             name.set_value(profile.name.clone(), window, cx);
         });
         form.auto_name = default_profile_name(&profile.config);
-        for secret in [&form.password, &form.ssh_passphrase] {
+        for secret in [&form.password, &form.ssh_passphrase, &form.proxy_password] {
             secret.update(cx, |secret, cx| {
                 secret.set_value("", window, cx);
             });
@@ -661,13 +745,13 @@ impl ConnectionForm {
     }
 
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
-    /// creates a new profile. Unlike `editing`, the password and the key
-    /// passphrase are prefilled, because a duplicate has no Keychain entry of
-    /// its own to fall back to.
+    /// creates a new profile. Unlike `editing`, the password, the key
+    /// passphrase and the proxy password are prefilled, because a duplicate
+    /// has no Keychain entry of its own to fall back to.
     pub(crate) fn duplicating(
         profile: &Profile,
         name: String,
-        [password, passphrase]: [Option<String>; 2],
+        [password, passphrase, proxy_password]: [Option<String>; 3],
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
@@ -681,6 +765,11 @@ impl ConnectionForm {
             && let Some(ssh) = config.ssh_mut()
         {
             ssh.passphrase = passphrase;
+        }
+        if let Some(password) = proxy_password
+            && let Some(proxy) = config.proxy_mut()
+        {
+            proxy.password = Some(password);
         }
         let mut form = Self::new(Some(&config), window, cx);
         form.color = profile.color;
@@ -826,19 +915,17 @@ impl ConnectionForm {
             password: self.password.read(cx).unmask_value().to_string(),
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
+            proxy: self.proxy_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
         })
     }
 
     fn ssm_tunnel(&self, cx: &App) -> Result<Option<SsmTunnel>, String> {
-        if !self.ssm {
+        if self.transport != Transport::Ssm {
             return Ok(None);
         }
         if !self.target().takes_ssm_tunnel() {
             return Err("SSM is not supported for this database driver.".into());
-        }
-        if self.ssh {
-            return Err("Choose either SSH or AWS SSM, not both.".into());
         }
         let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
         let optional = |field: &Entity<InputState>| {
@@ -860,7 +947,7 @@ impl ConnectionForm {
     fn ssh_tunnel(&self, cx: &App) -> Result<Option<SshTunnel>, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let tunnel = ssh_tunnel(
-            self.ssh,
+            self.transport == Transport::Ssh,
             self.target().reaches_socket_over_ssh(),
             [
                 read(&self.ssh_host),
@@ -877,12 +964,28 @@ impl ConnectionForm {
         }))
     }
 
+    fn proxy_tunnel(&self, cx: &App) -> Result<Option<Proxy>, String> {
+        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        proxy_tunnel(
+            self.transport == Transport::Proxy,
+            self.proxy_kind,
+            [
+                read(&self.proxy_host),
+                read(&self.proxy_port),
+                read(&self.proxy_user),
+            ],
+            // Untrimmed, as the password is.
+            self.proxy_password.read(cx).unmask_value().to_string(),
+        )
+    }
+
     /// What the tunnel will do to the connection string, while it is on and
     /// the string has been started.
     pub(crate) fn tunnel_line(&self, cx: &App) -> Option<Result<String, String>> {
         let connection = self.connection.read(cx).value();
         let connection = connection.trim();
-        ((self.ssh || self.ssm) && !connection.is_empty()).then(|| tunnel_line(connection))
+        (self.transport != Transport::Direct && !connection.is_empty())
+            .then(|| tunnel_line(connection))
     }
 
     /// The placeholders that say what a blank field means, which is the
@@ -939,6 +1042,7 @@ impl ConnectionForm {
             (&self.root_certificate, SharedString::from(root_certificate)),
             (&self.password, password.into()),
             (&self.ssh_passphrase, passphrase.into()),
+            (&self.proxy_password, passphrase.into()),
             (&self.name, SharedString::from(blank.name)),
             (&self.host, blank.host.into()),
             (&self.port, blank.port.into()),
@@ -980,7 +1084,11 @@ impl ConnectionForm {
     /// Where the form points, for the line under its title.
     pub(crate) fn summary(&self, cx: &App) -> Option<String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let tunnel = read(&self.ssh_host);
+        let tunnel = match self.transport {
+            Transport::Ssh => Some(read(&self.ssh_host)),
+            Transport::Proxy => Some(read(&self.proxy_host)),
+            Transport::Direct | Transport::Ssm => None,
+        };
         let service = self.typed_service(cx);
         summary(
             self.target(),
@@ -994,7 +1102,7 @@ impl ConnectionForm {
                 path: &read(&self.path),
                 account: &read(&self.account),
                 service: service.as_deref(),
-                tunnel: self.ssh.then_some(tunnel.as_str()),
+                tunnel: tunnel.as_deref(),
             },
         )
     }
@@ -1107,6 +1215,7 @@ impl ConnectionForm {
             root_certificate,
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
+            proxy: self.proxy_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
             time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
@@ -1120,10 +1229,21 @@ impl ConnectionForm {
         if server.ssm.is_some() && (server.host.starts_with('/') || server.port == Some(0)) {
             return Err("SSM requires a TCP host and a nonzero database port.".into());
         }
-        match self.target().ssh_socket_error(&server) {
-            Some(error) => Err(error),
-            None => Ok(server),
+        if let Some(error) = self.target().ssh_socket_error(&server) {
+            return Err(error);
         }
+        if server.proxy.is_some()
+            && let Some(error) = proxy::target_error(
+                &server.host,
+                server
+                    .port
+                    .or(self.engine.default_port())
+                    .unwrap_or_default(),
+            )
+        {
+            return Err(error);
+        }
+        Ok(server)
     }
 }
 
@@ -1270,12 +1390,12 @@ pub(crate) struct Typed<'a> {
     pub(crate) account: &'a str,
     /// The service, where the engine has one.
     pub(crate) service: Option<&'a str>,
-    /// The SSH host, while the tunnel is on.
+    /// The SSH or proxy host, while that one is picked.
     pub(crate) tunnel: Option<&'a str>,
 }
 
 /// Where a form points, in one line: `user@host:port/database` and the SSH
-/// host it goes through, the file for a file, the account for an account, and
+/// or proxy host it goes through, the file for a file, the account for an account, and
 /// for a connection string its DSN or the host and port a tunnel would find
 /// in it, never the string, which can carry a password until it is saved.
 /// `None` until there is somewhere: a user on its own points nowhere.
@@ -1352,7 +1472,7 @@ fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
         return Err("DSN or connection string is required.".into());
     }
     odbc_string::storable(&config.connection).map_err(|refusal| refusal.0)?;
-    if config.ssh.is_some() || config.ssm.is_some() {
+    if config.ssh.is_some() || config.ssm.is_some() || config.proxy.is_some() {
         odbc_string::endpoint(&config.connection).map_err(|refusal| refusal.0)?;
     }
     Ok(config)
@@ -1422,6 +1542,45 @@ fn ssh_tunnel(
         run_as: Some(run_as).filter(|user| takes_run_as && !user.is_empty()),
         passphrase: String::new(),
     }))
+}
+
+/// The proxy fields' text for `proxy`, in the order `proxy_tunnel` reads it
+/// back.
+fn proxy_fields(proxy: Option<&Proxy>) -> [String; 3] {
+    let proxy = proxy.cloned().unwrap_or_default();
+    [
+        proxy.host,
+        match proxy.port {
+            0 => String::new(),
+            port => port.to_string(),
+        },
+        proxy.user,
+    ]
+}
+
+/// A blank password is none: on an edited profile, the one the Keychain
+/// keeps.
+fn proxy_tunnel(
+    on: bool,
+    kind: ProxyKind,
+    [host, port, user]: [String; 3],
+    password: String,
+) -> Result<Option<Proxy>, String> {
+    if !on {
+        return Ok(None);
+    }
+    if host.is_empty() {
+        return Err("Proxy host is required.".into());
+    }
+    let proxy = Proxy {
+        kind,
+        host,
+        port: parse_port("Proxy port", &port)?.unwrap_or_default(),
+        user,
+        password: Some(password).filter(|password| !password.is_empty()),
+    };
+    proxy.validate()?;
+    Ok(Some(proxy))
 }
 
 /// A command left typed under an engine whose login runs none is not read,
@@ -1642,6 +1801,30 @@ pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
         .ssh()
         .map(|ssh| ssh.passphrase.as_str())
         .filter(|passphrase| !passphrase.is_empty())
+}
+
+/// The proxy password that earns a Keychain entry, if any: one typed, since
+/// blank is none.
+pub(crate) fn proxy_password_to_persist(config: &ConnectionConfig) -> Option<&str> {
+    config
+        .proxy()
+        .and_then(|proxy| proxy.password.as_deref())
+        .filter(|password| !password.is_empty())
+}
+
+/// A saved password is for a proxy with a username that was not given one
+/// typed; with no username `Proxy::validate` refuses a password.
+pub(crate) fn wants_saved_proxy_password(proxy: &Proxy) -> bool {
+    !proxy.user.is_empty() && proxy.password.as_deref().is_none_or(str::is_empty)
+}
+
+/// Whether an edit from `old` to `new` leaves a saved proxy password nothing
+/// to authenticate. Only a proxy with a username can have had one saved, so
+/// every other edit stays clear of the Keychain, which on a Linux desktop
+/// without a Secret Service fails even a delete of nothing.
+pub(crate) fn drops_saved_proxy_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.proxy().is_some_and(|proxy| !proxy.user.is_empty())
+        && new.proxy().is_none_or(|proxy| proxy.user.is_empty())
 }
 
 /// The password that earns a Keychain entry, if any.
@@ -1996,6 +2179,61 @@ mod tests {
     }
 
     #[test]
+    fn the_proxy_fields_are_a_proxy_only_while_it_is_picked() {
+        let typed = |host: &str, port: &str, user: &str| [host.into(), port.into(), user.into()];
+        let socks =
+            |typed, password: &str| proxy_tunnel(true, ProxyKind::Socks5, typed, password.into());
+        assert_eq!(
+            proxy_tunnel(false, ProxyKind::Socks5, typed("", "nope", ""), "x".into()),
+            Ok(None)
+        );
+        assert_eq!(
+            socks(typed("proxy", "1080", "a@b.example"), " correct horse "),
+            Ok(Some(Proxy {
+                kind: ProxyKind::Socks5,
+                host: "proxy".into(),
+                port: 1080,
+                user: "a@b.example".into(),
+                password: Some(" correct horse ".into()),
+            }))
+        );
+        assert_eq!(
+            socks(typed("", "1080", ""), ""),
+            Err("Proxy host is required.".into())
+        );
+        assert_eq!(
+            socks(typed("proxy", "", ""), ""),
+            Err("Proxy port is required.".into())
+        );
+        for port in ["0", "65536", "1080a"] {
+            assert_eq!(
+                socks(typed("proxy", port, ""), ""),
+                Err("Proxy port must be a number from 1 to 65535.".into())
+            );
+        }
+        assert_eq!(
+            socks(typed("proxy", "1080", ""), "hunter2"),
+            Err("A proxy password needs a username.".into())
+        );
+    }
+
+    #[test]
+    fn an_edited_proxy_reads_back_as_it_was_saved() {
+        let saved = Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "proxy.example".into(),
+            port: 3128,
+            user: "deploy".into(),
+            password: None,
+        };
+        // Blank on an edit: the Keychain's is kept, not replaced by none.
+        assert_eq!(
+            proxy_tunnel(true, saved.kind, proxy_fields(Some(&saved)), String::new()),
+            Ok(Some(saved))
+        );
+    }
+
+    #[test]
     fn run_as_is_read_only_where_it_is_shown_and_blank_is_none() {
         let with = |run_as: &str, shown| {
             let mut typed = fields("/var/run/postgresql", "");
@@ -2265,6 +2503,7 @@ mod tests {
             root_certificate: None,
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -2326,6 +2565,88 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_proxy_password_goes_to_the_keychain_and_blank_is_none() {
+        let proxied = |password: Option<&str>| {
+            ConnectionConfig::MySql(ServerConfig {
+                proxy: Some(Proxy {
+                    host: "proxy".into(),
+                    port: 1080,
+                    user: "relay".into(),
+                    password: password.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        assert_eq!(
+            proxy_password_to_persist(&proxied(Some("correct horse"))),
+            Some("correct horse")
+        );
+        assert_eq!(proxy_password_to_persist(&proxied(Some(""))), None);
+        assert_eq!(proxy_password_to_persist(&proxied(None)), None);
+        assert_eq!(
+            proxy_password_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_saved_proxy_password_is_filled_only_for_a_proxy_with_a_user() {
+        let proxy = |user: &str, password: Option<&str>| Proxy {
+            host: "proxy".into(),
+            port: 1080,
+            user: user.into(),
+            password: password.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(wants_saved_proxy_password(&proxy("relay", None)));
+        assert!(wants_saved_proxy_password(&proxy("relay", Some(""))));
+        assert!(!wants_saved_proxy_password(&proxy("relay", Some("typed"))));
+        assert!(!wants_saved_proxy_password(&proxy("", None)));
+    }
+
+    #[test]
+    fn only_an_edit_that_drops_a_proxy_user_deletes_its_saved_password() {
+        let proxied = |user: &str| {
+            ConnectionConfig::MySql(ServerConfig {
+                proxy: Some(Proxy {
+                    host: "proxy".into(),
+                    port: 1080,
+                    user: user.into(),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let direct = ConnectionConfig::MySql(ServerConfig::default());
+        let ssh = ConnectionConfig::MySql(ServerConfig {
+            ssh: Some(SshTunnel {
+                host: "bastion".into(),
+                ..Default::default()
+            }),
+            ..ServerConfig::default()
+        });
+        for (old, new, drops) in [
+            (&direct, &proxied("relay"), false),
+            (&direct, &direct, false),
+            (&proxied("relay"), &ssh, true),
+            (&proxied("relay"), &direct, true),
+            (&proxied("relay"), &proxied("relay"), false),
+            (&proxied("relay"), &proxied(""), true),
+            (&proxied(""), &direct, false),
+            (&proxied(""), &proxied(""), false),
+        ] {
+            assert_eq!(
+                drops_saved_proxy_password(old, new),
+                drops,
+                "{:?} -> {:?}",
+                old.proxy(),
+                new.proxy()
+            );
+        }
+    }
+
+    #[test]
     fn a_plugin_profiles_password_goes_to_the_keychain_like_a_servers() {
         let plugin = Box::leak(Box::new(crate::db::plugin::Plugin {
             id: "odbc".into(),
@@ -2342,6 +2663,7 @@ mod tests {
                 password: password.into(),
                 statement_timeout: 0,
                 ssm: None,
+                proxy: None,
                 ssh: None,
             })
         };
@@ -2372,6 +2694,7 @@ mod tests {
             statement_timeout: 0,
             ssh,
             ssm: None,
+            proxy: None,
         }
     }
 
@@ -2399,6 +2722,24 @@ mod tests {
         assert_eq!(
             checked_external(odbc_config("", None)).map(|_| ()),
             Err("DSN or connection string is required.".into())
+        );
+    }
+
+    #[test]
+    fn a_connection_string_saves_through_a_proxy_only_where_its_endpoint_is_found() {
+        let proxied = |connection| ExternalConfig {
+            proxy: Some(Proxy {
+                host: "proxy".into(),
+                port: 1080,
+                ..Proxy::default()
+            }),
+            ..odbc_config(connection, None)
+        };
+        assert!(checked_external(proxied("DRIVER=Db2;HOSTNAME=h;PORT=50000")).is_ok());
+        assert!(
+            checked_external(proxied("Db2Dev"))
+                .unwrap_err()
+                .starts_with("A DSN keeps its server's address in odbc.ini")
         );
     }
 

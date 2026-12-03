@@ -85,7 +85,8 @@ InterSystems IRIS, Microsoft Access and more. See
   ![The theme picker, with themes imported from Zed and VS Code and the import commands below them](assets/screenshots/themes.png)
 
 - **Bring your connections with you.** Import every saved connection,
-  passwords and SSH settings included, from DBeaver, or TablePlus on macOS.
+  passwords and SSH settings included, from DBeaver or TablePlus on macOS,
+  and DBeaver's SOCKS proxy too.
 - **Organize your connections into projects,** and jump to any of them from
   the palette, or disconnect back to a home screen that lists them all.
 
@@ -142,6 +143,10 @@ InterSystems IRIS, Microsoft Access and more. See
   form to use your installed AWS CLI and Session Manager plugin, with profile
   and region settings and automatic local port selection. See
   [SSM tunnels](docs/ssm-tunnels.md) for setup and TLS restrictions.
+- **Go through a SOCKS5 or HTTP proxy.** Choose Proxy in the connection form;
+  the proxy resolves the database's name, so a host only its network knows
+  works. See [Proxies](docs/proxy.md) for which connections take one and its
+  limits.
 - **Sign in with a short-lived token.** On Postgres, MySQL, MariaDB, SQL
   Server, Redis and ClickHouse, a profile's Password command prints the
   password at every login, so cloud IAM auth keeps working after the token

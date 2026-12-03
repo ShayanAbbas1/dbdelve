@@ -275,3 +275,96 @@ session whose ID has not arrived still produces an uncertainty notice.
 The window keeps unconfirmed results separately from other notices;
 profile and region are configured settings, not verified identity. No result
 is persisted, and the local watchdog never waits for the remote request.
+
+## Proxy
+
+A SOCKS5 or HTTP CONNECT proxy is the third arm of `db::tunnel` beside SSH
+and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
+`Target::takes_proxy`: every server engine and ODBC plugin, not Snowflake
+(its driver dials the account itself) or a file.
+
+- **A loopback forwarder, not a stream handed to each driver.** The proxy
+  listens on `127.0.0.1:0` and relays each accepted socket through the proxy,
+  so every engine that already dials `Tunnel::dial` takes it with no driver
+  work, and every TLS-name decision above holds unchanged. Per-driver streams would mean a connector per driver, and the
+  ODBC bridge, in another process, has none to give.
+- **The database's name goes to the proxy unresolved** (SOCKS5 address type
+  3, or the IP type for a literal; CONNECT's `host:port`, IPv6 bracketed). The
+  host is often resolvable only beyond the proxy, and a lookup here would
+  hand the name to local DNS. A name over 255 bytes, SOCKS5's limit, is
+  refused for HTTP too, so the two kinds take the same profiles.
+- **The protocol code is DBDelve's own**, no crate: RFC 1928 CONNECT with
+  RFC 1929 username and password offered only when a user is set, and
+  CONNECT with Basic. Each is a page of code, where a crate would be another
+  pin to audit for what it resolves locally and how it times out. Every SOCKS reply code
+  is said in words; an HTTP status by its number, except the 407 and 401 of
+  a login. Bytes after CONNECT's header belong to the
+  database and are forwarded, not dropped; a header ended by bare LFs is
+  accepted, as RFC 9112 lets a recipient.
+- **One way in per profile.** `tunnel::selected` refuses any two of SSH, SSM
+  and a proxy rather than picking one. SSH through a proxy is
+  `~/.ssh/config`'s `ProxyCommand` (`nc -X 5 -x proxy:1080 %h %p`), which the
+  system `ssh` already reads. A Postgres `/` Host is refused through a proxy
+  (`ssh_socket_error`): the socket bridge is SSH's. On every engine the form
+  refuses at Save and Test the socket or host list connect would
+  (`proxy::target_error`), as it does for SSM.
+- **The TLS refusals are the tunnels'**, each message naming "a proxy"
+  (`ServerConfig::transport`): MySQL and Redis refuse `verify-full`, MongoDB
+  refuses `verify-ca`, `verify-full`, a seed list and an SRV name; Postgres,
+  SQL Server and ClickHouse keep the real name for TLS. Unlike SSM, MongoDB
+  may use a proxy: its driver redials the forward without asking `dial`, and
+  this forward is a listener in this process that keeps its port until the
+  tunnel drops, which a session manager that can exit is not.
+- **Nothing is sent at open.** A probe would cost a connection to the
+  database. A relay keeps the last handshake failure and `explain` appends
+  it after the driver's error, as ssh's stderr is; a success clears it, so a
+  later error that got through the proxy is not blamed on it. `explain` waits
+  up to 500 ms for a handshake still in flight, because a driver's own
+  timeout can fire before the relay has written why.
+- **8 s to reach the proxy and finish its handshake** (`REACHED_WITHIN`), one
+  deadline over every address the proxy's name resolves to and every read
+  and write, so a proxy trickling bytes cannot hold a connect. Each address
+  gets an even share of what is left (`connect_any`), not all of it: a first
+  address that drops packets, an AAAA record behind a firewall, would
+  otherwise spend the 8 s and leave the working one untried. The lookup
+  itself counts against the deadline but cannot be bounded, so a slow DNS
+  answer can overrun it. The 8 s sits inside
+  the 10 s SQL Server, MongoDB and Redis give a whole connect, so the proxy's
+  reason surfaces before a bare driver timeout. Everything through a proxy
+  gets 8 s to reach it even when a longer `connect_timeout` is set.
+- **The accept loop returns only on drop.** A failed accept or relay thread
+  (out of file descriptors) is recorded for `explain`, waited out and retried,
+  because returning frees the port, and MongoDB redials without asking
+  `dial`. A relay ends both directions when either ends: no database
+  protocol here half-closes, and a proxy holding its side open would keep the
+  other read, and its thread, forever.
+- **Accepted boundaries.** The loopback forward is dialable by any local
+  process, which then reaches that one database through the proxy with the
+  profile's proxy credentials: the boundary `ssh -L` already has. SOCKS5 and
+  Basic credentials cross the network to the proxy in clear; TLS to the proxy
+  itself is the `ponytail:` upgrade, marked in `proxy.rs`.
+- **A proxy's host and port retarget a profile; its user and kind do not**
+  (`ConnectionConfig::reaches`). The forward lands on the same database by
+  the same name whoever logs in to the proxy, so an edit to the login keeps
+  staged edits, as a password edit does.
+- **Stored behind a downgrade guard**: `engine = { proxy = { engine = … } }`
+  (`StoredEngine::Proxy`, `GuardedEngine`, shared with SSM's). Every older
+  build ignores the unknown `proxy` table, so without the guard it would
+  connect straight to the database, past the proxy. The guard is a key no
+  SSM-aware build knows, so those hold a proxied profile back too.
+  `proxy::Proxy` accepts unknown fields, so a future option or kind that an
+  older build must not connect without needs a guard key of its own, not just
+  a field.
+- **The proxy password is a third Keychain secret** (`Secret::ProxyPassword`,
+  `<variant>/proxy-password`), filled at connect and Test only when the proxy
+  has a user (`wants_saved_proxy_password`; `Proxy::validate` refuses a
+  password with none), carried by Duplicate and removed with the profile. An
+  edit that drops the proxy or its user deletes it, once `profiles.toml` is
+  written (`drops_saved_proxy_password`); only a proxy with a user can have
+  one, so no other edit touches the Keychain, which on Linux without a
+  Secret Service fails even a delete of nothing. A delete that fails, or is
+  skipped because that write failed, is not retried by a later save. On macOS the vault is written as version 2 only
+  while it holds a proxy password: a version 1 build refuses an unknown
+  field, and with it every password in the vault, so a downgrade costs
+  nothing until a proxy password exists, and then says why. Deleting the
+  last one, with its profile or as an orphan, writes version 1 again.

@@ -57,7 +57,10 @@ pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
 use crate::channel::Channel;
-use crate::connection_form::{Origin, passphrase_to_persist, password_to_persist};
+use crate::connection_form::{
+    Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
+    proxy_password_to_persist,
+};
 use crate::session::{catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
 use crate::sidebar::{
@@ -3408,6 +3411,7 @@ mod tests {
             password: String::new(),
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
         }))
         .unwrap();
