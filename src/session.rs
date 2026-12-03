@@ -2345,8 +2345,13 @@ impl Session {
             })
     }
 
+    pub(crate) fn shown_json_results(&self, cx: &App) -> Option<&crate::views::JsonResults> {
+        self.json_results()
+            .filter(|_| self.can_show_json_results(cx))
+    }
+
     pub(crate) fn shows_json_results(&self, cx: &App) -> bool {
-        self.json_results().is_some() && self.can_show_json_results(cx)
+        self.shown_json_results(cx).is_some()
     }
 
     /// What a new row of the rows in front of the active query tab is
@@ -2779,10 +2784,10 @@ pub(crate) struct AutoCommitPrompt {
     pub(crate) statements_shown: bool,
 }
 
-/// What takes focus when a surface comes to the front. A buffer, a field and a
-/// grid are all focusable and no two of them share a type.
+/// What takes focus when a surface comes to the front.
 pub(crate) enum Focus {
     Buffer(Entity<EditorState>),
+    Json(Entity<EditorState>),
     Grid(Entity<TableState<ResultGrid>>),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),

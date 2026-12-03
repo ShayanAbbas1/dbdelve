@@ -241,48 +241,15 @@ impl Workspace {
             return;
         };
         if show {
-            json.get_or_insert_with(|| {
-                let row = results
-                    .read(cx)
-                    .delegate()
-                    .active()
-                    .map_or(0, |(row, _)| row);
-                views::JsonResults::new(row)
-            });
+            json.get_or_insert_with(|| views::JsonResults::new(window, cx))
+                .editor
+                .focus_handle(cx)
+                .focus(window, cx);
         } else {
             *json = None;
+            results.focus_handle(cx).focus(window, cx);
         }
-        // The table and the JSON pane track the same handle, so replacing
-        // either keeps the dispatch path without moving the table's cursor.
-        results.focus_handle(cx).focus(window, cx);
         session.editor_needs_focus = false;
-        cx.notify();
-    }
-
-    pub(crate) fn step_json_result(
-        &mut self,
-        step: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
-        let session = &mut profile.session;
-        if !session.shows_json_results(cx) {
-            return;
-        }
-        let Some(results) = session.active_results().cloned() else {
-            return;
-        };
-        let count = results.read(cx).delegate().fetched_rows();
-        if let Some(Some(json)) = session.json_results_mut() {
-            json.row = json
-                .visible_row(count)
-                .saturating_add_signed(step)
-                .min(count.saturating_sub(1));
-        }
-        results.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -1286,7 +1253,6 @@ impl Workspace {
         let in_rows = session
             .active_results()
             .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx));
-        let json = session.shows_json_results(cx);
         let target = match (in_rows, editor) {
             (true, Some(editor)) => Focus::Buffer(editor),
             (_, editor) => match (self.front_grid(cx), editor) {
@@ -1296,13 +1262,14 @@ impl Workspace {
             },
         };
         match target {
-            Focus::Grid(grid) if json => grid.focus_handle(cx).focus(window, cx),
             Focus::Grid(grid) => grid.update(cx, |table, cx| {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
             Focus::Diagram(handle) | Focus::Users(handle) => handle.focus(window, cx),
-            Focus::Buffer(editor) => editor.focus_handle(cx).focus(window, cx),
+            Focus::Buffer(editor) | Focus::Json(editor) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Focus::Window => return,
         }
         // A hand-back asked for earlier would take the keyboard straight back.
@@ -1313,19 +1280,15 @@ impl Workspace {
     }
 
     pub(crate) fn focus_shown_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Focus::Grid(grid)) = self.front_grid(cx) else {
-            self.refocus_front();
-            return;
-        };
-        if self
-            .profile()
-            .is_some_and(|profile| profile.session.shows_json_results(cx))
-        {
-            grid.focus_handle(cx).focus(window, cx);
-        } else {
-            grid.update(cx, |table, cx| {
+        match self.front_grid(cx) {
+            Some(Focus::Json(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
                 result_grid::take_keyboard(table, window, cx)
-            });
+            }),
+            _ => {
+                self.refocus_front();
+                return;
+            }
         }
         if let Some(profile) = self.profile_mut() {
             profile.session.editor_needs_focus = false;
@@ -1333,13 +1296,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The grid in front that can take the keyboard: one drawn, with a row for
-    /// the ring to sit on. A plan, the run's messages, or the line standing in
-    /// for rows that never came, has nothing in it to step through.
+    /// The result in front that can take the keyboard. A table needs a row
+    /// for the ring to sit on, while the JSON editor can also show an empty array.
     pub(super) fn front_grid(&self, cx: &App) -> Option<Focus> {
         let session = &self.profile()?.session;
-        if session.shows_json_results(cx) {
-            return session.active_results().cloned().map(Focus::Grid);
+        if let Some(json) = session.shown_json_results(cx) {
+            return Some(Focus::Json(json.editor.clone()));
         }
         let has_rows = |grid: &Entity<gpui_component::table::TableState<ResultGrid>>| {
             !grid.read(cx).delegate().result().rows.is_empty()

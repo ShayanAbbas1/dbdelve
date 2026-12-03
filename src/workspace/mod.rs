@@ -1909,7 +1909,12 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            if !profile.session.editor_needs_focus {
+            // A result being replaced can unmount its JSON editor during a run.
+            let json_unmounted = profile.session.json_results().is_some_and(|json| {
+                json.editor.focus_handle(cx).is_focused(window)
+                    && !profile.session.can_show_json_results(cx)
+            });
+            if !profile.session.editor_needs_focus && !json_unmounted {
                 return None;
             }
             // The chip for whatever just took focus glides into view beside
@@ -1933,6 +1938,9 @@ impl Render for Workspace {
                     Some(tab) => Focus::Buffer(tab.editor.clone()),
                     None => Focus::Window,
                 },
+                Tab::Object(_) if let Some(json) = profile.session.shown_json_results(cx) => {
+                    Focus::Json(json.editor.clone())
+                }
                 Tab::Object(id) => match profile
                     .session
                     .objects
@@ -1985,7 +1993,9 @@ impl Render for Workspace {
         }
 
         match take_focus {
-            Some(Focus::Buffer(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Buffer(editor) | Focus::Json(editor)) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Diagram(handle) | Focus::Users(handle)) => handle.focus(window, cx),
@@ -2775,6 +2785,7 @@ impl Render for Workspace {
                 &self.tab_strip,
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
+                window,
                 cx,
             )))
             .children(results_status);

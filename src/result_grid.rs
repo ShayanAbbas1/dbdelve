@@ -1859,24 +1859,18 @@ impl ResultGrid {
         self.result.has_grid()
     }
 
-    /// The fetched row in the grid's current order, including hidden columns.
-    pub(crate) fn json_row(&self, row: usize) -> Option<String> {
-        let values = self.result.rows.get(row)?;
-        let fields = export::json_keys(&self.result.columns)
-            .into_iter()
-            .zip(values.iter())
-            .enumerate()
-            .filter(|(col, _)| !self.missing(row, *col))
-            .map(|(col, (key, value))| {
-                (
-                    key,
-                    value.map(|text| self.engine.json_cell(text, self.cell_type(row, col))),
-                )
-            });
+    /// The fetched rows in the grid's current order, including hidden columns.
+    pub(crate) fn json_rows(&self) -> String {
+        let keys = export::json_keys(&self.result.columns);
+        let rows = (0..self.fetched_rows()).map(|row| JsonRow {
+            grid: self,
+            keys: &keys,
+            row,
+        });
         let mut json = Vec::new();
-        serde::Serializer::collect_map(&mut serde_json::Serializer::pretty(&mut json), fields)
+        serde::Serializer::collect_seq(&mut serde_json::Serializer::pretty(&mut json), rows)
             .expect("writing to memory never fails");
-        Some(String::from_utf8(json).expect("JSON is UTF-8"))
+        String::from_utf8(json).expect("JSON is UTF-8")
     }
 
     /// Every column of one row, named, typed where the type is known, and
@@ -2081,6 +2075,31 @@ impl ResultGrid {
         // A sort in memory asks nothing of the statement, so every header
         // takes a click.
         self.sortable = true;
+    }
+}
+
+struct JsonRow<'a> {
+    grid: &'a ResultGrid,
+    keys: &'a [String],
+    row: usize,
+}
+
+impl serde::Serialize for JsonRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = self
+            .keys
+            .iter()
+            .zip(self.grid.result.rows[self.row].iter())
+            .enumerate()
+            .filter(|(col, _)| !self.grid.missing(self.row, *col))
+            .map(|(col, (key, value))| {
+                let data_type = self.grid.cell_type(self.row, col);
+                (
+                    key,
+                    value.map(|text| self.grid.engine.json_cell(text, data_type)),
+                )
+            });
+        serializer.collect_map(fields)
     }
 }
 
@@ -5321,6 +5340,7 @@ mod tests {
         )
         .with_engine(db::Engine::MongoDb);
         assert!(grid.has_json_rows());
+        assert_eq!(grid.json_rows(), "[]");
     }
 
     #[test]
@@ -5346,21 +5366,13 @@ mod tests {
             Mode::ReadOnly,
         )
         .with_engine(db::Engine::MongoDb);
-        let read =
-            |row| serde_json::from_str::<serde_json::Value>(&grid.json_row(row).unwrap()).unwrap();
         assert_eq!(
-            read(0),
-            serde_json::json!({
-                "_id": {"$oid": "0123456789abcdef01234567"}, "payload": {"a": [1, true]}
-            })
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([
+                {"_id": {"$oid": "0123456789abcdef01234567"}, "payload": {"a": [1, true]}},
+                {"_id": {"$numberLong":"7"}, "payload": r#"{"a":[1,true]}"#, "extra": null}
+            ])
         );
-        assert_eq!(
-            read(1),
-            serde_json::json!({
-                "_id": {"$numberLong":"7"}, "payload": r#"{"a":[1,true]}"#, "extra": null
-            })
-        );
-        assert!(grid.json_row(2).is_none());
     }
 
     #[test]
@@ -5386,8 +5398,8 @@ mod tests {
         )
         .with_engine(db::Engine::Postgres);
         assert_eq!(
-            grid.json_row(0).unwrap(),
-            "{\n  \"v\": 123456789012345678901234567890.50,\n  \"v_3\": {\"n\":1.50,\"n\":2},\n  \"v_2\": \"[1.50]\"\n}"
+            grid.json_rows(),
+            "[\n  {\n    \"v\": 123456789012345678901234567890.50,\n    \"v_3\": {\"n\":1.50,\"n\":2},\n    \"v_2\": \"[1.50]\"\n  }\n]"
         );
     }
 
