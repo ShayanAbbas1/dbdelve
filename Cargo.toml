@@ -307,7 +307,9 @@ serde = { version = "1", features = ["derive"] }
 # so it does not depend on that. Not `arbitrary_precision`: that feature unifies
 # into every serde_json user in the graph (bson, mysql_common, gpui's settings)
 # and changes how they read numbers.
-serde_json = { version = "1", features = ["raw_value"] }
+# `float_roundtrip` enables correctly rounded f64 parsing for every serde_json
+# user in the graph. The JSON view needs it to preserve nested BSON doubles.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 # VS Code theme files are JSONC: comments and trailing commas, which serde_json
 # refuses. dprint's parser, straight into a serde_json `Value`; its `serde`
 # feature adds only serde, already in the graph.

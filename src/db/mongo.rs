@@ -2880,6 +2880,7 @@ fn cell(value: &Bson) -> Cell {
 
 /// Containers and legacy BSON types already have Extended JSON cell text.
 pub(super) fn json_cell(text: &str, tag: &str) -> Option<serde_json::Value> {
+    let tag = cell_type(tag)?;
     if tag == "string" {
         return None;
     }
@@ -2898,14 +2899,25 @@ pub(super) fn json_cell(text: &str, tag: &str) -> Option<serde_json::Value> {
 /// -- by Extended JSON's rules and the shell's alike -- as an int, so editing
 /// a document's cell would quietly retype every such value inside it.
 fn typed_json(value: &Bson) -> serde_json::Value {
-    match value {
-        Bson::Document(document) => serde_json::Value::Object(
+    let typed_document = |document: &Document| {
+        serde_json::Value::Object(
             document
                 .iter()
                 .map(|(key, value)| (key.clone(), typed_json(value)))
                 .collect(),
-        ),
+        )
+    };
+    match value {
+        Bson::Document(document) => typed_document(document),
         Bson::Array(values) => serde_json::Value::Array(values.iter().map(typed_json).collect()),
+        Bson::JavaScriptCodeWithScope(code) => serde_json::Value::Object(
+            [
+                ("$code".into(), code.code.clone().into()),
+                ("$scope".into(), typed_document(&code.scope)),
+            ]
+            .into_iter()
+            .collect(),
+        ),
         Bson::Int64(_) => value.clone().into_canonical_extjson(),
         Bson::Double(n) if n.fract() == 0.0 => value.clone().into_canonical_extjson(),
         _ => value.clone().into_relaxed_extjson(),
@@ -3579,6 +3591,67 @@ mod tests {
             let value = mql::coerce(&shown, Some("regex")).unwrap();
             assert_eq!(bson(&value).unwrap(), regex);
         }
+    }
+
+    #[test]
+    fn json_cells_keep_ambiguous_restored_values_as_text() {
+        for (text, tag, expected) in [
+            ("[1]", "array", serde_json::json!([1])),
+            (r#"{"x":1}"#, "object", serde_json::json!({"x": 1})),
+        ] {
+            for ambiguous in [Some("mixed"), Some("unknown"), None] {
+                let value = Engine::MongoDb.json_cell(text, ambiguous);
+                assert_eq!(serde_json::to_value(value).unwrap(), text);
+            }
+            let value = Engine::MongoDb.json_cell(text, Some(tag));
+            assert_eq!(serde_json::to_value(value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_double_bits() {
+        let x = 96002.76856767405_f64;
+        let value = Bson::Document(doc! {
+            "nested": [{ "x": x, "long": 5_i64, "infinity": f64::INFINITY }],
+        });
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read = literal(&json);
+        let nested = read.as_document().unwrap().get_array("nested").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(nested.get_f64("x").unwrap().to_bits(), x.to_bits());
+        assert_eq!(nested.get_i64("long").unwrap(), 5);
+        assert_eq!(nested.get_f64("infinity").unwrap(), f64::INFINITY);
+        assert!(json.contains("\n  \"nested\": [\n    {\n"));
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_values_in_javascript_scope() {
+        let value = Bson::Array(vec![Bson::Document(doc! {
+            "inner": mongodb::bson::JavaScriptCodeWithScope {
+                code: "return x".into(),
+                scope: doc! { "small": 7_i64, "inf": f64::INFINITY, "x": 96002.76856767405_f64 },
+            },
+        })]);
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read =
+            Bson::try_from(serde_json::from_str::<serde_json::Value>(&json).unwrap()).unwrap();
+        assert_eq!(read, value);
+        assert!(reads_back(&value));
+
+        let ambiguous = Bson::JavaScriptCodeWithScope(mongodb::bson::JavaScriptCodeWithScope {
+            code: "return x".into(),
+            scope: doc! { "x": { "$numberLong": "7" } },
+        });
+        assert!(!reads_back(&ambiguous));
     }
 
     #[test]
