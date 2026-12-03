@@ -613,8 +613,10 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         ))?;
 
         // A key naming no parent column references the parent's primary key,
-        // which `pk` numbers in key order, as `seq` does the key. Turso says
-        // so with an empty `to` where SQLite says NULL.
+        // which `pk` numbers in key order, as `seq` does the key. That is a
+        // NULL `to`: an empty one names a column called so. A key whose
+        // parent has no primary key column to pair with is left out whole,
+        // rather than pointed at whatever the fallback would name.
         let foreign_keys = (self.run)(&format!(
             "SELECT {schema_literal} AS table_schema,
                     tables.name AS table_name,
@@ -634,13 +636,24 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         SELECT name
                         FROM pragma_table_xinfo(keys.\"table\"{argument})
                         WHERE CASE
-                                  WHEN COALESCE(keys.\"to\", '') = '' THEN pk = keys.seq + 1
+                                  WHEN keys.\"to\" IS NULL THEN pk = keys.seq + 1
                                   ELSE name = keys.\"to\" COLLATE NOCASE
                               END
-                    ), keys.\"to\", '') AS referenced_column
+                    ), keys.\"to\") AS referenced_column
              FROM {master}.sqlite_master AS tables,
                   pragma_foreign_key_list(tables.name{argument}) AS keys
              WHERE {filter}
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM pragma_foreign_key_list(tables.name{argument}) AS implied
+                   WHERE implied.id = keys.id
+                     AND implied.\"to\" IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM pragma_table_xinfo(implied.\"table\"{argument})
+                         WHERE pk = implied.seq + 1
+                     )
+               )
              ORDER BY tables.name, keys.id, keys.seq"
         ))?;
         Ok([columns, unique_keys, foreign_keys])
@@ -670,17 +683,19 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             ))
         };
         let names = (self.run)(&format!(
-            "SELECT tables.name AS table_name
+            "SELECT tables.name AS table_name, tables.sql AS table_sql
              FROM {master}.sqlite_master AS tables
              WHERE {}
              ORDER BY tables.name",
             self.graph_tables()
         ))?;
         let mut tables = Vec::with_capacity(names.rows.len());
+        let mut definitions = Vec::with_capacity(names.rows.len());
         for row in &names.rows {
             let name = required_cell(&names, row, "table_name")?.to_string();
             let columns = pragma("table_xinfo", &name)?;
             tables.push((name, columns));
+            definitions.push(optional_cell(&names, row, "table_sql"));
         }
         let cell = |result: &QueryResult, row: &Row, name: &str| {
             optional_cell(result, row, name).map(str::to_string)
@@ -691,7 +706,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         let owned = |value: &str| Some(value.to_string());
 
         let (mut columns, mut unique_keys, mut foreign_keys) = (Vec::new(), Vec::new(), Vec::new());
-        for (table, info) in &tables {
+        for ((table, info), definition) in tables.iter().zip(&definitions) {
             let indexes = pragma("index_list", table)?;
             let shown: Vec<&Row> = (info.rows.iter())
                 .filter(|row| number(info, row, "hidden") != Some(1))
@@ -770,40 +785,52 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             }
 
             // As in `graph_rows`: names matched to the tables' own spelling,
-            // and a key naming no parent column takes the parent's primary key.
-            let keys = pragma("foreign_key_list", table)?;
-            let mut rows: Vec<&Row> = keys.rows.iter().collect();
-            rows.sort_by_key(|row| (number(&keys, row, "id"), number(&keys, row, "seq")));
-            for row in rows {
-                let from = optional_cell(&keys, row, "from").unwrap_or_default();
-                let to = optional_cell(&keys, row, "to").unwrap_or_default();
-                let parent = optional_cell(&keys, row, "table").unwrap_or_default();
-                let seq = number(&keys, row, "seq").unwrap_or_default();
-                let spelled = |result: &QueryResult, name: &str| {
-                    (result.rows.iter())
-                        .find(|row| {
-                            optional_cell(result, row, "name")
-                                .is_some_and(|own| own.eq_ignore_ascii_case(name))
-                        })
-                        .and_then(|row| cell(result, row, "name"))
-                };
+            // a key naming no parent column takes the parent's primary key,
+            // and a key left without a parent column is left out whole. The
+            // keys come from the definition read with the table's name, not
+            // from `foreign_key_list`, which is read apart and gives an empty
+            // `to` for both a key naming no column and one naming `""`.
+            let spelled = |result: &QueryResult, name: &str| {
+                (result.rows.iter())
+                    .find(|row| {
+                        optional_cell(result, row, "name")
+                            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+                    })
+                    .and_then(|row| cell(result, row, "name"))
+            };
+            let declared = definition.map(super::turso::foreign_keys);
+            for (id, key) in declared.iter().flatten().enumerate() {
                 let referenced =
-                    (tables.iter()).find(|(name, _)| name.eq_ignore_ascii_case(parent));
-                let referenced_column = referenced.and_then(|(_, parent)| match to.is_empty() {
-                    true => (parent.rows.iter())
-                        .find(|row| number(parent, row, "pk") == Some(seq + 1))
-                        .and_then(|row| cell(parent, row, "name")),
-                    false => spelled(parent, to),
-                });
-                foreign_keys.push(vec![
-                    owned(schema),
-                    owned(table),
-                    cell(&keys, row, "id"),
-                    spelled(info, from).or_else(|| owned(from)),
-                    owned(schema),
-                    Some(referenced.map_or(parent, |(name, _)| name).to_string()),
-                    referenced_column.or_else(|| owned(to)),
-                ]);
+                    (tables.iter()).find(|(name, _)| name.eq_ignore_ascii_case(&key.parent_table));
+                let mut paired = Vec::with_capacity(key.child_columns.len());
+                for (seq, from) in key.child_columns.iter().enumerate() {
+                    let referenced_column = match (referenced, key.parent_columns.is_empty()) {
+                        (None, _) => None,
+                        (Some((_, parent)), false) => (key.parent_columns.get(seq))
+                            .map(|to| spelled(parent, to).unwrap_or_else(|| to.clone())),
+                        (Some((_, parent)), true) => (parent.rows.iter())
+                            .find(|row| number(parent, row, "pk") == Some(seq as i64 + 1))
+                            .map(|row| required_cell(parent, row, "name").map(str::to_string))
+                            .transpose()?,
+                    };
+                    let (Some((parent, _)), Some(referenced_column)) =
+                        (referenced, referenced_column)
+                    else {
+                        break;
+                    };
+                    paired.push(vec![
+                        owned(schema),
+                        owned(table),
+                        Some(id.to_string()),
+                        spelled(info, from).or_else(|| owned(from)),
+                        owned(schema),
+                        owned(parent),
+                        Some(referenced_column),
+                    ]);
+                }
+                if paired.len() == key.child_columns.len() {
+                    foreign_keys.extend(paired);
+                }
             }
         }
         Ok([
@@ -1895,6 +1922,60 @@ pub(super) mod graph_fixture {
         CREATE UNIQUE INDEX \"PRIMARY KEY\" ON named (code);
     ";
 
+    /// One table's keys into a parent column named empty, into a primary key
+    /// left implied (one composite, in key order unlike table order), and into
+    /// a table with no primary key but a column named empty, which must pair
+    /// with nothing, and into a primary key shorter than the key, which pairs
+    /// its first column but not its second and so is left out whole. Column
+    /// and table constraints are mixed, so a key read as another's would
+    /// point elsewhere.
+    pub const TARGET_FIXTURE: &str = "
+        CREATE TABLE p (id INTEGER PRIMARY KEY, \"\" TEXT UNIQUE);
+        CREATE TABLE pair (a INT, b INT, PRIMARY KEY (b, a));
+        CREATE TABLE keyless (\"\" TEXT, z INT);
+        CREATE TABLE short (k INT PRIMARY KEY);
+        CREATE TABLE child (
+            named TEXT REFERENCES p (\"\"),
+            implied INT REFERENCES p,
+            stray INT REFERENCES keyless,
+            x INT, y INT, m INT, n INT,
+            FOREIGN KEY (x, y) REFERENCES pair,
+            FOREIGN KEY (m, n) REFERENCES short
+        );
+    ";
+
+    pub fn assert_target_fixture(graph: &SchemaGraph) {
+        use crate::db::graph::{KeyTarget, seed};
+
+        let mut keys: Vec<_> = (graph.keys.iter())
+            .map(|key| {
+                let KeyTarget::Table { table, columns } = &key.referenced else {
+                    panic!("{:?}", key.referenced);
+                };
+                (
+                    seed::names(graph, key.table, &key.columns),
+                    graph.tables[*table as usize].name.to_string(),
+                    seed::names(graph, *table, columns),
+                )
+            })
+            .collect();
+        keys.sort();
+        let key = |from: &[&str], table: &str, to: &[&str]| {
+            let owned = |names: &[&str]| -> Vec<String> {
+                names.iter().map(|name| name.to_string()).collect()
+            };
+            (owned(from), table.to_string(), owned(to))
+        };
+        assert_eq!(
+            keys,
+            [
+                key(&["implied"], "p", &["id"]),
+                key(&["named"], "p", &[""]),
+                key(&["x", "y"], "pair", &["b", "a"]),
+            ]
+        );
+    }
+
     pub fn assert_edge_fixture(graph: &SchemaGraph) {
         use crate::db::graph::seed;
 
@@ -2596,6 +2677,39 @@ SELECT count(*) FROM counting
                 columns: vec![0]
             }
         );
+    }
+
+    #[test]
+    fn a_key_names_an_empty_parent_column_or_implies_the_primary_key() {
+        let graph = memory(graph_fixture::TARGET_FIXTURE)
+            .schema_graph(&["main".into()])
+            .expect("the graph should read");
+        graph_fixture::assert_target_fixture(&graph);
+    }
+
+    /// Through the dispatcher, which is where a repeat is dropped: read twice,
+    /// a schema's keys would pair twice and `tag` would not be unique.
+    #[test]
+    fn a_schema_named_twice_is_read_once() {
+        let connection = crate::db::Connection::Sqlite(memory(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE c (p_id INT REFERENCES p (id));
+             ATTACH ':memory:' AS other;
+             CREATE TABLE other.q (id INTEGER PRIMARY KEY, tag TEXT UNIQUE);
+             CREATE TABLE other.r (q_id INT REFERENCES q);",
+        ));
+        let read = |schemas: &[&str]| {
+            let schemas: Vec<String> = schemas.iter().map(|schema| schema.to_string()).collect();
+            connection
+                .schema_graph(&schemas)
+                .expect("the graph should read")
+        };
+        let once = read(&["other", "main"]);
+        assert_eq!(read(&["other", "main", "other"]), once);
+        let schemas: Vec<&str> = once.schemas.iter().map(AsRef::as_ref).collect();
+        assert_eq!(schemas, ["other", "main"]);
+        assert_eq!(once.keys.len(), 2);
+        assert!(crate::db::graph::seed::column(&once, "q", "tag").unique);
     }
 
     #[test]

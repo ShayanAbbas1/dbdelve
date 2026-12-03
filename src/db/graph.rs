@@ -15,7 +15,8 @@ use super::{DbError, Engine, QueryResult, plain_error, required_cell, unexpected
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchemaGraph {
-    /// The schemas read, in the order they were asked for.
+    /// The schemas read, in the order they were asked for, each once
+    /// ([`super::Connection::schema_graph`] drops a repeat).
     pub schemas: Vec<SharedString>,
     /// Base tables only, in the order the catalog lists them. Partitions are
     /// folded into their parent, and views are not drawn.

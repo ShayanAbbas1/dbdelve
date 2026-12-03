@@ -303,6 +303,22 @@ fn render(value: &Value) -> Option<Cow<'_, str>> {
     })
 }
 
+/// Read keys from the stored table definition in reverse declaration order.
+/// After `ALTER TABLE ADD COLUMN`, that order can differ from the live pragma's.
+/// Column pairs within each composite key keep their declared order.
+///
+/// An empty `parent_columns` names no parent column, and `[""]` names one called
+/// so. The pragma's `to` cannot tell them apart. Virtual tables have no keys
+/// here or in the pragma.
+pub(super) fn foreign_keys(sql: &str) -> Vec<Arc<turso_core::schema::ForeignKey>> {
+    let Ok(table) = turso_core::schema::BTreeTable::from_sql(sql, 0) else {
+        return Vec::new();
+    };
+    let mut keys = table.foreign_keys;
+    keys.sort_by_key(|key| std::cmp::Reverse(key.decl_order));
+    keys
+}
+
 fn query_error(error: TursoError) -> DbError {
     DbError {
         message: error.to_string(),
@@ -460,6 +476,16 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Turso's pragma gives an empty `to` both for a key naming a column
+    /// called so and for one naming none; the definition tells them apart.
+    #[test]
+    fn a_key_names_an_empty_parent_column_or_implies_the_primary_key() {
+        let graph = memory(crate::db::sqlite::graph_fixture::TARGET_FIXTURE)
+            .schema_graph(&["main".into()])
+            .expect("the graph should read");
+        crate::db::sqlite::graph_fixture::assert_target_fixture(&graph);
     }
 
     #[test]

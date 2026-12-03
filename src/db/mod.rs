@@ -2791,8 +2791,19 @@ impl Connection {
     /// profile's statements, and so a [`Connection::cancel`] on that
     /// connection stops nothing but this read.
     ///
+    /// A schema named more than once is read once, where it was first named,
+    /// and [`SchemaGraph::schemas`] is that list: read twice, its columns and
+    /// key pairs would arrive twice and no single-column key would be unique.
+    ///
     /// Asked only where [`Target::draws_diagrams`].
     pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let mut distinct: Vec<String> = Vec::with_capacity(schemas.len());
+        for schema in schemas {
+            if !distinct.contains(schema) {
+                distinct.push(schema.clone());
+            }
+        }
+        let schemas = distinct.as_slice();
         match self {
             Self::Postgres(connection) => connection.schema_graph(schemas),
             Self::MySql(connection) => connection.schema_graph(schemas),
