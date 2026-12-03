@@ -6468,6 +6468,14 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         cx.executor().allow_parking();
+        cx.update(|_, cx| {
+            cx.bind_keys(keybindings::build_bindings(
+                &std::collections::HashMap::from([
+                    ("next_result".into(), "secondary-k n".into()),
+                    ("previous_result".into(), "secondary-k p".into()),
+                ]),
+            ));
+        });
         cx.simulate_input("select 'first' as note; select 'second' as note");
         cx.simulate_keystrokes("secondary-a secondary-enter");
         settle(cx);
@@ -6483,7 +6491,7 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
         };
         assert_eq!(shown(cx), (Some(0), true));
 
-        cx.dispatch_action(crate::actions::NextResult);
+        cx.simulate_keystrokes("secondary-k n");
         settle(cx);
         assert_eq!(shown(cx), (Some(1), true));
         assert!(!editor_has_keyboard(&workspace, cx));
@@ -6499,11 +6507,20 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
         };
         assert_eq!(documents(cx), serde_json::json!([{ "note": "second" }]));
         let history = history_sql(&workspace, cx);
-        cx.dispatch_action(crate::actions::PreviousResult);
-        settle(cx);
-        assert_eq!(shown(cx), (Some(0), true));
-        assert_eq!(documents(cx), serde_json::json!([{ "note": "first" }]));
-        assert!(cx.update(|window, cx| json.focus_handle(cx).is_focused(window)));
+        let json_has_keyboard = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| json.focus_handle(cx).is_focused(window))
+        };
+        assert!(json_has_keyboard(cx));
+        for (chord, index, note) in [
+            ("secondary-k p", 0, "first"),
+            ("secondary-k n", 1, "second"),
+        ] {
+            cx.simulate_keystrokes(chord);
+            settle(cx);
+            assert_eq!(shown(cx), (Some(index), true));
+            assert_eq!(documents(cx), serde_json::json!([{ "note": note }]));
+            assert!(json_has_keyboard(cx));
+        }
         assert_eq!(history_sql(&workspace, cx), history);
 
         quit(workspace, cx);
@@ -6641,6 +6658,7 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
             serde_json::json!([{ "note": "second" }, { "note": long_note }])
         );
 
+        assert!(has_focus(cx));
         cx.simulate_keystrokes("secondary-k r");
         settle(cx);
         assert!(editor_has_keyboard(&workspace, cx));
