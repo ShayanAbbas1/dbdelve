@@ -579,16 +579,25 @@ impl ConnectionForm {
             &options,
             &service,
             &statement_timeout,
+            &time_zone,
+            &keep_alive,
+            &idle_timeout,
         ] {
-            subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Some(form) = &mut workspace.form {
-                        form.error = None;
-                        form.test = None;
-                    }
-                    cx.notify();
-                }
+            subscriptions.push(cx.subscribe(input, |workspace, _, event, cx| {
+                edited(workspace, event, cx)
             }));
+        }
+        subscriptions.push(cx.subscribe(&properties, |workspace, _, event, cx| {
+            edited(workspace, event, cx)
+        }));
+        fn edited(workspace: &mut Workspace, event: &InputEvent, cx: &mut Context<Workspace>) {
+            if matches!(event, InputEvent::Change) {
+                if let Some(form) = &mut workspace.form {
+                    form.error = None;
+                    form.test = None;
+                }
+                cx.notify();
+            }
         }
 
         for input in [&ssm_aws_cli, &ssm_plugin] {

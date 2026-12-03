@@ -29098,27 +29098,43 @@ fn editing_form_cancels_in_flight_connection_test(cx: &mut TestAppContext) {
 fn editing_a_connection_field_clears_what_save_or_test_refused(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
-        let port = cx.update(|window, cx| {
+        let typed = cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.error = Some("Proxy port is required.".into());
-                form.proxy_port.clone()
+                let form = workspace.form.as_ref().unwrap();
+                [
+                    ("proxy port", form.proxy_port.clone()),
+                    ("keep-alive", form.keep_alive.clone()),
+                    ("idle timeout", form.idle_timeout.clone()),
+                    ("time zone", form.time_zone.clone()),
+                ]
             })
         });
+        let refused = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace.form.as_mut().unwrap().error = Some("refused".into());
+            });
+        };
+        let error = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.form.as_ref().unwrap().error.clone()
+            })
+        };
+        for (field, input) in typed {
+            refused(cx);
+            cx.update(|window, cx| input.update(cx, |input, cx| input.insert("1", window, cx)));
+            settle(cx);
+            assert_eq!(error(cx), None, "{field}");
+        }
+        refused(cx);
+        let properties = workspace.read_with(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().properties.clone()
+        });
         cx.update(|window, cx| {
-            port.update(cx, |input, cx| input.insert("3128", window, cx));
+            properties.update(cx, |input, cx| input.insert("a = b", window, cx))
         });
         settle(cx);
-        assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace
-                .form
-                .as_ref()
-                .unwrap()
-                .error
-                .clone()),
-            None
-        );
+        assert_eq!(error(cx), None, "driver properties");
         quit(workspace, cx);
     });
 }
