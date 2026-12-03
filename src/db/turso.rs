@@ -426,6 +426,42 @@ mod tests {
         );
     }
 
+    /// An empty name is a column's name like any other, so its keys are read
+    /// and the graph still draws.
+    #[test]
+    fn a_graph_keeps_a_column_with_an_empty_name_and_its_keys() {
+        let graph = memory(
+            "CREATE TABLE k (\"\" TEXT PRIMARY KEY);
+             CREATE TABLE u (id INTEGER PRIMARY KEY, \"\" TEXT UNIQUE, x TEXT);
+             CREATE UNIQUE INDEX by_x ON u (x, \"\");",
+        )
+        .schema_graph(&["main".into()])
+        .expect("the graph should read");
+        let read: Vec<_> = (graph.tables.iter())
+            .map(|table| {
+                let columns = (table.columns.iter())
+                    .map(|c| (c.name.to_string(), c.primary, c.unique, c.nullable));
+                (table.name.to_string(), columns.collect::<Vec<_>>())
+            })
+            .collect();
+        let column =
+            |name: &str, primary, unique, nullable| (name.to_string(), primary, unique, nullable);
+        assert_eq!(
+            read,
+            [
+                ("k".to_string(), vec![column("", true, true, true)]),
+                (
+                    "u".to_string(),
+                    vec![
+                        column("id", true, true, false),
+                        column("", false, true, true),
+                        column("x", false, false, true),
+                    ]
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn a_graph_reads_a_descending_integer_key_as_nullable_and_a_key_beside_an_index_named_alike() {
         let graph = memory(crate::db::sqlite::graph_fixture::EDGE_FIXTURE)

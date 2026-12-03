@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use gpui::SharedString;
 
-use super::{DbError, Engine, QueryResult, optional_cell, required_cell, unexpected_catalog_value};
+use super::{DbError, Engine, QueryResult, plain_error, required_cell, unexpected_catalog_value};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchemaGraph {
@@ -120,7 +120,15 @@ pub(super) fn assemble_schema_graph(
             });
             graph.tables.len() as u32 - 1
         });
-        let Some(column_name) = optional_cell(columns, row, "column_name") else {
+        // NULL is a table with no columns; empty text is a column named so,
+        // which SQLite and Turso allow.
+        let at = (columns.columns.iter())
+            .position(|column| column.name == "column_name")
+            .ok_or_else(|| plain_error("Catalog query omitted column column_name.".into()))?;
+        if at >= row.len() {
+            return Err(plain_error("Catalog query returned no column_name.".into()));
+        }
+        let Some(column_name) = row.get(at) else {
             continue;
         };
         let data_type = required_cell(columns, row, "data_type")?;
@@ -527,6 +535,12 @@ mod tests {
         assert_eq!(column(&graph, "staff", "account_id").type_label, 0);
         assert_eq!(graph.tables[3].name.as_ref(), "placeholder");
         assert!(graph.tables[3].columns.is_empty());
+
+        // A row cut short of its `column_name` is not a NULL placeholder.
+        let short = in_public(&["table_name", "column_name"], &[&[Some("cut")]]);
+        let none = QueryResult::default();
+        let error = assemble_schema_graph(&["public".into()], &short, &none, &none).unwrap_err();
+        assert_eq!(error.message, "Catalog query returned no column_name.");
     }
 
     /// `billing` and `public` each hold an `accounts` and an `orders`, with

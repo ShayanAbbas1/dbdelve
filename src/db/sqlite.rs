@@ -719,7 +719,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                 columns.push(vec![
                     owned(schema),
                     owned(table),
-                    cell(info, row, "name"),
+                    Some(required_cell(info, row, "name")?.to_string()),
                     Some(data_type),
                     owned(nullable),
                 ]);
@@ -734,7 +734,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                     owned(schema),
                     owned(table),
                     owned("p"),
-                    cell(info, row, "name"),
+                    Some(required_cell(info, row, "name")?.to_string()),
                     owned("primary"),
                 ]);
             }
@@ -763,7 +763,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         owned(schema),
                         owned(table),
                         Some(format!("i{name}")),
-                        cell(info, row, "name"),
+                        Some(required_cell(info, row, "name")?.to_string()),
                         owned("unique"),
                     ]);
                 }
