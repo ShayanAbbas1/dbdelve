@@ -3830,7 +3830,7 @@ impl Workspace {
         }
     }
 
-    fn rebuild_explorer(&mut self, id: &str, keep: bool, cx: &mut Context<Self>) {
+    pub(super) fn rebuild_explorer(&mut self, id: &str, keep: bool, cx: &mut Context<Self>) {
         self.rebuild_explorer_opening(id, keep, None, cx);
     }
 

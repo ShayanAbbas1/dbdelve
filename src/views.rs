@@ -3358,14 +3358,14 @@ pub(crate) fn render_transaction(
                     .whitespace_nowrap()
                     .text_color(t.text_muted)
                     .child(match failed {
-                        true => "failed",
-                        false => "open",
+                        true => crate::i18n::t("status.tx_failed"),
+                        false => crate::i18n::t("status.tx_open"),
                     }),
             )
             .children((!failed).then(|| {
                 button(
                     "commit-transaction",
-                    "Commit",
+                    crate::i18n::t("toolbar.commit"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -3377,7 +3377,7 @@ pub(crate) fn render_transaction(
             .child(
                 button(
                     "rollback-transaction",
-                    "Roll back",
+                    crate::i18n::t("toolbar.roll_back"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -3882,7 +3882,7 @@ fn render_tab_strip(
                     Control::Compact,
                     t,
                 )
-                .tooltip_with_action("New query", &NewQuery, None)
+                .tooltip_with_action(crate::i18n::t("toolbar.new_query"), &NewQuery, None)
                 .on_click(move |_, window, cx| {
                     _ = new_workspace.update(cx, |workspace, cx| {
                         workspace.new_query(&NewQuery, window, cx);

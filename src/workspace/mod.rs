@@ -541,7 +541,7 @@ impl Workspace {
     ) -> Self {
         let row_panel_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter columns and values…")
+                .placeholder(crate::i18n::t("row_panel.filter_placeholder"))
                 .clean_on_escape()
         });
         cx.subscribe(
@@ -557,8 +557,10 @@ impl Workspace {
             },
         )
         .detach();
-        let settings_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("settings.search_input_placeholder"))
+        });
         cx.subscribe(&settings_search, |workspace, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 workspace.search_settings(cx);
@@ -567,7 +569,7 @@ impl Workspace {
         .detach();
         let welcome_url = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Paste a connection URL")
+                .placeholder(crate::i18n::t("form.url_placeholder"))
                 .clean_on_escape()
         });
         cx.subscribe_in(
@@ -1570,6 +1572,14 @@ impl Workspace {
         self.settings.language = language;
         crate::i18n::set_language(language);
         cx.set_menus(crate::app_menus(self.menu_imports_rows));
+        let ids: Vec<String> = self
+            .profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect();
+        for id in ids {
+            self.rebuild_explorer(&id, true, cx);
+        }
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -2762,13 +2772,19 @@ impl Render for Workspace {
                         .items_center()
                         .gap(px(layout::SPACE_SM))
                         .child(
-                            button("discard-edits", "Discard", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "discard-edits".into())
-                                .on_click(move |_, window, cx| {
-                                    _ = discard_workspace.update(cx, |workspace, cx| {
-                                        workspace.discard_edits(&DiscardEdits, window, cx);
-                                    });
-                                }),
+                            button(
+                                "discard-edits",
+                                crate::i18n::t("toolbar.discard"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "discard-edits".into())
+                            .on_click(move |_, window, cx| {
+                                _ = discard_workspace.update(cx, |workspace, cx| {
+                                    workspace.discard_edits(&DiscardEdits, window, cx);
+                                });
+                            }),
                         )
                         .child(
                             button(
@@ -3056,7 +3072,7 @@ impl Render for Workspace {
                         Control::Compact,
                         t,
                     )
-                    .tooltip("Settings")
+                    .tooltip(crate::i18n::t("settings.title"))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(OpenSettings), cx);
                     })

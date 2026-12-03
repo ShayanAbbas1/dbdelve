@@ -428,12 +428,14 @@ fn setting_rows() -> Vec<SettingRow> {
 /// A binding's context as the place it works, in words.
 fn keyboard_group(context: Option<&'static str>) -> &'static str {
     match context {
-        None => "Everywhere",
-        Some("Palette > Input") => "Palette",
-        Some("DataTable") => "Results grid",
-        Some("Editor > Input" | "Input && mode == editor") => "Editor",
-        Some("ConnectionForm") => "Connection form",
-        Some("Dialog") => "Dialogs",
+        None => i18n::t("settings.keyboard.group.everywhere"),
+        Some("Palette > Input") => i18n::t("settings.keyboard.group.palette"),
+        Some("DataTable") => i18n::t("settings.keyboard.group.results_grid"),
+        Some("Editor > Input" | "Input && mode == editor") => {
+            i18n::t("settings.keyboard.group.editor")
+        }
+        Some("ConnectionForm") => i18n::t("settings.keyboard.group.connection_form"),
+        Some("Dialog") => i18n::t("settings.keyboard.group.dialogs"),
         Some(other) => other,
     }
 }
@@ -849,7 +851,10 @@ fn render_row(
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
     let description = row.description.map(|description| {
         if glass_only {
-            SharedString::from(format!("{description} Glass themes only."))
+            SharedString::from(format!(
+                "{description} {}",
+                i18n::t("settings.glass_only_note")
+            ))
         } else if nothing_to_import {
             SharedString::from(format!(
                 "{description} DBDelve has no connections on this computer."
@@ -1269,7 +1274,7 @@ fn render_keybinding(
         return div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.accent)
-            .child("Press any key… (Esc to cancel)")
+            .child(i18n::t("settings.keyboard.press_any_key"))
             .into_any_element();
     }
     let overrides = &workspace.settings.custom_keybindings;
@@ -1294,7 +1299,7 @@ fn render_keybinding(
         .child(
             button(
                 SharedString::from(format!("keybind-edit-{id}")),
-                "Edit",
+                i18n::t("settings.keyboard.edit"),
                 Tone::Quiet,
                 Control::Compact,
                 t,

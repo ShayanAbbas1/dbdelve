@@ -294,15 +294,17 @@ impl Mode {
         match self {
             Mode::Search(Scope::Commands)
             | Mode::ConnectionActions(_)
-            | Mode::ProjectActions(_) => "Run",
-            Mode::Search(Scope::Connections) => "Switch",
-            Mode::Search(_) | Mode::Columns | Mode::References => "Open",
-            Mode::MoveToProject(_) => "Move",
-            Mode::NameProject(None) => "Create",
-            Mode::NameProject(Some(_)) => "Rename",
-            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
-            Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
-            _ => "Select",
+            | Mode::ProjectActions(_) => i18n::t("palette.verb.run"),
+            Mode::Search(Scope::Connections) => i18n::t("palette.verb.switch"),
+            Mode::Search(_) | Mode::Columns | Mode::References => i18n::t("palette.verb.open"),
+            Mode::MoveToProject(_) => i18n::t("palette.verb.move"),
+            Mode::NameProject(None) => i18n::t("palette.verb.create"),
+            Mode::NameProject(Some(_)) => i18n::t("palette.verb.rename"),
+            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
+                i18n::t("palette.verb.remove")
+            }
+            Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => i18n::t("palette.verb.delete"),
+            _ => i18n::t("palette.verb.select"),
         }
     }
 }
@@ -2503,7 +2505,9 @@ fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'s
             }
         }
         Some(item) if matches!(item.command, Command::Confirm(Target::Unavailable(_))) => "Remove",
-        Some(item) if matches!(item.command, Command::Disconnect) => "Disconnect",
+        Some(item) if matches!(item.command, Command::Disconnect) => {
+            i18n::t("palette.verb.disconnect")
+        }
         _ => mode.verb(),
     }
 }
