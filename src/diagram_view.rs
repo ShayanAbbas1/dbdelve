@@ -260,10 +260,8 @@ impl Ready {
     /// own schema.
     fn table(&self, card: u32) -> TableKey {
         let table = |table: u32| {
-            (
-                self.graph.schema.clone(),
-                self.graph.tables[table as usize].name.clone(),
-            )
+            let table = &self.graph.tables[table as usize];
+            (table.schema.clone(), table.name.clone())
         };
         match self.scene.layout().cards[card as usize].subject {
             Subject::Table(index) => table(index),
@@ -833,9 +831,10 @@ impl DiagramView {
         let ready = self.ready()?;
         let graph = &ready.graph;
         let stem = match ready.view {
-            View::Schema => graph.schema.to_string(),
+            View::Schema => graph.schemas.join("-"),
             View::Neighbourhood(table) => {
-                format!("{}-{}", graph.schema, graph.tables[table as usize].name)
+                let table = &graph.tables[table as usize];
+                format!("{}-{}", table.schema, table.name)
             }
         };
         let fonts = fonts(cx);

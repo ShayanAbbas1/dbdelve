@@ -29,10 +29,10 @@ use sqlparser::parser::Parser;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, ColumnDefinition, DbError, EditTarget, Engine,
-    Fetch, ForeignKey, Index, IndexKind, NamedDefinition, QueryResult, Reference, RowBuilder,
+    Fetch, ForeignKey, Index, IndexKind, NamedDefinition, QueryResult, Reference, Row, RowBuilder,
     RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
-    assemble_references, assemble_schema_graph, assemble_structure, non_utf8_error, optional_cell,
-    percent_decoded, plain_error, required_cell,
+    assemble_references, assemble_schema_graph, assemble_structure, named, non_utf8_error,
+    optional_cell, percent_decoded, plain_error, required_cell,
 };
 
 /// The path out of a `sqlite:` or `file:` URL.
@@ -345,8 +345,8 @@ impl Connection {
         self.schema().ddl(schema, relation)
     }
 
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
-        self.schema().schema_graph(schema)
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        self.schema().schema_graph(schemas)
     }
 }
 
@@ -514,17 +514,34 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     ///
     /// A key's columns are matched to the tables' own spelling of them, since
     /// SQLite folds case in names and the graph does not.
-    pub(super) fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    ///
+    /// The three are read once per schema and their rows put together, since
+    /// a schema is a database file of its own to the pragma functions.
+    pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let mut read: [QueryResult; 3] = Default::default();
+        for schema in schemas {
+            let rows = match self.argument(schema).is_empty() {
+                true => self.graph_rows_by_table(schema)?,
+                false => self.graph_rows(schema)?,
+            };
+            for (all, more) in read.iter_mut().zip(rows) {
+                all.columns = more.columns;
+                all.rows.extend(more.rows);
+            }
+        }
+        let [columns, unique_keys, foreign_keys] = &read;
+        assemble_schema_graph(schemas, columns, unique_keys, foreign_keys)
+    }
+
+    fn graph_rows(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
         let master = self.engine.quote_identifier(schema);
-        let filter = format!(
-            "tables.type = 'table'
-               AND tables.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'{}",
-            hidden_prefixes(self.hidden(), "tables.name")
-        );
+        let schema_literal = self.engine.quote_literal(schema);
+        let filter = self.graph_tables();
         let argument = self.argument(schema);
 
         let columns = (self.run)(&format!(
-            "SELECT tables.name AS table_name,
+            "SELECT {schema_literal} AS table_schema,
+                    tables.name AS table_name,
                     columns.name AS column_name,
                     columns.type AS data_type,
                     CASE
@@ -559,7 +576,8 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         // `WITHOUT ROWID` primary key is not read twice. A partial index or
         // one over an expression does not make its columns unique.
         let unique_keys = (self.run)(&format!(
-            "SELECT table_name, constraint_name, column_name, key_kind
+            "SELECT {schema_literal} AS table_schema,
+                    table_name, constraint_name, column_name, key_kind
              FROM (
                  SELECT tables.name AS table_name,
                         -- Index names are the user's, so the two kinds are
@@ -595,10 +613,13 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         ))?;
 
         // A key naming no parent column references the parent's primary key,
-        // which `pk` numbers in key order, as `seq` does the key. Turso says
-        // so with an empty `to` where SQLite says NULL.
+        // which `pk` numbers in key order, as `seq` does the key. That is a
+        // NULL `to`: an empty one names a column called so. A key whose
+        // parent has no primary key column to pair with is left out whole,
+        // rather than pointed at whatever the fallback would name.
         let foreign_keys = (self.run)(&format!(
-            "SELECT tables.name AS table_name,
+            "SELECT {schema_literal} AS table_schema,
+                    tables.name AS table_name,
                     CAST(keys.id AS text) AS constraint_name,
                     COALESCE((
                         SELECT name
@@ -615,17 +636,237 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         SELECT name
                         FROM pragma_table_xinfo(keys.\"table\"{argument})
                         WHERE CASE
-                                  WHEN COALESCE(keys.\"to\", '') = '' THEN pk = keys.seq + 1
+                                  WHEN keys.\"to\" IS NULL THEN pk = keys.seq + 1
                                   ELSE name = keys.\"to\" COLLATE NOCASE
                               END
-                    ), keys.\"to\", '') AS referenced_column
+                    ), keys.\"to\") AS referenced_column
              FROM {master}.sqlite_master AS tables,
                   pragma_foreign_key_list(tables.name{argument}) AS keys
              WHERE {filter}
-             ORDER BY tables.name, keys.id, keys.seq",
-            schema_literal = self.engine.quote_literal(schema),
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM pragma_foreign_key_list(tables.name{argument}) AS implied
+                   WHERE implied.id = keys.id
+                     AND implied.\"to\" IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM pragma_table_xinfo(implied.\"table\"{argument})
+                         WHERE pk = implied.seq + 1
+                     )
+               )
+             ORDER BY tables.name, keys.id, keys.seq"
         ))?;
-        assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+        Ok([columns, unique_keys, foreign_keys])
+    }
+
+    /// The tables a graph draws, as a condition on `sqlite_master AS tables`.
+    fn graph_tables(&self) -> String {
+        format!(
+            "tables.type = 'table'
+               AND tables.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'{}",
+            hidden_prefixes(self.hidden(), "tables.name")
+        )
+    }
+
+    /// [`Self::graph_rows`] where the pragma functions take no schema
+    /// ([`Self::argument`]): those resolve a name as an unqualified one does,
+    /// `temp` first, so a table that a `temp` table or view shares a name with
+    /// would be read as that one. The statement form does take the schema but
+    /// cannot be joined, so each table is read on its own, into the rows the
+    /// joined statements give.
+    fn graph_rows_by_table(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
+        let master = self.engine.quote_identifier(schema);
+        let pragma = |name: &str, argument: &str| {
+            (self.run)(&format!(
+                "PRAGMA {master}.{name}({})",
+                self.engine.quote_literal(argument)
+            ))
+        };
+        let names = (self.run)(&format!(
+            "SELECT tables.name AS table_name, tables.sql AS table_sql
+             FROM {master}.sqlite_master AS tables
+             WHERE {}
+             ORDER BY tables.name",
+            self.graph_tables()
+        ))?;
+        let mut tables = Vec::with_capacity(names.rows.len());
+        let mut definitions = Vec::with_capacity(names.rows.len());
+        for row in &names.rows {
+            let name = required_cell(&names, row, "table_name")?.to_string();
+            let columns = pragma("table_xinfo", &name)?;
+            tables.push((name, columns));
+            definitions.push(optional_cell(&names, row, "table_sql"));
+        }
+        let cell = |result: &QueryResult, row: &Row, name: &str| {
+            optional_cell(result, row, name).map(str::to_string)
+        };
+        let number = |result: &QueryResult, row: &Row, name: &str| {
+            optional_cell(result, row, name).and_then(|value| value.parse::<i64>().ok())
+        };
+        let owned = |value: &str| Some(value.to_string());
+
+        let (mut columns, mut unique_keys, mut foreign_keys) = (Vec::new(), Vec::new(), Vec::new());
+        for ((table, info), definition) in tables.iter().zip(&definitions) {
+            let indexes = pragma("index_list", table)?;
+            let shown: Vec<&Row> = (info.rows.iter())
+                .filter(|row| number(info, row, "hidden") != Some(1))
+                .collect();
+            if shown.is_empty() {
+                columns.push(vec![owned(schema), owned(table), None, None, None]);
+            }
+            // As in `graph_rows`: the rowid alias cannot hold a null.
+            let alias = (info.rows.iter())
+                .filter(|row| number(info, row, "pk") > Some(0))
+                .count()
+                == 1
+                && !(indexes.rows.iter())
+                    .any(|row| optional_cell(&indexes, row, "origin") == Some("pk"));
+            for row in &shown {
+                let data_type = cell(info, row, "type").unwrap_or_default();
+                let nullable = match number(info, row, "notnull") != Some(0)
+                    || (alias
+                        && number(info, row, "pk") == Some(1)
+                        && data_type.eq_ignore_ascii_case("INTEGER"))
+                {
+                    true => "no",
+                    false => "yes",
+                };
+                columns.push(vec![
+                    owned(schema),
+                    owned(table),
+                    Some(required_cell(info, row, "name")?.to_string()),
+                    Some(data_type),
+                    owned(nullable),
+                ]);
+            }
+
+            let mut primary: Vec<&Row> = (info.rows.iter())
+                .filter(|row| number(info, row, "pk") > Some(0))
+                .collect();
+            primary.sort_by_key(|row| number(info, row, "pk"));
+            for row in primary {
+                unique_keys.push(vec![
+                    owned(schema),
+                    owned(table),
+                    owned("p"),
+                    Some(required_cell(info, row, "name")?.to_string()),
+                    owned("primary"),
+                ]);
+            }
+            for index in &indexes.rows {
+                if number(&indexes, index, "unique") != Some(1)
+                    || optional_cell(&indexes, index, "origin") == Some("pk")
+                    || number(&indexes, index, "partial") != Some(0)
+                {
+                    continue;
+                }
+                let name = required_cell(&indexes, index, "name")?;
+                let parts = pragma("index_xinfo", name)?;
+                // By `cid`, not name: Turso folds an automatic index's names
+                // to lower case and names an expression part after its text,
+                // so only the table's own row is the column. An expression
+                // (`cid` -1) leaves the whole index out, as `graph_rows` does.
+                let keys: Option<Vec<&Row>> = (parts.rows.iter())
+                    .filter(|row| number(&parts, row, "key") == Some(1))
+                    .map(|part| {
+                        let cid = number(&parts, part, "cid").filter(|cid| *cid >= 0)?;
+                        (info.rows.iter()).find(|row| number(info, row, "cid") == Some(cid))
+                    })
+                    .collect();
+                for row in keys.into_iter().flatten() {
+                    unique_keys.push(vec![
+                        owned(schema),
+                        owned(table),
+                        Some(format!("i{name}")),
+                        Some(required_cell(info, row, "name")?.to_string()),
+                        owned("unique"),
+                    ]);
+                }
+            }
+
+            // As in `graph_rows`: names matched to the tables' own spelling,
+            // a key naming no parent column takes the parent's primary key,
+            // and a key left without a parent column is left out whole. The
+            // keys come from the definition read with the table's name, not
+            // from `foreign_key_list`, which is read apart and gives an empty
+            // `to` for both a key naming no column and one naming `""`.
+            let spelled = |result: &QueryResult, name: &str| {
+                (result.rows.iter())
+                    .find(|row| {
+                        optional_cell(result, row, "name")
+                            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+                    })
+                    .and_then(|row| cell(result, row, "name"))
+            };
+            let declared = definition.map(super::turso::foreign_keys);
+            for (id, key) in declared.iter().flatten().enumerate() {
+                let referenced =
+                    (tables.iter()).find(|(name, _)| name.eq_ignore_ascii_case(&key.parent_table));
+                let mut paired = Vec::with_capacity(key.child_columns.len());
+                for (seq, from) in key.child_columns.iter().enumerate() {
+                    let referenced_column = match (referenced, key.parent_columns.is_empty()) {
+                        (None, _) => None,
+                        (Some((_, parent)), false) => (key.parent_columns.get(seq))
+                            .map(|to| spelled(parent, to).unwrap_or_else(|| to.clone())),
+                        (Some((_, parent)), true) => (parent.rows.iter())
+                            .find(|row| number(parent, row, "pk") == Some(seq as i64 + 1))
+                            .map(|row| required_cell(parent, row, "name").map(str::to_string))
+                            .transpose()?,
+                    };
+                    let (Some((parent, _)), Some(referenced_column)) =
+                        (referenced, referenced_column)
+                    else {
+                        break;
+                    };
+                    paired.push(vec![
+                        owned(schema),
+                        owned(table),
+                        Some(id.to_string()),
+                        spelled(info, from).or_else(|| owned(from)),
+                        owned(schema),
+                        owned(parent),
+                        Some(referenced_column),
+                    ]);
+                }
+                if paired.len() == key.child_columns.len() {
+                    foreign_keys.extend(paired);
+                }
+            }
+        }
+        Ok([
+            named(
+                &[
+                    "table_schema",
+                    "table_name",
+                    "column_name",
+                    "data_type",
+                    "nullable",
+                ],
+                columns,
+            )?,
+            named(
+                &[
+                    "table_schema",
+                    "table_name",
+                    "constraint_name",
+                    "column_name",
+                    "key_kind",
+                ],
+                unique_keys,
+            )?,
+            named(
+                &[
+                    "table_schema",
+                    "table_name",
+                    "constraint_name",
+                    "column_name",
+                    "referenced_schema",
+                    "referenced_table",
+                    "referenced_column",
+                ],
+                foreign_keys,
+            )?,
+        ])
     }
 
     pub(super) fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
@@ -1681,6 +1922,60 @@ pub(super) mod graph_fixture {
         CREATE UNIQUE INDEX \"PRIMARY KEY\" ON named (code);
     ";
 
+    /// One table's keys into a parent column named empty, into a primary key
+    /// left implied (one composite, in key order unlike table order), and into
+    /// a table with no primary key but a column named empty, which must pair
+    /// with nothing, and into a primary key shorter than the key, which pairs
+    /// its first column but not its second and so is left out whole. Column
+    /// and table constraints are mixed, so a key read as another's would
+    /// point elsewhere.
+    pub const TARGET_FIXTURE: &str = "
+        CREATE TABLE p (id INTEGER PRIMARY KEY, \"\" TEXT UNIQUE);
+        CREATE TABLE pair (a INT, b INT, PRIMARY KEY (b, a));
+        CREATE TABLE keyless (\"\" TEXT, z INT);
+        CREATE TABLE short (k INT PRIMARY KEY);
+        CREATE TABLE child (
+            named TEXT REFERENCES p (\"\"),
+            implied INT REFERENCES p,
+            stray INT REFERENCES keyless,
+            x INT, y INT, m INT, n INT,
+            FOREIGN KEY (x, y) REFERENCES pair,
+            FOREIGN KEY (m, n) REFERENCES short
+        );
+    ";
+
+    pub fn assert_target_fixture(graph: &SchemaGraph) {
+        use crate::db::graph::{KeyTarget, seed};
+
+        let mut keys: Vec<_> = (graph.keys.iter())
+            .map(|key| {
+                let KeyTarget::Table { table, columns } = &key.referenced else {
+                    panic!("{:?}", key.referenced);
+                };
+                (
+                    seed::names(graph, key.table, &key.columns),
+                    graph.tables[*table as usize].name.to_string(),
+                    seed::names(graph, *table, columns),
+                )
+            })
+            .collect();
+        keys.sort();
+        let key = |from: &[&str], table: &str, to: &[&str]| {
+            let owned = |names: &[&str]| -> Vec<String> {
+                names.iter().map(|name| name.to_string()).collect()
+            };
+            (owned(from), table.to_string(), owned(to))
+        };
+        assert_eq!(
+            keys,
+            [
+                key(&["implied"], "p", &["id"]),
+                key(&["named"], "p", &[""]),
+                key(&["x", "y"], "pair", &["b", "a"]),
+            ]
+        );
+    }
+
     pub fn assert_edge_fixture(graph: &SchemaGraph) {
         use crate::db::graph::seed;
 
@@ -2352,9 +2647,69 @@ SELECT count(*) FROM counting
     #[test]
     fn a_schema_graph_reads_keys_through_the_pragma_functions() {
         let graph = memory(graph_fixture::GRAPH_FIXTURE)
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
         graph_fixture::assert_graph_fixture(&graph);
+    }
+
+    /// An attached database is read on its own and its rows put beside
+    /// `main`'s, so like-named tables stay apart and keep their own keys.
+    #[test]
+    fn a_graph_of_two_schemas_reads_each_through_its_own_pragmas() {
+        let graph = memory(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT);
+             ATTACH ':memory:' AS other;
+             CREATE TABLE other.t (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE other.c (t_id INT REFERENCES t (id));",
+        )
+        .schema_graph(&["main".into(), "other".into()])
+        .expect("the graph should read");
+        let tables: Vec<_> = (graph.tables.iter())
+            .map(|t| format!("{}.{}", t.schema, t.name))
+            .collect();
+        assert_eq!(tables, ["main.t", "other.c", "other.t"]);
+        assert!(!graph.tables[0].columns[1].unique);
+        assert!(graph.tables[2].columns[1].unique);
+        assert_eq!(
+            graph.keys[0].referenced,
+            crate::db::KeyTarget::Table {
+                table: 2,
+                columns: vec![0]
+            }
+        );
+    }
+
+    #[test]
+    fn a_key_names_an_empty_parent_column_or_implies_the_primary_key() {
+        let graph = memory(graph_fixture::TARGET_FIXTURE)
+            .schema_graph(&["main".into()])
+            .expect("the graph should read");
+        graph_fixture::assert_target_fixture(&graph);
+    }
+
+    /// Through the dispatcher, which is where a repeat is dropped: read twice,
+    /// a schema's keys would pair twice and `tag` would not be unique.
+    #[test]
+    fn a_schema_named_twice_is_read_once() {
+        let connection = crate::db::Connection::Sqlite(memory(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE c (p_id INT REFERENCES p (id));
+             ATTACH ':memory:' AS other;
+             CREATE TABLE other.q (id INTEGER PRIMARY KEY, tag TEXT UNIQUE);
+             CREATE TABLE other.r (q_id INT REFERENCES q);",
+        ));
+        let read = |schemas: &[&str]| {
+            let schemas: Vec<String> = schemas.iter().map(|schema| schema.to_string()).collect();
+            connection
+                .schema_graph(&schemas)
+                .expect("the graph should read")
+        };
+        let once = read(&["other", "main"]);
+        assert_eq!(read(&["other", "main", "other"]), once);
+        let schemas: Vec<&str> = once.schemas.iter().map(AsRef::as_ref).collect();
+        assert_eq!(schemas, ["other", "main"]);
+        assert_eq!(once.keys.len(), 2);
+        assert!(crate::db::graph::seed::column(&once, "q", "tag").unique);
     }
 
     #[test]
@@ -2363,7 +2718,7 @@ SELECT count(*) FROM counting
             "CREATE TABLE kept (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a, b)) WITHOUT ROWID;
              CREATE TABLE alone (a INT NOT NULL PRIMARY KEY) WITHOUT ROWID;",
         )
-        .schema_graph("main")
+        .schema_graph(&["main".into()])
         .expect("the graph should read");
         let kept = crate::db::graph::seed::column(&graph, "kept", "a");
         assert!(kept.primary && !kept.unique);
@@ -2373,7 +2728,7 @@ SELECT count(*) FROM counting
     #[test]
     fn a_graph_reads_a_descending_integer_key_as_nullable_and_a_key_beside_an_index_named_alike() {
         let graph = memory(graph_fixture::EDGE_FIXTURE)
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
         graph_fixture::assert_edge_fixture(&graph);
     }
@@ -2387,7 +2742,7 @@ SELECT count(*) FROM counting
              );
              CREATE TABLE owned (owner_code TEXT REFERENCES owner (CODE));",
         )
-        .schema_graph("main")
+        .schema_graph(&["main".into()])
         .expect("the graph should read");
         assert_eq!(graph.keys.len(), 1);
     }
@@ -3611,7 +3966,9 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
     fn live_a_schema_graph_reads_the_seeds_keys_back() {
         use crate::db::graph::seed;
 
-        let graph = live().schema_graph("main").expect("the graph should read");
+        let graph = live()
+            .schema_graph(&["main".into()])
+            .expect("the graph should read");
 
         assert!(
             graph
@@ -3644,7 +4001,7 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
             .internal_query(FOREVER)
             .expect_err("the statement should be interrupted");
         assert!(error.message.contains("interrupt"), "{}", error.message);
-        assert!(side.schema_graph("main").is_ok());
+        assert!(side.schema_graph(&["main".into()]).is_ok());
     }
 
     #[test]

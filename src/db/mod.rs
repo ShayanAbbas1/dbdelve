@@ -28,7 +28,7 @@ mod conformance;
 mod duckdb;
 mod external;
 mod graph;
-use graph::assemble_schema_graph;
+use graph::{assemble_schema_graph, schema_literals};
 mod include;
 mod mongo;
 mod mssql;
@@ -2821,27 +2821,38 @@ impl Connection {
         }
     }
 
-    /// One schema's tables and foreign keys in bulk, for the ER diagram: a
-    /// few catalog statements for the whole schema rather than
+    /// The tables and foreign keys of `schemas` in bulk, for the ER diagram:
+    /// a few catalog statements for whole schemas rather than
     /// [`Connection::structure`]'s several per relation. Run it on a
     /// connection from [`Connection::apart`], so it never queues behind the
     /// profile's statements, and so a [`Connection::cancel`] on that
     /// connection stops nothing but this read.
     ///
+    /// A schema named more than once is read once, where it was first named,
+    /// and [`SchemaGraph::schemas`] is that list: read twice, its columns and
+    /// key pairs would arrive twice and no single-column key would be unique.
+    ///
     /// Asked only where [`Target::draws_diagrams`].
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let mut distinct: Vec<String> = Vec::with_capacity(schemas.len());
+        for schema in schemas {
+            if !distinct.contains(schema) {
+                distinct.push(schema.clone());
+            }
+        }
+        let schemas = distinct.as_slice();
         match self {
-            Self::Postgres(connection) => connection.schema_graph(schema),
-            Self::MySql(connection) => connection.schema_graph(schema),
-            Self::SqlServer(connection) => connection.schema_graph(schema),
-            Self::Sqlite(connection) => connection.schema_graph(schema),
-            Self::Turso(connection) => connection.schema_graph(schema),
-            Self::DuckDb(connection) => connection.schema_graph(schema),
-            Self::Snowflake(connection) => connection.schema_graph(schema),
+            Self::Postgres(connection) => connection.schema_graph(schemas),
+            Self::MySql(connection) => connection.schema_graph(schemas),
+            Self::SqlServer(connection) => connection.schema_graph(schemas),
+            Self::Sqlite(connection) => connection.schema_graph(schemas),
+            Self::Turso(connection) => connection.schema_graph(schemas),
+            Self::DuckDb(connection) => connection.schema_graph(schemas),
+            Self::Snowflake(connection) => connection.schema_graph(schemas),
             Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
                 "This engine declares no foreign keys to draw.".into(),
             )),
-            Self::External(connection) => connection.schema_graph(schema),
+            Self::External(connection) => connection.schema_graph(schemas),
         }
     }
 
@@ -5197,6 +5208,25 @@ pub(super) fn assemble_databases(result: &QueryResult) -> Result<Databases, DbEr
         databases.names.push(name);
     }
     Ok(databases)
+}
+
+/// A result with columns named `names`, for a catalog read assembled from
+/// several answers rather than taken from one statement.
+pub(super) fn named<S: AsRef<str>>(
+    names: &[&str],
+    rows: impl IntoIterator<Item = Vec<Option<S>>>,
+) -> Result<QueryResult, DbError> {
+    Ok(QueryResult {
+        columns: names
+            .iter()
+            .map(|name| Column {
+                name: (*name).to_owned(),
+                ..Column::default()
+            })
+            .collect(),
+        rows: rows.into_iter().map(Row::new).collect::<Result<_, _>>()?,
+        ..QueryResult::default()
+    })
 }
 
 pub(super) fn required_cell<'a>(
