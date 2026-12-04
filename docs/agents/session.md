@@ -631,10 +631,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   starts, not per statement, and is read through `messages_shown`, so a flag
   left on over a run that said nothing falls back to the result. While shown it
   stands in for the result, so `query_insert_target` yields nothing.
-- **`write_grids` saves a column-less statement when it has messages**
-  (`StoredGrid::messages`, `serde(default)` for older snapshots), so what the
-  server said survives a restart; otherwise a statement with no columns writes
-  no snapshot.
+- **An empty MongoDB result survives a restart.** `StoredGrid::empty_document_rows`
+  identifies a document result even when it has no fields to infer columns
+  from. Explain can save a plan before the first read, and server messages
+  can survive on their own. Neither supplies a query for Refresh. A fresh command
+  with no results or messages removes the previous result's snapshot.
 - **`Queue::awaiting` is load-bearing.** A finished queue stays on the tab so
   its results can still be switched between, and every completion on that tab
   reaches `advance_queue`. Without the flag an ordinary Run, a header sort or

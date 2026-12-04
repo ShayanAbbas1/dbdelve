@@ -863,7 +863,7 @@ impl Connection {
             })
             .unwrap_or_default();
         databases.sort_by(|a, b| a.get_str("name").ok().cmp(&b.get_str("name").ok()));
-        documents(databases)
+        document_rows(databases)
     }
 
     fn database_call(
@@ -1024,9 +1024,13 @@ impl Connection {
                 }
             }
             Method::Aggregate => {
+                let pipeline = args.pipeline(0)?;
+                let writes = pipeline.last().is_some_and(|stage| {
+                    stage.contains_key("$out") || stage.contains_key("$merge")
+                });
                 let mut sent = doc! {
                     "aggregate": collection,
-                    "pipeline": args.pipeline(0)?,
+                    "pipeline": pipeline,
                     "cursor": {},
                 };
                 let mut options = args.document(1)?.unwrap_or_default();
@@ -1051,7 +1055,13 @@ impl Connection {
                 )?;
                 match chained(&mut sent, cursor, false)? {
                     Some(verbosity) => explained(run, &database, sent, verbosity),
-                    None => read_cursor(run, &database, sent, fetch)?.rows(),
+                    None => {
+                        let mut result = read_cursor(run, &database, sent, fetch)?.rows()?;
+                        if writes {
+                            result.empty_document_rows = false;
+                        }
+                        Ok(result)
+                    }
                 }
             }
             // As the drivers count: a `$group` over the matching documents,
@@ -1114,7 +1124,7 @@ impl Connection {
                     .get_array("values")
                     .cloned()
                     .unwrap_or_default();
-                documents(
+                document_rows(
                     values
                         .into_iter()
                         .map(|value| doc! { key.as_str(): value })
@@ -2154,7 +2164,7 @@ impl Fetched {
     /// the last kept one, for [`Connection::query`] to take off its clock.
     fn rows(self) -> Result<QueryResult, DbError> {
         let past = self.returned > self.documents.len();
-        let mut result = documents(self.documents)?;
+        let mut result = document_rows(self.documents)?;
         result.rows_affected = Some(self.returned as u64);
         result.capped_from = (past && !self.stopped).then_some(self.returned);
         result.stopped = self.stopped.then_some(Stopped::AtLimit);
@@ -2267,7 +2277,7 @@ fn collection_names(run: Run, database: &Database) -> Result<QueryResult, DbErro
         .filter_map(|listed| listed.get_str("name").ok())
         .collect();
     names.sort_unstable();
-    documents(
+    document_rows(
         names
             .into_iter()
             .map(|name| doc! { "name": name })
@@ -2732,6 +2742,12 @@ fn bson(value: &Value) -> Result<Bson, DbError> {
     })
 }
 
+fn document_rows(rows: Vec<Document>) -> Result<QueryResult, DbError> {
+    let mut result = documents(rows)?;
+    result.empty_document_rows = result.columns.is_empty();
+    Ok(result)
+}
+
 /// Documents as rows. Every top-level field any of them has is a column, `_id`
 /// first and the rest in the order first seen; a document without the field
 /// leaves its cell [`MISSING`], which is not the null a document can hold.
@@ -2858,7 +2874,18 @@ fn cell(value: &Bson) -> Cell {
             (subtype, _) => format!("BinData({subtype}, '{}')", STANDARD.encode(&binary.bytes)),
         },
         Bson::Timestamp(at) => format!("Timestamp({{ t: {}, i: {} }})", at.time, at.increment),
-        Bson::RegularExpression(regex) => regex_literal(&regex.pattern, &regex.options),
+        Bson::RegularExpression(regex) => {
+            let literal = format!("/{}/{}", regex.pattern, regex.options);
+            // Adding an escape to fit between slashes would change the stored pattern.
+            match mql::coerce(&literal, Some("regex")) {
+                Ok(Value::Regex { pattern, flags })
+                    if pattern == regex.pattern && flags == regex.options =>
+                {
+                    literal
+                }
+                _ => typed_json(value).to_string(),
+            }
+        }
         Bson::JavaScriptCode(code) => format!("Code({})", single_quoted(code)),
         Bson::MinKey => "MinKey()".into(),
         Bson::MaxKey => "MaxKey()".into(),
@@ -2872,19 +2899,46 @@ fn cell(value: &Bson) -> Cell {
     })
 }
 
+/// Containers and legacy BSON types already have Extended JSON cell text.
+pub(super) fn json_cell(text: &str, tag: &str) -> Option<serde_json::Value> {
+    let tag = cell_type(tag)?;
+    if tag == "string" {
+        return None;
+    }
+    if text.starts_with(['{', '[']) {
+        return serde_json::from_str(text).ok();
+    }
+    let value = mql::coerce(text, Some(tag)).ok()?;
+    match value {
+        Value::ObjectId(None) => None,
+        value => Some(typed_json(&bson(&value).ok()?)),
+    }
+}
+
 /// Relaxed Extended JSON, except that a long and a whole double keep their
 /// canonical wrappers. Relaxed spells both as a bare number, which reads back
 /// -- by Extended JSON's rules and the shell's alike -- as an int, so editing
 /// a document's cell would quietly retype every such value inside it.
 fn typed_json(value: &Bson) -> serde_json::Value {
-    match value {
-        Bson::Document(document) => serde_json::Value::Object(
+    let typed_document = |document: &Document| {
+        serde_json::Value::Object(
             document
                 .iter()
                 .map(|(key, value)| (key.clone(), typed_json(value)))
                 .collect(),
-        ),
+        )
+    };
+    match value {
+        Bson::Document(document) => typed_document(document),
         Bson::Array(values) => serde_json::Value::Array(values.iter().map(typed_json).collect()),
+        Bson::JavaScriptCodeWithScope(code) => serde_json::Value::Object(
+            [
+                ("$code".into(), code.code.clone().into()),
+                ("$scope".into(), typed_document(&code.scope)),
+            ]
+            .into_iter()
+            .collect(),
+        ),
         Bson::Int64(_) => value.clone().into_canonical_extjson(),
         Bson::Double(n) if n.fract() == 0.0 => value.clone().into_canonical_extjson(),
         _ => value.clone().into_relaxed_extjson(),
@@ -2914,24 +2968,6 @@ fn iso_date(date: DateTime) -> String {
         .ok()
         .and_then(|at| at.format(ISO).ok())
         .unwrap_or_else(|| Bson::DateTime(date).into_relaxed_extjson().to_string())
-}
-
-/// A regex as its literal: a `/` in the pattern escaped, as JavaScript's own
-/// `source` escapes it, and an empty one as the `(?:)` it prints.
-fn regex_literal(pattern: &str, options: &str) -> String {
-    let mut source = String::with_capacity(pattern.len());
-    let mut escaped = false;
-    for c in pattern.chars() {
-        if c == '/' && !escaped {
-            source.push('\\');
-        }
-        escaped = c == '\\' && !escaped;
-        source.push(c);
-    }
-    if source.is_empty() {
-        source.push_str("(?:)");
-    }
-    format!("/{source}/{options}")
 }
 
 /// A JavaScript single-quoted string.
@@ -3602,6 +3638,80 @@ mod tests {
             unreachable!()
         };
         bson(&call.args[0].value).unwrap()
+    }
+
+    #[test]
+    fn displayed_regex_patterns_read_back_without_an_extra_escape() {
+        for pattern in ["", "a/b", r"a\/b"] {
+            let regex = Bson::RegularExpression(Regex {
+                pattern: pattern.into(),
+                options: "i".into(),
+            });
+            let shown = cell(&regex).unwrap();
+            let value = mql::coerce(&shown, Some("regex")).unwrap();
+            assert_eq!(bson(&value).unwrap(), regex);
+        }
+    }
+
+    #[test]
+    fn json_cells_keep_ambiguous_restored_values_as_text() {
+        for (text, tag, expected) in [
+            ("[1]", "array", serde_json::json!([1])),
+            (r#"{"x":1}"#, "object", serde_json::json!({"x": 1})),
+        ] {
+            for ambiguous in [Some("mixed"), Some("unknown"), None] {
+                let value = Engine::MongoDb.json_cell(text, ambiguous);
+                assert_eq!(serde_json::to_value(value).unwrap(), text);
+            }
+            let value = Engine::MongoDb.json_cell(text, Some(tag));
+            assert_eq!(serde_json::to_value(value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_double_bits() {
+        let x = 96002.76856767405_f64;
+        let value = Bson::Document(doc! {
+            "nested": [{ "x": x, "long": 5_i64, "infinity": f64::INFINITY }],
+        });
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read = literal(&json);
+        let nested = read.as_document().unwrap().get_array("nested").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(nested.get_f64("x").unwrap().to_bits(), x.to_bits());
+        assert_eq!(nested.get_i64("long").unwrap(), 5);
+        assert_eq!(nested.get_f64("infinity").unwrap(), f64::INFINITY);
+        assert!(json.contains("\n  \"nested\": [\n    {\n"));
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_values_in_javascript_scope() {
+        let value = Bson::Array(vec![Bson::Document(doc! {
+            "inner": mongodb::bson::JavaScriptCodeWithScope {
+                code: "return x".into(),
+                scope: doc! { "small": 7_i64, "inf": f64::INFINITY, "x": 96002.76856767405_f64 },
+            },
+        })]);
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read =
+            Bson::try_from(serde_json::from_str::<serde_json::Value>(&json).unwrap()).unwrap();
+        assert_eq!(read, value);
+        assert!(reads_back(&value));
+
+        let ambiguous = Bson::JavaScriptCodeWithScope(mongodb::bson::JavaScriptCodeWithScope {
+            code: "return x".into(),
+            scope: doc! { "x": { "$numberLong": "7" } },
+        });
+        assert!(!reads_back(&ambiguous));
     }
 
     #[test]
@@ -5288,6 +5398,7 @@ mod tests {
             assert!(!crate::sql::rerunnable(Engine::MongoDb, &statement));
             let result = limited(&connection, &statement, 1);
             assert_eq!(result.stopped, None, "{stage}");
+            assert!(!result.has_grid(), "{stage}");
             assert_eq!(count(&connection, &scratch.1), 1_000_000, "{stage}");
         }
     }

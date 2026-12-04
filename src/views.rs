@@ -7,7 +7,7 @@
 //! `render_main_content` is the only way in. Everything else is a part of the
 //! surface it assembles, which is why the rest of the module is private.
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
@@ -173,6 +173,7 @@ pub fn render_main_content(
     strip: &TabStrip,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     keybindings: &HashMap<String, String>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let body = match profile.session.active_object() {
@@ -192,6 +193,7 @@ pub fn render_main_content(
                 .filter(|form| form.tab == profile.session.active),
             (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
                 .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
+            window,
             cx,
         ),
         None => render_query_surface(
@@ -200,6 +202,7 @@ pub fn render_main_content(
             row_panel,
             plan_copied,
             custom_limit,
+            window,
             cx,
         ),
     };
@@ -350,6 +353,7 @@ fn render_query_surface(
     row_panel: &RowPanel,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let Some(tab) = profile.session.active_query_tab() else {
@@ -397,6 +401,7 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
+            tab.json_results.as_ref(),
             tab.row_panel_folded,
             tab.row_panel_editing,
             &tab.row_panel_split,
@@ -408,6 +413,7 @@ fn render_query_surface(
                 .filter(|form| form.tab == Tab::Query(tab.id)),
             None,
             &scope,
+            window,
             cx,
         ),
     });
@@ -855,6 +861,7 @@ fn render_object(
     row_panel: &RowPanel,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
@@ -909,6 +916,7 @@ fn render_object(
         query,
         filters,
         next_join,
+        json_results,
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
@@ -918,7 +926,14 @@ fn render_object(
         return render_routine(tab, &scope, cx);
     };
 
-    let takes_inserts = tab.takes_inserts(target);
+    let takes_inserts = tab.takes_inserts(target)
+        && !(json_results.is_some()
+            && JsonResults::available(query, results.read(cx).delegate())
+            && !JsonResults::blocked(
+                results.read(cx).delegate(),
+                *row_panel_editing && !*row_panel_folded,
+                form,
+            ));
     let controls = relation_controls(false, takes_inserts, cx).into_any_element();
     div()
         .size_full()
@@ -938,6 +953,7 @@ fn render_object(
             query,
             results,
             None,
+            json_results.as_ref(),
             *row_panel_folded,
             *row_panel_editing,
             row_panel_split,
@@ -945,6 +961,7 @@ fn render_object(
             form,
             import_invite,
             &scope,
+            window,
             cx,
         )))
         .into_any_element()
@@ -1469,6 +1486,7 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    json: Option<&JsonResults>,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -1476,6 +1494,190 @@ fn render_results(
     form: Option<&InsertForm>,
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
+    import_invite: Option<String>,
+    scope: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid = results.read(cx).delegate();
+    let available =
+        !query_tab.is_some_and(QueryTab::messages_shown) && JsonResults::available(query, grid);
+    let blocked = JsonResults::blocked(grid, editing && !folded, form);
+    let json = json.filter(|_| available && !blocked);
+    let switch = available.then(|| {
+        control_row().border_b_1().border_color(t.border).children(
+            [
+                ("table-results", "Table", false),
+                ("json-results", "JSON", true),
+            ]
+            .map(|(id, label, show)| {
+                choice_button(id, label, json.is_some() == show, t, cx)
+                    .accessibility_label(format!("Show results as {label}"))
+                    .debug_selector(move || id.into())
+                    .disabled(show && blocked)
+                    .when(show && blocked, |button| {
+                        button.tooltip("Finish editing before opening JSON")
+                    })
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        workspace.show_json_results(show, window, cx);
+                    }))
+            }),
+        )
+    });
+    let (switch, content) = match (json, switch) {
+        (Some(json), Some(switch)) => {
+            (None, render_json_results(results, json, switch, window, cx))
+        }
+        (_, switch) => (
+            switch,
+            render_result_body(
+                engine,
+                disconnected,
+                query,
+                results,
+                query_tab,
+                folded,
+                editing,
+                split,
+                row_panel,
+                form,
+                import_invite,
+                scope,
+                cx,
+            ),
+        ),
+    };
+    div()
+        .size_full()
+        .min_h_0()
+        .bg(t.data_glass())
+        .flex()
+        .flex_col()
+        .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
+        .children(switch)
+        .child(div().flex_1().min_h_0().child(content))
+        .into_any_element()
+}
+
+pub(crate) struct JsonResults {
+    pub(crate) editor: Entity<EditorState>,
+    revision: Cell<Option<(u64, u64)>>,
+}
+
+impl JsonResults {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .folding(false)
+                .soft_wrap(true);
+            state.set_readonly(true, cx);
+            state
+        });
+        Self {
+            editor,
+            revision: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn available(query: &QueryState, grid: &ResultGrid) -> bool {
+        // The Explain command leaves the fetched result in the grid for Data.
+        matches!(
+            query,
+            QueryState::Complete { .. } | QueryState::Explained { .. }
+        ) && grid.has_json_rows()
+    }
+
+    pub(crate) fn blocked(grid: &ResultGrid, editing: bool, form: Option<&InsertForm>) -> bool {
+        (editing && grid.selected_row().is_some())
+            || form.is_some()
+            || grid.has_pending()
+            || grid.input_open()
+            || grid.sending_row().is_some()
+    }
+}
+
+fn render_json_results(
+    results: &Entity<TableState<ResultGrid>>,
+    json: &JsonResults,
+    controls: Div,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid = results.read(cx).delegate();
+    let revision = Some(grid.fetched_revision());
+    if json.revision.get() != revision {
+        let formatted = grid.json_rows();
+        json.editor
+            .update(cx, |editor, cx| editor.set_value(formatted, window, cx));
+        json.revision.set(revision);
+    }
+    let editor = json.editor.downgrade();
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        // Result switching treats keyboard focus anywhere in this pane as
+        // focus in the current result.
+        .track_focus(&results.focus_handle(cx))
+        .debug_selector(|| "json-result-pane".into())
+        .child(
+            controls.child(div().flex_1()).child(
+                button(
+                    "copy-json-results",
+                    "Copy JSON",
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .accessibility_label("Copy JSON")
+                .debug_selector(|| "copy-json-results".into())
+                .on_click(move |_, window, cx| {
+                    if let Some(editor) = editor.upgrade() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            editor.read(cx).text().to_string(),
+                        ));
+                        editor.focus_handle(cx).focus(window, cx);
+                    }
+                }),
+            ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .debug_selector(|| "json-array-scroll".into())
+                .child(
+                    Editor::new(&json.editor)
+                        .h_full()
+                        .appearance(false)
+                        .bordered(false)
+                        .readonly(true)
+                        .aria_label("JSON results")
+                        .font_family(fonts(cx).editor.clone())
+                        .text_size(px(layout::grid(layout::BODY_FONT_SIZE))),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_result_body(
+    engine: Engine,
+    disconnected: bool,
+    query: &QueryState,
+    results: &Entity<TableState<ResultGrid>>,
+    query_tab: Option<&QueryTab>,
+    folded: bool,
+    editing: bool,
+    split: &Entity<ResizableState>,
+    row_panel: &RowPanel,
+    form: Option<&InsertForm>,
     import_invite: Option<String>,
     scope: &str,
     cx: &mut Context<Workspace>,
@@ -1840,7 +2042,7 @@ fn render_results(
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
-    let content = match panel {
+    match panel {
         None => body.child(content),
         // Folded, the panel keeps a strip of the edge rather than
         // vanishing: a selected row with nowhere to bring its
@@ -1859,16 +2061,6 @@ fn render_results(
                         .child(panel),
                 ),
         ),
-    };
-
-    let pane = div().size_full().min_h_0().bg(t.data_glass());
-    match query_tab.and_then(|tab| result_switcher(tab, cx)) {
-        None => pane.child(content),
-        Some(switcher) => pane
-            .flex()
-            .flex_col()
-            .child(switcher)
-            .child(div().flex_1().min_h_0().child(content)),
     }
     .into_any_element()
 }
@@ -2050,8 +2242,18 @@ fn result_chip(
         )
         .child(label.to_string())
         .children(readout.map(|readout| div().text_color(tint).child(readout)))
-        .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+            let focused_json = workspace.profile().is_some_and(|profile| {
+                let session = &profile.session;
+                session.shows_json_results(cx)
+                    && session.active_results().is_some_and(|results| {
+                        results.focus_handle(cx).contains_focused(window, cx)
+                    })
+            });
             workspace.show_queued_result(Tab::Query(id), index, cx);
+            if focused_json {
+                workspace.focus_shown_result(window, cx);
+            }
         }))
         .into_any_element()
 }
@@ -2690,6 +2892,7 @@ fn preview_tab(
     let t = *theme(cx);
     div()
         .id(label)
+        .debug_selector(move || label.into())
         .flex()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -3243,6 +3446,9 @@ pub(crate) fn render_edit_mode(
     profile: &Profile,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
+    if profile.session.shows_json_results(cx) {
+        return None;
+    }
     let t = *theme(cx);
     let target = profile.config.target();
     view_edit_mode(profile).map(|mode| {

@@ -1840,12 +1840,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
-        let imports_rows = self.profile().is_some_and(|profile| {
-            profile
-                .session
-                .active_object()
-                .is_some_and(|tab| tab.takes_imports(profile.config.target()))
-        });
+        let imports_rows = self.importable_object(cx).is_some();
         if imports_rows != self.menu_imports_rows {
             self.menu_imports_rows = imports_rows;
             cx.set_menus(crate::app_menus(imports_rows));
@@ -1938,7 +1933,12 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            if !profile.session.editor_needs_focus {
+            // A result being replaced can unmount its JSON editor during a run.
+            let json_unmounted = profile.session.json_results().is_some_and(|json| {
+                json.editor.focus_handle(cx).is_focused(window)
+                    && !profile.session.can_show_json_results(cx)
+            });
+            if !profile.session.editor_needs_focus && !json_unmounted {
                 return None;
             }
             // The chip for whatever just took focus glides into view beside
@@ -1962,6 +1962,9 @@ impl Render for Workspace {
                     Some(tab) => Focus::Buffer(tab.editor.clone()),
                     None => Focus::Window,
                 },
+                Tab::Object(_) if let Some(json) = profile.session.shown_json_results(cx) => {
+                    Focus::Json(json.editor.clone())
+                }
                 Tab::Object(id) => match profile
                     .session
                     .objects
@@ -2014,7 +2017,9 @@ impl Render for Workspace {
         }
 
         match take_focus {
-            Some(Focus::Buffer(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Buffer(editor) | Focus::Json(editor)) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Diagram(handle) | Focus::Users(handle)) => handle.focus(window, cx),
@@ -2198,16 +2203,12 @@ impl Render for Workspace {
             .map(|captured| relative_age(store::captured_at().saturating_sub(captured)));
         let stale_buffer =
             snapshot_age.is_some() && matches!(profile.session.active, Tab::Query(_));
-        // Only with the statement to show: a snapshot older than `last_query`
-        // would have the prompt's Refresh run whatever the cursor is on. And
-        // only a read, since a write restored from the last session would
-        // write again.
+        // Only when the result in front has a read of its own to run again.
         let refreshable_snapshot = stale_buffer
-            && profile.session.active_query_tab().is_some_and(|tab| {
-                tab.last_query
-                    .as_deref()
-                    .is_some_and(|sql| sql::rerunnable(profile.config.engine(), sql))
-            });
+            && profile
+                .session
+                .active_query_tab()
+                .is_some_and(|tab| tab.snapshot_refresh(profile.config.engine()).is_some());
         // A query tab's own slot rather than the result in front: a queue run
         // in turn can be showing a statement that finished while the next one
         // runs. Run at once, the slot only holds the run open, and each
@@ -2454,10 +2455,9 @@ impl Render for Workspace {
         let has_results = self.has_results(cx);
         let show_result_actions = has_results && !has_pending;
         // Its menu dispatches into the grid, the context `cmd-v` is bound in.
-        let import_menu = profile
-            .session
-            .active_object()
-            .filter(|tab| !has_pending && tab.takes_imports(profile.config.target()))
+        let import_menu = self
+            .importable_object(cx)
+            .filter(|_| !has_pending)
             .and_then(|tab| match &tab.body {
                 ObjectBody::Relation { results, .. } => Some(results.focus_handle(cx)),
                 _ => None,
@@ -2804,6 +2804,7 @@ impl Render for Workspace {
                 &self.tab_strip,
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
+                window,
                 cx,
             )))
             .children(results_status);

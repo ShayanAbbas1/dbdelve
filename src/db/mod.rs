@@ -997,6 +997,39 @@ impl Engine {
         self.spec().syntax
     }
 
+    /// A fetched value in the JSON result view. Only its reported type can turn
+    /// text into JSON: a string containing `[1]` still names a string.
+    pub(crate) fn json_cell<'a>(self, text: &'a str, tag: Option<&str>) -> JsonCell<'a> {
+        let Some(tag) = tag else {
+            return JsonCell::Text(text);
+        };
+        if self == Self::MongoDb {
+            return mongo::json_cell(text, tag).map_or(JsonCell::Text(text), JsonCell::Value);
+        }
+        let name = self.spec().unwrapped_type(tag);
+        let boolean = matches!(name.as_str(), "bool" | "boolean")
+            || (self == Self::SqlServer && name == "bit");
+        if boolean {
+            match text.to_ascii_lowercase().as_str() {
+                "t" | "true" | "1" => return JsonCell::Value(true.into()),
+                "f" | "false" | "0" => return JsonCell::Value(false.into()),
+                _ => {}
+            }
+        }
+        // Keep SQL JSON verbatim, including repeated keys, and decimals beyond
+        // the range of a JSON number read through f64.
+        let number = text
+            .trim_start()
+            .starts_with(|c: char| c == '-' || c.is_ascii_digit())
+            && self.is_numeric_type(&name);
+        if (matches!(name.as_str(), "json" | "jsonb") || number)
+            && let Ok(raw) = serde_json::from_str(text)
+        {
+            return JsonCell::Raw(raw);
+        }
+        JsonCell::Text(text)
+    }
+
     /// A database the server keeps for itself, listed after the user's own.
     pub fn is_system_database(self, name: &str) -> bool {
         self.spec().system_databases.contains(&name)
@@ -3253,6 +3286,14 @@ pub fn cell_type(name: &str) -> Option<&'static str> {
 /// distinct from an empty string and must stay distinguishable in the grid.
 pub type Cell = Option<String>;
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum JsonCell<'a> {
+    Text(&'a str),
+    Raw(&'a serde_json::value::RawValue),
+    Value(serde_json::Value),
+}
+
 /// A row's cells, packed: every value's text in one buffer, and where each
 /// ends. A `Vec<Cell>` spends a 24-byte header and a heap block of its own on
 /// every cell, which on a wide table of small values outweighs the values --
@@ -3870,6 +3911,8 @@ pub struct Reference {
 pub struct QueryResult {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
+    /// A document read can have a row set without inferred columns.
+    pub empty_document_rows: bool,
     /// Total bytes of returned cell text. Shown in the status bar so the cost
     /// of a wide or geometry-heavy result is visible rather than mysterious.
     pub bytes: usize,
@@ -4219,6 +4262,11 @@ pub fn render(cells: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String, 
 }
 
 impl QueryResult {
+    /// An empty document result has no fields from which to infer columns.
+    pub(crate) fn has_grid(&self) -> bool {
+        !self.columns.is_empty() || !self.rows.is_empty() || self.empty_document_rows
+    }
+
     /// The rows the statement returned, held or not.
     pub fn total_rows(&self) -> usize {
         self.capped_from.unwrap_or(self.rows.len())

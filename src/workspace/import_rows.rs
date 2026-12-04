@@ -101,6 +101,13 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn importable_object(&self, cx: &App) -> Option<&ObjectTab> {
+        let profile = self.profile()?;
+        profile.session.active_object().filter(|tab| {
+            tab.takes_imports(profile.config.target()) && !profile.session.shows_json_results(cx)
+        })
+    }
+
     /// The table the object tab in front shows, with the database it is in
     /// when that is not the connection's own, if rows can be imported into
     /// it, or a notice saying why not.
@@ -108,21 +115,17 @@ impl Workspace {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(Option<String>, String, String)> {
-        let target = self
+        if let Some(tab) = self.importable_object(cx) {
+            return Some((tab.database.clone(), tab.schema.clone(), tab.name.clone()));
+        }
+        if self
             .profile()
             .and_then(|profile| profile.session.active_object())
-            .map(|tab| {
-                (
-                    tab.database.clone(),
-                    tab.schema.clone(),
-                    tab.name.clone(),
-                    tab.takes_imports(self.target()),
-                )
-            });
-        match target {
-            None => self.note("Open a table to import rows into.".into(), cx),
-            Some((.., false)) => self.note("This view takes no imported rows.".into(), cx),
-            Some((database, schema, table, true)) => return Some((database, schema, table)),
+            .is_some()
+        {
+            self.note("This view takes no imported rows.".into(), cx);
+        } else {
+            self.note("Open a table to import rows into.".into(), cx);
         }
         None
     }

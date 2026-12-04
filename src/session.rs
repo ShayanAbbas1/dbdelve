@@ -2292,13 +2292,76 @@ impl Session {
         }
     }
 
+    pub(crate) fn json_results(&self) -> Option<&crate::views::JsonResults> {
+        match self.active_object() {
+            Some(tab) => match &tab.body {
+                ObjectBody::Relation { json_results, .. } => json_results.as_ref(),
+                _ => None,
+            },
+            None => self.active_query_tab()?.json_results.as_ref(),
+        }
+    }
+
+    pub(crate) fn json_results_mut(&mut self) -> Option<&mut Option<crate::views::JsonResults>> {
+        match self.active {
+            Tab::Query(id) => Some(&mut self.query_tab_mut(id)?.json_results),
+            Tab::Object(id) => match &mut self.objects.iter_mut().find(|tab| tab.id == id)?.body {
+                ObjectBody::Relation { json_results, .. } => Some(json_results),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn can_show_json_results(&self, cx: &App) -> bool {
+        use crate::views::JsonResults;
+
+        let editing = match self.active_object() {
+            Some(tab) => match &tab.body {
+                ObjectBody::Relation {
+                    row_panel_editing,
+                    row_panel_folded,
+                    ..
+                } => *row_panel_editing && !*row_panel_folded,
+                _ => return false,
+            },
+            None => {
+                let Some(tab) = self.active_query_tab() else {
+                    return false;
+                };
+                if tab.results_hidden || tab.plan_shown().is_some() || tab.messages_shown() {
+                    return false;
+                }
+                tab.row_panel_editing && !tab.row_panel_folded
+            }
+        };
+        let form = self
+            .insert_form
+            .as_ref()
+            .filter(|form| form.tab == self.active);
+        self.active_query()
+            .zip(self.active_results())
+            .is_some_and(|(query, results)| {
+                let grid = results.read(cx).delegate();
+                JsonResults::available(query, grid) && !JsonResults::blocked(grid, editing, form)
+            })
+    }
+
+    pub(crate) fn shown_json_results(&self, cx: &App) -> Option<&crate::views::JsonResults> {
+        self.json_results()
+            .filter(|_| self.can_show_json_results(cx))
+    }
+
+    pub(crate) fn shows_json_results(&self, cx: &App) -> bool {
+        self.shown_json_results(cx).is_some()
+    }
+
     /// What a new row of the rows in front of the active query tab is
     /// inserted into, a queue's earlier result included. Nothing while the
     /// tab shows its plan, which stands in for those rows, nor on a `target`
     /// that takes no inserts: the grid's `edit` was set by whichever driver
     /// read its rows, and the profile may have moved to another since.
     pub(crate) fn query_insert_target(&self, target: Target, cx: &App) -> Option<InsertTarget> {
-        if !target.takes_inserts(RelationKind::Table) {
+        if self.shows_json_results(cx) || !target.takes_inserts(RelationKind::Table) {
             return None;
         }
         self.active_query_tab()
@@ -2722,10 +2785,10 @@ pub(crate) struct AutoCommitPrompt {
     pub(crate) statements_shown: bool,
 }
 
-/// What takes focus when a surface comes to the front. A buffer, a field and a
-/// grid are all focusable and no two of them share a type.
+/// What takes focus when a surface comes to the front.
 pub(crate) enum Focus {
     Buffer(Entity<EditorState>),
+    Json(Entity<EditorState>),
     Grid(Entity<TableState<ResultGrid>>),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),
@@ -3519,6 +3582,8 @@ pub(crate) struct QueryTab {
     /// height. Per tab, like the row panel's fold, and not persisted. A run
     /// that has something to read clears it ([`reveals_results`]).
     pub(crate) results_hidden: bool,
+    /// The result pane's JSON view, for this open tab only.
+    pub(crate) json_results: Option<crate::views::JsonResults>,
     /// Whether this tab's row-inspector panel is folded away. Per tab, like
     /// the panel itself (see `RowPanel`), and not persisted.
     pub(crate) row_panel_folded: bool,
@@ -4106,6 +4171,26 @@ impl QueryTab {
         apply_refresh(self.queue.as_ref(), &self.results, self.last_query.as_ref())
     }
 
+    /// The statement behind the restored rows in front, and the queue slot
+    /// to lend for its re-read if those rows are in a separate grid.
+    pub(crate) fn snapshot_refresh(&self, engine: Engine) -> Option<(Option<usize>, &str)> {
+        let earlier = self.queue.as_ref().and_then(|queue| {
+            let finished = queue.done.get(queue.showing)?;
+            (finished.grid != self.results).then_some((queue, finished))
+        });
+        let (index, sql) = match earlier {
+            Some((queue, finished)) if queue.lane(finished.start) == Some(queue.showing) => {
+                (Some(queue.showing), finished.sql.as_str())
+            }
+            Some(_) => return None,
+            None => (None, self.last_query.as_deref()?),
+        };
+        (!sql.is_empty()
+            && sql::rerunnable(engine, sql)
+            && sql::typed_explain(engine, sql).is_none())
+        .then_some((index, sql))
+    }
+
     /// Read one stored buffer back off disk.
     ///
     /// Returns the message rather than reporting it: several tabs are restored
@@ -4200,6 +4285,7 @@ impl QueryTab {
             showing_plan: false,
             showing_messages: false,
             results_hidden: false,
+            json_results: None,
             row_panel_folded: false,
             row_panel_editing: false,
             row_panel_filter: Default::default(),
@@ -4549,6 +4635,7 @@ pub(crate) enum ObjectBody {
         structure: StructureState,
         results: Entity<TableState<ResultGrid>>,
         query: QueryState,
+        json_results: Option<crate::views::JsonResults>,
         /// The `ORDER BY` the header clicks have built up. dbdelve owns this
         /// statement, so sorting regenerates it rather than editing text.
         sort: Vec<SortKey>,
@@ -4769,9 +4856,10 @@ pub(crate) enum Refresh {
         sql: String,
         verify: Option<Verification>,
     },
-    /// `Earlier`'s re-read, which gives the slot back once it lands. That run
-    /// is the user's statement and not dbdelve's, so it keeps the row limit.
-    Return,
+    /// A re-read that gives the slot back once it lands. The user's own
+    /// statement keeps the row limit. A snapshot re-read borrows at `index`.
+    /// An edit's re-read already has the slot.
+    Return { index: Option<usize> },
     /// A relation tab, refreshed the way its own controls refresh it — so it
     /// picks up whatever sort and row limit the tab is now set to. `verify` is
     /// what a reviewed draft's run is checked against, which a run held by the
@@ -5146,8 +5234,7 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
 /// Snapshot every tab's grid, so reopening a profile shows the rows it was
 /// showing rather than an empty grid waiting on a re-run.
 ///
-/// Only a `Complete` tab is written: an empty or failed grid is not a result,
-/// and writing one would replace a good snapshot with nothing. Failures are
+/// Only a `Complete` tab or one with a landed Explain is written. Failures are
 /// dropped rather than reported, unlike the buffers this runs beside -- a cache
 /// that did not land costs a re-run, not somebody's unsaved work.
 ///
@@ -5167,18 +5254,22 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
             if !matches!(finished.state, QueryState::Complete { .. }) {
                 continue;
             }
-            let grid = finished.grid.read(cx).delegate().stored();
+            let grid = finished.grid.read(cx).delegate();
             let messages = tab.state_of(finished).messages();
-            if grid.columns.is_empty() && messages.is_empty() {
+            let key = store::queued_grid_key(tab.id, index);
+            if !grid.has_json_rows() && messages.is_empty() {
+                if grid.captured().is_none() {
+                    let _ = store::remove_grid(&profile.id, &key);
+                }
                 continue;
             }
             let _ = store::write_grid(
                 &profile.id,
-                &store::queued_grid_key(tab.id, index),
+                &key,
                 &store::StoredGrid {
                     last_query: Some(finished.sql.clone()),
                     messages: messages.to_vec(),
-                    ..grid
+                    ..grid.stored()
                 },
             );
         }
@@ -5188,18 +5279,19 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
         if !explained && !matches!(tab.query, QueryState::Complete { .. }) {
             continue;
         }
-        let grid = tab.results.read(cx).delegate().stored();
+        let grid = tab.results.read(cx).delegate();
         let messages = tab.query.messages();
-        // A statement that returned no columns produced no grid to keep, only
-        // whatever the server said running it. A write can still return one
-        // (`RETURNING`, or any MongoDB reply), so a restored grid's
-        // `last_query` is not safe to re-run as it stands.
-        if grid.columns.is_empty() && !explained && messages.is_empty() {
+        let key = store::query_grid_key(tab.id);
+        if !grid.has_json_rows() && !explained && messages.is_empty() {
+            // A fresh command supersedes the old cache even without data to save.
+            if grid.captured().is_none() {
+                let _ = store::remove_grid(&profile.id, &key);
+            }
             continue;
         }
         let _ = store::write_grid(
             &profile.id,
-            &store::query_grid_key(tab.id),
+            &key,
             &store::StoredGrid {
                 last_query: tab.last_query.clone(),
                 client_sort: tab.sorting.stored(),
@@ -5208,7 +5300,7 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
                     .as_ref()
                     .map(|explained| explained.stored(tab.showing_plan)),
                 messages: messages.to_vec(),
-                ..grid
+                ..grid.stored()
             },
         );
     }
@@ -5229,8 +5321,8 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
         if !matches!(query, QueryState::Complete { .. }) {
             continue;
         }
-        let grid = results.read(cx).delegate().stored();
-        if grid.columns.is_empty() {
+        let grid = results.read(cx).delegate();
+        if !grid.has_json_rows() {
             continue;
         }
         let _ = store::write_grid(
@@ -5244,7 +5336,7 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
                     .map(|key| (key.expression.clone(), key.ascending))
                     .collect(),
                 client_sort: sorting.stored(),
-                ..grid
+                ..grid.stored()
             },
         );
     }
@@ -5273,8 +5365,8 @@ pub(crate) fn result_pane_is_expanded(query: &QueryState) -> bool {
     !matches!(query, QueryState::Idle)
 }
 
-/// Whether a run that just landed brings a hidden results pane back: rows
-/// (or the columns of an empty set), a plan, an error and what the server
+/// Whether a run that just landed brings a hidden results pane back: a result
+/// set (including an empty one), a plan, an error and what the server
 /// said while running are answers the user would otherwise not know were
 /// there. A statement that returned nothing to read, a `CREATE TABLE` say,
 /// leaves the pane as it was.
