@@ -35,7 +35,7 @@ use tracing::span;
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Cell, Column, DbError, EditTarget, Engine, ExportDdl, Fetch,
-    GraphCancel, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
+    GraphCancel, Index, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
     ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
     assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
     assemble_structure, create_table, plain_error, required_cell, split_foreign_keys, terminated,
@@ -116,12 +116,13 @@ SELECT
     s.name AS schema_name,
     o.name AS routine_name,
     CASE WHEN o.type IN ('P', 'PC') THEN 'procedure' ELSE 'function' END AS routine_kind,
-    COALESCE((
-        SELECT STRING_AGG(CAST(p.name COLLATE DATABASE_DEFAULT + N' ' + {type} AS nvarchar(max)), N', ')
-            WITHIN GROUP (ORDER BY p.parameter_id)
+    COALESCE(STUFF((
+        SELECT N', ' + CAST(p.name COLLATE DATABASE_DEFAULT + N' ' + {type} AS nvarchar(max))
         FROM sys.parameters AS p
         WHERE p.object_id = o.object_id AND p.parameter_id > 0
-    ), N'') AS identity_arguments,
+        ORDER BY p.parameter_id
+        FOR XML PATH(''), TYPE
+    ).value('.', 'nvarchar(max)'), 1, 2, N''), N'') AS identity_arguments,
     CASE
         WHEN o.type IN ('IF', 'TF', 'FT') THEN N'TABLE'
         ELSE COALESCE((
@@ -243,6 +244,10 @@ ORDER BY p.column_id
 // `OUTER APPLY` rather than one inner join, or a columnstore index would join
 // to nothing and vanish, and a `GROUP BY` over both lists at once would cross
 // every key column with every included one.
+//
+// Every ordered list in these catalog queries is `FOR XML PATH` rather than
+// `STRING_AGG ... WITHIN GROUP`: that needs SQL Server 2017, and even there a
+// database at compatibility level 100 refuses it as a syntax error.
 const STRUCTURE_INDEXES_SQL: &str = "
 SELECT
     i.name AS object_name,
@@ -270,35 +275,48 @@ SELECT
         WHEN i.is_unique = 1 THEN N'unique'
         ELSE N'plain'
     END AS index_kind,
-    CASE i.type WHEN 6 THEN included.separated ELSE keyed.separated END AS index_columns,
     i.filter_definition AS index_predicate
 FROM sys.indexes AS i
 OUTER APPLY (
-    SELECT STRING_AGG(
-        CAST({column} COLLATE DATABASE_DEFAULT + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
-            AS nvarchar(max)),
-        N', '
-    ) WITHIN GROUP (ORDER BY ic.key_ordinal) AS list,
-    STRING_AGG(
-        CAST({column} COLLATE DATABASE_DEFAULT + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
-            AS nvarchar(max)),
-        NCHAR(31)
-    ) WITHIN GROUP (ORDER BY ic.key_ordinal) AS separated
-    FROM sys.index_columns AS ic
-    JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+    SELECT STUFF((
+        SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT
+            + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END AS nvarchar(max))
+        FROM sys.index_columns AS ic
+        JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+        ORDER BY ic.key_ordinal
+        FOR XML PATH(''), TYPE
+    ).value('.', 'nvarchar(max)'), 1, 2, N'') AS list
 ) AS keyed
 OUTER APPLY (
-    SELECT STRING_AGG(CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max)), N', ')
-        WITHIN GROUP (ORDER BY ic.index_column_id) AS list,
-    STRING_AGG(CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max)), NCHAR(31))
-        WITHIN GROUP (ORDER BY ic.index_column_id) AS separated
-    FROM sys.index_columns AS ic
-    JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1
+    SELECT STUFF((
+        SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max))
+        FROM sys.index_columns AS ic
+        JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1
+        ORDER BY ic.index_column_id
+        FOR XML PATH(''), TYPE
+    ).value('.', 'nvarchar(max)'), 1, 2, N'') AS list
 ) AS included
 WHERE i.object_id = {object} AND i.name IS NOT NULL
 ORDER BY i.name
+";
+
+// Each index's columns one row apiece, in the order its `index_columns` takes
+// them: the key, or what a nonclustered columnstore index stores. Aggregated
+// in Rust ([`attach_index_columns`]) because the separator the rows split on
+// is a control character, which `FOR XML` refuses to serialize.
+const STRUCTURE_INDEX_COLUMNS_SQL: &str = "
+SELECT
+    i.name AS object_name,
+    {column} COLLATE DATABASE_DEFAULT
+        + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END AS column_name
+FROM sys.indexes AS i
+JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+WHERE i.object_id = {object} AND i.name IS NOT NULL
+    AND ic.is_included_column = CASE i.type WHEN 6 THEN 1 ELSE 0 END
+ORDER BY i.name, CASE i.type WHEN 6 THEN ic.index_column_id ELSE ic.key_ordinal END
 ";
 
 const STRUCTURE_CONSTRAINTS_SQL: &str = "
@@ -308,20 +326,19 @@ SELECT
         CASE k.type WHEN 'PK' THEN N'PRIMARY KEY' ELSE N'UNIQUE' END,
         CASE WHEN {ddl} = 1 THEN N' ' + key_index.type_desc COLLATE DATABASE_DEFAULT ELSE N'' END,
         N' (',
-        (
-            SELECT STRING_AGG(
-                CAST({column} COLLATE DATABASE_DEFAULT
-                    + CASE WHEN {ddl} = 1 AND ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
-                    AS nvarchar(max)),
-                N', '
-            ) WITHIN GROUP (ORDER BY ic.key_ordinal)
+        STUFF((
+            SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT
+                + CASE WHEN {ddl} = 1 AND ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
+                AS nvarchar(max))
             FROM sys.index_columns AS ic
             JOIN sys.columns AS c
                 ON c.object_id = ic.object_id AND c.column_id = ic.column_id
             WHERE ic.object_id = k.parent_object_id
                 AND ic.index_id = k.unique_index_id
                 AND ic.is_included_column = 0
-        ),
+            ORDER BY ic.key_ordinal
+            FOR XML PATH(''), TYPE
+        ).value('.', 'nvarchar(max)'), 1, 2, N''),
         N')'
     ) AS definition
 FROM sys.key_constraints AS k
@@ -333,27 +350,29 @@ SELECT
     f.name,
     CONCAT(
         N'FOREIGN KEY (',
-        (
-            SELECT STRING_AGG(CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max)), N', ')
-                WITHIN GROUP (ORDER BY fc.constraint_column_id)
+        STUFF((
+            SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
                 ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id
             WHERE fc.constraint_object_id = f.object_id
-        ),
+            ORDER BY fc.constraint_column_id
+            FOR XML PATH(''), TYPE
+        ).value('.', 'nvarchar(max)'), 1, 2, N''),
         -- Referenced identifiers are quoted: unlike the source column list
         -- above, they cross a schema boundary the reader has no other way to
         -- see the bounds of.
         N') REFERENCES ', QUOTENAME(OBJECT_SCHEMA_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT,
         N'.', QUOTENAME(OBJECT_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N' (',
-        (
-            SELECT STRING_AGG(CAST(QUOTENAME(c.name, '\"') COLLATE DATABASE_DEFAULT AS nvarchar(max)), N', ')
-                WITHIN GROUP (ORDER BY fc.constraint_column_id)
+        STUFF((
+            SELECT N', ' + CAST(QUOTENAME(c.name, '\"') COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
                 ON c.object_id = fc.referenced_object_id AND c.column_id = fc.referenced_column_id
             WHERE fc.constraint_object_id = f.object_id
-        ),
+            ORDER BY fc.constraint_column_id
+            FOR XML PATH(''), TYPE
+        ).value('.', 'nvarchar(max)'), 1, 2, N''),
         N')',
         CASE WHEN f.delete_referential_action_desc <> 'NO_ACTION'
             THEN CONCAT(N' ON DELETE ', REPLACE(f.delete_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
@@ -539,13 +558,16 @@ pub(super) const DEFAULT_PORT: u16 = 1433;
 /// and `ROWCOUNT` would cut a preview short. `DATEFORMAT` is belt and braces:
 /// `Engine::quote_value` spells `datetime` in the ISO form no `DATEFORMAT` or
 /// `SET LANGUAGE` reorders, since the same literal is appended to a query
-/// tab's buffer and runs there under the user's. See [`scoped`] for why they do
-/// not outlive the batch.
+/// tab's buffer and runs there under the user's. The last three are what the
+/// xml `.value()` the catalog's `FOR XML PATH` lists are read through demands
+/// (Msg 1934 otherwise), so a user's `SET CONCAT_NULL_YIELDS_NULL OFF` cannot
+/// break Structure. See [`scoped`] for why they do not outlive the batch.
 ///
 /// One line: it goes in front of the statement, whose line numbers the
 /// server's errors are counted in.
 const SESSION_OPTIONS: &str = "SET XACT_ABORT ON; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; \
-    SET ANSI_WARNINGS ON; SET IMPLICIT_TRANSACTIONS OFF; SET ROWCOUNT 0; SET DATEFORMAT ymd; ";
+    SET ANSI_WARNINGS ON; SET IMPLICIT_TRANSACTIONS OFF; SET ROWCOUNT 0; SET DATEFORMAT ymd; \
+    SET ANSI_PADDING ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF; ";
 
 /// What the preflight and describe of a user's statement assert of the
 /// session, and nothing more: they compile the statement, so they do it under
@@ -1802,9 +1824,11 @@ impl Connection {
         };
         let columns = query(STRUCTURE_COLUMNS_SQL)?;
         let indexes = query(STRUCTURE_INDEXES_SQL)?;
+        let index_columns = query(STRUCTURE_INDEX_COLUMNS_SQL)?;
         let constraints = query(STRUCTURE_CONSTRAINTS_SQL)?;
         let keys = query(STRUCTURE_FOREIGN_KEYS_SQL)?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        attach_index_columns(&mut structure.indexes, &index_columns)?;
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
     }
@@ -2789,6 +2813,19 @@ fn resolve_keyless_target(
         ..Default::default()
     };
     (Some(target), None)
+}
+
+/// Names are unique per table, so an index's rows are found by its name.
+fn attach_index_columns(indexes: &mut [Index], rows: &QueryResult) -> Result<(), DbError> {
+    for row in &rows.rows {
+        let name = required_cell(rows, row, "object_name")?;
+        if let Some(index) = indexes.iter_mut().find(|index| index.name == name) {
+            index
+                .columns
+                .push(required_cell(rows, row, "column_name")?.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// A relation name is user data and can contain a quote. `QUOTENAME` brackets
@@ -4093,6 +4130,44 @@ mod tests {
             structure_sql("WHERE x = {object}", "dbo", "odd'name"),
             "WHERE x = OBJECT_ID(QUOTENAME(N'dbo') + N'.' + QUOTENAME(N'odd''name'))"
         );
+    }
+
+    #[test]
+    fn index_columns_attach_to_their_index_in_row_order() {
+        let index = |name: &str| Index {
+            name: name.into(),
+            kind: IndexKind::Plain,
+            columns: Vec::new(),
+            predicate: None,
+            definition: String::new(),
+        };
+        let mut indexes = vec![index("ix_a"), index("ix_b"), index("ix_none")];
+        let rows = crate::db::result(
+            &["object_name", "column_name"],
+            &[
+                &[Some("ix_a"), Some("x, y")],
+                &[Some("ix_b"), Some("z DESC")],
+                &[Some("ix_a"), Some("w")],
+            ],
+        );
+        attach_index_columns(&mut indexes, &rows).unwrap();
+        assert_eq!(indexes[0].columns, ["x, y", "w"]);
+        assert_eq!(indexes[1].columns, ["z DESC"]);
+        assert!(indexes[2].columns.is_empty());
+    }
+
+    /// The compose server's database is at level 160, where `STRING_AGG`
+    /// works, so no live test would see it come back.
+    #[test]
+    fn catalog_queries_never_use_string_agg() {
+        for sql in [
+            ROUTINES_SQL,
+            STRUCTURE_INDEXES_SQL,
+            STRUCTURE_INDEX_COLUMNS_SQL,
+            STRUCTURE_CONSTRAINTS_SQL,
+        ] {
+            assert!(!sql.contains("STRING_AGG"), "{sql}");
+        }
     }
 
     #[test]
