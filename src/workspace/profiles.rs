@@ -498,7 +498,6 @@ impl Workspace {
             confirmed_stale: stored.confirmed.iter().any(|slug| slug == STALE_ROWS),
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
             holds: Arc::default(),
             in_transaction: false,
@@ -598,7 +597,6 @@ impl Workspace {
             confirmed_stale: false,
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
             holds: Arc::default(),
             in_transaction: false,
@@ -1192,6 +1190,27 @@ impl Workspace {
         }
     }
 
+    pub(super) fn observe_ssm_cleanup(
+        &mut self,
+        attempt: &crate::db::ConnectAttempt,
+        cx: &mut Context<Self>,
+    ) {
+        let cleanup = attempt.observe_cleanup();
+        cx.spawn(async move |workspace, cx| {
+            if let Ok(result) = cleanup.await
+                && !result.accepted
+            {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.cleanup_notices.push(result);
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
     /// The one writer of a profile's [`Behaviour`], which is not part of its
     /// connection: changing it re-reads over the session already open and
     /// never reconnects, so no tab closes. A profile with no session only
@@ -1294,6 +1313,7 @@ impl Workspace {
         let attempt = crate::db::ConnectAttempt::default();
         config.set_connect_attempt(attempt.clone());
         let guard = attempt.guard();
+        let cleanup = config.ssm().map(|_| attempt.clone());
         let engine = config.target().label();
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
@@ -1361,6 +1381,9 @@ impl Workspace {
             });
         });
         form.test = Some(ConnectionTest::Running(task, guard));
+        if let Some(attempt) = cleanup {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         cx.notify();
     }
 
@@ -1881,23 +1904,11 @@ impl Workspace {
     ///
     /// An SSM session the connection held is cleaned up as it closes, and a
     /// cleanup the service did not confirm is said once it answers.
-    pub(super) fn close_sessions(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn close_sessions(&mut self, index: usize) -> bool {
         self.next_generation += 1;
         let generation = self.next_generation;
         let Some(profile) = self.profiles.get_mut(index) else {
             return false;
-        };
-        let cleanup = if matches!(
-            profile.state,
-            ProfileState::Connecting { .. } | ProfileState::Connected(_)
-        ) {
-            profile
-                .cleanup_attempt
-                .take()
-                .map(|attempt| attempt.observe_cleanup())
-        } else {
-            profile.cleanup_attempt = None;
-            None
         };
         let rolled_back = profile.in_transaction && profile.connection().is_some();
         tracing::info!(
@@ -1924,21 +1935,6 @@ impl Workspace {
         profile.session_changed = false;
         profile.session.clear_prompts();
         mark_objects_stale(profile);
-        if let Some(cleanup) = cleanup {
-            cx.spawn(async move |workspace, cx| {
-                if let Ok(result) = cleanup.await
-                    && !result.accepted
-                {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.cleanup_notices.push(result);
-                            cx.notify();
-                        })
-                        .ok();
-                }
-            })
-            .detach();
-        }
         rolled_back
     }
 
@@ -2007,7 +2003,7 @@ impl Workspace {
         let Some(index) = self.active else {
             return;
         };
-        let rolled_back = self.close_sessions(index, cx);
+        let rolled_back = self.close_sessions(index);
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
@@ -2536,7 +2532,6 @@ impl Workspace {
         profile.keep_alive_task = None;
         profile.idle_task = None;
         let attempt = crate::db::ConnectAttempt::default();
-        profile.cleanup_attempt = profile.config.ssm().map(|_| attempt.clone());
         profile.state = ProfileState::Connecting {
             _attempt: attempt.guard(),
         };
@@ -2577,6 +2572,9 @@ impl Workspace {
         let script = profile.behaviour.startup_script.clone();
         let ran_script = script.clone();
         let engine_of = config.engine();
+        if config.ssm().is_some() {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         // The sidebar draws the tree whenever there are saved queries, so the
         // old catalog's rows have to leave it with the catalog.
         self.refresh_explorer(&id, cx);
