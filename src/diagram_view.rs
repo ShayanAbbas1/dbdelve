@@ -7,6 +7,7 @@
 //! when a gesture or a load notifies the view, and the view is mounted cached,
 //! so a redraw elsewhere in the window reuses its last frame.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ use crate::actions::{
 };
 use crate::db::{KeyTarget, SchemaGraph};
 use crate::diagram::geometry::{
-    self, CARD_WIDTH, Detail, Direction, Fit, HEADER_HEIGHT, Handle, MAX_CARD_WIDTH,
+    self, CARD_WIDTH, Detail, Direction, FRAME_TITLE, Fit, HEADER_HEIGHT, Handle, MAX_CARD_WIDTH,
     MIN_CARD_WIDTH, Point, Rect, Segment, Stroke, Transform, WORLD_LIMIT,
 };
 use crate::diagram::index::{Placement, Scene};
@@ -154,6 +155,9 @@ pub struct Ready {
     nullable_types: Vec<SharedString>,
     /// A stub's schema-qualified name, by the key into it, for the same reason.
     stub_names: HashMap<u32, SharedString>,
+    /// Each table's name as its card shows it ([`svg::card_name`]): qualified
+    /// in a graph of more than one schema, so two `users` tell apart.
+    table_names: Vec<SharedString>,
     /// Where the user dragged cards in the schema view and the sizes they
     /// gave them, by table, so a layout made again (keys only, or a new read)
     /// puts them back.
@@ -175,6 +179,14 @@ impl Ready {
                 KeyTarget::Table { .. } => None,
             })
             .collect();
+        let table_names = (0..graph.tables.len() as u32)
+            .map(
+                |table| match svg::card_name(&graph, Subject::Table(table)) {
+                    Cow::Borrowed(_) => graph.tables[table as usize].name.clone(),
+                    Cow::Owned(qualified) => qualified.into(),
+                },
+            )
+            .collect();
         Self {
             graph: Arc::new(graph),
             bounds: scene.layout().bounds(),
@@ -183,6 +195,7 @@ impl Ready {
             stash: None,
             nullable_types,
             stub_names,
+            table_names,
             placed: HashMap::new(),
         }
     }
@@ -252,9 +265,18 @@ impl Ready {
             }
         }
         let edges = self.scene.resize_card(card, width, height).to_vec();
-        let sized = self.scene.layout().card_rect(card, Detail::Columns, 1.0);
-        self.bounds = self.bounds.union(&sized);
+        self.grow_bounds(card);
         edges
+    }
+
+    /// Takes in where a card was just moved or sized to, and its frame.
+    fn grow_bounds(&mut self, card: u32) {
+        let layout = self.scene.layout();
+        let frame = (layout.group_of(card)).map(|group| layout.groups[group].rect);
+        let changed = layout.card_rect(card, Detail::Columns, 1.0);
+        self.bounds = (frame.into_iter()).fold(self.bounds.union(&changed), |bounds, frame| {
+            bounds.union(&frame)
+        });
     }
 
     /// The schema and name of the table a card stands for, a stub's in its
@@ -275,10 +297,10 @@ impl Ready {
 
     fn name(&self, card: u32) -> SharedString {
         match self.scene.layout().cards[card as usize].subject {
-            Subject::Table(table) => self.graph.tables[table as usize].name.clone(),
+            Subject::Table(table) => self.table_names[table as usize].clone(),
             Subject::Stub(key) => match &self.graph.keys[key as usize].referenced {
                 KeyTarget::Elsewhere { .. } => self.stub_names[&key].clone(),
-                KeyTarget::Table { table, .. } => self.graph.tables[*table as usize].name.clone(),
+                KeyTarget::Table { table, .. } => self.table_names[*table as usize].clone(),
             },
         }
     }
@@ -365,16 +387,41 @@ pub struct Drawing {
     /// What the file is named after: the schema, and the table in the middle
     /// of a neighbourhood.
     pub stem: String,
+    /// The database the schemas are in, which titles and names a drawing
+    /// with frames ([`Self::titled`]).
+    pub database: Option<String>,
 }
 
 impl Drawing {
+    /// Titled with `database`, and named after it where the drawing has
+    /// frames: the schemas it holds are its database's, not one schema's.
+    pub fn titled(mut self, database: Option<String>) -> Self {
+        if let Some(database) = &database
+            && !self.layout.groups.is_empty()
+        {
+            self.stem = file_stem(database);
+        }
+        self.database = database;
+        self
+    }
+
     pub fn svg(&self) -> String {
-        svg::svg(&self.graph, &self.layout, &self.style)
+        svg::svg(
+            &self.graph,
+            &self.layout,
+            &self.style,
+            self.database.as_deref(),
+        )
     }
 
     pub fn mermaid(&self) -> String {
         mermaid::mermaid(&self.graph, &self.layout)
     }
+}
+
+/// A name as a file name's stem, with no separator in it.
+fn file_stem(name: &str) -> String {
+    name.replace(['/', '\\', ':'], "_")
 }
 
 /// A press in progress, and what it moves.
@@ -862,7 +909,8 @@ impl DiagramView {
                 name_size: geometry::text_size(1.0, layout::chrome(layout::TEXT_MD)),
                 type_size: geometry::text_size(1.0, layout::grid(layout::TEXT_SM)),
             },
-            stem: stem.replace(['/', '\\', ':'], "_"),
+            stem: file_stem(&stem),
+            database: None,
         })
     }
 
@@ -1197,8 +1245,7 @@ impl DiagramView {
                         ready.placed.entry(table).or_default().origin = Some(origin);
                     }
                     let edges = ready.scene.move_card(card, origin).to_vec();
-                    let moved = ready.scene.layout().card_rect(card, Detail::Columns, 1.0);
-                    ready.bounds = ready.bounds.union(&moved);
+                    ready.grow_bounds(card);
                     self.paths.retain(|(edge, _), _| !edges.contains(edge));
                 }
                 self.gesture = Some(Gesture::Card {
@@ -2215,7 +2262,8 @@ impl DiagramView {
             width: f32::from(bounds.size.width),
             height: f32::from(bounds.size.height),
         };
-        let visible = ready.scene.visible(transform.world_rect(screen), zoom);
+        let world = transform.world_rect(screen);
+        let visible = ready.scene.visible(world, zoom);
         let origin = bounds.origin;
         let to_screen = |world: Point| {
             let at = transform.to_screen(world);
@@ -2226,6 +2274,52 @@ impl DiagramView {
             if !t.is_glass {
                 // The dots never overlap, so they share one draw order.
                 window.paint_layer(bounds, |window| paint_dots(bounds, transform, t, window));
+            }
+
+            // Schema frames, under the edges and cards. There are few, so
+            // they are not filed in the scene.
+            let frame_size = geometry::text_size(zoom, layout::chrome(layout::TEXT_MD));
+            for group in (layout.groups.iter()).filter(|group| group.rect.intersects(&world)) {
+                let rect = group.rect;
+                let frame = Bounds {
+                    origin: to_screen(Point::new(rect.x, rect.y)),
+                    size: size(px(rect.width * zoom), px(rect.height * zoom)),
+                };
+                window.paint_layer(frame, |window| {
+                    window.paint_quad(quad(
+                        frame,
+                        px(14.0 * zoom),
+                        Hsla::from(t.element_hover).opacity(0.35),
+                        px(1.0),
+                        Hsla::from(t.border),
+                        BorderStyle::Solid,
+                    ));
+                    // Under its band's height the title would spill onto the
+                    // cards; zoomed that far out, the cards' names are blocks.
+                    let band = FRAME_TITLE * zoom;
+                    if band < frame_size {
+                        return;
+                    }
+                    let (title, ellipsis) = label(
+                        lines,
+                        stamp,
+                        &inks,
+                        group.label.clone().into(),
+                        Pen::new(Face::Title, frame_size, false),
+                        window,
+                    );
+                    let pad = px(2.0 * CARD_PAD * zoom);
+                    let title_fit = fit(&title, &ellipsis, frame.size.width - pad * 2.0);
+                    paint_label(
+                        &title,
+                        &ellipsis,
+                        title_fit,
+                        point(frame.origin.x + pad, frame.origin.y),
+                        px(band),
+                        window,
+                        cx,
+                    );
+                });
             }
 
             let canvas_tone: Hsla = t.panel_glass().into();
@@ -3233,6 +3327,7 @@ fn dot_grid(world: Rect, step: f32) -> impl Iterator<Item = Point> {
 mod tests {
     use super::*;
     use crate::diagram::layout;
+    use crate::diagram::tests::three_schemas;
     use crate::theme::color::contrast_ratio;
 
     /// A file has no glass, so its tones are the theme's opaque ones, and
@@ -3598,5 +3693,43 @@ mod tests {
         let mut focused = vec![(t0, 0), (t1, 1)];
         focused.sort();
         assert_eq!(rows(Some(t1), Some(Hover::Edge(edge))), focused);
+    }
+
+    /// Cards of a graph of several schemas are named, and found, by their
+    /// qualified names; a stub's was always qualified.
+    #[test]
+    fn several_schemas_name_each_card_with_its_schema() {
+        let graph = three_schemas();
+        let ready = Ready::new(graph.clone(), Scene::new(layout::schema(&graph, false)));
+        assert_eq!(ready.name(0), "a.users");
+        assert_eq!(ready.name(4), "b.users");
+        assert_eq!(ready.name(11), "billing.accounts");
+        let one = crate::diagram::tests::graph(2, &[(1, 0)]);
+        let ready = Ready::new(one.clone(), Scene::new(layout::schema(&one, false)));
+        assert_eq!(ready.name(0), "t0");
+    }
+
+    /// A drawing with frames is titled and named after its database; one of
+    /// a single schema keeps its schema's name and its file is unchanged.
+    #[test]
+    fn a_drawing_with_frames_takes_its_databases_name() {
+        let drawing = |graph: SchemaGraph, stem: &str| Drawing {
+            layout: layout::schema(&graph, false),
+            graph: Arc::new(graph),
+            style: svg::tests::style(),
+            stem: stem.to_string(),
+            database: None,
+        };
+        let framed = drawing(three_schemas(), "a-b-c").titled(Some("my/shop".into()));
+        assert_eq!(framed.stem, "my_shop");
+        assert!(framed.svg().contains("<title>my/shop</title>"));
+        let unknown = drawing(three_schemas(), "a-b-c").titled(None);
+        assert_eq!(unknown.stem, "a-b-c");
+
+        let single = drawing(crate::diagram::tests::graph(2, &[(1, 0)]), "public");
+        let file = single.svg();
+        let titled = single.titled(Some("shop".into()));
+        assert_eq!(titled.stem, "public");
+        assert_eq!(titled.svg(), file);
     }
 }

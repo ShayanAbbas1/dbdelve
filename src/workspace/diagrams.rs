@@ -186,6 +186,16 @@ impl Workspace {
             })
     }
 
+    /// The database a diagram's schemas are in: the one its tab names, else
+    /// the connection's own. None where neither is known.
+    fn diagram_database(&self, view: &Entity<DiagramView>) -> Option<String> {
+        let profile = self.profile()?;
+        let tab = (profile.session.objects.iter()).find(
+            |tab| matches!(&tab.body, ObjectBody::Diagram { view: shown, .. } if shown == view),
+        )?;
+        tab.database.clone().or_else(|| profile.active_database())
+    }
+
     /// The diagram tab in front, written as its Export menu would.
     pub(crate) fn export_front_diagram(&mut self, file: DiagramFile, cx: &mut Context<Self>) {
         if let Some(view) = self.front_diagram() {
@@ -224,9 +234,11 @@ impl Workspace {
         file: DiagramFile,
         cx: &mut Context<Self>,
     ) {
+        let database = self.diagram_database(view);
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
+        let drawing = drawing.titled(database);
         let Some(profile) = self.profile() else {
             return;
         };

@@ -27,6 +27,11 @@ pub const MAX_ZOOM: f32 = 4.0;
 /// the precision a pixel needs.
 pub const WORLD_LIMIT: f32 = 1.0e6;
 
+/// Between a schema's frame and the cards and edges inside it.
+pub const FRAME_PAD: f32 = 32.0;
+/// The band along a frame's top its title is set in.
+pub const FRAME_TITLE: f32 = 40.0;
+
 /// Under this a row is shorter on screen (24 px at 100%, 13 here) than the
 /// [`MIN_TEXT_SIZE`] text it holds, so a card is drawn as a name block. Every
 /// zoom above it draws text at that floor until 100%, so columns are as
@@ -910,15 +915,51 @@ impl Layout {
             .collect()
     }
 
-    /// Everything the layout draws at 100%: cards, lanes and loops.
+    /// Everything the layout draws at 100%: cards, lanes, loops and frames.
     pub fn bounds(&self) -> Rect {
         let cards =
             (0..self.cards.len() as u32).map(|card| self.card_rect(card, Detail::Columns, 1.0));
         let edges = (0..self.edges.len() as u32).flat_map(|edge| self.edge_envelopes(edge));
+        let frames = self.groups.iter().map(|group| group.rect);
         cards
             .chain(edges)
+            .chain(frames)
             .reduce(|bounds, rect| bounds.union(&rect))
             .unwrap_or_default()
+    }
+
+    /// A frame around `cards` and the edges that end at them, at every level
+    /// of detail ([`Detail::Columns`] draws every card tallest), padded, with
+    /// its title's band above.
+    pub fn frame_around(&self, cards: &[u32]) -> Rect {
+        let held = cards
+            .iter()
+            .flat_map(|&card| {
+                let edges = self.cards[card as usize].edges.iter();
+                std::iter::once(self.card_rect(card, Detail::Columns, 1.0))
+                    .chain(edges.flat_map(|&edge| self.edge_envelopes(edge)))
+            })
+            .reduce(|bounds, rect| bounds.union(&rect))
+            .unwrap_or_default()
+            .inflate(FRAME_PAD);
+        Rect {
+            y: held.y - FRAME_TITLE,
+            height: held.height + FRAME_TITLE,
+            ..held
+        }
+    }
+
+    /// The frame `card` is in, if the layout has frames.
+    pub fn group_of(&self, card: u32) -> Option<usize> {
+        (self.groups.iter()).position(|group| group.cards.binary_search(&card).is_ok())
+    }
+
+    /// Fits the frame `card` is in around its cards again, after the card
+    /// moved or changed size.
+    pub fn refit_group(&mut self, card: u32) {
+        if let Some(group) = self.group_of(card) {
+            self.groups[group].rect = self.frame_around(&self.groups[group].cards);
+        }
     }
 
     /// The cards as a level of detail draws them at `zoom`.
@@ -929,10 +970,11 @@ impl Layout {
             .unwrap_or_default()
     }
 
-    /// What a level of detail draws at `zoom`: its cards and its edges.
+    /// What a level of detail draws at `zoom`: its cards, edges and frames.
     fn drawn_bounds(&self, detail: Detail, zoom: f32) -> Rect {
         (0..self.edges.len() as u32)
             .map(|edge| self.edge_path(edge, detail, zoom).bounds())
+            .chain(self.groups.iter().map(|group| group.rect))
             .fold(self.cards_bounds(detail, zoom), |bounds, rect| {
                 bounds.union(&rect)
             })
