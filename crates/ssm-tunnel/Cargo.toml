@@ -1,23 +1,30 @@
 [package]
 name = "ssm-tunnel"
-version.workspace = true
+# Released on its own, so its version does not follow DBDelve's.
+version = "0.1.0"
 edition.workspace = true
+# let-chains.
+rust-version = "1.88"
 # Extracted from DBDelve (src/db/ssm.rs and src/db/ssm/), so it keeps DBDelve's
-# licence. See README.md for the attribution.
+# licence. See README.md for the attribution; LICENSE ships in the package.
 license.workspace = true
 description = "AWS SSM remote-host port forwarding through the user's AWS CLI and Session Manager plugin"
-publish = false
+repository = "https://github.com/enkhjile/dbdelve"
+readme = "README.md"
+keywords = ["aws", "ssm", "session-manager", "port-forwarding", "tunnel"]
+categories = ["network-programming"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE"]
 
-# Every pin is the version DBDelve's lockfile already holds, so the crate adds
-# nothing to the graph.
+# Minimum versions, not exact pins: a published library that pins exactly
+# keeps its users from upgrading. DBDelve's lockfile still holds these.
 [dependencies]
-serde_json = "=1.0.151"
+serde_json = "1.0.151"
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.189"
+libc = "0.2.189"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = [
+windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

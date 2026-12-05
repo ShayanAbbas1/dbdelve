@@ -8,8 +8,7 @@ reported remote cleanup.
 Extracted from [DBDelve](https://github.com/ShayanAbbas1/dbdelve)'s
 `src/db/ssm.rs` and `src/db/ssm/` (pull requests #259, #280, #296 and #297);
 `git log --follow` on these files shows that history. Licensed, like DBDelve,
-under GPL-3.0-only: see the repository's `LICENSE`. Not published to
-crates.io.
+under GPL-3.0-only: see `LICENSE`.
 
 ## Usage
 
@@ -34,8 +33,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`crates/ssm-tunnel-demo` is a complete consumer, run against fake tools by
-its tests.
+`crates/ssm-tunnel-demo` in the
+[source repository](https://github.com/enkhjile/dbdelve) is a complete
+consumer, run against fake tools by its tests.
 
 ## Attempts
 
