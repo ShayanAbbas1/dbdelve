@@ -8797,6 +8797,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ssm-tunnel-demo"
+version = "0.8.0"
+dependencies = [
+ "ssm-tunnel",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

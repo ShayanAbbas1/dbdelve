@@ -1,0 +1,22 @@
+[package]
+name = "ssm-tunnel-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A second consumer of ssm-tunnel, and a fake AWS CLI to drive it"
+publish = false
+
+# The point of this package: it depends on the crate and nothing else, so it
+# proves the extraction needs nothing of DBDelve's.
+[dependencies]
+ssm-tunnel = { path = "../ssm-tunnel" }
+
+[[bin]]
+name = "ssm-tunnel-demo"
+path = "src/main.rs"
+
+# Std-only stand-ins for `aws` and `session-manager-plugin`, chosen by the
+# name it is copied to. No AWS credentials or network.
+[[bin]]
+name = "fake-aws"
+path = "src/bin/fake-aws.rs"

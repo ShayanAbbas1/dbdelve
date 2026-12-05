@@ -512,6 +512,8 @@ members = [
     "plugins/echo",
     "plugins/odbc",
     "crates/ssm-tunnel",
+    # A second consumer of ssm-tunnel and a fake AWS CLI for its tests.
+    "crates/ssm-tunnel-demo",
 ]
 default-members = ["."]
 
