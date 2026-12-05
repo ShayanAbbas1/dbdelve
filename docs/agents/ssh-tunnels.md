@@ -240,8 +240,9 @@ opening another socket. Both transport selections must reach the same TLS,
 MongoDB discovery, and ODBC endpoint safety gates. A profile containing both
 is refused, never given precedence silently.
 
-The forwarding itself lives in the workspace crate `crates/ssm-tunnel`
-(see its README); `db::ssm` is DBDelve's adapter: the saved `SsmTunnel`
+The forwarding itself lives in the
+[`ssm-tunnel`](https://github.com/enkhjile/ssm-tunnel) crate (see its
+README); `db::ssm` is DBDelve's adapter: the saved `SsmTunnel`
 settings, their mapping to `ssm_tunnel::Config`, and errors as `DbError`.
 DBDelve keeps the profile, downgrade protection, the handshake, TLS identity,
 retry scheduling (`db::ssm::cleanup::Manager`) and the notices; the crate

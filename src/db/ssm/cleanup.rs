@@ -242,11 +242,9 @@ mod tests {
         mpsc,
     };
     fn result(outcome: Outcome) -> CleanupResult {
-        let config = ssm_tunnel::Config {
-            profile: Some("original".into()),
-            region: Some("ap-northeast-1".into()),
-            ..ssm_tunnel::Config::new("i-0123456789abcdef0")
-        };
+        let mut config = ssm_tunnel::Config::new("i-0123456789abcdef0");
+        config.profile = Some("original".into());
+        config.region = Some("ap-northeast-1".into());
         CleanupResult::new(&config, Some("alice-123".into()), outcome)
     }
     fn wait(manager: &Manager, predicate: impl Fn(&Record) -> bool) {

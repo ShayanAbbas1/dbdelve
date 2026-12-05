@@ -662,7 +662,8 @@ impl Workspace {
                             Some(Status::Found(path)) => format!("Detected: {}", path.display()),
                             Some(Status::Missing) => "Not detected".to_owned(),
                             Some(Status::WrongExecutable(_)) => "Wrong executable".to_owned(),
-                            Some(Status::Unavailable(_)) => "Couldn’t run executable".to_owned(),
+                            // Unavailable, and any status a newer ssm-tunnel adds.
+                            Some(_) => "Couldn’t run executable".to_owned(),
                         };
                         let row = row.child(
                             div()
@@ -1285,7 +1286,8 @@ impl Workspace {
                 Some(ToolStatus::Found(_)) => "Found",
                 Some(ToolStatus::Missing) => "Missing",
                 Some(ToolStatus::WrongExecutable(_)) => "Wrong executable",
-                Some(ToolStatus::Unavailable(_)) => "Couldn’t run",
+                // Unavailable, and any status a newer ssm-tunnel adds.
+                Some(_) => "Couldn’t run",
                 None => "Checking…",
             };
             let mut row = div().flex().flex_col().gap(px(layout::SPACE_XS))

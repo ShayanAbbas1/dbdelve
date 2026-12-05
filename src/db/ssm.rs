@@ -30,13 +30,12 @@ pub struct SsmTunnel {
 }
 impl SsmTunnel {
     pub fn config(&self) -> ssm_tunnel::Config {
-        ssm_tunnel::Config {
-            profile: self.profile.clone(),
-            region: self.region.clone(),
-            aws_cli: self.aws_cli.clone(),
-            session_manager_plugin: self.session_manager_plugin.clone(),
-            ..ssm_tunnel::Config::new(self.target.clone())
-        }
+        let mut config = ssm_tunnel::Config::new(self.target.clone());
+        config.profile = self.profile.clone();
+        config.region = self.region.clone();
+        config.aws_cli = self.aws_cli.clone();
+        config.session_manager_plugin = self.session_manager_plugin.clone();
+        config
     }
     pub fn validate(&self) -> Result<(), String> {
         self.config().validate().map_err(|error| error.to_string())
