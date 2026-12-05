@@ -8790,7 +8790,7 @@ dependencies = [
 [[package]]
 name = "ssm-tunnel"
 version = "0.1.0"
-source = "git+https://github.com/enkhjile/ssm-tunnel?rev=c3029d8227600c96a51e96decdbe6438c4da110a#c3029d8227600c96a51e96decdbe6438c4da110a"
+source = "git+https://github.com/enkhjile/ssm-tunnel?rev=9b1f1313decbddacc9d1bbbc22b17a6d6aab5f87#9b1f1313decbddacc9d1bbbc22b17a6d6aab5f87"
 dependencies = [
  "libc",
  "serde_json",
