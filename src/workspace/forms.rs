@@ -1544,6 +1544,7 @@ impl Workspace {
                     .is_some_and(|pending| pending.every_row.is_ok());
                 if all { 3 } else { 2 }
             }
+            Some("extension-mismatch") => 2,
             Some("stable-import") => self.stable_import_buttons(),
             Some("unsaved") => 3,
             // Forms with fields and a list of their own, which Tab moves the
@@ -1693,6 +1694,8 @@ impl Workspace {
             ("pending-export", 0) => self.answer_pending_export(every_row, cx),
             ("pending-export", 1) if every_row => self.answer_pending_export(false, cx),
             ("pending-export", _) => _ = self.cancel_pending_export(cx),
+            ("extension-mismatch", 0) => self.answer_extension_warning(false, cx),
+            ("extension-mismatch", _) => self.answer_extension_warning(true, cx),
             ("pending-run", 0) => self.approve_pending_run(cx),
             ("pending-run", _) => self.cancel_pending_run(cx),
             ("discard", 0) => self.confirm_discard_close(window, cx),
@@ -4261,7 +4264,7 @@ pub(super) fn explorer_menu(
         row.profile.clone(),
     );
     let exports = PopupMenu::build(window, cx, move |submenu, _, _| {
-        let export = |label: &'static str, format: FileAs| {
+        let export = |label: &'static str, format: ExportFormat| {
             let (workspace, profile) = (export_workspace.clone(), export_profile.clone());
             let (database, schema, relation) = export_names.clone();
             PopupMenuItem::new(label).on_click(move |_, _, cx| {
@@ -4273,10 +4276,10 @@ pub(super) fn explorer_menu(
             })
         };
         let submenu = submenu
-            .item(export("CSV", FileAs::Rows(Format::Csv)))
-            .item(export("JSON", FileAs::Rows(Format::Json)));
+            .item(export("CSV", ExportFormat::Csv))
+            .item(export("JSON", ExportFormat::Json));
         match engine.syntax() {
-            db::Syntax::Sql => submenu.item(export("SQL", FileAs::Inserts)),
+            db::Syntax::Sql => submenu.item(export("SQL", ExportFormat::Inserts)),
             _ => submenu,
         }
     });

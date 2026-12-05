@@ -10,7 +10,7 @@ mod diagrams;
 mod e2e;
 mod editing;
 mod exports;
-use exports::ExportMenu;
+use exports::{ExportFormatMenu, ExportMenu};
 use transactions::Leaving;
 pub(crate) use transactions::answer_quit_from_app;
 mod files;
@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 /// replace arrives as create, rename and remove) for no gain at this size.
 const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-use crate::export::ClipboardFormat;
+use crate::export::{ExportFormat, InsertTarget};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
@@ -321,6 +321,9 @@ pub(crate) struct Workspace {
     /// Profiles on an engine this build cannot open, held as they were read
     /// and written back by `remember_profiles`; never restored.
     pub(crate) unavailable: Vec<store::UnavailableProfile>,
+    /// Counts the grid's copies as they are asked for, so a copy that waits
+    /// for its table's fills does not overwrite one asked for after it.
+    pub(crate) copies: u64,
     /// Discovered once in `main`, before the profiles that name them load.
     pub(crate) plugins: Vec<&'static crate::db::Plugin>,
     pub(crate) settings: Settings,
@@ -609,6 +612,7 @@ impl Workspace {
         let mut workspace = Self {
             profiles: Vec::new(),
             unavailable: Vec::new(),
+            copies: 0,
             plugins,
             settings: Settings::default(),
             active: None,
@@ -2317,41 +2321,34 @@ impl Render for Workspace {
             });
         // Read off the writer's counter, on the half-second tick its start set
         // going: the rows go to the file, never through anything that redraws.
-        let export_status =
-            profile.session.exporting.as_ref().map(|exporting| {
-                let cancelling = exporting
-                    .progress
-                    .cancelled
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let rows = exporting
-                    .progress
-                    .rows
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let workspace = cx.entity().downgrade();
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .child(div().whitespace_nowrap().text_color(t.text_faint).child(
-                        match cancelling {
-                            true => format!("Cancelling the export to {}…", exporting.file),
-                            false => format!(
-                                "Exporting to {}… {} {}",
-                                exporting.file,
-                                group_thousands(rows as u64),
-                                if rows == 1 { "row" } else { "rows" }
-                            ),
-                        },
-                    ))
-                    .children((!cancelling).then(|| {
-                        button("cancel-export", "Cancel", Tone::Quiet, Control::Compact, t)
-                            .on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.cancel_export(cx));
-                            })
-                    }))
-            });
+        // One button, so a click anywhere on the label cancels. It stands on
+        // the notice line, where the export's outcome replaces it, at the
+        // right end above the Export buttons that started it.
+        let export_status = profile.session.exporting.as_ref().map(|exporting| {
+            let cancelling = exporting
+                .progress
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let rows = exporting
+                .progress
+                .rows
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let workspace = cx.entity().downgrade();
+            let label = export_status_label(exporting.format, rows, cancelling);
+            div()
+                .debug_selector(|| "export-status".to_string())
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(
+                    button("cancel-export", label, Tone::Primary, Control::Compact, t)
+                        .debug_selector(|| "cancel-export".to_string())
+                        .tooltip("Click to cancel")
+                        .disabled(cancelling)
+                        .on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
+                        }),
+                )
+        });
         let query_status = match profile.session.active_query() {
             Some(QueryState::Complete {
                 rows,
@@ -2453,6 +2450,15 @@ impl Render for Workspace {
         let has_pending = pending_count > 0;
         let has_results = self.has_results(cx);
         let show_result_actions = has_results && !has_pending;
+        // What the selector beside Export offers of this result, and which of
+        // its formats the tab writes it in.
+        let export_choice = profile.session.export_format();
+        let export_target = self.insert_target(cx);
+        let export_offered: Vec<(ExportFormat, bool)> = ExportFormat::ALL
+            .into_iter()
+            .map(|format| (format, format.offered_on(engine, &export_target)))
+            .collect();
+        let export_shown_as = export_choice.effective(engine, &export_target);
         // Its menu dispatches into the grid, the context `cmd-v` is bound in.
         let import_menu = profile
             .session
@@ -2485,6 +2491,7 @@ impl Render for Workspace {
         let previous_workspace = apply_workspace.clone();
         let next_workspace = apply_workspace.clone();
         let copy_menu_workspace = apply_workspace.clone();
+        let format_workspace = apply_workspace.clone();
         let refresh_workspace = apply_workspace.clone();
         let ddl_workspace = apply_workspace.clone();
         let insert_workspace = apply_workspace.clone();
@@ -2495,7 +2502,6 @@ impl Render for Workspace {
         let bar_has_content = inline_status.is_some()
             || left_stats.is_some()
             || count_control.is_some()
-            || export_status.is_some()
             || paging.is_some()
             || view_sorting.is_some()
             || edit_mode.is_some()
@@ -2508,8 +2514,10 @@ impl Render for Workspace {
             || has_pending;
 
         // On a line of its own above the bar, free to wrap, so no width cuts it
-        // and the bar keeps its room for what a keystroke will do.
-        let notice_line = notice.map(|notice| {
+        // and the bar keeps its room for what a keystroke will do. A running
+        // export holds it ahead of any notice, which shows again once the
+        // export's own outcome has taken its place.
+        let notice_strip = || {
             div()
                 .id("status-notice")
                 .debug_selector(|| "status-notice".into())
@@ -2522,8 +2530,12 @@ impl Render for Workspace {
                 .py(px(layout::SPACE_XS))
                 .bg(t.data_glass())
                 .text_color(t.text_muted)
-                .child(one_line(&notice))
-        });
+        };
+        let notice_line = match (export_status, notice) {
+            (Some(status), _) => Some(notice_strip().flex().justify_end().child(status)),
+            (None, Some(notice)) => Some(notice_strip().child(one_line(&notice))),
+            (None, None) => None,
+        };
 
         let status_bar = bar_has_content.then(|| {
             div()
@@ -2564,8 +2576,7 @@ impl Render for Workspace {
                                 .text_color(t.text_faint)
                                 .child(stats)
                         }))
-                        .children(count_control)
-                        .children(export_status),
+                        .children(count_control),
                 )
                 // Between two sides that share the free space equally, so
                 // it sits at the middle of the bar whatever either holds.
@@ -2629,18 +2640,50 @@ impl Render for Workspace {
                         .children(show_result_actions.then(|| {
                             let export = ExportMenu {
                                 workspace: copy_menu_workspace.clone(),
-                                sql: engine.syntax() == db::Syntax::Sql,
                             };
-                            button("export-results", "Export", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "export-results".into())
+                            let formats = ExportFormatMenu {
+                                workspace: format_workspace.clone(),
+                                offered: export_offered.clone(),
+                                shown: export_shown_as,
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_SM))
                                 .child(
-                                    icon(icon::CHEVRON_DOWN)
-                                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                                        .text_color(t.text_faint),
+                                    button(
+                                        "export-format",
+                                        format!("Export as: {}", export_shown_as.label()),
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(|| "export-format".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(move |menu, _, _| formats.build(menu)),
                                 )
-                                .dropdown_menu(move |menu, window, cx| {
-                                    export.build(menu, window, cx)
-                                })
+                                .child(
+                                    button(
+                                        "export-results",
+                                        "Export",
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(|| "export-results".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(
+                                        move |menu, window, cx| export.build(menu, window, cx),
+                                    ),
+                                )
                         }))
                         .children(structure_copies.map(|(ddl, insert)| {
                             div()
@@ -3072,6 +3115,7 @@ impl Render for Workspace {
                     ("stable-import", self.render_stable_import(cx)),
                     ("quit", self.render_quit(cx)),
                     ("pending-export", self.render_pending_export(cx)),
+                    ("extension-mismatch", self.render_extension_warning(cx)),
                     ("pending-run", self.render_pending_run(cx)),
                     ("queue-failure", self.render_queue_failure(cx)),
                     ("stale-edit", self.render_stale_edit(cx)),
@@ -3645,5 +3689,39 @@ mod tests {
             zoom = stepped_zoom(zoom, true);
             assert_eq!(zoom, level);
         }
+    }
+}
+
+/// What the notice line says while an export of every row runs.
+fn export_status_label(format: ExportFormat, rows: usize, cancelling: bool) -> String {
+    match cancelling {
+        true => format!("Cancelling the export as {}\u{2026}", format.label()),
+        false => format!(
+            "Exporting as {}\u{2026} {} {}",
+            format.label(),
+            group_thousands(rows as u64),
+            if rows == 1 { "row" } else { "rows" }
+        ),
+    }
+}
+
+#[cfg(test)]
+mod export_status_tests {
+    use super::*;
+
+    #[test]
+    fn the_status_names_the_format_and_counts_rows() {
+        assert_eq!(
+            export_status_label(ExportFormat::Json, 12_345, false),
+            "Exporting as JSON\u{2026} 12,345 rows"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 1, false),
+            "Exporting as CSV\u{2026} 1 row"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 9, true),
+            "Cancelling the export as CSV\u{2026}"
+        );
     }
 }

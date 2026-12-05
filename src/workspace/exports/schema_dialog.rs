@@ -288,7 +288,7 @@ impl Workspace {
         let schema = dialog.schema.clone();
         profile.session.schema_export = None;
         let (id, generation) = (profile.id.clone(), profile.generation);
-        let chosen = choose_path(&schema, FileAs::Inserts.extension(), cx);
+        let chosen = choose_path(&schema, ExportFormat::Inserts.extension(), cx);
         cx.spawn(async move |workspace, cx| {
             let Some(path) = chosen.await else {
                 return;

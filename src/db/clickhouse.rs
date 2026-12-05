@@ -4155,7 +4155,7 @@ mod live {
     use super::*;
     use crate::db::{Column, ConnectionConfig, Engine, ExplainMode, IndexKind, Shown, is_cancel};
     use crate::explorer::{drop_sql, select_top_sql, truncate_sql};
-    use crate::export::{RowsAs, render_rows_as};
+    use crate::export::{ExportFormat, InsertTarget};
     use crate::filter::{Operator, filter_predicate};
     use crate::sql::{Mode, Stop, classify, gate};
 
@@ -5566,7 +5566,9 @@ mod live {
             &select_top_sql(Engine::ClickHouse, "dbdelve_dev", "conformance").unwrap(),
         );
         assert!(!result.rows.is_empty());
-        let csv = render_rows_as(RowsAs::CsvWithHeader, Engine::ClickHouse, None, &result);
+        let csv = ExportFormat::Csv
+            .render(Engine::ClickHouse, &InsertTarget::default(), &result)
+            .unwrap();
         let lines: Vec<&str> = csv.lines().collect();
         let header: Vec<&str> = result
             .columns

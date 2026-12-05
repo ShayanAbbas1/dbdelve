@@ -167,6 +167,7 @@ impl Workspace {
             schema,
             name: String::new(),
             kind: None,
+            export_format: Default::default(),
             body: ObjectBody::Diagram {
                 view,
                 side: None,

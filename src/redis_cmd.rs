@@ -224,6 +224,12 @@ pub(crate) fn spelled(word: &[u8]) -> String {
     }
 }
 
+/// `text` as one double-quoted word whatever it holds, control bytes written
+/// `\xHH`: a value that reads as a value, never as a bare word.
+pub(crate) fn double_quoted(text: &str) -> String {
+    escaped(text.as_bytes(), false)
+}
+
 /// Bytes that are not UTF-8 as one double-quoted word, each byte outside
 /// printable ASCII written `\xHH`.
 pub(crate) fn quoted_bytes(bytes: &[u8]) -> String {

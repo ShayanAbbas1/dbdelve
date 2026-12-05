@@ -1312,7 +1312,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   under its columns, never an entry per cell, so a rectangle down half a
   million rows is one entry.
 
-  A copy (`cmd+c`, Copy Rows As) takes the values where the covered rows and
+  A copy (`cmd+c`, in the tab's export format; Copy Rows As, in its own) takes the values where the covered rows and
   columns cross (`ResultGrid::covered`). The rows are each row with a picked
   cell, or every row once a column is picked. The columns are each shown
   column with a picked cell or picked whole. INSERT SQL keeps its rows
@@ -1331,6 +1331,39 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`result_grid::ring_to_library`) and step from it. `left`, `right` and
   `tab` drop the picks and leave the ring's row selected, as `up` and `down`
   do; rows the gutter picked stay picked.
+- **One export format per tab, and one serializer behind every copy and
+  export.** `ExportFormat` (`src/export/format.rs`) is the only list of
+  formats: TSV, CSV, JSON, INSERTs, Markdown, the Unicode and ASCII tables
+  and One-Row. The status bar's "Export as" selector sets it on the tab
+  (`QueryTab::export_format`, and the object tab's), not persisted, and kept
+  across runs in that tab like its sorting. The Export menu's Copy to
+  Clipboard and Export to File, `cmd+c` and the palette all write it, so a
+  new format is one variant, never a new menu entry per action. TSV is the
+  default because a spreadsheet splits it into cells on paste.
+
+  INSERTs are the engine's own: `INSERT` on SQL, `insertOne`/`insertMany` on
+  MongoDB, and the command that adds a row on a browsed Redis key. A result
+  with nowhere to insert (a Redis `KEYS *`) greys it out and is written as
+  TSV (`ExportFormat::effective`), without changing the tab's choice. One-Row
+  spells each value as an INSERT would (`insert_literal`), comma-separated
+  on one line, so it pastes into `WHERE … IN (…)`.
+
+  Copy Rows As and the `copy_rows_*` keybindings keep a fixed format each
+  (`FixedCopy`), because the ids are a contract in users' keymaps. Only
+  `copy` follows the selector, and a single cell still copies its raw value.
+
+  A file is written in the selected format whatever its name says. An
+  extension that names another known format asks first
+  (`ExportFormat::extension_conflict`). An unknown extension is the user's
+  choice. Markdown streams without padding. The Unicode and ASCII tables pad each
+  column to its widest cell, unknown until the last row, so an export of
+  every row spools the rows beside the file while measuring and writes the
+  table from the spool (`Writer::spooling_in`). The 16 MiB limit is the
+  clipboard's only.
+
+  An export of every row shows its progress on the notice line, at the
+  right end above the Export buttons. A click on it cancels the export. Its outcome then takes
+  that line, so the start, the count and the result are read in one place.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's
