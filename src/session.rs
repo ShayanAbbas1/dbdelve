@@ -1144,6 +1144,7 @@ impl Profile {
             // profile written by an older build still loads with its buffer.
             open_query: None,
             ssm: self.config.ssm().cloned(),
+            proxy: self.config.proxy().cloned(),
             open_rows: self.open_rows.iter().take(OPEN_ROWS_CAP).cloned().collect(),
             selected_rows: self
                 .selected_rows

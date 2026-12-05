@@ -168,7 +168,8 @@ Decided, and not to be re-litigated:
   statement run under `Origin::Generated` or `Origin::Internal` is wrapped in
   `EXEC sp_executesql` (`scoped`) behind `SESSION_OPTIONS` (`XACT_ABORT ON`,
   `QUOTED_IDENTIFIER ON`, `ANSI_NULLS ON`, `ANSI_WARNINGS ON`,
-  `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0`, `DATEFORMAT ymd`), scoped to that
+  `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0`, `DATEFORMAT ymd`, `ANSI_PADDING
+  ON`, `CONCAT_NULL_YIELDS_NULL ON`, `NUMERIC_ROUNDABORT OFF`), scoped to that
   one `sp_executesql` call so a `SET` the user made themselves is exactly as
   they left it once dbdelve's statement returns. An import's lone `BEGIN
   TRANSACTION`, `COMMIT` and `ROLLBACK` (`sql::is_transaction_bracket`) go out
@@ -676,6 +677,16 @@ Decided, and not to be re-litigated:
   `timestamp` are binary on SQL Server alone (`Engine::is_binary_type`). A
   binary alias type is known only by its alias name, so it is quoted as an
   unknown type (known limitation).
+- **SQL Server's catalog queries aggregate with `FOR XML PATH`, never
+  `STRING_AGG`.** `STRING_AGG` needs 2017, and its `WITHIN GROUP` is a syntax
+  error in a database at compatibility level 100, even on a newer server,
+  so neither a version check nor the compose server (level 160) would catch
+  it. Reading a list back through xml `.value()` needs `ANSI_PADDING`,
+  `CONCAT_NULL_YIELDS_NULL` and `NUMERIC_ROUNDABORT` as `SESSION_OPTIONS`
+  sets them, or a user's `SET` fails Structure with Msg 1934. `FOR XML`
+  refuses a control character, so an index's columns, an entry of which can
+  hold a comma and so would need one between them, are read a row per
+  column and joined in Rust (`attach_index_columns`).
 - **SQL Server previews page with `OFFSET … FETCH`.** T-SQL has no `LIMIT` and
   the grammar has no `FETCH`, so a preview is generated, sorted and gated as
   `LIMIT n OFFSET m` and re-spelled by `sql::paged` afterwards. `OFFSET`
