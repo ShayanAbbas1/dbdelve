@@ -1592,6 +1592,12 @@ mod tests {
             Some("'a' || chr(0) || 'b'")
         );
         assert_eq!(spelled(Engine::Postgres), None);
+        let postgres = Engine::Postgres.spec();
+        assert_eq!(
+            postgres.text_around_breaks("a\nb", None, true).as_deref(),
+            Some("'a' || chr(10) || 'b'")
+        );
+        assert_eq!(postgres.text_around_breaks("a\nb", None, false), None);
         assert_eq!(
             Engine::Sqlite
                 .spec()
