@@ -1202,6 +1202,11 @@ fn unless_cancelled<T: Send + 'static>(
     progress: &ExportProgress,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>, Ended> {
+    // Cancelled already: start no read to give up on. A thread left inside
+    // DuckDB when the process exits aborts it as its statics are torn down.
+    if progress.cancelled.load(Ordering::Relaxed) {
+        return Err(Ended::Cancelled);
+    }
     let (answered, answer) = mpsc::channel();
     std::thread::spawn(move || _ = answered.send(work()));
     while !progress.cancelled.load(Ordering::Relaxed) {
