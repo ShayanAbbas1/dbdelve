@@ -3978,7 +3978,12 @@ impl Workspace {
         self.rebuild_connections(cx);
         if let Some(profile) = self.profile_mut() {
             profile.session.editor_needs_focus = true;
+            // The warning is stored on the profile that asked for the export,
+            // possibly while another was in front, and this is the first time
+            // the user can see it: clearing it would drop the export unasked.
+            let warning = profile.session.pending_extension.take();
             profile.session.clear_prompts();
+            profile.session.pending_extension = warning;
         }
         self.connect_active(cx);
         self.resume_parked(cx);
