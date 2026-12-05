@@ -1801,8 +1801,9 @@ impl Workspace {
     /// table, for a copy as INSERTs that leaves those columns out as a file
     /// export does. Read on a session of its own and off this thread, once per
     /// grid. A read that fails leaves it unknown and the copy names every
-    /// column. Dropped if another grid came to the front meanwhile, or if
-    /// another copy was asked for: its text is the newer one.
+    /// column. Dropped if another grid came to the front meanwhile, if a rerun
+    /// or a sort replaced the rows it was asked on (`rows_id`), or if another
+    /// copy was asked for: its text is the newer one.
     fn knowing_the_table_then(
         &mut self,
         inserts: bool,
@@ -1816,15 +1817,16 @@ impl Workspace {
         let pending = self.profile().and_then(|profile| {
             let results = profile.session.active_results()?.clone();
             let (schema, table) = relation?;
-            let unknown = inserts
-                && engine.syntax() == db::Syntax::Sql
-                && !results.read(cx).delegate().knows_table_fills();
+            let grid = results.read(cx).delegate();
+            let unknown =
+                inserts && engine.syntax() == db::Syntax::Sql && !grid.knows_table_fills();
+            let rows_id = grid.rows_id();
             unknown.then(|| {
                 let routed = profile.connection_for(profile.session.active);
-                (results, routed, schema, table)
+                (results, routed, schema, table, rows_id)
             })
         });
-        let Some((results, routed, schema, table)) = pending else {
+        let Some((results, routed, schema, table, rows_id)) = pending else {
             then(self, cx);
             return;
         };
@@ -1835,6 +1837,10 @@ impl Workspace {
             })
             .await;
             _ = workspace.update(cx, |workspace, cx| {
+                // Fills read for the old table must not land on a new grid.
+                if results.read(cx).delegate().rows_id() != rows_id {
+                    return;
+                }
                 if let Some(structure) = structure {
                     let known = InsertTarget::default().knowing(engine, &structure.columns);
                     results.update(cx, |state, _| {
