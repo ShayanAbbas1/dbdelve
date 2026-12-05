@@ -37,6 +37,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `crates/ssm-tunnel-demo` is a complete consumer, run against fake tools by
 its tests.
 
+## Attempts
+
+An `Attempt` is one Test or Connect. It opens at most one tunnel (a second
+`open` fails with `ErrorKind::AttemptInUse`), so its cleanup report cannot be
+replaced by another tunnel's. `cancel` works during startup and after
+readiness until `finish`; when it returns, the tunnel's processes have been
+told to stop. Cancelling one attempt never touches another, even with the
+same settings. `observe_cleanup` resolves with the remote termination outcome
+whether `open` succeeded, failed or was cancelled, including when the session
+ID arrived after startup ended, and with `None` once no report can come.
+`Outcome::is_transient` separates a retry-worthy failure from one that needs
+the user (`needs_user_action`: credentials, permissions).
+
 ## Boundary
 
 The crate owns: finding `aws` and `session-manager-plugin`, invoking the CLI
