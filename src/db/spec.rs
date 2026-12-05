@@ -130,14 +130,15 @@ impl EngineSpec {
         let call = match self.sql.nul_text {
             NulText::Unspelled => return None,
             NulText::PipedChar => |code: u8| format!("char({code})"),
-            NulText::PipedChr => |code: u8| format!("chr({code})"),
+            NulText::PipedChr | NulText::PipedChrLinesOnly => |code: u8| format!("chr({code})"),
             NulText::AddedNchar => |code: u8| format!("NCHAR({code})"),
         };
         let joiner = match self.sql.nul_text {
             NulText::AddedNchar => " + ",
             _ => " || ",
         };
-        let is_break = |c: char| c == '\0' || (one_line && matches!(c, '\n' | '\r'));
+        let nul = self.sql.nul_text != NulText::PipedChrLinesOnly;
+        let is_break = |c: char| (nul && c == '\0') || (one_line && matches!(c, '\n' | '\r'));
         if !value.contains(is_break) {
             return None;
         }
@@ -408,6 +409,9 @@ pub enum NulText {
     PipedChar,
     /// `'a' || chr(0) || 'b'`
     PipedChr,
+    /// `chr` spells a line break, `'a' || chr(10) || 'b'`, but the text holds
+    /// no NUL to spell.
+    PipedChrLinesOnly,
     /// `CAST(N'a' AS nvarchar(max)) + NCHAR(0) + N'b'`
     AddedNchar,
 }
@@ -1039,6 +1043,7 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         session_time_zone: SessionTimeZone::SetTimeZone,
         builtins: builtins::postgres::BUILTINS,
         binary_literal: Some(BinaryLiteral::EscapeString),
+        nul_text: NulText::PipedChrLinesOnly,
         ..SqlSpec::ANSI
     },
     abilities: Abilities {
