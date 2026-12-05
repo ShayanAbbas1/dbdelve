@@ -134,6 +134,21 @@ pub struct Attempt(Arc<AttemptState>);
 struct AttemptState {
     state: AtomicU8,
     cleanup: Arc<Slot>,
+    tunnel: Registered,
+}
+/// The process of the tunnel being opened, for `cancel` to stop. Weak, so an
+/// attempt never keeps a dropped tunnel's process alive.
+#[derive(Default)]
+struct Registered(Mutex<Option<std::sync::Weak<Mutex<process::Process>>>>);
+impl std::fmt::Debug for Registered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Registered")
+    }
+}
+impl Registered {
+    fn lock(&self) -> MutexGuard<'_, Option<std::sync::Weak<Mutex<process::Process>>>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 impl Drop for AttemptState {
     fn drop(&mut self) {
@@ -156,21 +171,41 @@ impl Attempt {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Stops startup, or closes a tunnel that is ready but not yet finished.
-    /// Does nothing once [`Attempt::finish`] has succeeded.
+    /// Stops startup, or closes a tunnel that is ready but not yet finished:
+    /// its processes are told to stop before this returns. Does nothing once
+    /// [`Attempt::finish`] has succeeded.
     pub fn cancel(&self) {
-        let _ = self.0.state.compare_exchange(
-            Self::OPENING,
-            Self::CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let registered = {
+            // The same lock `register` checks under, so a tunnel is either
+            // stopped here or refused there.
+            let mut tunnel = self.0.tunnel.lock();
+            if self
+                .0
+                .state
+                .compare_exchange(
+                    Self::OPENING,
+                    Self::CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+            tunnel.take()
+        };
+        if let Some(process) = registered.and_then(|weak| weak.upgrade()) {
+            process.lock().unwrap_or_else(|p| p.into_inner()).stop();
+        }
+    }
+    fn register(&self, process: &Arc<Mutex<process::Process>>) -> Result<(), Error> {
+        let mut tunnel = self.0.tunnel.lock();
+        self.check()?;
+        *tunnel = Some(Arc::downgrade(process));
+        Ok(())
     }
     pub fn is_cancelled(&self) -> bool {
         self.0.state.load(Ordering::Acquire) == Self::CANCELLED
-    }
-    fn is_finished(&self) -> bool {
-        self.0.state.load(Ordering::Acquire) == Self::FINISHED
     }
     /// Marks the attempt complete, so a later [`Attempt::cancel`] or a
     /// dropped [`AttemptGuard`] leaves its tunnel open. Fails if it was
@@ -184,7 +219,9 @@ impl Attempt {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map(|_| ())
+            .map(|_| {
+                self.0.tunnel.lock().take();
+            })
             .map_err(|_| Error::new(ErrorKind::Cancelled, "Connection cancelled."))
     }
     fn check(&self) -> Result<(), Error> {
@@ -735,23 +772,8 @@ impl Tunnel {
             config: config.clone(),
             attempt: attempt.clone(),
         };
-        {
-            let attempt = attempt.clone();
-            let weak = Arc::downgrade(&tunnel.process);
-            thread::spawn(move || {
-                while !attempt.is_finished() {
-                    let Some(process) = weak.upgrade() else {
-                        return;
-                    };
-                    if attempt.is_cancelled() {
-                        process.lock().unwrap_or_else(|p| p.into_inner()).stop();
-                        return;
-                    }
-                    drop(process);
-                    thread::sleep(Duration::from_millis(20));
-                }
-            });
-        }
+        // Cancelled already: dropping `tunnel` stops it and reports cleanup.
+        attempt.register(&tunnel.process)?;
         loop {
             attempt.check()?;
             let running = tunnel
@@ -1639,6 +1661,17 @@ mod lifecycle_tests {
             assert!(Instant::now() < deadline, "listener survived cancellation");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+    #[test]
+    fn cancel_has_stopped_the_watchdog_when_it_returns() {
+        let fixture = Fixture::new("ready");
+        let tunnel = fixture.open();
+        fixture.attempt.cancel();
+        let process = tunnel.process.lock().unwrap();
+        assert!(
+            process.child.as_ref().unwrap().stdin.is_none(),
+            "cancel returned with the watchdog's stdin still open"
+        );
     }
     #[test]
     fn finishing_attempt_keeps_established_tunnel_alive() {
