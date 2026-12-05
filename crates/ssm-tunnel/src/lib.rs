@@ -101,6 +101,8 @@ pub enum ErrorKind {
     Timeout,
     /// The tunnel's process has exited.
     Closed,
+    /// The attempt already opened a tunnel; each open needs its own attempt.
+    AttemptInUse,
 }
 impl Error {
     fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
@@ -125,7 +127,8 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// One Test or Connect: it can be cancelled until it is finished, and it
-/// receives the remote termination report of the tunnel it opened.
+/// receives the remote termination report of the tunnel it opened. It opens
+/// at most one tunnel, so that report is never replaced by another's.
 ///
 /// Clones share state. An attempt is runtime-only and never serialized.
 #[derive(Clone, Debug, Default)]
@@ -135,6 +138,7 @@ struct AttemptState {
     state: AtomicU8,
     cleanup: Arc<Slot>,
     tunnel: Registered,
+    used: std::sync::atomic::AtomicBool,
 }
 /// The process of the tunnel being opened, for `cancel` to stop. Weak, so an
 /// attempt never keeps a dropped tunnel's process alive.
@@ -196,6 +200,16 @@ impl Attempt {
         };
         if let Some(process) = registered.and_then(|weak| weak.upgrade()) {
             process.lock().unwrap_or_else(|p| p.into_inner()).stop();
+        }
+    }
+    fn claim(&self) -> Result<(), Error> {
+        if self.0.used.swap(true, Ordering::AcqRel) {
+            Err(Error::new(
+                ErrorKind::AttemptInUse,
+                "This connection attempt already opened an SSM tunnel; start a new attempt.",
+            ))
+        } else {
+            Ok(())
         }
     }
     fn register(&self, process: &Arc<Mutex<process::Process>>) -> Result<(), Error> {
@@ -760,6 +774,7 @@ impl Tunnel {
     pub fn open(config: &Config, host: &str, port: u16, attempt: &Attempt) -> Result<Self, Error> {
         let deadline = Instant::now() + config.startup_timeout;
         attempt.check()?;
+        attempt.claim()?;
         let args = arguments(config, host, port)?;
         let mut process = process::Process::spawn(command(config, &args)?).map_err(|e| {
             Error::new(ErrorKind::Spawn, format!("Could not start SSM tunnel: {e}"))
@@ -1672,6 +1687,21 @@ mod lifecycle_tests {
             process.child.as_ref().unwrap().stdin.is_none(),
             "cancel returned with the watchdog's stdin still open"
         );
+    }
+    #[test]
+    fn an_attempt_opens_one_tunnel_so_its_report_cannot_be_replaced() {
+        let fixture = Fixture::new("ready");
+        let tunnel = fixture.open();
+        let error = Tunnel::open(&fixture.config, "db.example", 5432, &fixture.attempt)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::AttemptInUse);
+        assert!(tunnel.local_addr().is_ok(), "the first tunnel is untouched");
+        drop(tunnel);
+        thread::sleep(Duration::from_secs(2)); // the report lands unobserved
+        let watch = fixture.attempt.observe_cleanup();
+        let report = watch.wait_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(report.session.as_deref(), Some("test-session"));
     }
     #[test]
     fn finishing_attempt_keeps_established_tunnel_alive() {
