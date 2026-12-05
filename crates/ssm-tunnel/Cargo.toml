@@ -1,0 +1,29 @@
+[package]
+name = "ssm-tunnel"
+version.workspace = true
+edition.workspace = true
+# Extracted from DBDelve (src/db/ssm.rs and src/db/ssm/), so it keeps DBDelve's
+# licence. See README.md for the attribution.
+license.workspace = true
+description = "AWS SSM remote-host port forwarding through the user's AWS CLI and Session Manager plugin"
+publish = false
+
+# Every pin is the version DBDelve's lockfile already holds, so the crate adds
+# nothing to the graph.
+[dependencies]
+serde_json = "=1.0.151"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.189"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[features]
+# Lets a consumer's own tests hand an attempt a report without running AWS
+# tools. Enable it from `[dev-dependencies]` only.
+test-support = []

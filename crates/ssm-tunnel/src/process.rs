@@ -8,9 +8,9 @@ use std::{
     sync::mpsc,
     thread,
 };
-const COMMAND: &str = "DBDELVE_SSM_COMMAND";
+pub(crate) const COMMAND: &str = "SSM_TUNNEL_WATCHDOG";
 
-pub(super) struct Process {
+pub(crate) struct Process {
     pub child: Option<Child>,
 }
 impl Process {
@@ -49,7 +49,7 @@ impl Process {
             // A terminal can terminate the owner's entire group. The watchdog
             // must survive it to see EOF and end the CLI's separate group.
             helper.process_group(0);
-            super::super::ssh::unmask_signals(&mut helper);
+            crate::sys::unmask_signals(&mut helper);
         }
         #[cfg(windows)]
         {
@@ -60,7 +60,7 @@ impl Process {
             helper.current_dir(directory);
         }
         Ok(Self {
-            child: Some(crate::db::spawn(&mut helper)?),
+            child: Some(crate::sys::spawn(&mut helper)?),
         })
     }
     pub fn stop(&mut self) {
@@ -86,8 +86,22 @@ impl Drop for Process {
     }
 }
 
-/// Called before GPUI starts, and before libtest in process-lifecycle tests.
-pub fn helper() -> Option<i32> {
+/// The watchdog's entry point. A binary that opens tunnels must call this
+/// first thing in `main`, before it starts threads, a GUI or a runtime:
+///
+/// ```no_run
+/// fn main() {
+///     if let Some(code) = ssm_tunnel::dispatch_watchdog() {
+///         std::process::exit(code);
+///     }
+///     // ...the program proper.
+/// }
+/// ```
+///
+/// The supervisor re-executes [`std::env::current_exe`] with a private
+/// environment variable set; in that copy this runs the watchdog and returns
+/// its exit code. In every other process it returns `None` at once.
+pub fn dispatch_watchdog() -> Option<i32> {
     let payload = std::env::var(COMMAND).ok()?;
     // Also needed before Rust's runtime in the libtest constructor. Reporting
     // an exit into a closed output pipe must never bypass descendant cleanup.
@@ -112,7 +126,7 @@ fn run(payload: &str) -> io::Result<i32> {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
-        super::super::ssh::unmask_signals(&mut command);
+        crate::sys::unmask_signals(&mut command);
     }
     #[cfg(windows)]
     {
@@ -129,9 +143,9 @@ fn run(payload: &str) -> io::Result<i32> {
         // SAFETY: the current-process pseudo handle is valid for this borrow
         // and is never closed by BorrowedHandle.
         let process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
-        super::super::ssh::kill_on_close_job(&process)?
+        crate::sys::kill_on_close_job(&process)?
     };
-    let mut child = crate::db::spawn(&mut command)?;
+    let mut child = crate::sys::spawn(&mut command)?;
     #[cfg(unix)]
     let group = -(child.id() as i32);
     let (send, receive) = mpsc::channel();
@@ -144,7 +158,7 @@ fn run(payload: &str) -> io::Result<i32> {
         let _ = send.send(Some(child.wait()));
     });
     let status = receive.recv().ok().flatten().transpose()?;
-    let _ = writeln!(io::stdout(), "DBDELVE_SSM_CHILD_EXITED");
+    let _ = writeln!(io::stdout(), "{}", crate::EXITED);
     let _ = io::stdout().flush();
     #[cfg(unix)]
     {
@@ -185,11 +199,11 @@ fn run(payload: &str) -> io::Result<i32> {
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
 static BEFORE_LIBTEST: extern "C" fn() = {
     extern "C" fn before() {
-        if std::env::var_os("DBDELVE_TEST_SSM_OWNER").is_some() {
+        if std::env::var_os("SSM_TUNNEL_TEST_OWNER").is_some() {
             let mut command = Command::new("/bin/sh");
             command
                 .args(["-c", "echo $$; exec sleep 60"])
-                .env_remove("DBDELVE_TEST_SSM_OWNER");
+                .env_remove("SSM_TUNNEL_TEST_OWNER");
             let mut process = Process::spawn(command).unwrap();
             use std::io::BufRead;
             let mut pid = String::new();
@@ -205,7 +219,7 @@ static BEFORE_LIBTEST: extern "C" fn() = {
         if let Some(code) = super::fake_cli() {
             std::process::exit(code);
         }
-        if let Some(code) = helper() {
+        if let Some(code) = dispatch_watchdog() {
             std::process::exit(code);
         }
     }
@@ -221,11 +235,11 @@ mod tests {
         use std::{io::BufRead, os::unix::process::CommandExt};
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .env("DBDELVE_TEST_SSM_OWNER", "1")
+            .env("SSM_TUNNEL_TEST_OWNER", "1")
             .process_group(0)
             .stdout(Stdio::piped());
-        super::super::super::ssh::unmask_signals(&mut command);
-        let mut owner = crate::db::spawn(&mut command).unwrap();
+        crate::sys::unmask_signals(&mut command);
+        let mut owner = crate::sys::spawn(&mut command).unwrap();
         let mut line = String::new();
         io::BufReader::new(owner.stdout.take().unwrap())
             .read_line(&mut line)
@@ -320,7 +334,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("watchdog did not report CLI exit")
                 .unwrap(),
-            "DBDELVE_SSM_CHILD_EXITED"
+            crate::EXITED
         );
     }
 }
@@ -345,8 +359,9 @@ mod windows_tests {
         },
     };
 
-    const FIXTURE: &str = "DBDELVE_TEST_WINDOWS_SSM";
-    const TEST: &str = "db::ssm::process::windows_tests::process_fixture";
+    const FIXTURE: &str = "SSM_TUNNEL_TEST_WINDOWS";
+    // The crate's own test binary, so the path is relative to the crate root.
+    const TEST: &str = "process::windows_tests::process_fixture";
 
     fn fixture() -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -451,7 +466,7 @@ mod windows_tests {
         }
         let mut plugin = fixture();
         plugin.env(FIXTURE, "plugin");
-        crate::db::spawn(&mut plugin).unwrap().wait().unwrap();
+        crate::sys::spawn(&mut plugin).unwrap().wait().unwrap();
         std::process::exit(0);
     }
 
@@ -466,7 +481,7 @@ mod windows_tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let mut process = Process {
-            child: Some(crate::db::spawn(&mut command).unwrap()),
+            child: Some(crate::sys::spawn(&mut command).unwrap()),
         };
         let stdout = process.child.as_mut().unwrap().stdout.take().unwrap();
         let (send, receive) = mpsc::channel();

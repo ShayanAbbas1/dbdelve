@@ -2162,6 +2162,7 @@ dependencies = [
  "serde_json",
  "sqlformat",
  "sqlparser",
+ "ssm-tunnel",
  "tar",
  "tiberius",
  "time",
@@ -8784,6 +8785,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "ssm-tunnel"
+version = "0.8.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

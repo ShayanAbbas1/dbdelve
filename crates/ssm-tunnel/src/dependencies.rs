@@ -1,4 +1,6 @@
-//! Local tool checks. No credentials or AWS API calls are needed.
+//! Local tool checks. No credentials or AWS API calls are needed. Each probe
+//! runs under the same watchdog as a tunnel, so a hung tool and its
+//! descendants end with the probe or with its owner.
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -8,15 +10,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// What a probe found for one tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     Found(PathBuf),
     Missing,
     WrongExecutable(String),
     Unavailable(String),
 }
 
-pub(crate) fn check(aws: Option<&Path>, plugin: Option<&Path>) -> [Status; 2] {
+/// Checks the AWS CLI and the Session Manager plugin, explicit paths first and
+/// then `PATH`. Each `--version` probe is bounded to three seconds.
+pub fn check(aws: Option<&Path>, plugin: Option<&Path>) -> [Status; 2] {
     let result = [
         check_tool(aws, "aws"),
         check_tool(plugin, "session-manager-plugin"),
@@ -25,7 +30,7 @@ pub(crate) fn check(aws: Option<&Path>, plugin: Option<&Path>) -> [Status; 2] {
     if let [Status::Found(aws), Status::Found(plugin)] = &result
         && let Err(error) = super::windows_plugin_lookup(aws, plugin)
     {
-        return [result[0].clone(), Status::Unavailable(error.message)];
+        return [result[0].clone(), Status::Unavailable(error.to_string())];
     }
     result
 }
@@ -136,7 +141,7 @@ fn version_matches(name: &str, bytes: &[u8]) -> bool {
     // The process watchdog appends its own exit marker to stdout.
     let text = text
         .trim()
-        .strip_suffix("DBDELVE_SSM_CHILD_EXITED")
+        .strip_suffix(crate::EXITED)
         .unwrap_or(text)
         .trim();
     let numeric_version = |version: &str, parts: usize| {
@@ -164,7 +169,7 @@ mod tests {
     fn ssm_dependency_paths_do_not_fall_back() {
         assert_eq!(
             check_tool(
-                Some(&std::env::temp_dir().join("definitely-missing-dbdelve-tool/aws")),
+                Some(&std::env::temp_dir().join("definitely-missing-ssm-tunnel-tool/aws")),
                 "aws"
             ),
             Status::Missing
@@ -186,7 +191,7 @@ mod tests {
     fn ssm_dependency_rejects_wrong_tools_even_when_they_exit_successfully() {
         use std::os::unix::fs::PermissionsExt;
         let root =
-            std::env::temp_dir().join(format!("dbdelve-probe-identity-{}", std::process::id()));
+            std::env::temp_dir().join(format!("ssm-tunnel-probe-identity-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         for name in ["aws", "session-manager-plugin"] {
             let path = root.join(name);
@@ -233,14 +238,10 @@ mod tests {
             ("session-manager-plugin", "1.3.0.0\n", true),
             (
                 "session-manager-plugin",
-                "1.2.707.0\nDBDELVE_SSM_CHILD_EXITED\n",
+                "1.2.707.0\nSSM_TUNNEL_CHILD_EXITED\n",
                 true,
             ),
-            (
-                "session-manager-plugin",
-                "DBDELVE_SSM_CHILD_EXITED\n",
-                false,
-            ),
+            ("session-manager-plugin", "SSM_TUNNEL_CHILD_EXITED\n", false),
             ("session-manager-plugin", "1.2.707", false),
             ("session-manager-plugin", "1.2.707.0\nother tool", false),
             ("session-manager-plugin", "aws-cli/2.15.9", false),
@@ -259,7 +260,7 @@ mod tests {
     fn ssm_dependency_probe_validates_stdout_stderr_and_exit_status() {
         use std::os::unix::fs::PermissionsExt;
         let root =
-            std::env::temp_dir().join(format!("dbdelve-probe-output-{}", std::process::id()));
+            std::env::temp_dir().join(format!("ssm-tunnel-probe-output-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         for (name, output) in [
             ("aws", "aws-cli/2.15.9 Python/3.11.6 Darwin/22.6.0"),
@@ -296,7 +297,8 @@ mod tests {
     #[test]
     fn ssm_dependency_timeout_stops_descendants() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("dbdelve-probe-tree-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ssm-tunnel-probe-tree-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("aws");
         let pid_file = root.join("child-pid");
@@ -331,7 +333,7 @@ mod tests {
     #[test]
     fn ssm_dependency_probe_checks_exit_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("dbdelve-probe-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("ssm-tunnel-probe-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("aws");
         for (script, success) in [

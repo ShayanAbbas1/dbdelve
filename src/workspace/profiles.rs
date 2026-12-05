@@ -1193,19 +1193,17 @@ impl Workspace {
     pub(super) fn observe_ssm_cleanup(
         &mut self,
         attempt: &crate::db::ConnectAttempt,
-        mut config: Option<crate::db::ssm::SsmTunnel>,
         cx: &mut Context<Self>,
     ) {
+        // Holds only the report's slot, never the attempt: setup that fails
+        // before a Tunnel exists resolves it to None once the attempt goes.
         let result = attempt.observe_cleanup();
-        // Setup may fail before a Tunnel exists. Do not retain the sender we await.
-        if let Some(config) = &mut config {
-            config.attempt = None;
-        }
         let cleanup = self.cleanup.clone();
         // Delivery and retry ownership survive the originating window and form.
+        // The report carries the original selection a retry needs.
         cx.spawn(async move |_, _| {
-            if let Ok(result) = result.await {
-                cleanup.add(result, config);
+            if let Some(result) = result.await {
+                cleanup.add(result);
             }
         })
         .detach();
@@ -1313,7 +1311,7 @@ impl Workspace {
         let attempt = crate::db::ConnectAttempt::default();
         config.set_connect_attempt(attempt.clone());
         let guard = attempt.guard();
-        let cleanup = config.ssm().map(|config| (attempt.clone(), config.clone()));
+        let cleanup = config.ssm().is_some().then(|| attempt.clone());
         let engine = config.target().label();
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
@@ -1381,8 +1379,8 @@ impl Workspace {
             });
         });
         form.test = Some(ConnectionTest::Running(task, guard));
-        if let Some((attempt, config)) = cleanup {
-            self.observe_ssm_cleanup(&attempt, Some(config), cx);
+        if let Some(attempt) = cleanup {
+            self.observe_ssm_cleanup(&attempt, cx);
         }
         cx.notify();
     }
@@ -2573,7 +2571,7 @@ impl Workspace {
         let ran_script = script.clone();
         let engine_of = config.engine();
         if config.ssm().is_some() {
-            self.observe_ssm_cleanup(&attempt, config.ssm().cloned(), cx);
+            self.observe_ssm_cleanup(&attempt, cx);
         }
         // The sidebar draws the tree whenever there are saved queries, so the
         // old catalog's rows have to leave it with the catalog.
@@ -2664,7 +2662,7 @@ impl Workspace {
                 let connection = run_startup(connection, engine_of, mode, &confirmed, &script)
                     .map_err(|message| failed("startup script", message))?;
                 connection.warm();
-                attempt.finish().map_err(|error| error.message)?;
+                attempt.finish().map_err(|error| error.to_string())?;
                 let elapsed = started.elapsed();
                 tracing::info!(connection = number, engine, ?elapsed, "connected");
                 Ok(connection)
