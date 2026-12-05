@@ -118,30 +118,47 @@ impl EngineSpec {
         format!("{national}'{}'", value.replace('\'', "''"))
     }
 
-    /// `value` pieced together around its NULs, or `None` with none to spell.
-    pub fn text_around_nul(&self, value: &str, data_type: Option<&str>) -> Option<String> {
-        let joiner = match self.sql.nul_text {
+    /// `value` pieced together around its NULs and line breaks, or `None`
+    /// with none to spell. A break stays one line only if the literal does not
+    /// hold it raw, which is what the One-Row output promises.
+    pub fn text_around_breaks(
+        &self,
+        value: &str,
+        data_type: Option<&str>,
+        one_line: bool,
+    ) -> Option<String> {
+        let call = match self.sql.nul_text {
             NulText::Unspelled => return None,
-            NulText::PipedChar => " || char(0) || ",
-            NulText::PipedChr => " || chr(0) || ",
-            NulText::AddedNchar => " + NCHAR(0) + ",
+            NulText::PipedChar => |code: u8| format!("char({code})"),
+            NulText::PipedChr => |code: u8| format!("chr({code})"),
+            NulText::AddedNchar => |code: u8| format!("NCHAR({code})"),
         };
-        value.contains('\0').then(|| {
-            let text = value
-                .split('\0')
-                .map(|part| self.quote_value(part, data_type))
-                .collect::<Vec<_>>();
-            match self.sql.nul_text {
-                // Without a `max` operand, `+` stops at 4,000 characters.
-                NulText::AddedNchar => {
-                    format!(
-                        "CAST({} AS nvarchar(max)){joiner}{}",
-                        text[0],
-                        text[1..].join(joiner)
-                    )
-                }
-                _ => text.join(joiner),
+        let joiner = match self.sql.nul_text {
+            NulText::AddedNchar => " + ",
+            _ => " || ",
+        };
+        let is_break = |c: char| c == '\0' || (one_line && matches!(c, '\n' | '\r'));
+        if !value.contains(is_break) {
+            return None;
+        }
+        let mut parts = vec![];
+        let mut start = 0;
+        for (at, c) in value.match_indices(is_break) {
+            parts.push(self.quote_value(&value[start..at], data_type));
+            parts.push(call(c.as_bytes()[0]));
+            start = at + 1;
+        }
+        parts.push(self.quote_value(&value[start..], data_type));
+        Some(match self.sql.nul_text {
+            // Without a `max` operand, `+` stops at 4,000 characters.
+            NulText::AddedNchar => {
+                format!(
+                    "CAST({} AS nvarchar(max)) + {}",
+                    parts[0],
+                    parts[1..].join(joiner)
+                )
             }
+            _ => parts.join(joiner),
         })
     }
 

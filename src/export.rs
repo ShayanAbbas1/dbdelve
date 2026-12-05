@@ -180,7 +180,7 @@ impl Inserts {
         let values = self
             .written
             .iter()
-            .map(|(index, column)| insert_literal(self.engine, row.get(*index), column))
+            .map(|(index, column)| insert_literal(self.engine, row.get(*index), column, false))
             .collect::<Vec<_>>()
             .join(", ");
         format!("{}{values});", self.opening)
@@ -200,7 +200,7 @@ impl Inserts {
 /// `insert_literal`'s value, by contrast, is never anything but what dbdelve
 /// itself rendered (`mssql::render`, `mysql::render`, `sqlite::render`), so a
 /// shape check alone is enough.
-fn insert_literal(engine: Engine, cell: Option<&str>, column: &Column) -> String {
+fn insert_literal(engine: Engine, cell: Option<&str>, column: &Column, one_line: bool) -> String {
     let data_type = column.data_type.as_deref();
     let fetched = cell
         .zip(data_type)
@@ -222,14 +222,17 @@ fn insert_literal(engine: Engine, cell: Option<&str>, column: &Column) -> String
         {
             value.to_string()
         }
-        // Spelled out in either arm below, since the grammar that cuts a file
-        // into statements stops reading at a raw NUL.
-        Some(value) if engine.spec().sql.backslash_escapes => {
-            engine.quote_value(value, data_type).replace('\0', r"\0")
-        }
+        // Spelled out in either arm below: the grammar that cuts a file into
+        // statements stops reading at a raw NUL, and a raw line break would
+        // split a One-Row line.
+        Some(value) if engine.spec().sql.backslash_escapes => engine
+            .quote_value(value, data_type)
+            .replace('\0', r"\0")
+            .replace('\n', if one_line { r"\n" } else { "\n" })
+            .replace('\r', if one_line { r"\r" } else { "\r" }),
         Some(value) => engine
             .spec()
-            .text_around_nul(value, data_type)
+            .text_around_breaks(value, data_type, one_line)
             .unwrap_or_else(|| engine.quote_value(value, data_type)),
     }
 }
@@ -859,7 +862,7 @@ impl<W: Write> Writer<W> {
                         }
                         let literal = match engine.syntax() {
                             Syntax::Sql => match columns.get(col_ix) {
-                                Some(column) => insert_literal(*engine, cell, column),
+                                Some(column) => insert_literal(*engine, cell, column, true),
                                 None => cell.map_or_else(
                                     || "NULL".to_string(),
                                     |value| engine.quote_value(value, None),
@@ -1203,7 +1206,7 @@ mod tests {
                 name: "c".into(),
                 data_type: Some(data_type.into()),
             };
-            insert_literal(engine, Some(value), &column)
+            insert_literal(engine, Some(value), &column, false)
         };
 
         assert_eq!(literal(Engine::MySql, "0xA5", "bit"), "0xA5");
@@ -1222,7 +1225,7 @@ mod tests {
             data_type: Some("char".into()),
         };
         assert_eq!(
-            insert_literal(Engine::MySql, Some("a\0b\\0"), &column),
+            insert_literal(Engine::MySql, Some("a\0b\\0"), &column, false),
             r"'a\0b\\0'"
         );
     }
@@ -1575,7 +1578,7 @@ mod tests {
 
     #[test]
     fn a_nul_in_text_is_pieced_together_where_a_literal_cannot_hold_one() {
-        let spelled = |engine: Engine| engine.spec().text_around_nul("a\0b", None);
+        let spelled = |engine: Engine| engine.spec().text_around_breaks("a\0b", None, false);
         assert_eq!(
             spelled(Engine::SqlServer).as_deref(),
             Some("CAST(N'a' AS nvarchar(max)) + NCHAR(0) + N'b'")
@@ -1589,7 +1592,25 @@ mod tests {
             Some("'a' || chr(0) || 'b'")
         );
         assert_eq!(spelled(Engine::Postgres), None);
-        assert_eq!(Engine::Sqlite.spec().text_around_nul("plain", None), None);
+        assert_eq!(
+            Engine::Sqlite
+                .spec()
+                .text_around_breaks("plain", None, true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_line_break_in_text_stays_off_the_one_row_line() {
+        let spelled = |engine: Engine| engine.spec().text_around_breaks("a\nb\r", None, true);
+        assert_eq!(
+            spelled(Engine::Sqlite).as_deref(),
+            Some("'a' || char(10) || 'b' || char(13) || ''")
+        );
+        assert_eq!(
+            spelled(Engine::SqlServer).as_deref(),
+            Some("CAST(N'a' AS nvarchar(max)) + NCHAR(10) + N'b' + NCHAR(13) + N''")
+        );
     }
 
     #[test]

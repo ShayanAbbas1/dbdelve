@@ -288,7 +288,11 @@ fn assert_nul_in_text_runs_back(table: &Throwaway) {
     let long = format!("{}\0{}", "x".repeat(3_000), "y".repeat(3_000));
     let texts = ["a\0b", "\0leads", "trails\0", "\0", "two\0\0nuls", &long];
     for (index, text) in texts.iter().enumerate() {
-        let literal = table.engine.spec().text_around_nul(text, None).unwrap();
+        let literal = table
+            .engine
+            .spec()
+            .text_around_breaks(text, None, false)
+            .unwrap();
         table.run(&format!(
             "INSERT INTO {{table}} (id, body) VALUES ({index}, {literal})"
         ));
