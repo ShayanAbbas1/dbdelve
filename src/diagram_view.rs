@@ -11,13 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, BorderStyle, Bounds, BoxShadow, ContentMask, Context, CursorStyle, DispatchPhase,
-    Entity, EventEmitter, FocusHandle, Focusable, Font, FontWeight, Hitbox, HitboxBehavior, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Path, PathBuilder, PathStyle, PathVertex, PinchEvent, Pixels, Render,
-    ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement, StrokeOptions, Styled,
-    Subscription, TextAlign, TextRun, TransformationMatrix, WeakEntity, Window, canvas, div, point,
-    prelude::FluentBuilder, px, quad, size,
+    AppContext, BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, CursorStyle,
+    DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Font, FontWeight, Hitbox,
+    HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Path, PathBuilder, PathStyle, PathVertex,
+    PinchEvent, Pixels, Render, ScrollWheelEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement, StrokeOptions, Styled, Subscription, TextAlign, TextRun,
+    TransformationMatrix, WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, quad,
+    size,
 };
 
 use gpui_component::{
@@ -588,6 +589,10 @@ pub struct DiagramView {
     /// Behind another tab or profile since it was last painted, so holding
     /// none of what only drawing needs ([`Self::hide`]).
     hidden: bool,
+    /// The window corners this view paints against. Zero unless its tab is
+    /// the last surface in the window: a status bar below it owns the bottom
+    /// corners instead.
+    window_corners: Corners<Pixels>,
 }
 
 impl EventEmitter<DiagramEvent> for DiagramView {}
@@ -615,7 +620,16 @@ impl DiagramView {
             layouts: 0,
             restore: None,
             hidden: false,
+            window_corners: Corners::default(),
         }
+    }
+
+    /// Record the window corners the tab ends against. Returns whether they
+    /// moved, so the caller can repaint a cached view only when they did.
+    pub(crate) fn set_window_corners(&mut self, corners: Corners<Pixels>) -> bool {
+        let changed = self.window_corners != corners;
+        self.window_corners = corners;
+        changed
     }
 
     /// A diagram coming back from disk, looked at as it was once read.
@@ -2618,7 +2632,13 @@ impl Render for DiagramView {
                 }))
                 .size_full()
                 .overflow_hidden()
-                .bg(t.panel_glass());
+                .bg(t.panel_glass())
+                // ponytail: gpui-pre 0.3.9 clips canvas paint to a rectangle,
+                // so a card panned into a window corner can paint over the arc.
+                // Rounded content masks (or `set_client_corner_radii` on a
+                // newer gpui-pre) would let the canvas clip itself.
+                .rounded_bl(self.window_corners.bottom_left)
+                .rounded_br(self.window_corners.bottom_right);
         let note = |text: SharedString, colour: Hsla| {
             div()
                 .size_full()

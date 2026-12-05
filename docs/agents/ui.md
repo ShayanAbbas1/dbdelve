@@ -194,6 +194,13 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   (`theme::user::current`), so a list opened before a write never installs the
   old colours. Nothing is saved. Names are interned (`theme::user::intern`),
   so rereads leak nothing new.
+- **Window frame radius**: a client-decorated window (GNOME under Wayland)
+  rounds at 10px on every edge not tiled against, and every surface whose
+  background reaches a window corner rounds the same corner: `Root`'s
+  surface, a colour-tinted titlebar, the status bar and notice line, a
+  full-height view with no status bar below it, and a full-window scrim (the
+  palette's and Show Grants'). GPUI clips children to a rectangle, not to the
+  radius, so a square child background paints over the frame's curve.
 
 ## Painting by hand: the ER diagram
 

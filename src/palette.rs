@@ -2159,6 +2159,7 @@ impl Palette {
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = popup_theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
         let viewport = window.viewport_size();
         let top = layout::TITLEBAR_HEIGHT * 2.;
         let width = layout::PALETTE_WIDTH
@@ -2208,6 +2209,10 @@ impl Render for Palette {
             .inset_0()
             .occlude()
             .bg(t.scrim())
+            .rounded_tl(window_radii.top_left)
+            .rounded_tr(window_radii.top_right)
+            .rounded_bl(window_radii.bottom_left)
+            .rounded_br(window_radii.bottom_right)
             .backdrop_blur(px(layout::SCRIM_BLUR))
             .flex()
             .justify_center()
