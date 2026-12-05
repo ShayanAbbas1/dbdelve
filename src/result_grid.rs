@@ -19,7 +19,7 @@ use gpui_component::{
 use crate::{
     ShowReferences, Workspace,
     db::{self, EditTarget, QueryResult},
-    export::{self, RowsAs},
+    export::{self, ExportFormat, FixedCopy},
     icons::icon,
     sql::{Mode, SortKey},
     store::{GRID_ROW_CAP, StoredGrid, captured_at},
@@ -33,20 +33,9 @@ use crate::{
 
 pub use crate::export::COPIED_ROWS_TEXT_LIMIT;
 
-/// `text` for the clipboard, with `result`'s rows beside it for a paste back
-/// into DBDelve ([`export::CopiedRows`]).
-pub fn copied_rows(text: String, result: &QueryResult) -> ClipboardItem {
-    copied_row_slice(
-        text,
-        true,
-        &result.columns,
-        &result.rows,
-        &result.cell_types,
-    )
-}
-
-/// [`copied_rows`] over rows that are not a result of their own, under a
-/// `text` that may not start with a header.
+/// `text` for the clipboard, with `rows` beside it for a paste back into
+/// DBDelve ([`export::CopiedRows`]), under a `text` that may not start with a
+/// header.
 pub fn copied_row_slice(
     text: String,
     header: bool,
@@ -562,6 +551,11 @@ pub struct ResultGrid {
     /// the ring moves: the ring is then on what the user took out, and a copy
     /// or a row action takes nothing rather than it.
     emptied: bool,
+    /// What the server fills itself of the table behind the rows: its
+    /// computed columns and its numbered ones, by their real names. Read once
+    /// by the workspace, on a session of its own, before a copy as INSERTs,
+    /// which leaves them out as a file export does. `None` until then.
+    table_fills: Option<(Vec<String>, Vec<String>)>,
     /// A row the pointer has just selected itself. Telling the library about
     /// it echoes back as `TableEvent::SelectRow`, which must not collapse the
     /// range or toggle the click just made the way a keyboard move does.
@@ -811,6 +805,7 @@ impl ResultGrid {
             cell_anchor: None,
             column_anchor: None,
             emptied: false,
+            table_fills: None,
             pointer_row: None,
             selected_row: None,
             reference_anchor: None,
@@ -2497,34 +2492,106 @@ impl ResultGrid {
     /// ([`Self::covered`]), but an `INSERT` takes its rows whole: one that
     /// names some of a table's columns fails on any other that takes no NULL
     /// and has no default.
-    pub fn rows_as(&self, kind: RowsAs) -> Option<ClipboardItem> {
+    pub fn rows_as(&self, kind: FixedCopy) -> Option<ClipboardItem> {
+        let (format, header) = kind.format();
         let result = match self.covered() {
-            Some((rows, _)) if kind == RowsAs::InsertSql => self.rows_of(&rows)?,
+            Some((rows, _)) if format == ExportFormat::Inserts => self.rows_of(&rows)?,
             Some((rows, cols)) => self.cells_of(&rows, &cols)?,
             None => self.rows_of(&self.selected_row_indices())?,
         };
-        let text = export::render_rows_as(kind, self.engine, self.result.edit.as_ref(), &result);
-        let header = !matches!(kind, RowsAs::Text | RowsAs::Csv);
+        let target = self.export_target_of(&result.columns);
+        let mut text = format
+            .render_rows(
+                self.engine,
+                &target,
+                &result.columns,
+                &result.rows,
+                &result.cell_types,
+                header,
+            )
+            .ok()?;
+        // Text has always been the rows alone, with no line break after the
+        // last: what pastes into a terminal without running it. Only the
+        // writer's own last line break goes, so trailing empty rows stay.
+        if kind == FixedCopy::Text && text.ends_with('\n') {
+            text.pop();
+        }
         Some(copied_row_slice(
             text,
-            header,
+            format.has_header(header),
             &result.columns,
             &result.rows,
             &result.cell_types,
         ))
     }
 
-    /// What `cmd+c` copies: the selected rows as TSV under a header, the way
-    /// Copy Results writes them, once the gutter has picked rows or more than
-    /// one is selected; the active cell otherwise, as Copy Cell does.
-    pub fn copy(&self) -> Option<ClipboardItem> {
+    /// Where the rows of this result are inserted back into, for a copy as
+    /// INSERTs: nowhere for a result with no table, collection or key behind it.
+    pub fn export_target(&self) -> export::InsertTarget {
+        self.export_target_of(&self.result.columns)
+    }
+
+    fn export_target_of(&self, columns: &[db::Column]) -> export::InsertTarget {
+        let target = self
+            .result
+            .edit
+            .as_ref()
+            .map(|edit| export::InsertTarget::read_from(edit, columns))
+            .unwrap_or_default();
+        self.with_table_fills(target)
+    }
+
+    /// `target`, told what the server fills of the table, once that is known.
+    pub fn with_table_fills(&self, target: export::InsertTarget) -> export::InsertTarget {
+        match &self.table_fills {
+            Some((computed, numbered)) => export::InsertTarget {
+                computed: computed.clone(),
+                numbered: numbered.clone(),
+                ..target
+            },
+            None => target,
+        }
+    }
+
+    /// Whether what the server fills of the table behind these rows is known.
+    pub fn knows_table_fills(&self) -> bool {
+        self.table_fills.is_some()
+    }
+
+    /// What the server fills of the table behind these rows, as
+    /// [`export::InsertTarget::knowing`] read it.
+    pub fn learn_table_fills(&mut self, computed: Vec<String>, numbered: Vec<String>) {
+        self.table_fills = Some((computed, numbered));
+    }
+
+    /// What `cmd+c` copies: the selected rows in `format`, under a header
+    /// where it has one, once the gutter has picked rows or more than one is
+    /// selected; the active cell's raw value otherwise, as Copy Cell does.
+    /// `Err` is a copy the clipboard cannot hold, with the reason.
+    pub fn copy_as(&self, format: ExportFormat) -> Option<Result<ClipboardItem, String>> {
         if self.editing.is_some() || self.emptied {
             return None;
         }
+        let format = format.effective(self.engine, &self.export_target());
+        let text = |result: &QueryResult| {
+            let target = self.export_target_of(&result.columns);
+            format.render(self.engine, &target, result).map(|text| {
+                copied_row_slice(
+                    text,
+                    format.has_header(true),
+                    &result.columns,
+                    &result.rows,
+                    &result.cell_types,
+                )
+            })
+        };
         if let Some((rows, cols)) = self.covered() {
-            let result = self.cells_of(&rows, &cols)?;
-            let text = export::render(export::Format::Tsv, &result);
-            return Some(copied_rows(text, &result));
+            // An INSERT takes its rows whole, as `rows_as` does.
+            let result = match format {
+                ExportFormat::Inserts => self.rows_of(&rows)?,
+                _ => self.cells_of(&rows, &cols)?,
+            };
+            return Some(text(&result));
         }
         if self.copies_rows() {
             let rows: Vec<usize> = self
@@ -2533,12 +2600,16 @@ impl ResultGrid {
                 .copied()
                 .filter(|&row| row < self.fetched_rows())
                 .collect();
-            let result = self.rows_of(&rows)?;
-            let text = export::render(export::Format::Tsv, &result);
-            return Some(copied_rows(text, &result));
+            return Some(text(&self.rows_of(&rows)?));
         }
         self.active_value()
-            .map(|value| ClipboardItem::new_string(value.to_string()))
+            .map(|value| Ok(ClipboardItem::new_string(value.to_string())))
+    }
+
+    /// [`Self::copy_as`] in TSV, which is where a tab starts.
+    #[cfg(test)]
+    pub fn copy(&self) -> Option<ClipboardItem> {
+        self.copy_as(ExportFormat::Tsv)?.ok()
     }
 
     fn copies_rows(&self) -> bool {
@@ -5101,15 +5172,15 @@ impl TableDelegate for ResultGrid {
         let focus = self.focus.clone();
         let engine = self.engine;
         let rows_as = PopupMenu::build(window, cx, move |submenu, _, _| {
-            RowsAs::ALL
+            FixedCopy::ALL
                 .into_iter()
                 .filter(|kind| kind.offered_on(engine))
                 .fold(
                     submenu.when_some(focus.clone(), PopupMenu::action_context),
                     |submenu, kind| {
                         submenu
-                            .when(kind == RowsAs::Csv, PopupMenu::separator)
-                            .when(kind == RowsAs::Json, PopupMenu::separator)
+                            .when(kind == FixedCopy::Csv, PopupMenu::separator)
+                            .when(kind == FixedCopy::Json, PopupMenu::separator)
                             .menu(kind.label(), Box::new(crate::CopyRows { kind }))
                     },
                 )
@@ -7472,7 +7543,7 @@ mod tests {
         );
         grid.set_active(0, 1);
         assert_eq!(
-            grid.rows_as(RowsAs::Text).and_then(|item| item.text()),
+            grid.rows_as(FixedCopy::Text).and_then(|item| item.text()),
             Some(format!("2\t{hello}"))
         );
         grid.sort_in_memory(vec![(1, true)]);
@@ -9143,7 +9214,24 @@ mod tests {
     }
 
     fn copied_text(grid: &ResultGrid) -> Option<String> {
-        grid.rows_as(RowsAs::Text).and_then(|item| item.text())
+        grid.rows_as(FixedCopy::Text).and_then(|item| item.text())
+    }
+
+    /// Text drops only the last line break, so rows that end empty are still
+    /// rows on paste.
+    #[test]
+    fn a_text_copy_keeps_trailing_empty_rows() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![column("a")],
+                rows: rows(vec![vec![Some("a".into())], vec![None], vec![None]]),
+                ..QueryResult::default()
+            },
+            Mode::ReadWrite,
+        );
+        grid.click_row(0, false, false);
+        grid.click_row(2, true, false);
+        assert_eq!(copied_text(&grid).as_deref(), Some("a\n\n"));
     }
 
     /// Two cells in different rows and columns copy two rows of two fields:
@@ -9167,7 +9255,7 @@ mod tests {
 
         // An INSERT takes its rows whole.
         let inserts = grid
-            .rows_as(RowsAs::InsertSql)
+            .rows_as(FixedCopy::InsertSql)
             .and_then(|item| item.text())
             .unwrap();
         assert!(
@@ -9195,7 +9283,7 @@ mod tests {
 
         grid.click_cell(0, 1, false, true);
         assert_eq!(copied(&grid), None);
-        assert!(grid.rows_as(RowsAs::Text).is_none());
+        assert!(grid.rows_as(FixedCopy::Text).is_none());
     }
 
     /// The last column toggled off copies nothing, and neither does the last
@@ -9207,7 +9295,7 @@ mod tests {
         grid.click_column(2, false, true);
         grid.click_column(2, false, true);
         assert_eq!(copied(&grid), None);
-        assert!(grid.rows_as(RowsAs::Text).is_none());
+        assert!(grid.rows_as(FixedCopy::Text).is_none());
 
         grid.click_cell(0, 1, false, false);
         grid.click_cell(0, 1, false, true);
@@ -9462,7 +9550,7 @@ mod tests {
         assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![1, 3])));
         assert_eq!(grid.copied_row_count(), 4);
         let json = grid
-            .rows_as(RowsAs::Json)
+            .rows_as(FixedCopy::Json)
             .and_then(|item| item.text())
             .unwrap();
         assert!(
@@ -9498,7 +9586,7 @@ mod tests {
         grid.set_active(1, 0);
         grid.click_row(1, false, true);
         assert!(grid.selected_row_indices().is_empty());
-        assert!(grid.rows_as(RowsAs::Text).is_none());
+        assert!(grid.rows_as(FixedCopy::Text).is_none());
     }
 
     #[test]
@@ -9523,7 +9611,7 @@ mod tests {
         grid.click_row(2, false, false);
         grid.click_row(0, true, false);
         assert_eq!(
-            grid.rows_as(RowsAs::Text).and_then(|item| item.text()),
+            grid.rows_as(FixedCopy::Text).and_then(|item| item.text()),
             Some("0\n1\n2".into())
         );
     }

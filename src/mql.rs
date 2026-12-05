@@ -2079,26 +2079,72 @@ pub(crate) fn insert_row(
     columns: &[(&str, Option<&str>)],
     types: &[(String, String)],
 ) -> Result<String, String> {
-    let mut fields = Vec::with_capacity(columns.len());
-    for &(field, value) in columns {
-        let value = match value {
-            None => Value::Null,
-            Some("") => continue,
-            Some(text) => typed(field, text, sampled_type(type_of(types, field)))?,
-        };
-        fields.push((field.to_owned(), value));
-    }
+    let fields = document(columns, types, false)?;
     if fields.is_empty() {
         return Err("There is nothing in this row to insert.".into());
-    }
-    if let Some((field, _)) = fields.iter().find(|(field, _)| field.starts_with('$')) {
-        return Err(unwritable_field(field));
     }
     Ok(format!(
         "{}.insertOne({})",
         collection(table),
         spelled(&Value::Document(fields))
     ))
+}
+
+/// The fields of one document, each value read as the type its field was
+/// sampled as. A `None` is a null. `keep_empty` keeps a field of empty text,
+/// which the insert form leaves out as a field left empty.
+fn document(
+    columns: &[(&str, Option<&str>)],
+    types: &[(String, String)],
+    keep_empty: bool,
+) -> Result<Vec<(String, Value)>, String> {
+    let mut fields = Vec::with_capacity(columns.len());
+    for &(field, value) in columns {
+        let value = match value {
+            None => Value::Null,
+            Some("") if !keep_empty => continue,
+            Some(text) => typed(field, text, sampled_type(type_of(types, field)))?,
+        };
+        fields.push((field.to_owned(), value));
+    }
+    if let Some((field, _)) = fields.iter().find(|(field, _)| field.starts_with('$')) {
+        return Err(unwritable_field(field));
+    }
+    Ok(fields)
+}
+
+/// A row's cells by column name, and the type each was read as.
+pub(crate) type ResultRow<'a> = (Vec<(&'a str, Option<&'a str>)>, Vec<(String, String)>);
+
+/// The `insertOne` of one row, or the `insertMany` of several, that writes
+/// result rows back into `table`: each row's own fields, with the types its
+/// cells were read as, and a field it does not have left out. What a copy of a
+/// result as INSERTs writes on MongoDB.
+pub(crate) fn insert_result_rows(table: &str, rows: &[ResultRow<'_>]) -> Result<String, String> {
+    let documents: Vec<String> = rows
+        .iter()
+        .map(|(columns, types)| {
+            document(columns, types, true).map(|fields| spelled(&Value::Document(fields)))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(match documents.as_slice() {
+        [] => return Err("There are no rows to insert.".into()),
+        [one] => format!("{}.insertOne({one})", collection(table)),
+        _ => format!(
+            "{}.insertMany([{}])",
+            collection(table),
+            documents.join(",\n")
+        ),
+    })
+}
+
+/// `text` as the shell reads it for a cell of type `tag`: the literal of its
+/// type, or a double-quoted string when the text is no literal of it.
+pub(crate) fn shell_literal(text: &str, tag: Option<&str>) -> String {
+    match coerce(text, tag) {
+        Ok(value) if operator_free(&value) => spelled(&value),
+        _ => quoted(text),
+    }
 }
 
 /// One `insertMany` of an import chunk. A `None` leaves the field out of its

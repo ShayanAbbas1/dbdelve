@@ -5721,7 +5721,7 @@ fn picked_cells_and_columns_copy_only_what_they_cover(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(copied(cx), "name\tcreated_at\nbo\td2\ndi\td4\n");
         cx.dispatch_action(crate::CopyRows {
-            kind: crate::export::RowsAs::Json,
+            kind: crate::export::FixedCopy::Json,
         });
         settle(cx);
         let json = copied(cx);
@@ -7594,6 +7594,7 @@ fn users_tab_on(
         schema: String::new(),
         name: crate::sidebar::USERS_AND_ROLES.into(),
         kind: None,
+        export_format: Default::default(),
         body: ObjectBody::Users {
             view,
             query: QueryState::Idle,
@@ -8818,7 +8819,7 @@ fn a_session_changed_behind_the_save_panel_is_not_asked_about_the_table(cx: &mut
         let mut export = |changed: bool, name: &str| {
             let path = directory.join(name);
             workspace.update(cx, |workspace, cx| {
-                workspace.export_results(crate::export::FileAs::Inserts, cx);
+                workspace.export_results(crate::export::ExportFormat::Inserts, cx);
             });
             settle(cx);
             if changed {
@@ -8867,8 +8868,7 @@ fn the_export_question_takes_the_keyboard_and_hands_it_back_when_dismissed(
 
         for (dismiss, typed) in [("escape", " "), ("tab tab enter", "x")] {
             workspace.update(cx, |workspace, cx| {
-                workspace
-                    .export_results(crate::export::FileAs::Rows(crate::export::Format::Csv), cx);
+                workspace.export_results(crate::export::ExportFormat::Csv, cx);
             });
             settle(cx);
             workspace.read_with(cx, |workspace, _| {
@@ -9039,6 +9039,7 @@ fn a_database_switch_closes_the_schema_export_and_waits_for_a_running_export(
         workspace.update(cx, |workspace, _| {
             workspace.profile_mut().unwrap().session.exporting = Some(crate::session::Exporting {
                 file: "schema.sql".into(),
+                format: crate::export::ExportFormat::Csv,
                 started: std::time::Instant::now(),
                 progress: Default::default(),
             });
@@ -10929,7 +10930,7 @@ fn the_ways_to_import_show_only_where_rows_can_be_imported(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn file_exports_from_the_menu_ask_for_the_right_file(cx: &mut TestAppContext) {
+fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) =
             launch_on_sqlite_holding(cx, "create table birds (id integer primary key);");
@@ -10938,22 +10939,187 @@ fn file_exports_from_the_menu_ask_for_the_right_file(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("secondary-enter");
         settle(cx);
 
-        for (downs, name) in [(3, "results.csv"), (4, "results.json"), (5, "results.sql")] {
+        use crate::export::ExportFormat::*;
+        for (format, name) in [
+            (Tsv, "results.tsv"),
+            (Csv, "results.csv"),
+            (Json, "results.json"),
+            (Inserts, "results.sql"),
+            (Markdown, "results.md"),
+            (UnicodeTable, "results.txt"),
+            (AsciiTable, "results.txt"),
+            (OneRow, "results.txt"),
+        ] {
+            workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
+            settle(cx);
             super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
             let bounds = cx
                 .debug_bounds("export-results")
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            for _ in 0..downs {
-                cx.simulate_keystrokes("down");
-            }
+            // "Copy to clipboard", then "Export to file".
+            cx.simulate_keystrokes("down down");
             press(cx, "enter");
             cx.simulate_new_path_selection(|_| None);
             settle(cx);
             let asked = super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone);
-            assert_eq!(asked, [name], "{downs} downs");
+            assert_eq!(asked, [name], "{format:?}");
         }
+
+        quit(workspace, cx);
+    });
+}
+
+/// The selector beside Export belongs to its tab: a new tab starts at TSV, a
+/// pick lasts through a re-run, and Ctrl+C writes in it, except for one cell,
+/// which copies its own value.
+#[gpui::test]
+fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, 'bo'), (3, 'cy'), (4, 'di');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let format = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.export_format())
+        };
+        assert_eq!(format(cx), crate::export::ExportFormat::Tsv);
+        assert!(cx.debug_bounds("export-format").is_some());
+
+        // Markdown is the fifth entry of the selector.
+        let bounds = cx.debug_bounds("export-format").unwrap();
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("down down down down down");
+        press(cx, "enter");
+        assert_eq!(format(cx), crate::export::ExportFormat::Markdown);
+
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert_eq!(format(cx), crate::export::ExportFormat::Markdown);
+
+        let cell = |row: usize, col: usize, cx: &mut VisualTestContext| {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let gutter: &'static str = format!("row-number-{row}").leak();
+            let x = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center()
+                .x;
+            let y = cx
+                .debug_bounds(gutter)
+                .expect("the row is drawn")
+                .center()
+                .y;
+            gpui::point(x, y)
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+        let from = cell(1, 1, cx);
+        cx.simulate_click(from, gpui::Modifiers::default());
+        let to = cell(3, 1, cx);
+        cx.simulate_click(to, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "| name |\n| ---- |\n| bo   |\n| di   |");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::OneRow, cx)
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "'bo', 'di'");
+
+        // One cell is its own value, in any format.
+        let only = cell(1, 1, cx);
+        cx.simulate_click(only, gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "bo");
+
+        quit(workspace, cx);
+    });
+}
+
+/// A name that ends like another format's file asks before it is written, and
+/// either saves the selected format under it or goes back to the save panel.
+#[gpui::test]
+fn a_name_ending_like_another_format_asks_before_it_is_written(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key);
+             insert into birds values (1);",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from birds");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::Csv, cx)
+        });
+        let export_to = |name: &str, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.export_results(crate::export::ExportFormat::Csv, cx);
+            });
+            settle(cx);
+            let chosen = directory.join(name);
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            settle(cx);
+        };
+        let wait_for = |path: &std::path::Path, cx: &mut VisualTestContext| {
+            for _ in 0..500 {
+                settle(cx);
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::read_to_string(path).expect("the file is written")
+        };
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(selector).expect("the button is drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+
+        // Save anyway: the file holds the selected format, whatever it is named.
+        export_to("rows.json", cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        assert!(!directory.join("rows.json").exists());
+        click("extension-mismatch-1", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("rows.json"), cx), "id\n1\n");
+
+        // Go back: nothing is written and the panel asks again, for the name.
+        super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
+        export_to("again.json", cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        click("extension-mismatch-0", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(!directory.join("again.json").exists());
+        let asked = super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone);
+        assert_eq!(asked, ["results.csv", "again.json"]);
+        let chosen = directory.join("again.csv");
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("again.csv"), cx), "id\n1\n");
+
+        // An extension that is no known format's is nobody's to warn about.
+        export_to("rows.txt", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("rows.txt"), cx), "id\n1\n");
 
         quit(workspace, cx);
     });
@@ -10981,7 +11147,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
             });
             (item.text().unwrap(), metadata)
         };
-        let expected = |format: crate::export::ClipboardFormat, cx: &mut VisualTestContext| {
+        let expected = |format: crate::export::ExportFormat, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| {
                 let grid = workspace
                     .profile()
@@ -10991,7 +11157,9 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                     .unwrap()
                     .read(cx)
                     .delegate();
-                format.render(Engine::Sqlite, grid.result()).unwrap()
+                format
+                    .render(Engine::Sqlite, &workspace.insert_target(cx), grid.result())
+                    .unwrap()
             })
         };
         let open_menu = |cx: &mut VisualTestContext| {
@@ -11016,25 +11184,13 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 cx.simulate_click(row, gpui::Modifiers::default());
                 settle(cx);
             }
-            open_menu(cx);
-            cx.simulate_keystrokes("down");
-            press(cx, "enter");
-            assert_eq!(
-                read_clipboard(cx).0,
-                expected(crate::export::ClipboardFormat::Tsv, cx)
-            );
-
-            for (ix, format) in crate::export::ClipboardFormat::ALL.into_iter().enumerate() {
+            for format in crate::export::ExportFormat::ALL {
+                workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
+                settle(cx);
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before menu".into()));
                 open_menu(cx);
-                cx.simulate_keystrokes("down down");
-                settle(cx);
-                // The menu hangs off the right edge, so its submenu opens leftwards.
-                cx.simulate_keystrokes("left");
-                settle(cx);
-                for _ in 0..ix {
-                    cx.simulate_keystrokes("down");
-                }
+                // "Copy to clipboard", in the format the selector shows.
+                cx.simulate_keystrokes("down");
                 press(cx, "enter");
                 let (text, metadata) = read_clipboard(cx);
                 assert_eq!(text, expected(format, cx), "menu {format:?}");
@@ -11069,7 +11225,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before palette".into()));
                 cx.simulate_keystrokes("secondary-shift-p");
                 settle(cx);
-                cx.simulate_input(&format!("Copy results as {}", format.label()));
+                cx.simulate_input("Copy results to clipboard");
                 press(cx, "enter");
                 assert_eq!(read_clipboard(cx).0, text, "palette {format:?}");
             }
@@ -11087,7 +11243,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                     "Escape returns a live dispatch path"
                 );
             });
-            // The existing copy action still defaults to TSV after a table format was used.
+            // The fixed copy action stays TSV, whatever the selector shows.
             cx.simulate_keystrokes("secondary-k r");
             settle(cx);
             cx.update(|window, cx| {
@@ -11095,7 +11251,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
             });
             assert_eq!(
                 read_clipboard(cx).0,
-                expected(crate::export::ClipboardFormat::Tsv, cx)
+                expected(crate::export::ExportFormat::Tsv, cx)
             );
             if !object_tab {
                 assert_eq!(buffer(&workspace, cx), sql);
@@ -11120,7 +11276,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 workspace.update(cx, |_, cx| cx.notify());
                 settle(cx);
                 assert!(cx.debug_bounds("export-results").is_none());
-                for format in crate::export::ClipboardFormat::ALL {
+                for format in crate::export::ExportFormat::ALL {
                     workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
                     assert_eq!(read_clipboard(cx).0, expected(format, cx));
                     assert!(!read_clipboard(cx).0.contains("pending"));
@@ -11161,7 +11317,11 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
                 crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
         });
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("previous clipboard".into()));
-        for format in crate::export::ClipboardFormat::ALL.into_iter().skip(2) {
+        for format in [
+            crate::export::ExportFormat::Markdown,
+            crate::export::ExportFormat::UnicodeTable,
+            crate::export::ExportFormat::AsciiTable,
+        ] {
             workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -11187,7 +11347,7 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
             );
         });
         workspace.update(cx, |workspace, cx| {
-            workspace.copy_results_as(crate::export::ClipboardFormat::AsciiTable, cx);
+            workspace.copy_results_as(crate::export::ExportFormat::AsciiTable, cx);
         });
         let item = cx.read_from_clipboard().unwrap();
         assert_eq!(
@@ -11228,7 +11388,7 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
             .streaming(0),
         ] {
             grid.update(cx, |grid, _| *grid.delegate_mut() = result);
-            for format in crate::export::ClipboardFormat::ALL {
+            for format in crate::export::ExportFormat::ALL {
                 workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
                 assert_eq!(
                     cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -11850,6 +12010,7 @@ fn disconnect_is_refused_while_an_export_runs(cx: &mut TestAppContext) {
             let profile = workspace.profile_mut().expect("a connection in front");
             profile.session.exporting = Some(crate::session::Exporting {
                 file: "birds.csv".into(),
+                format: crate::export::ExportFormat::Csv,
                 started: std::time::Instant::now(),
                 progress: Default::default(),
             });
@@ -16304,6 +16465,7 @@ fn an_export_of_another_databases_table_reads_it_there(cx: &mut TestAppContext) 
             workspace.start_export(
                 &id,
                 generation,
+                crate::export::ExportFormat::Csv,
                 refetch,
                 crate::export::InsertTarget::default(),
                 path.clone(),
@@ -32195,6 +32357,7 @@ fn idle_disconnect_waits_for_unfinished_work(cx: &mut TestAppContext) {
             |profile, _| {
                 profile.session.exporting = Some(Exporting {
                     file: "out.csv".to_string(),
+                    format: crate::export::ExportFormat::Csv,
                     started: std::time::Instant::now(),
                     progress: Default::default(),
                 });
@@ -32399,7 +32562,7 @@ fn a_relation_export_from_a_row_of_a_database_the_connection_left_is_refused(
         // landed under its open menu.
         workspace.update(cx, |workspace, cx| {
             workspace.export_relation(
-                crate::export::FileAs::Rows(crate::export::Format::Csv),
+                crate::export::ExportFormat::Csv,
                 Some("db_a".into()),
                 "main".into(),
                 "orders".into(),
@@ -32858,6 +33021,149 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
             (Vec::new(), both)
         );
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_export_questions_buttons_sit_inside_its_card(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000) \
+             SELECT x FROM n",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.export_results(crate::export::ExportFormat::Csv, cx);
+        });
+        settle(cx);
+        let card = cx
+            .debug_bounds("pending-export-dialog")
+            .expect("the question is drawn");
+        for choice in ["pending-export-0", "pending-export-1", "pending-export-2"] {
+            let bounds = cx.debug_bounds(choice).expect("every button is drawn");
+            assert!(
+                card.contains(&bounds.origin) && card.contains(&bounds.bottom_right()),
+                "{choice} {bounds:?} is outside the card {card:?}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_export_status_shows_while_exporting_and_a_click_cancels_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("SELECT 1");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let progress = std::sync::Arc::new(crate::session::ExportProgress::default());
+        progress
+            .rows
+            .store(12_345, std::sync::atomic::Ordering::Relaxed);
+        workspace.update(cx, |workspace, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            session.notice = Some("An earlier notice".into());
+            session.exporting = Some(crate::session::Exporting {
+                file: "out.json".into(),
+                format: crate::export::ExportFormat::Json,
+                started: std::time::Instant::now(),
+                progress: progress.clone(),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        let line = cx
+            .debug_bounds("status-notice")
+            .expect("the running export takes the notice line");
+        let status = cx
+            .debug_bounds("export-status")
+            .expect("the notice line shows the running export");
+        assert!(
+            line.contains(&status.origin) && line.contains(&status.bottom_right()),
+            "the export status {status:?} sits on the notice line {line:?}"
+        );
+        assert!(
+            status.origin.x > line.center().x,
+            "the export status {status:?} sits at the right end, above the Export buttons"
+        );
+        let bar = cx.debug_bounds("status-bar").expect("the bar is drawn");
+        assert!(
+            !bar.contains(&status.origin),
+            "the export status left the status bar"
+        );
+        click_selector(cx, "cancel-export");
+        assert!(
+            progress
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "the click cancels the export"
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.exporting = None;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("export-status").is_none());
+        assert!(
+            cx.debug_bounds("status-notice").is_some(),
+            "the earlier notice shows again once the export ends"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let path = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("cancelled.csv");
+        workspace.update(cx, |workspace, cx| {
+            let (id, generation) = {
+                let profile = workspace.profile().unwrap();
+                (profile.id.clone(), profile.generation)
+            };
+            // Far more rows than the test would wait for. Cancelled before
+            // anything is parked, so the writer sees the flag on its first pass.
+            let refetch = crate::session::Refetch {
+                sql: "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n \
+                      WHERE x < 500000000) SELECT x FROM n"
+                    .into(),
+                generated: false,
+                binding: None,
+            };
+            workspace.start_export(
+                &id,
+                generation,
+                crate::export::ExportFormat::Csv,
+                refetch,
+                crate::export::InsertTarget::default(),
+                path.clone(),
+                cx,
+            );
+            assert!(
+                workspace.profile().unwrap().session.exporting.is_some(),
+                "the export started"
+            );
+            workspace.cancel_export(cx);
+        });
+        for _ in 0..500 {
+            settle(cx);
+            if workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.exporting.is_none()
+            }) {
+                break;
+            }
+        }
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.profile().unwrap().session.exporting.is_none());
+        });
+        assert!(!path.exists(), "the partial file stayed behind");
         quit(workspace, cx);
     });
 }

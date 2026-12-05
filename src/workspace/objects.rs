@@ -234,6 +234,7 @@ impl Workspace {
             kind: Some(kind),
             database,
             body,
+            export_format: Default::default(),
         });
         // See `new_query`'s own `place_last`. A session restored at launch
         // comes through here too, one object at a time and in its stored

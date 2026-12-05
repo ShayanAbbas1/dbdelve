@@ -22,9 +22,12 @@ use gpui_component::{
 
 use super::editing::Short;
 use super::*;
-use crate::db::{Column, Feed, Fetch, QueryResult, Row};
-use crate::export::{FileAs, InsertTarget, Writer};
-use crate::session::{BoundSession, ExportProgress, Exporting, PendingExport, Refetch, Routed};
+use crate::db::{Column, Feed, Fetch, QueryResult, Row, Syntax};
+use crate::export::{ExportFormat, InsertTarget, Writer};
+use crate::session::{
+    AfterPath, BoundSession, ExportProgress, Exporting, ExtensionWarning, PendingExport, Refetch,
+    Routed,
+};
 use crate::sql::Destructive;
 use crate::ui::code_lines;
 
@@ -55,7 +58,7 @@ impl Workspace {
     /// number on the row-limit chip a lie, and run SQL nobody asked for.
     /// Pending edits are not written either way: this is the result set the
     /// server returned, and applying them is a separate, visible act.
-    pub(crate) fn export_results(&mut self, format: FileAs, cx: &mut Context<Self>) {
+    pub(crate) fn export_results(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         if !self.has_results(cx) {
             return;
         }
@@ -91,7 +94,7 @@ impl Workspace {
     /// otherwise write another database's table of the same name.
     pub(crate) fn export_relation(
         &mut self,
-        format: FileAs,
+        format: ExportFormat,
         database: Option<String>,
         schema: String,
         relation: String,
@@ -126,7 +129,7 @@ impl Workspace {
     /// table, even where it could not be edited, a view or a keyless table,
     /// since its `SELECT *` names real columns regardless, and a column read
     /// as text for the driver has no source to go by.
-    fn insert_target(&self, cx: &App) -> InsertTarget {
+    pub(crate) fn insert_target(&self, cx: &App) -> InsertTarget {
         let Some(profile) = self.profile() else {
             return InsertTarget::default();
         };
@@ -147,6 +150,29 @@ impl Workspace {
                 Some(InsertTarget::read_from(edit, &result.columns))
             })
             .unwrap_or_default()
+    }
+
+    /// What the tab in front has selected to write its result in, before the
+    /// result is asked whether it can be written so.
+    pub(crate) fn export_format(&self) -> ExportFormat {
+        self.profile()
+            .map(|profile| profile.session.export_format())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::export_format`] for the result in front: INSERTs falls back to
+    /// TSV where there is nothing to insert into.
+    pub(crate) fn effective_export_format(&self, cx: &App) -> ExportFormat {
+        self.export_format()
+            .effective(self.engine(), &self.insert_target(cx))
+    }
+
+    /// Select the format the tab in front writes its result in.
+    pub(crate) fn set_export_format(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut() {
+            profile.session.set_export_format(format);
+            cx.notify();
+        }
     }
 
     /// A relation tab's page, when it may not be the whole relation: a later
@@ -253,7 +279,7 @@ impl Workspace {
     }
 
     /// The rows the grid in front holds, written to a file the user picks.
-    fn export_shown(&mut self, format: FileAs, cx: &mut Context<Self>) {
+    fn export_shown(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let stem = self.export_stem();
         let target = self.insert_target(cx);
         let Some(profile) = self.profile() else {
@@ -280,70 +306,229 @@ impl Workspace {
         // modeless, may no longer have in front.
         let routed = profile.connection_for(profile.session.active);
         let rows = result.rows.len();
-        let chosen = choose_path(&stem, format.extension(), cx);
+        let format = format.effective(engine, &target);
+        let then = move |_: &mut Workspace, path: PathBuf, cx: &mut Context<Workspace>| {
+            cx.spawn(async move |workspace, cx| {
+                // The panel is modeless, and a DuckDB connection follows a
+                // database switch in place: what it says now of a table of
+                // this name could be another's, and these rows are written
+                // either way.
+                let routed = workspace
+                    .update(cx, |workspace, _| {
+                        workspace.issued_to(&id, generation).is_some()
+                    })
+                    .unwrap_or(false)
+                    .then_some(routed);
+                // Rendering a hundred thousand rows is not work to do on the
+                // frame thread, and the write even less so, and a table's
+                // columns may have to be asked for over the network first.
+                let written = spawn_blocking(cx.background_executor(), move || {
+                    // The selector decides the format, not the file name:
+                    // someone who typed `.json` over the suggested `.csv`
+                    // was warned, and chose to save anyway.
+                    tracing::info!(
+                        format = format.extension_on(engine),
+                        rows,
+                        "export of shown rows started"
+                    );
+                    // The columns are only a nicety: a session that will not
+                    // open writes the rows without them.
+                    let connection = routed
+                        .and_then(|routed| routed.resolve().ok())
+                        .map(|(connection, _)| connection);
+                    let target = match &connection {
+                        Some(connection) => knowing_the_table(connection, &target, format, engine),
+                        None => target,
+                    };
+                    let written = write_shown(&result, format, &target, engine, &path);
+                    log_export(format, written.as_ref().map(|()| rows));
+                    (path, format, written)
+                })
+                .await;
+                _ = workspace.update(cx, |workspace, cx| {
+                    // The panel is modeless, so the profile can have moved
+                    // under this task while it was open. `note` writes to
+                    // whichever profile is active now, which would announce an
+                    // export in a session that never ran the query behind it.
+                    let Some(profile) = workspace.issued_to(&id, generation) else {
+                        return;
+                    };
+                    match written {
+                        (path, format, Ok(())) => {
+                            let message = exported(Some(rows), format, &path);
+                            profile.session.notice = Some(message.clone());
+                            workspace.clear_notice_later(id, generation, message, cx);
+                        }
+                        (path, _, Err(ended)) => profile.session.notice = Some(ended.notice(&path)),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        };
+        let suggested = format!("{stem}.{}", format.extension_on(engine));
+        self.ask_path(suggested, format, engine, Box::new(then), cx);
+    }
 
+    /// The save panel, then `then` with the path it chose: after a warning if
+    /// the file's extension names another format than the one being written,
+    /// which "Go back" answers by asking for a path again.
+    pub(super) fn ask_path(
+        &mut self,
+        suggested: String,
+        format: ExportFormat,
+        engine: Engine,
+        then: AfterPath,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = choose_file(&suggested, cx);
         cx.spawn(async move |workspace, cx| {
             let Some(path) = chosen.await else {
                 return;
             };
-            // The panel is modeless, and a DuckDB connection follows a database
-            // switch in place: what it says now of a table of this name could
-            // be another's, and these rows are written either way.
-            let routed = workspace
-                .update(cx, |workspace, _| {
-                    workspace.issued_to(&id, generation).is_some()
-                })
-                .unwrap_or(false)
-                .then_some(routed);
-            // Rendering a hundred thousand rows is not work to do on the frame
-            // thread, and the write even less so, and a table's columns may
-            // have to be asked for over the network first.
-            let written = spawn_blocking(cx.background_executor(), move || {
-                // The extension decides the format, not the row that started
-                // this: someone who typed `.json` over the suggested `.csv`
-                // asked for JSON. Which is why the notice says which one it
-                // wrote -- that rename is the one thing they could have got
-                // wrong, and the file name alone does not read it back.
-                let format = FileAs::for_path(&path, engine);
-                tracing::info!(
-                    format = format.extension(),
-                    rows,
-                    "export of shown rows started"
-                );
-                // The columns are only a nicety: a session that will not open
-                // writes the rows without them.
-                let connection = routed
-                    .and_then(|routed| routed.resolve().ok())
-                    .map(|(connection, _)| connection);
-                let target = match &connection {
-                    Some(connection) => knowing_the_table(connection, &target, format, engine),
-                    None => target,
-                };
-                let written = write_shown(&result, format, &target, engine, &path);
-                log_export(format, written.as_ref().map(|()| rows));
-                (path, format, written)
-            })
-            .await;
             _ = workspace.update(cx, |workspace, cx| {
-                // The panel is modeless, so the profile can have moved under
-                // this task while it was open. `note` writes to whichever
-                // profile is active now, which would announce an export in a
-                // session that never ran the query behind it.
-                let Some(profile) = workspace.issued_to(&id, generation) else {
+                let Some(named) = format.extension_conflict(engine, &path) else {
+                    then(workspace, path, cx);
                     return;
                 };
-                match written {
-                    (path, format, Ok(())) => {
-                        let message = exported(Some(rows), format, &path);
-                        profile.session.notice = Some(message.clone());
-                        workspace.clear_notice_later(id, generation, message, cx);
-                    }
-                    (path, _, Err(ended)) => profile.session.notice = Some(ended.notice(&path)),
+                if let Some(profile) = workspace.profile_mut() {
+                    profile.session.pending_extension = Some(ExtensionWarning {
+                        format,
+                        named,
+                        engine,
+                        path,
+                        then,
+                    });
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The warning's answer: write the file under the name chosen, or ask for
+    /// another.
+    pub(crate) fn answer_extension_warning(&mut self, save: bool, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(warning) = profile.session.pending_extension.take() else {
+            return;
+        };
+        let ExtensionWarning {
+            format,
+            engine,
+            path,
+            then,
+            ..
+        } = warning;
+        match save {
+            true => then(self, path, cx),
+            false => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.ask_path(name, format, engine, then, cx);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_extension_warning(&mut self, cx: &mut Context<Self>) -> bool {
+        let cancelled = self
+            .profile_mut()
+            .is_some_and(|profile| profile.session.pending_extension.take().is_some());
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
+    }
+
+    pub(crate) fn render_extension_warning(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let warning = self.profile()?.session.pending_extension.as_ref()?;
+        let file = warning
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let message = format!(
+            "{file} ends like a {} file, but the rows are written as {}. The extension does \
+             not change the format.",
+            warning.named.label(),
+            warning.format.label()
+        );
+        let workspace = cx.entity().downgrade();
+        let (back, save) = (workspace.clone(), workspace);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    dialog(t)
+                        .child(section_label(t, "File Extension"))
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(message),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    self.choice(
+                                        "extension-mismatch",
+                                        1,
+                                        button(
+                                            "save-anyway",
+                                            "Save anyway",
+                                            Tone::Quiet,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = save.update(cx, |workspace, cx| {
+                                                    workspace.answer_extension_warning(true, cx);
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                )
+                                .child(
+                                    self.choice(
+                                        "extension-mismatch",
+                                        0,
+                                        button(
+                                            "go-back",
+                                            "Go back",
+                                            Tone::Primary,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = back.update(cx, |workspace, cx| {
+                                                    workspace.answer_extension_warning(false, cx);
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// What the tab calls itself, so the file lands named after the thing the
@@ -398,7 +583,7 @@ impl Workspace {
 
     fn export_every_row(
         &mut self,
-        format: FileAs,
+        format: ExportFormat,
         refetch: Refetch,
         stem: String,
         target: InsertTarget,
@@ -408,25 +593,24 @@ impl Workspace {
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
-        let chosen = choose_path(&stem, format.extension(), cx);
-        cx.spawn(async move |workspace, cx| {
-            let Some(path) = chosen.await else {
-                return;
-            };
-            _ = workspace.update(cx, |workspace, cx| {
-                workspace.start_export(&id, generation, refetch, target, path, cx);
-            });
-        })
-        .detach();
+        let engine = profile.config.engine();
+        let format = format.effective(engine, &target);
+        let then = move |workspace: &mut Workspace, path: PathBuf, cx: &mut Context<Workspace>| {
+            workspace.start_export(&id, generation, format, refetch, target, path, cx);
+        };
+        let suggested = format!("{stem}.{}", format.extension_on(engine));
+        self.ask_path(suggested, format, engine, Box::new(then), cx);
     }
 
     /// Run `refetch` and stream its rows into `path`, once the save panel has
     /// answered. Asked again here, since the panel is modeless: a `BEGIN` or a
     /// mode change while it was open would change the answer.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_export(
         &mut self,
         id: &str,
         generation: u64,
+        format: ExportFormat,
         refetch: Refetch,
         target: InsertTarget,
         path: PathBuf,
@@ -453,7 +637,6 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let format = FileAs::for_path(&path, engine);
         self.run_export(
             id,
             generation,
@@ -463,7 +646,7 @@ impl Workspace {
             true,
             move |connection, read_only, path, progress| {
                 export_every_row(
-                    connection, &refetch, &target, read_only, engine, path, progress,
+                    connection, &refetch, &target, format, read_only, engine, path, progress,
                 )
             },
             cx,
@@ -483,7 +666,7 @@ impl Workspace {
         generation: u64,
         routed: Routed,
         path: PathBuf,
-        format: FileAs,
+        format: ExportFormat,
         rows: bool,
         work: impl FnOnce(&Connection, bool, &Path, &ExportProgress) -> Result<usize, Ended>
         + Send
@@ -502,6 +685,7 @@ impl Workspace {
             .unwrap_or_else(|| path.display().to_string());
         profile.session.exporting = Some(Exporting {
             file,
+            format,
             started,
             progress: progress.clone(),
         });
@@ -649,6 +833,10 @@ impl Workspace {
                 .justify_center()
                 .child(
                     dialog(t)
+                        .debug_selector(|| "pending-export-dialog".into())
+                        // Three buttons do not fit the standard card, and one
+                        // that does not would hang out of it.
+                        .w(px(layout::EXPORT_CHOICE_DIALOG_WIDTH))
                         .child(section_label(t, "Export"))
                         .child(muted(pending.situation.clone()))
                         .child(muted(note))
@@ -670,6 +858,9 @@ impl Workspace {
                         .child(
                             div()
                                 .flex()
+                                // A count long enough to push a button off the
+                                // card puts it on a row of its own instead.
+                                .flex_wrap()
                                 .justify_end()
                                 .gap(px(layout::SPACE_SM))
                                 .child(
@@ -754,11 +945,18 @@ pub(super) fn choose_path(
     extension: &str,
     cx: &mut Context<Workspace>,
 ) -> impl Future<Output = Option<PathBuf>> + use<> {
-    let suggested = format!("{stem}.{extension}");
+    choose_file(&format!("{stem}.{extension}"), cx)
+}
+
+/// The save panel, opened on the home directory with `suggested` named in it.
+fn choose_file(
+    suggested: &str,
+    cx: &mut Context<Workspace>,
+) -> impl Future<Output = Option<PathBuf>> + use<> {
     let directory = crate::store::home().unwrap_or_else(|_| PathBuf::from("/"));
     #[cfg(test)]
-    SUGGESTED_NAMES.with_borrow_mut(|names| names.push(suggested.clone()));
-    let chosen = cx.prompt_for_new_path(&directory, Some(&suggested));
+    SUGGESTED_NAMES.with_borrow_mut(|names| names.push(suggested.to_string()));
+    let chosen = cx.prompt_for_new_path(&directory, Some(suggested));
     async move { chosen.await.ok()?.ok()? }
 }
 
@@ -847,7 +1045,7 @@ pub(crate) fn refetch_refusal(
 
 /// The file's name and the failure's text stay out of the info line: either
 /// can carry a path through the user's home, and a failure quotes the SQL.
-fn log_export(format: FileAs, ended: Result<usize, &Ended>) {
+fn log_export(format: ExportFormat, ended: Result<usize, &Ended>) {
     let format = format.extension();
     match ended {
         Ok(rows) => tracing::info!(format, rows, "export finished"),
@@ -858,7 +1056,7 @@ fn log_export(format: FileAs, ended: Result<usize, &Ended>) {
 
 /// What a finished export says it wrote: its rows, or, where it wrote none
 /// by design (`rows` is `None`), the structure it wrote instead.
-fn exported(rows: Option<usize>, format: FileAs, path: &Path) -> String {
+fn exported(rows: Option<usize>, format: ExportFormat, path: &Path) -> String {
     let what = match rows {
         Some(rows) => format!(
             "{} {}",
@@ -869,7 +1067,7 @@ fn exported(rows: Option<usize>, format: FileAs, path: &Path) -> String {
     };
     format!(
         "Exported {what} as {} to {}.",
-        format.extension().to_uppercase(),
+        format.label(),
         path.display()
     )
 }
@@ -942,21 +1140,38 @@ fn staging(path: &Path) -> io::Result<(PathBuf, File)> {
 
 fn write_shown(
     result: &QueryResult,
-    format: FileAs,
+    format: ExportFormat,
     target: &InsertTarget,
     engine: Engine,
     path: &Path,
 ) -> Result<(), Ended> {
     write_replacing(path, |out| {
         let failed = could_not_write(path);
-        let mut writer = format
-            .writer(out, engine, target, &result.columns)
-            .map_err(&failed)?;
+        let mut writer =
+            file_writer(out, format, engine, target, &result.columns, path).map_err(&failed)?;
         writer
             .rows(&result.rows, &result.cell_types)
             .map_err(&failed)?;
         writer.finish().map_err(failed).map(drop)
     })
+}
+
+/// The writer of a file at `path`, which spools a padded table beside it.
+fn file_writer<W: io::Write>(
+    out: W,
+    format: ExportFormat,
+    engine: Engine,
+    target: &InsertTarget,
+    columns: &[Column],
+    path: &Path,
+) -> io::Result<Writer<W>> {
+    let directory = path
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(format
+        .writer(out, engine, target, columns, true)?
+        .spooling_in(directory))
 }
 
 /// `target`, for a file of `INSERT`s into a real table, told what the server
@@ -966,13 +1181,13 @@ fn write_shown(
 fn knowing_the_table(
     connection: &Connection,
     target: &InsertTarget,
-    format: FileAs,
+    format: ExportFormat,
     engine: Engine,
 ) -> InsertTarget {
     let structure = target
         .relation
         .as_ref()
-        .filter(|_| format == FileAs::Inserts)
+        .filter(|_| format == ExportFormat::Inserts && engine.syntax() == Syntax::Sql)
         .and_then(|(schema, table)| connection.apart().ok()?.structure(schema, table).ok());
     match structure {
         Some(structure) => target.clone().knowing(engine, &structure.columns),
@@ -1000,16 +1215,17 @@ fn unless_cancelled<T: Send + 'static>(
 }
 
 /// Run `refetch` and write every row it returns to `path`, as they arrive.
+#[allow(clippy::too_many_arguments)]
 fn export_every_row(
     connection: &Connection,
     refetch: &Refetch,
     target: &InsertTarget,
+    format: ExportFormat,
     read_only: bool,
     engine: Engine,
     path: &Path,
     progress: &ExportProgress,
 ) -> Result<usize, Ended> {
-    let format = FileAs::for_path(path, engine);
     let (asking, asked) = (connection.clone(), target.clone());
     let known = unless_cancelled(progress, move || {
         knowing_the_table(&asking, &asked, format, engine)
@@ -1156,7 +1372,7 @@ fn several_sets() -> Ended {
 /// Where an export's rows go: the file, behind a writer made once the first
 /// rows say what the columns are.
 struct Sink<'a> {
-    format: FileAs,
+    format: ExportFormat,
     engine: Engine,
     target: &'a InsertTarget,
     path: &'a Path,
@@ -1188,7 +1404,14 @@ impl Sink<'_> {
                 .out
                 .take()
                 .expect("a sink without a writer has its file");
-            let writer = self.format.writer(out, self.engine, self.target, columns);
+            let writer = file_writer(
+                out,
+                self.format,
+                self.engine,
+                self.target,
+                columns,
+                self.path,
+            );
             self.writer = Some(writer.map_err(&failed)?);
         }
         let writer = self.writer.as_mut().expect("made above");
@@ -1223,8 +1446,15 @@ impl Sink<'_> {
             start = end;
         }
         let writer = self.writer.take().expect("written above");
-        writer.finish().map_err(could_not_write(self.path))?;
-        Ok(self.progress.rows.load(Ordering::Relaxed))
+        let progress = self.progress;
+        let cancelled = || progress.cancelled.load(Ordering::Relaxed);
+        writer
+            .finish_unless(&cancelled)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::Interrupted if cancelled() => Ended::Cancelled,
+                _ => could_not_write(self.path)(error),
+            })?;
+        Ok(progress.rows.load(Ordering::Relaxed))
     }
 }
 
@@ -1276,18 +1506,17 @@ fn export_moved_refusal(listed: Option<&str>, active: Option<String>) -> Option<
 mod tests {
     use super::*;
     use crate::db::ConnectionConfig;
-    use crate::export::Format;
 
     #[test]
     fn an_export_of_the_structure_alone_counts_no_rows() {
         let path = Path::new("schema.sql");
         assert_eq!(
-            exported(Some(1_234), FileAs::Inserts, path),
-            "Exported 1,234 rows as SQL to schema.sql."
+            exported(Some(1_234), ExportFormat::Inserts, path),
+            "Exported 1,234 rows as INSERTs to schema.sql."
         );
         assert_eq!(
-            exported(None, FileAs::Inserts, path),
-            "Exported the structure as SQL to schema.sql."
+            exported(None, ExportFormat::Inserts, path),
+            "Exported the structure as INSERTs to schema.sql."
         );
     }
 
@@ -1305,27 +1534,26 @@ mod tests {
     }
 
     #[test]
-    fn export_sql_is_offered_only_for_sql_engines() {
-        let labels = |sql| {
-            let exports = ExportMenu {
-                workspace: WeakEntity::new_invalid(),
-                sql,
-            }
-            .file_exports();
-            exports
-                .into_iter()
-                .map(|(label, _)| label)
-                .collect::<Vec<_>>()
-        };
+    fn the_export_menu_holds_only_the_two_actions_of_the_selector() {
         assert_eq!(
-            labels(true),
-            [
-                "Export CSV\u{2026}",
-                "Export JSON\u{2026}",
-                "Export SQL\u{2026}"
-            ]
+            [ExportMenu::COPY, ExportMenu::FILE],
+            ["Copy to clipboard", "Export to file"]
         );
-        assert_eq!(labels(false), ["Export CSV\u{2026}", "Export JSON\u{2026}"]);
+    }
+
+    #[test]
+    fn the_selector_greys_what_the_result_does_not_offer() {
+        let target = InsertTarget::default();
+        let offered: Vec<_> = ExportFormat::ALL
+            .into_iter()
+            .filter(|format| !format.offered_on(Engine::Redis, &target))
+            .collect();
+        assert_eq!(offered, [ExportFormat::Inserts]);
+        assert!(
+            ExportFormat::ALL
+                .into_iter()
+                .all(|format| format.offered_on(Engine::Postgres, &target))
+        );
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1459,7 +1687,7 @@ mod tests {
             };
             write_replacing(&path, |out| {
                 let sink = Sink {
-                    format: FileAs::Rows(Format::Csv),
+                    format: ExportFormat::Csv,
                     engine: Engine::MongoDb,
                     target: &InsertTarget::default(),
                     path: &path,
@@ -1506,6 +1734,7 @@ mod tests {
             &connection,
             &refetch,
             &InsertTarget::default(),
+            ExportFormat::Csv,
             true,
             Engine::Sqlite,
             &path,
@@ -1524,6 +1753,7 @@ mod tests {
             &connection,
             &refetch,
             &InsertTarget::default(),
+            ExportFormat::Json,
             true,
             Engine::Sqlite,
             &path,
@@ -1570,9 +1800,9 @@ mod tests {
             relation: Some(("main".into(), "gone".into())),
             ..InsertTarget::default()
         };
-        knows_nothing(&gone, FileAs::Inserts);
-        knows_nothing(&gone, FileAs::Rows(Format::Csv));
-        knows_nothing(&InsertTarget::default(), FileAs::Inserts);
+        knows_nothing(&gone, ExportFormat::Inserts);
+        knows_nothing(&gone, ExportFormat::Csv);
+        knows_nothing(&InsertTarget::default(), ExportFormat::Inserts);
 
         _ = std::fs::remove_dir_all(&directory);
     }
@@ -1617,6 +1847,7 @@ mod tests {
                 &connection,
                 &refetch,
                 &target,
+                ExportFormat::Inserts,
                 true,
                 engine,
                 &file,
@@ -1663,6 +1894,7 @@ mod tests {
             &connection,
             &refetch,
             &target,
+            ExportFormat::Inserts,
             true,
             Engine::Sqlite,
             &path,
@@ -1680,69 +1912,65 @@ mod tests {
     }
 }
 
-/// The status bar's Export menu: the clipboard copy, then the file exports.
-/// Export SQL is left out, not greyed, on an engine whose rows are not SQL
-/// values, as its button was.
+/// The status bar's Export menu: the clipboard copy and the file, each in the
+/// format the selector beside it shows.
 #[derive(Clone)]
 pub(super) struct ExportMenu {
     pub(super) workspace: WeakEntity<Workspace>,
-    pub(super) sql: bool,
 }
 
 impl ExportMenu {
+    pub(super) const COPY: &'static str = "Copy to clipboard";
+    pub(super) const FILE: &'static str = "Export to file";
+
     pub(super) fn build(
         &self,
         menu: PopupMenu,
-        window: &mut Window,
-        cx: &mut gpui::Context<PopupMenu>,
+        _: &mut Window,
+        _: &mut gpui::Context<PopupMenu>,
     ) -> PopupMenu {
-        let formats = self.workspace.clone();
-        let copy = self.workspace.clone();
-        let file = |(label, format): (&'static str, FileAs)| {
-            let workspace = self.workspace.clone();
-            PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                _ = workspace.update(cx, |workspace, cx| {
-                    workspace.export_results(format, cx);
-                });
-            })
-        };
-        let menu = menu
-            .item(
-                PopupMenuItem::new("Copy Results").on_click(move |_, _, cx| {
-                    _ = copy.update(cx, |workspace, cx| {
-                        workspace.copy_results_as(ClipboardFormat::Tsv, cx);
-                    });
-                }),
-            )
-            .submenu("Copy Results As", window, cx, move |submenu, _, _| {
-                ClipboardFormat::ALL
-                    .into_iter()
-                    .fold(submenu, |submenu, format| {
-                        let workspace = formats.clone();
-                        submenu.item(PopupMenuItem::new(format.label()).on_click(
-                            move |_, _, cx| {
-                                _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.copy_results_as(format, cx);
-                                });
-                            },
-                        ))
-                    })
-            })
-            .separator();
-        self.file_exports()
-            .into_iter()
-            .map(file)
-            .fold(menu, |menu, item| menu.item(item))
+        let (copy, file) = (self.workspace.clone(), self.workspace.clone());
+        menu.item(PopupMenuItem::new(Self::COPY).on_click(move |_, _, cx| {
+            _ = copy.update(cx, |workspace, cx| {
+                let format = workspace.effective_export_format(cx);
+                workspace.copy_results_as(format, cx);
+            });
+        }))
+        .item(PopupMenuItem::new(Self::FILE).on_click(move |_, _, cx| {
+            _ = file.update(cx, |workspace, cx| {
+                let format = workspace.effective_export_format(cx);
+                workspace.export_results(format, cx);
+            });
+        }))
     }
+}
 
-    pub(super) fn file_exports(&self) -> Vec<(&'static str, FileAs)> {
-        let mut exports = vec![
-            ("Export CSV\u{2026}", FileAs::Rows(Format::Csv)),
-            ("Export JSON\u{2026}", FileAs::Rows(Format::Json)),
-        ];
-        if self.sql {
-            exports.push(("Export SQL\u{2026}", FileAs::Inserts));
-        }
-        exports
+/// The "Export as" selector: every format, the ones the result does not offer
+/// greyed.
+#[derive(Clone)]
+pub(super) struct ExportFormatMenu {
+    pub(super) workspace: WeakEntity<Workspace>,
+    pub(super) offered: Vec<(ExportFormat, bool)>,
+    pub(super) shown: ExportFormat,
+}
+
+impl ExportFormatMenu {
+    pub(super) fn build(&self, menu: PopupMenu) -> PopupMenu {
+        self.offered.iter().fold(menu, |menu, &(format, offered)| {
+            let workspace = self.workspace.clone();
+            let label = match format == self.shown {
+                true => format!("{} \u{2713}", format.label()),
+                false => format.label().to_string(),
+            };
+            menu.item(
+                PopupMenuItem::new(label)
+                    .disabled(!offered)
+                    .on_click(move |_, _, cx| {
+                        _ = workspace.update(cx, |workspace, cx| {
+                            workspace.set_export_format(format, cx);
+                        });
+                    }),
+            )
+        })
     }
 }

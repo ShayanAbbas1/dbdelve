@@ -1,21 +1,26 @@
 //! Rendering query results for files and the clipboard.
 //!
-//! The format is decided once, from the file extension the user picked in the
-//! save dialog (`FileAs::for_path`), and every caller routes through it rather
-//! than guessing again — a `.json` and a `.csv` button are two menu items, not
-//! two code paths.
+//! The format is one [`ExportFormat`], held by the query tab and chosen in its
+//! selector. Every place a result leaves the grid -- the Export menu, Ctrl+C,
+//! the context menu, the command palette, a file -- routes through it rather
+//! than guessing again, so they are one code path and not one for each button.
 
 use std::{
     collections::HashSet,
-    io::{self, Write},
-    path::Path,
+    fs::File,
+    io::{self, BufRead, BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
+use unicode_width::UnicodeWidthStr;
 
-mod clipboard;
-pub use clipboard::ClipboardFormat;
+mod format;
+mod table;
+pub use format::{ExportFormat, FixedCopy};
+use table::TableText;
 
 /// Past this much text, a copy carries its columns but not its rows: the rows
 /// beside it are a second rendering of the same rows, built on the UI thread
@@ -24,79 +29,8 @@ pub use clipboard::ClipboardFormat;
 pub const COPIED_ROWS_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 
 use crate::db::{
-    Column, ColumnDefinition, EditTarget, Engine, IdentityInsert, MISSING, QueryResult, Row, Syntax,
+    Column, ColumnDefinition, EditTarget, Engine, IdentityInsert, MISSING, Row, Syntax,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Csv,
-    /// CSV's quoting with a tab between fields: what a spreadsheet splits into
-    /// cells on paste, which is why the clipboard copies default to it.
-    Tsv,
-    Json,
-}
-
-impl Format {
-    pub fn for_path(path: &Path) -> Self {
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("json") => Format::Json,
-            Some(ext) if ext.eq_ignore_ascii_case("tsv") => Format::Tsv,
-            _ => Format::Csv,
-        }
-    }
-
-    pub fn extension(self) -> &'static str {
-        match self {
-            Format::Csv => "csv",
-            Format::Tsv => "tsv",
-            Format::Json => "json",
-        }
-    }
-}
-
-/// What an export's file holds. Apart from `Format` because `INSERT`s need
-/// an engine and a table to name, which the clipboard's formats never do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileAs {
-    Rows(Format),
-    Inserts,
-}
-
-impl FileAs {
-    /// `.sql` on an engine that does not read SQL falls back as any other
-    /// unknown extension does, and the notice says what was written.
-    pub fn for_path(path: &Path, engine: Engine) -> Self {
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("sql") && engine.syntax() == Syntax::Sql => {
-                FileAs::Inserts
-            }
-            _ => FileAs::Rows(Format::for_path(path)),
-        }
-    }
-
-    pub fn extension(self) -> &'static str {
-        match self {
-            FileAs::Rows(format) => format.extension(),
-            FileAs::Inserts => "sql",
-        }
-    }
-
-    pub fn writer<W: Write>(
-        self,
-        out: W,
-        engine: Engine,
-        target: &InsertTarget,
-        columns: &[Column],
-    ) -> io::Result<Writer<W>> {
-        match self {
-            FileAs::Rows(format) => Writer::new(out, format, columns),
-            FileAs::Inserts => {
-                let inserts = Inserts::new(engine, target, columns);
-                Writer::with_shape(out, Shape::Inserts(inserts), columns)
-            }
-        }
-    }
-}
 
 /// Where a result's `INSERT`s write. With no relation they say `table_name`
 /// and leave the naming to whoever runs them; with no columns they write each
@@ -127,6 +61,20 @@ impl InsertTarget {
             relation: Some((edit.schema.clone(), edit.table.clone())),
             columns: Some(names.zip(edit.columns.iter().cloned()).collect()),
             ..Self::default()
+        }
+    }
+
+    /// Whether a result of `engine` has somewhere to be inserted into: any SQL
+    /// result, which falls back to `table_name`; a MongoDB result of one
+    /// collection; a Redis result of a key of a type that takes rows.
+    pub fn takes_inserts(&self, engine: Engine) -> bool {
+        match engine.syntax() {
+            Syntax::Sql => true,
+            Syntax::Mongo => self.relation.is_some(),
+            Syntax::Redis => self
+                .relation
+                .as_ref()
+                .is_some_and(|(schema, _)| format::redis_takes_rows(schema)),
         }
     }
 
@@ -239,88 +187,7 @@ impl Inserts {
     }
 }
 
-/// How "Copy Rows As" writes the rows it copies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-pub enum RowsAs {
-    Text,
-    Csv,
-    CsvWithHeader,
-    Json,
-    InsertSql,
-}
-
-impl RowsAs {
-    pub const ALL: [RowsAs; 5] = [
-        RowsAs::Text,
-        RowsAs::Csv,
-        RowsAs::CsvWithHeader,
-        RowsAs::Json,
-        RowsAs::InsertSql,
-    ];
-
-    /// Whether the menu offers this shape for rows read from `engine`. An
-    /// `INSERT` only means something to a server that reads SQL.
-    pub fn offered_on(self, engine: Engine) -> bool {
-        match self {
-            RowsAs::Text | RowsAs::Csv | RowsAs::CsvWithHeader | RowsAs::Json => true,
-            RowsAs::InsertSql => engine.syntax() == Syntax::Sql,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            RowsAs::Text => "Text",
-            RowsAs::Csv => "CSV",
-            RowsAs::CsvWithHeader => "CSV with Header",
-            RowsAs::Json => "JSON",
-            RowsAs::InsertSql => "INSERT SQL",
-        }
-    }
-}
-
-/// The rows of `result` as clipboard text. `edit` is where the rows came
-/// from, for `INSERT` to name. Nothing here runs: it is text, and the
-/// statement is the user's to run or not.
-pub fn render_rows_as(
-    kind: RowsAs,
-    engine: Engine,
-    edit: Option<&EditTarget>,
-    result: &QueryResult,
-) -> String {
-    match kind {
-        RowsAs::Text => result
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|cell| cell.unwrap_or("NULL"))
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        RowsAs::CsvWithHeader => render_delimited(',', &result.columns, &result.rows),
-        RowsAs::Csv => {
-            let header = render_delimited(',', &result.columns, &[]);
-            render_delimited(',', &result.columns, &result.rows)[header.len()..].to_string()
-        }
-        RowsAs::Json => render(Format::Json, result),
-        RowsAs::InsertSql => {
-            let target = edit
-                .map(|edit| InsertTarget::read_from(edit, &result.columns))
-                .unwrap_or_default();
-            let inserts = Inserts::new(engine, &target, &result.columns);
-            result
-                .rows
-                .iter()
-                .map(|row| inserts.statement(row))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-    }
-}
-
-/// One value of an `INSERT … VALUES` row, as `render_rows_as`'s `InsertSql`
+/// One value of an `INSERT … VALUES` row, as a copy as INSERTs
 /// writes it: what the engine says of a value its driver rendered
 /// ([`Engine::fetched_literal`]), a number bare, a fetched binary value in the
 /// engine's own literal (`0xAB`, `x'AB'`) bare, and everything else through
@@ -382,28 +249,12 @@ fn is_bare_binary_literal(value: &str) -> bool {
             && value.ends_with('\''))
 }
 
-pub fn render(format: Format, result: &QueryResult) -> String {
-    render_rows(format, &result.columns, &result.rows, &result.cell_types)
-}
-
-/// `render` over some of a result's rows, under all of its columns: a copied
-/// row carries the header an exported file would. `cell_types` is
-/// [`QueryResult::cell_types`] for those rows.
-pub fn render_rows(
-    format: Format,
-    columns: &[Column],
-    rows: &[Row],
-    cell_types: &[Vec<&str>],
-) -> String {
-    rendered(Writer::new(Vec::new(), format, columns), rows, cell_types)
-}
-
 /// Bumped whenever [`CopiedRows`] changes shape. A paste reads only the
 /// version it knows, and falls back to the text for any other.
 pub const COPIED_ROWS_VERSION: u32 = 2;
 
 /// What a copy of rows carries on the clipboard beside its text, for a paste
-/// back into DBDelve: the same rows as [`Format::Json`] writes them, which
+/// back into DBDelve: the same rows as [`ExportFormat::Json`] writes them, which
 /// Import Rows reads as it reads a JSON file. No shape of the text keeps a
 /// NULL apart from both an empty string and the word `NULL`, and some carry
 /// no column names at all. `types` is [`QueryResult::cell_types`], which a
@@ -459,8 +310,9 @@ impl<'a> CopiedRows<'a> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_delimited(delimiter: char, columns: &[Column], rows: &[Row]) -> String {
-    let writer = Writer::with_shape(Vec::new(), Shape::Delimited(delimiter), columns);
+    let writer = Writer::with_shape(Vec::new(), Shape::Delimited(delimiter, true), columns);
     rendered(writer, rows, &[])
 }
 
@@ -472,6 +324,22 @@ fn rendered(writer: io::Result<Writer<Vec<u8>>>, rows: &[Row], cell_types: &[Vec
         })
         .expect("writing to memory never fails");
     String::from_utf8(written).expect("every piece written is a str")
+}
+
+/// [`rendered`] for text a writer can refuse to write: a MongoDB document with
+/// a field MongoDB would read as an operator, or a Redis row no command holds.
+fn rendered_with(
+    writer: io::Result<Writer<Vec<u8>>>,
+    rows: &[Row],
+    cell_types: &[Vec<&str>],
+) -> Result<String, String> {
+    let written = writer
+        .and_then(|mut writer| {
+            writer.rows(rows, cell_types)?;
+            writer.finish()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(String::from_utf8(written).expect("every piece written is a str"))
 }
 
 pub(crate) fn csv_field(delimiter: char, value: &str) -> String {
@@ -500,11 +368,32 @@ pub struct Writer<W: Write> {
 }
 
 enum Shape {
-    Delimited(char),
+    /// The delimiter, and whether the columns are named first.
+    Delimited(char, bool),
     /// Each column's key, already spelled as a JSON string, and the spacing
     /// between the pieces.
     Json(Vec<String>, &'static JsonLayout),
     Inserts(Inserts),
+    MongoInserts {
+        collection: String,
+        names: Vec<String>,
+    },
+    RedisInserts {
+        schema: String,
+        key: String,
+        names: Vec<String>,
+    },
+    OneRow {
+        engine: Engine,
+        columns: Vec<Column>,
+    },
+    /// A table with no padding: all a file can write without knowing every row
+    /// before the first.
+    Markdown {
+        columns: usize,
+    },
+    /// A padded table, whose rows wait in a temporary file for their widths.
+    Table(Box<TableSpool>),
 }
 
 struct JsonLayout {
@@ -552,18 +441,243 @@ impl Shape {
     }
 }
 
-impl<W: Write> Writer<W> {
-    pub fn new(out: W, format: Format, columns: &[Column]) -> io::Result<Self> {
-        let shape = match format {
-            Format::Csv => Shape::Delimited(','),
-            Format::Tsv => Shape::Delimited('\t'),
-            Format::Json => Shape::json(columns, &PRETTY_JSON),
+/// The rows of a padded table, one line each of escaped cells between tabs
+/// (an escaped cell holds neither a tab nor a line break), written to a file
+/// of their own while the widest cell of each column is measured. The file is
+/// removed whenever this is dropped: written, failed or cancelled.
+struct TableSpool {
+    format: ExportFormat,
+    names: Vec<String>,
+    numeric: Vec<bool>,
+    widths: Vec<usize>,
+    directory: Option<PathBuf>,
+    file: Option<Spool>,
+}
+
+struct Spool {
+    path: PathBuf,
+    out: BufWriter<File>,
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Spool {
+    /// A new file in `directory` that nothing else writes.
+    fn create(directory: &Path) -> io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let path = directory.join(format!(
+                ".dbdelve-{}-{}.table",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        out: BufWriter::new(file),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn formatting(_: std::fmt::Error) -> io::Error {
+    io::Error::other("a table line did not format")
+}
+
+impl TableSpool {
+    fn new(format: ExportFormat, engine: Engine, columns: &[Column]) -> io::Result<Self> {
+        let names = columns
+            .iter()
+            .map(|column| format.cell_within(&column.name, usize::MAX))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(formatting)?;
+        Ok(Self {
+            format,
+            widths: names.iter().map(|name| name.width()).collect(),
+            numeric: ExportFormat::numeric_columns(engine, columns),
+            names,
+            directory: None,
+            file: None,
+        })
+    }
+
+    fn rows(&mut self, rows: &[Row], cell_types: &[Vec<&str>]) -> io::Result<()> {
+        if self.names.is_empty() {
+            return Ok(());
+        }
+        for (row_ix, row) in rows.iter().enumerate() {
+            let mut line = String::new();
+            for (col_ix, width) in self.widths.iter_mut().enumerate() {
+                let absent =
+                    cell_types.get(row_ix).and_then(|types| types.get(col_ix)) == Some(&MISSING);
+                let value = match absent {
+                    true => "",
+                    false => row.get(col_ix).unwrap_or("NULL"),
+                };
+                let cell = self
+                    .format
+                    .cell_within(value, usize::MAX)
+                    .map_err(formatting)?;
+                *width = (*width).max(cell.width());
+                if col_ix > 0 {
+                    line.push('\t');
+                }
+                line.push_str(&cell);
+            }
+            line.push('\n');
+            if self.file.is_none() {
+                let directory = self.directory.clone().unwrap_or_else(std::env::temp_dir);
+                self.file = Some(Spool::create(&directory)?);
+            }
+            let file = self.file.as_mut().expect("made above");
+            file.out.write_all(line.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The second pass: the table, padded to the widths the first measured.
+    /// Asks `stop` before each spooled row, so a Cancel during this pass
+    /// stops it rather than waiting for the rest of the table.
+    fn finish(&mut self, out: &mut impl Write, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        if self.names.is_empty() {
+            return Ok(());
+        }
+        let format = self.format;
+        let (widths, numeric) = (&self.widths, &self.numeric);
+        let mut line = TableText::unbounded();
+        let put = |out: &mut dyn Write, line: &mut TableText| -> io::Result<()> {
+            line.text.push('\n');
+            out.write_all(line.text.as_bytes())?;
+            line.text.clear();
+            Ok(())
         };
-        Self::with_shape(out, shape, columns)
+        if format != ExportFormat::Markdown {
+            format
+                .border(&mut line, widths, false, false)
+                .map_err(formatting)?;
+            put(out, &mut line)?;
+        }
+        format
+            .escaped_line(
+                &mut line,
+                widths,
+                numeric,
+                true,
+                self.names.iter().map(String::as_str),
+            )
+            .map_err(formatting)?;
+        put(out, &mut line)?;
+        format
+            .border(&mut line, widths, true, false)
+            .map_err(formatting)?;
+        put(out, &mut line)?;
+        if let Some(mut file) = self.file.take() {
+            file.out.flush()?;
+            let reader = BufReader::new(File::open(&file.path)?);
+            for text in reader.lines() {
+                if stop() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let text = text?;
+                format
+                    .escaped_line(&mut line, widths, numeric, false, text.split('\t'))
+                    .map_err(formatting)?;
+                put(out, &mut line)?;
+            }
+        }
+        format
+            .border(&mut line, widths, false, true)
+            .map_err(formatting)?;
+        put(out, &mut line)
+    }
+}
+
+impl<W: Write> Writer<W> {
+    /// The writer of `format` for a result of `engine` with these `columns`.
+    /// `format` is taken as it is: [`ExportFormat::effective`] is the caller's
+    /// to ask first.
+    fn of(
+        out: W,
+        format: ExportFormat,
+        engine: Engine,
+        target: &InsertTarget,
+        columns: &[Column],
+        header: bool,
+    ) -> io::Result<Self> {
+        let names = || columns.iter().map(|column| column.name.clone()).collect();
+        let shape = match format {
+            ExportFormat::Tsv => Shape::Delimited('\t', header),
+            ExportFormat::Csv => Shape::Delimited(',', header),
+            ExportFormat::Json => Shape::json(columns, &PRETTY_JSON),
+            ExportFormat::Inserts => match (engine.syntax(), &target.relation) {
+                (Syntax::Mongo, relation) => Shape::MongoInserts {
+                    collection: relation
+                        .as_ref()
+                        .map(|(_, table)| table.clone())
+                        .unwrap_or_default(),
+                    names: names(),
+                },
+                (Syntax::Redis, relation) => {
+                    let (schema, key) = relation.clone().unwrap_or_default();
+                    Shape::RedisInserts {
+                        schema,
+                        key,
+                        names: names(),
+                    }
+                }
+                (Syntax::Sql, _) => Shape::Inserts(Inserts::new(engine, target, columns)),
+            },
+            ExportFormat::OneRow => Shape::OneRow {
+                engine,
+                columns: columns.to_vec(),
+            },
+            ExportFormat::Markdown => Shape::Markdown {
+                columns: columns.len(),
+            },
+            ExportFormat::UnicodeTable | ExportFormat::AsciiTable => {
+                Shape::Table(Box::new(TableSpool::new(format, engine, columns)?))
+            }
+        };
+        let mut writer = Self::with_shape(out, shape, columns)?;
+        if format == ExportFormat::Markdown && !columns.is_empty() {
+            let numeric = ExportFormat::numeric_columns(engine, columns);
+            let header: Vec<String> = columns
+                .iter()
+                .map(|column| format.cell_within(&column.name, usize::MAX))
+                .collect::<Result<_, _>>()
+                .map_err(formatting)?;
+            let line = ExportFormat::unpadded_line(header.iter().map(String::as_str));
+            writeln!(writer.out, "{line}")?;
+            writeln!(writer.out, "{}", ExportFormat::unpadded_rule(&numeric))?;
+        }
+        Ok(writer)
+    }
+
+    /// Where a padded table keeps its rows while their widths are measured:
+    /// beside the file it will be written to, which is where space was found
+    /// for it. Without this the system's own.
+    pub fn spooling_in(mut self, directory: &Path) -> Self {
+        if let Shape::Table(table) = &mut self.shape {
+            table.directory = Some(directory.to_path_buf());
+        }
+        self
     }
 
     fn with_shape(mut out: W, shape: Shape, columns: &[Column]) -> io::Result<Self> {
-        if let Shape::Delimited(delimiter) = shape {
+        if let Shape::Delimited(delimiter, true) = shape {
             for (index, column) in columns.iter().enumerate() {
                 if index > 0 {
                     write_char(&mut out, delimiter)?;
@@ -583,8 +697,14 @@ impl<W: Write> Writer<W> {
     /// where every column is typed whole.
     pub fn rows(&mut self, rows: &[Row], cell_types: &[Vec<&str>]) -> io::Result<()> {
         let out = &mut self.out;
-        match &self.shape {
-            Shape::Delimited(delimiter) => {
+        let missing = |row_ix: usize, col_ix: usize| {
+            cell_types
+                .get(row_ix)
+                .and_then(|types| types.get(col_ix))
+                .is_some_and(|tag| *tag == MISSING)
+        };
+        match &mut self.shape {
+            Shape::Delimited(delimiter, _) => {
                 for row in rows {
                     for (index, cell) in row.iter().enumerate() {
                         if index > 0 {
@@ -613,10 +733,9 @@ impl<W: Write> Writer<W> {
                         0 => layout.first_row,
                         _ => layout.next_row,
                     })?;
-                    let types = cell_types.get(row_ix);
                     let mut fields = 0;
                     for (col_ix, (key, cell)) in keys.iter().zip(row.iter()).enumerate() {
-                        if types.and_then(|types| types.get(col_ix)) == Some(&MISSING) {
+                        if missing(row_ix, col_ix) {
                             continue;
                         }
                         out.write_all(match fields {
@@ -648,12 +767,155 @@ impl<W: Write> Writer<W> {
                     self.written += 1;
                 }
             }
+            // One call writes its rows as one `insertMany`, or one `insertOne`
+            // for a lone row: a file fed in chunks holds a call to each.
+            Shape::MongoInserts { collection, names } => {
+                let batch: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(row_ix, row)| {
+                        let mut fields = Vec::with_capacity(names.len());
+                        let mut types = Vec::new();
+                        for (col_ix, name) in names.iter().enumerate() {
+                            if missing(row_ix, col_ix) {
+                                continue;
+                            }
+                            fields.push((name.as_str(), row.get(col_ix)));
+                            if let Some(tag) =
+                                cell_types.get(row_ix).and_then(|types| types.get(col_ix))
+                            {
+                                types.push((name.clone(), (*tag).to_string()));
+                            }
+                        }
+                        (fields, types)
+                    })
+                    .collect();
+                if !batch.is_empty() {
+                    let text = crate::mql::insert_result_rows(collection, &batch)
+                        .map_err(io::Error::other)?;
+                    out.write_all(text.as_bytes())?;
+                    out.write_all(b"\n")?;
+                    self.written += batch.len();
+                }
+            }
+            Shape::RedisInserts { schema, key, names } => {
+                for (row_ix, row) in rows.iter().enumerate() {
+                    let tags: Vec<(&str, &str)> = cell_types
+                        .get(row_ix)
+                        .map(|types| {
+                            names
+                                .iter()
+                                .zip(types)
+                                .map(|(name, tag)| (name.as_str(), *tag))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let fields: Vec<(&str, Option<&str>)> = names
+                        .iter()
+                        .enumerate()
+                        // A list's index is wherever `RPUSH` puts the item.
+                        .filter(|(_, name)| {
+                            !(schema == crate::redis_cmd::edit::LIST && *name == "index")
+                        })
+                        .map(|(col_ix, name)| (name.as_str(), row.get(col_ix)))
+                        .collect();
+                    let command =
+                        crate::redis_cmd::edit::insert_fetched_row(schema, key, &fields, &tags)
+                            .map_err(io::Error::other)?;
+                    out.write_all(command.as_bytes())?;
+                    out.write_all(b"\n")?;
+                    self.written += 1;
+                }
+            }
+            Shape::OneRow { engine, columns } => {
+                for (row_ix, row) in rows.iter().enumerate() {
+                    for (col_ix, cell) in row.iter().enumerate() {
+                        if missing(row_ix, col_ix) {
+                            continue;
+                        }
+                        if self.written > 0 {
+                            out.write_all(b", ")?;
+                        }
+                        let literal = match engine.syntax() {
+                            Syntax::Sql => match columns.get(col_ix) {
+                                Some(column) => insert_literal(*engine, cell, column),
+                                None => cell.map_or_else(
+                                    || "NULL".to_string(),
+                                    |value| engine.quote_value(value, None),
+                                ),
+                            },
+                            Syntax::Mongo => cell.map_or_else(
+                                || "null".to_string(),
+                                |value| {
+                                    let tag = cell_types
+                                        .get(row_ix)
+                                        .and_then(|types| types.get(col_ix))
+                                        .copied();
+                                    crate::mql::shell_literal(value, tag)
+                                },
+                            ),
+                            // Redis's own quoting, so the list pastes into a
+                            // command, and bytes the driver spelled stay so.
+                            Syntax::Redis => cell.map_or_else(
+                                || "NULL".to_string(),
+                                |value| {
+                                    let tag = cell_types
+                                        .get(row_ix)
+                                        .and_then(|types| types.get(col_ix))
+                                        .copied()
+                                        .unwrap_or_default();
+                                    let name = columns
+                                        .get(col_ix)
+                                        .map_or("", |column| column.name.as_str());
+                                    crate::redis_cmd::edit::fetched_word(
+                                        &[(name, tag)],
+                                        name,
+                                        value,
+                                    )
+                                    .unwrap_or_else(|| crate::redis_cmd::double_quoted(value))
+                                },
+                            ),
+                        };
+                        out.write_all(literal.as_bytes())?;
+                        self.written += 1;
+                    }
+                }
+            }
+            Shape::Markdown { columns } => {
+                for (row_ix, row) in rows.iter().enumerate() {
+                    let mut cells = Vec::with_capacity(*columns);
+                    for col_ix in 0..*columns {
+                        let value = match missing(row_ix, col_ix) {
+                            true => "",
+                            false => row.get(col_ix).unwrap_or("NULL"),
+                        };
+                        cells.push(
+                            ExportFormat::Markdown
+                                .cell_within(value, usize::MAX)
+                                .map_err(formatting)?,
+                        );
+                    }
+                    let line = ExportFormat::unpadded_line(cells.iter().map(String::as_str));
+                    writeln!(out, "{line}")?;
+                    self.written += 1;
+                }
+            }
+            Shape::Table(table) => {
+                table.rows(rows, cell_types)?;
+                self.written += rows.len();
+            }
         }
         Ok(())
     }
 
-    pub fn finish(mut self) -> io::Result<W> {
-        match &self.shape {
+    pub fn finish(self) -> io::Result<W> {
+        self.finish_unless(&|| false)
+    }
+
+    /// [`Self::finish`], ended early with [`io::ErrorKind::Interrupted`] once
+    /// `stop` says so: a padded table's second pass rereads every row.
+    pub fn finish_unless(mut self, stop: &dyn Fn() -> bool) -> io::Result<W> {
+        match &mut self.shape {
             Shape::Json(_, layout) => self.out.write_all(match self.written {
                 0 => layout.empty,
                 _ => layout.close,
@@ -662,7 +924,8 @@ impl<W: Write> Writer<W> {
                 around: Some((_, after)),
                 ..
             }) if self.written > 0 => self.out.write_all(after.as_bytes())?,
-            Shape::Delimited(_) | Shape::Inserts(_) => {}
+            Shape::Table(table) => table.finish(&mut self.out, stop)?,
+            _ => {}
         }
         self.out.flush()?;
         Ok(self.out)
@@ -720,7 +983,67 @@ fn json_keys(columns: &[Column]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::rows;
+    use crate::db::{QueryResult, rows};
+    use ExportFormat as Format;
+
+    fn render(format: Format, result: &QueryResult) -> String {
+        format
+            .render(Engine::Postgres, &InsertTarget::default(), result)
+            .unwrap()
+    }
+
+    fn render_rows(
+        format: Format,
+        columns: &[Column],
+        rows: &[Row],
+        cell_types: &[Vec<&str>],
+    ) -> String {
+        format
+            .render_rows(
+                Engine::Postgres,
+                &InsertTarget::default(),
+                columns,
+                rows,
+                cell_types,
+                true,
+            )
+            .unwrap()
+    }
+
+    /// What "Copy Rows As" writes, as `kind` spells it for rows read from
+    /// `edit`.
+    fn render_rows_as(
+        kind: FixedCopy,
+        engine: Engine,
+        edit: Option<&EditTarget>,
+        result: &QueryResult,
+    ) -> String {
+        let (format, header) = kind.format();
+        let target = edit
+            .map(|edit| InsertTarget::read_from(edit, &result.columns))
+            .unwrap_or_default();
+        format
+            .render_rows(
+                engine,
+                &target,
+                &result.columns,
+                &result.rows,
+                &result.cell_types,
+                header,
+            )
+            .unwrap()
+    }
+
+    fn writer(
+        format: Format,
+        engine: Engine,
+        target: &InsertTarget,
+        columns: &[Column],
+    ) -> Writer<Vec<u8>> {
+        format
+            .writer(Vec::new(), engine, target, columns, true)
+            .unwrap()
+    }
 
     fn column(name: &str) -> Column {
         Column {
@@ -761,16 +1084,16 @@ mod tests {
         let edit = edit_target(&["id", "note"]);
         let as_ = |kind| render_rows_as(kind, Engine::Postgres, Some(&edit), &result);
 
-        assert_eq!(as_(RowsAs::Text), "7\tit's\n8\tNULL");
-        assert_eq!(as_(RowsAs::Csv), "7,it's\n8,\n");
-        assert_eq!(as_(RowsAs::CsvWithHeader), "id,note\n7,it's\n8,\n");
+        assert_eq!(as_(FixedCopy::Text), "7\tit's\n8\t\n");
+        assert_eq!(as_(FixedCopy::Csv), "7,it's\n8,\n");
+        assert_eq!(as_(FixedCopy::CsvWithHeader), "id,note\n7,it's\n8,\n");
         assert_eq!(
-            as_(RowsAs::InsertSql),
+            as_(FixedCopy::InsertSql),
             "INSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (7, 'it''s');\n\
-             INSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (8, NULL);"
+             INSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (8, NULL);\n"
         );
         assert!(
-            render_rows_as(RowsAs::InsertSql, Engine::Postgres, None, &result)
+            render_rows_as(FixedCopy::InsertSql, Engine::Postgres, None, &result)
                 .contains("INTO table_name ")
         );
     }
@@ -801,8 +1124,8 @@ mod tests {
         };
 
         assert_eq!(
-            render_rows_as(RowsAs::InsertSql, Engine::Postgres, Some(&edit), &result),
-            "INSERT INTO \"public\".\"accounts\" (\"id\") VALUES (7);"
+            render_rows_as(FixedCopy::InsertSql, Engine::Postgres, Some(&edit), &result),
+            "INSERT INTO \"public\".\"accounts\" (\"id\") VALUES (7);\n"
         );
     }
 
@@ -823,8 +1146,8 @@ mod tests {
         let edit = edit_target(&["data"]);
 
         assert_eq!(
-            render_rows_as(RowsAs::InsertSql, Engine::MySql, Some(&edit), &result),
-            "INSERT INTO `public`.`notes` (`data`) VALUES (0xABCD);"
+            render_rows_as(FixedCopy::InsertSql, Engine::MySql, Some(&edit), &result),
+            "INSERT INTO `public`.`notes` (`data`) VALUES (0xABCD);\n"
         );
 
         let result = QueryResult {
@@ -836,8 +1159,8 @@ mod tests {
             ..QueryResult::default()
         };
         assert_eq!(
-            render_rows_as(RowsAs::InsertSql, Engine::Sqlite, Some(&edit), &result),
-            "INSERT INTO \"public\".\"notes\" (\"data\") VALUES (x'ABCD');"
+            render_rows_as(FixedCopy::InsertSql, Engine::Sqlite, Some(&edit), &result),
+            "INSERT INTO \"public\".\"notes\" (\"data\") VALUES (x'ABCD');\n"
         );
     }
 
@@ -956,7 +1279,7 @@ mod tests {
         let expected = serde_json::json!([{ "phone": null }]);
         for text in [
             render(Format::Json, &result),
-            render_rows_as(RowsAs::Json, Engine::MongoDb, None, &result),
+            render_rows_as(FixedCopy::Json, Engine::MongoDb, None, &result),
         ] {
             let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed, expected, "{text}");
@@ -964,9 +1287,7 @@ mod tests {
     }
 
     fn inserts_file(target: &InsertTarget, result: &QueryResult) -> String {
-        let mut writer = FileAs::Inserts
-            .writer(Vec::new(), Engine::Postgres, target, &result.columns)
-            .unwrap();
+        let mut writer = writer(Format::Inserts, Engine::Postgres, target, &result.columns);
         writer.rows(&result.rows, &[]).unwrap();
         String::from_utf8(writer.finish().unwrap()).unwrap()
     }
@@ -1011,9 +1332,7 @@ mod tests {
 
     fn file_of(engine: Engine, target: &InsertTarget, rows_written: &[Row]) -> String {
         let columns = [column("id"), column("note"), column("twice")];
-        let mut writer = FileAs::Inserts
-            .writer(Vec::new(), engine, target, &columns)
-            .unwrap();
+        let mut writer = writer(Format::Inserts, engine, target, &columns);
         for row in rows_written {
             writer.rows(std::slice::from_ref(row), &[]).unwrap();
         }
@@ -1178,14 +1497,12 @@ mod tests {
             .knowing(engine, &[definition("seq", "int", numbered)])
         };
         let file = |engine, numbered| {
-            let mut writer = FileAs::Inserts
-                .writer(
-                    Vec::new(),
-                    engine,
-                    &target(engine, numbered),
-                    &result.columns,
-                )
-                .unwrap();
+            let mut writer = writer(
+                Format::Inserts,
+                engine,
+                &target(engine, numbered),
+                &result.columns,
+            );
             writer.rows(&result.rows, &[]).unwrap();
             String::from_utf8(writer.finish().unwrap()).unwrap()
         };
@@ -1244,23 +1561,426 @@ mod tests {
     }
 
     #[test]
-    fn dot_sql_writes_inserts_only_where_the_server_reads_sql() {
-        let path = Path::new("rows.SQL");
-        assert_eq!(FileAs::for_path(path, Engine::Postgres), FileAs::Inserts);
-        for engine in [Engine::MongoDb, Engine::Redis] {
-            assert_eq!(FileAs::for_path(path, engine), FileAs::Rows(Format::Csv));
-        }
+    fn inserts_are_offered_where_there_is_somewhere_to_insert() {
+        let none = InsertTarget::default();
+        let table = InsertTarget {
+            relation: Some(("main".into(), "t".into())),
+            ..InsertTarget::default()
+        };
+        let key = |schema: &str| InsertTarget {
+            relation: Some((schema.into(), "k".into())),
+            ..InsertTarget::default()
+        };
+        // A SQL result with no table inserts into `table_name`.
+        assert!(Format::Inserts.offered_on(Engine::Postgres, &none));
+        assert!(!Format::Inserts.offered_on(Engine::MongoDb, &none));
+        assert!(Format::Inserts.offered_on(Engine::MongoDb, &table));
+        assert!(!Format::Inserts.offered_on(Engine::Redis, &none));
+        assert!(!Format::Inserts.offered_on(Engine::Redis, &key("string")));
+        assert!(Format::Inserts.offered_on(Engine::Redis, &key("hash")));
+        assert!(Format::Csv.offered_on(Engine::Redis, &none));
+        // The tab keeps INSERTs, and a result with no target writes TSV.
+        assert_eq!(Format::Inserts.effective(Engine::Redis, &none), Format::Tsv);
         assert_eq!(
-            FileAs::for_path(Path::new("rows.json"), Engine::Postgres),
-            FileAs::Rows(Format::Json)
+            Format::Inserts.effective(Engine::Redis, &key("list")),
+            Format::Inserts
         );
     }
 
     #[test]
+    fn a_redis_keys_result_falls_back_to_tsv() {
+        let result = QueryResult {
+            columns: vec![column("key"), column("type")],
+            rows: rows(vec![vec![Some("user:1".into()), Some("hash".into())]]),
+            ..QueryResult::default()
+        };
+        assert_eq!(
+            Format::Inserts
+                .render(Engine::Redis, &InsertTarget::default(), &result)
+                .unwrap(),
+            "key\ttype\nuser:1\thash\n"
+        );
+    }
+
+    #[test]
+    fn mongodb_inserts_follow_the_insert_form() {
+        let columns = vec![column("_id"), column("name")];
+        let two = rows(vec![
+            vec![Some("1".into()), Some("Ana".into())],
+            vec![Some("2".into()), None],
+        ]);
+        let types = vec![vec!["int", "string"], vec!["int", "null"]];
+        let target = InsertTarget {
+            relation: Some(("app".into(), "people".into())),
+            ..InsertTarget::default()
+        };
+        let one = Format::Inserts
+            .render_rows(
+                Engine::MongoDb,
+                &target,
+                &columns,
+                &two[..1],
+                &types[..1],
+                true,
+            )
+            .unwrap();
+        let form = crate::mql::insert_row(
+            "people",
+            &[("_id", Some("1")), ("name", Some("Ana"))],
+            &[
+                ("_id".into(), "int".into()),
+                ("name".into(), "string".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(one, format!("{form}\n"));
+        let many = Format::Inserts
+            .render_rows(Engine::MongoDb, &target, &columns, &two, &types, true)
+            .unwrap();
+        assert!(
+            many.starts_with("db.getCollection(\"people\").insertMany([{"),
+            "{many}"
+        );
+        assert!(many.contains("\"name\": null"), "{many}");
+        assert!(crate::mql::is_generated_write(many.trim_end()));
+    }
+
+    #[test]
+    fn redis_inserts_follow_the_insert_form() {
+        let columns = vec![column("field"), column("value")];
+        let hash = rows(vec![vec![Some("a".into()), Some("1".into())]]);
+        let target = |schema: &str| InsertTarget {
+            relation: Some((schema.into(), "h".into())),
+            ..InsertTarget::default()
+        };
+        let text = Format::Inserts
+            .render_rows(Engine::Redis, &target("hash"), &columns, &hash, &[], true)
+            .unwrap();
+        let form = crate::redis_cmd::edit::insert_row(
+            "hash",
+            "h",
+            &[("field", Some("a")), ("value", Some("1"))],
+        )
+        .unwrap();
+        assert_eq!(text, format!("{form}\n"));
+        assert!(text.starts_with("HSETNX "), "{text}");
+
+        // An item the driver read as bytes goes back as those bytes, not as
+        // the text of their spelling.
+        let items = vec![column("index"), column("value")];
+        let binary = rows(vec![vec![Some("0".into()), Some("\"\\xff\"".into())]]);
+        let tags = [vec![
+            crate::redis_cmd::edit::INTEGER,
+            crate::redis_cmd::edit::BYTES,
+        ]];
+        assert_eq!(
+            Format::Inserts
+                .render_rows(Engine::Redis, &target("list"), &items, &binary, &tags, true)
+                .unwrap(),
+            "RPUSH h \"\\xff\"\n"
+        );
+
+        let items = vec![column("index"), column("value")];
+        let list = rows(vec![vec![Some("0".into()), Some("x y".into())]]);
+        assert_eq!(
+            Format::Inserts
+                .render_rows(Engine::Redis, &target("list"), &items, &list, &[], true)
+                .unwrap(),
+            "RPUSH h \"x y\"\n"
+        );
+        let members = vec![column("member"), column("score")];
+        let zset = rows(vec![vec![Some("m".into()), Some("1.5".into())]]);
+        assert_eq!(
+            Format::Inserts
+                .render_rows(Engine::Redis, &target("zset"), &members, &zset, &[], true)
+                .unwrap(),
+            "ZADD h NX 1.5 m\n"
+        );
+        let one = vec![column("member")];
+        let set = rows(vec![vec![Some("m".into())]]);
+        assert_eq!(
+            Format::Inserts
+                .render_rows(Engine::Redis, &target("set"), &one, &set, &[], true)
+                .unwrap(),
+            "SADD h m\n"
+        );
+    }
+
+    #[test]
+    fn one_row_writes_every_value_as_the_engines_literal() {
+        let columns = vec![
+            Column {
+                name: "id".into(),
+                data_type: Some("int4".into()),
+            },
+            Column {
+                name: "name".into(),
+                data_type: Some("text".into()),
+            },
+            Column {
+                name: "year".into(),
+                data_type: Some("int4".into()),
+            },
+        ];
+        let people = rows(vec![
+            vec![Some("1".into()), Some("Ana".into()), Some("1990".into())],
+            vec![Some("2".into()), Some("Andrea".into()), Some("1996".into())],
+        ]);
+        let text = |engine, rows: &[Row]| {
+            Format::OneRow
+                .render_rows(engine, &InsertTarget::default(), &columns, rows, &[], true)
+                .unwrap()
+        };
+        assert_eq!(
+            text(Engine::Postgres, &people),
+            "1, 'Ana', 1990, 2, 'Andrea', 1996"
+        );
+        let nulls = rows(vec![vec![Some("1".into()), None, Some("5".into())]]);
+        assert_eq!(text(Engine::Postgres, &nulls), "1, NULL, 5");
+        assert_eq!(text(Engine::MongoDb, &nulls), "1, null, 5");
+        assert_eq!(
+            text(Engine::Redis, &people),
+            "\"1\", \"Ana\", \"1990\", \"2\", \"Andrea\", \"1996\""
+        );
+        // Redis's own escapes, and bytes the driver spelled kept as spelled.
+        let one = vec![column("v")];
+        let redis = |values: Vec<Option<String>>, tags: Vec<Vec<&str>>| {
+            let values = rows(values.into_iter().map(|value| vec![value]).collect());
+            Format::OneRow
+                .render_rows(
+                    Engine::Redis,
+                    &InsertTarget::default(),
+                    &one,
+                    &values,
+                    &tags,
+                    true,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            redis(
+                vec![Some("a\u{1}b".into()), Some("\"\\xff\"".into())],
+                vec![vec!["string"], vec![crate::redis_cmd::edit::BYTES]],
+            ),
+            "\"a\\x01b\", \"\\xff\""
+        );
+        // One line however it is handed over.
+        let mut writer = writer(
+            Format::OneRow,
+            Engine::Postgres,
+            &InsertTarget::default(),
+            &columns,
+        );
+        writer.rows(&people[..1], &[]).unwrap();
+        writer.rows(&people[1..], &[]).unwrap();
+        assert_eq!(
+            String::from_utf8(writer.finish().unwrap()).unwrap(),
+            "1, 'Ana', 1990, 2, 'Andrea', 1996"
+        );
+        assert!(!Format::OneRow.has_header(true));
+    }
+
+    #[test]
+    fn a_header_is_a_choice_of_tsv_and_csv_alone() {
+        let result = QueryResult {
+            columns: vec![column("a")],
+            rows: rows(vec![vec![Some("1".into())]]),
+            ..QueryResult::default()
+        };
+        let text = |format: Format, header| {
+            format
+                .render_rows(
+                    Engine::Postgres,
+                    &InsertTarget::default(),
+                    &result.columns,
+                    &result.rows,
+                    &[],
+                    header,
+                )
+                .unwrap()
+        };
+        assert_eq!(text(Format::Tsv, true), "a\n1\n");
+        assert_eq!(text(Format::Tsv, false), "1\n");
+        assert_eq!(text(Format::Csv, false), "1\n");
+        assert!(Format::Tsv.has_header(true) && !Format::Tsv.has_header(false));
+        assert!(Format::Json.has_header(false) && Format::Markdown.has_header(false));
+    }
+
+    #[test]
+    fn a_file_extension_names_another_format_only_when_it_is_a_known_one() {
+        let path = |name: &str| std::path::PathBuf::from(name);
+        let conflict =
+            |format: Format, engine, name: &str| format.extension_conflict(engine, &path(name));
+        assert_eq!(conflict(Format::Csv, Engine::Postgres, "rows.csv"), None);
+        assert_eq!(conflict(Format::Csv, Engine::Postgres, "rows.CSV"), None);
+        assert_eq!(
+            conflict(Format::Csv, Engine::Postgres, "rows.json"),
+            Some(Format::Json)
+        );
+        assert_eq!(conflict(Format::Csv, Engine::Postgres, "rows.txt"), None);
+        assert_eq!(conflict(Format::Csv, Engine::Postgres, "rows"), None);
+        assert_eq!(
+            conflict(Format::Markdown, Engine::Postgres, "rows.sql"),
+            Some(Format::Inserts)
+        );
+        assert_eq!(
+            conflict(Format::Inserts, Engine::Postgres, "rows.sql"),
+            None
+        );
+        assert_eq!(conflict(Format::Inserts, Engine::MongoDb, "rows.js"), None);
+        assert_eq!(conflict(Format::Inserts, Engine::Redis, "rows.redis"), None);
+        // One format whatever it is spelled, so there is nothing to warn of.
+        assert_eq!(conflict(Format::Inserts, Engine::MongoDb, "rows.sql"), None);
+        assert_eq!(Format::Markdown.extension_on(Engine::Postgres), "md");
+        assert_eq!(Format::Inserts.extension_on(Engine::MongoDb), "js");
+        assert_eq!(Format::Inserts.extension_on(Engine::Redis), "redis");
+    }
+
+    #[test]
+    fn a_markdown_file_streams_without_padding_and_the_boxes_pad_from_a_spool() {
+        let columns = vec![
+            Column {
+                name: "n".into(),
+                data_type: Some("numeric".into()),
+            },
+            column("text"),
+        ];
+        let data = rows(vec![
+            vec![Some("-1.5".into()), Some("a|b".into())],
+            vec![None, Some("漢字".into())],
+        ]);
+        let text = |format: Format, chunks: &[&[Row]]| {
+            let dir = std::env::temp_dir().join(format!("dbdelve-table-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut writer = writer(format, Engine::Postgres, &InsertTarget::default(), &columns)
+                .spooling_in(&dir);
+            for chunk in chunks {
+                writer.rows(chunk, &[]).unwrap();
+            }
+            let text = String::from_utf8(writer.finish().unwrap()).unwrap();
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+            assert!(left.is_empty(), "the spool is removed");
+            std::fs::remove_dir(&dir).unwrap();
+            text
+        };
+        assert_eq!(
+            text(Format::Markdown, &[&data[..1], &data[1..]]),
+            "| n | text |\n| ---: | --- |\n| -1.5 | a\\|b |\n| NULL | 漢字 |\n"
+        );
+        // The same table the clipboard pads, a line break after each line.
+        for format in [Format::UnicodeTable, Format::AsciiTable] {
+            let whole = format
+                .render_rows(
+                    Engine::Postgres,
+                    &InsertTarget::default(),
+                    &columns,
+                    &data,
+                    &[],
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                text(format, &[&data[..1], &data[1..]]),
+                format!("{whole}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_file_past_sixteen_mib_is_written_whole_where_the_clipboard_refuses() {
+        let value = "x".repeat(6 * 1024 * 1024);
+        let columns = vec![column("v")];
+        let data = rows(vec![
+            vec![Some(value.clone())],
+            vec![Some("y".into())],
+            vec![Some(value.clone())],
+            vec![Some(value)],
+        ]);
+        let refused = Format::UnicodeTable.render_rows(
+            Engine::Postgres,
+            &InsertTarget::default(),
+            &columns,
+            &data,
+            &[],
+            true,
+        );
+        assert!(refused.unwrap_err().contains("16 MiB"));
+
+        let dir = std::env::temp_dir().join(format!("dbdelve-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut writer = writer(
+            Format::UnicodeTable,
+            Engine::Postgres,
+            &InsertTarget::default(),
+            &columns,
+        )
+        .spooling_in(&dir);
+        for row in &data {
+            writer.rows(std::slice::from_ref(row), &[]).unwrap();
+        }
+        let text = String::from_utf8(writer.finish().unwrap()).unwrap();
+        assert!(text.len() > COPIED_ROWS_TEXT_LIMIT);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 8);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() == lines[0].chars().count())
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_table_writer_removes_its_spool() {
+        let dir = std::env::temp_dir().join(format!("dbdelve-spool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let columns = vec![column("a")];
+        let mut writer = writer(
+            Format::AsciiTable,
+            Engine::Postgres,
+            &InsertTarget::default(),
+            &columns,
+        )
+        .spooling_in(&dir);
+        writer
+            .rows(&rows(vec![vec![Some("1".into())]]), &[])
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(writer);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancel_stops_the_tables_second_pass_and_removes_its_spool() {
+        let dir = std::env::temp_dir().join(format!("dbdelve-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let columns = vec![column("a")];
+        let mut writer = writer(
+            Format::UnicodeTable,
+            Engine::Postgres,
+            &InsertTarget::default(),
+            &columns,
+        )
+        .spooling_in(&dir);
+        writer
+            .rows(
+                &rows(vec![vec![Some("1".into())], vec![Some("2".into())]]),
+                &[],
+            )
+            .unwrap();
+        let error = writer.finish_unless(&|| true).expect_err("stopped");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn insert_sql_is_offered_only_where_the_server_reads_sql() {
-        assert!(RowsAs::InsertSql.offered_on(Engine::Postgres));
-        assert!(!RowsAs::InsertSql.offered_on(Engine::MongoDb));
-        assert!(RowsAs::Json.offered_on(Engine::MongoDb));
+        assert!(FixedCopy::InsertSql.offered_on(Engine::Postgres));
+        assert!(!FixedCopy::InsertSql.offered_on(Engine::MongoDb));
+        assert!(FixedCopy::Json.offered_on(Engine::MongoDb));
     }
 
     #[test]
@@ -1404,7 +2124,12 @@ mod tests {
                 expected
             );
             // Handed over one row at a time, as an export streams them.
-            let mut writer = Writer::new(Vec::new(), Format::Json, &columns).unwrap();
+            let mut writer = writer(
+                Format::Json,
+                Engine::Postgres,
+                &InsertTarget::default(),
+                &columns,
+            );
             for (row_ix, row) in rows.iter().enumerate() {
                 writer
                     .rows(
@@ -1434,7 +2159,12 @@ mod tests {
             vec![Some("x\"y".into()), None],
             vec![Some(String::new()), Some("line\r\nbreak".into())],
         ]);
-        let mut writer = Writer::new(Vec::new(), Format::Csv, &columns).unwrap();
+        let mut writer = writer(
+            Format::Csv,
+            Engine::Postgres,
+            &InsertTarget::default(),
+            &columns,
+        );
         writer.rows(&rows[..1], &[]).unwrap();
         writer.rows(&rows[1..], &[]).unwrap();
         assert_eq!(
@@ -1463,14 +2193,5 @@ mod tests {
             render(Format::Tsv, &result),
             "a\tb\n\"has\ttab\"\thas,comma\n"
         );
-    }
-
-    #[test]
-    fn for_path_maps_extensions_case_insensitively_and_defaults_to_csv() {
-        assert_eq!(Format::for_path(Path::new("out.json")), Format::Json);
-        assert_eq!(Format::for_path(Path::new("out.JSON")), Format::Json);
-        assert_eq!(Format::for_path(Path::new("out.csv")), Format::Csv);
-        assert_eq!(Format::for_path(Path::new("out.TSV")), Format::Tsv);
-        assert_eq!(Format::for_path(Path::new("out")), Format::Csv);
     }
 }

@@ -1774,15 +1774,76 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(results) = self
-            .profile()
-            .and_then(|profile| profile.session.active_results())
-        else {
+        let format = self.effective_export_format(cx);
+        self.knowing_the_table_then(format == ExportFormat::Inserts, cx, move |workspace, cx| {
+            let Some(results) = workspace
+                .profile()
+                .and_then(|profile| profile.session.active_results())
+            else {
+                return;
+            };
+            let copied = results.read(cx).delegate().copy_as(format);
+            match copied {
+                Some(Ok(item)) => cx.write_to_clipboard(item),
+                Some(Err(message)) => workspace.note(message, cx),
+                None => {}
+            }
+        });
+    }
+
+    /// `then`, once the grid in front knows what the server fills of its
+    /// table, for a copy as INSERTs that leaves those columns out as a file
+    /// export does. Read on a session of its own and off this thread, once per
+    /// grid. A read that fails leaves it unknown and the copy names every
+    /// column. Dropped if another grid came to the front meanwhile.
+    fn knowing_the_table_then(
+        &mut self,
+        inserts: bool,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let engine = self.engine();
+        let relation = self.insert_target(cx).relation;
+        let pending = self.profile().and_then(|profile| {
+            let results = profile.session.active_results()?.clone();
+            let (schema, table) = relation?;
+            let unknown = inserts
+                && engine.syntax() == db::Syntax::Sql
+                && !results.read(cx).delegate().knows_table_fills();
+            unknown.then(|| {
+                let routed = profile.connection_for(profile.session.active);
+                (results, routed, schema, table)
+            })
+        });
+        let Some((results, routed, schema, table)) = pending else {
+            then(self, cx);
             return;
         };
-        if let Some(item) = results.read(cx).delegate().copy() {
-            cx.write_to_clipboard(item);
-        }
+        cx.spawn(async move |workspace, cx| {
+            let structure = spawn_blocking(cx.background_executor(), move || {
+                let (connection, _) = routed.resolve().ok()?;
+                connection.apart().ok()?.structure(&schema, &table).ok()
+            })
+            .await;
+            _ = workspace.update(cx, |workspace, cx| {
+                if let Some(structure) = structure {
+                    let known = InsertTarget::default().knowing(engine, &structure.columns);
+                    results.update(cx, |state, _| {
+                        state
+                            .delegate_mut()
+                            .learn_table_fills(known.computed, known.numbered);
+                    });
+                }
+                let in_front = workspace
+                    .profile()
+                    .and_then(|profile| profile.session.active_results())
+                    == Some(&results);
+                if in_front {
+                    then(workspace, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The active cell's row, whole values under a header, as TSV: what pastes
@@ -1804,7 +1865,16 @@ impl Workspace {
             return;
         };
         let (rows, cell_types) = (rows, result.cell_types.get(row..=row).unwrap_or_default());
-        let text = export::render_rows(Format::Tsv, &result.columns, rows, cell_types);
+        let text = ExportFormat::Tsv
+            .render_rows(
+                self.engine(),
+                &InsertTarget::default(),
+                &result.columns,
+                rows,
+                cell_types,
+                true,
+            )
+            .expect("TSV is written whole");
         cx.write_to_clipboard(result_grid::copied_row_slice(
             text,
             true,
@@ -1817,48 +1887,69 @@ impl Workspace {
     /// The selected rows, or the active cell's alone with nothing selected, in
     /// whichever format the "Copy Rows As" submenu was asked for.
     pub(crate) fn copy_rows(&mut self, action: &CopyRows, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(results) = self
-            .profile()
-            .and_then(|profile| profile.session.active_results())
-        else {
-            return;
-        };
-        let Some(item) = results.read(cx).delegate().rows_as(action.kind) else {
-            return;
-        };
-        cx.write_to_clipboard(item);
+        let kind = action.kind;
+        let inserts = kind.format().0 == ExportFormat::Inserts;
+        self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
+            let Some(results) = workspace
+                .profile()
+                .and_then(|profile| profile.session.active_results())
+            else {
+                return;
+            };
+            let Some(item) = results.read(cx).delegate().rows_as(kind) else {
+                return;
+            };
+            cx.write_to_clipboard(item);
+        });
     }
 
     pub(crate) fn copy_results(&mut self, _: &CopyResults, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy_results_as(ClipboardFormat::Tsv, cx);
+        self.copy_results_as(ExportFormat::Tsv, cx);
     }
 
     /// The export's text on the clipboard rather than in a file, under the same
     /// rules: the rows the server returned, no pending edits, and a capped
     /// snapshot refused rather than copied short.
-    pub(crate) fn copy_results_as(&mut self, format: ClipboardFormat, cx: &mut Context<Self>) {
+    pub(crate) fn copy_results_as(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         if !self.has_results(cx) || self.refuse_capped("copying", cx) {
             return;
         }
+        let inserts =
+            format.effective(self.engine(), &self.insert_target(cx)) == ExportFormat::Inserts;
+        self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
+            workspace.copy_results_now(format, cx);
+        });
+    }
+
+    fn copy_results_now(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let Some(results) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
         else {
             return;
         };
-        let result = results.read(cx).delegate().result();
+        let grid = results.read(cx).delegate();
+        let result = grid.result();
         if result.columns.is_empty() {
             return;
         }
         let rows = result.rows.len();
-        let text = match format.render(self.engine(), result) {
+        let target = grid.with_table_fills(self.insert_target(cx));
+        let format = format.effective(self.engine(), &target);
+        let text = match format.render(self.engine(), &target, result) {
             Ok(text) => text,
             Err(message) => {
-                self.note(message.into(), cx);
+                self.note(message, cx);
                 return;
             }
         };
-        cx.write_to_clipboard(result_grid::copied_rows(text, result));
+        cx.write_to_clipboard(result_grid::copied_row_slice(
+            text,
+            format.has_header(true),
+            &result.columns,
+            &result.rows,
+            &result.cell_types,
+        ));
         // A copy changes nothing on screen, and a whole result set is too much
         // to take on trust. Unlike a refusal, the confirmation goes by itself.
         self.confirm(
