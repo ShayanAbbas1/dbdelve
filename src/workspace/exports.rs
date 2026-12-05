@@ -367,14 +367,19 @@ impl Workspace {
             .detach();
         };
         let suggested = format!("{stem}.{}", format.extension_on(engine));
-        self.ask_path(suggested, format, engine, Box::new(then), cx);
+        let owner = (profile.id.clone(), generation);
+        self.ask_path(owner, suggested, format, engine, Box::new(then), cx);
     }
 
     /// The save panel, then `then` with the path it chose: after a warning if
     /// the file's extension names another format than the one being written,
-    /// which "Go back" answers by asking for a path again.
+    /// which "Go back" answers by asking for a path again. The warning goes to
+    /// `owner`, the profile whose export it is, by id and generation: the
+    /// panel is modeless, and another profile can be in front once it closes.
+    /// With that profile gone, the export is dropped unasked.
     pub(super) fn ask_path(
         &mut self,
+        owner: (String, u64),
         suggested: String,
         format: ExportFormat,
         engine: Engine,
@@ -391,7 +396,8 @@ impl Workspace {
                     then(workspace, path, cx);
                     return;
                 };
-                if let Some(profile) = workspace.profile_mut() {
+                let (id, generation) = owner;
+                if let Some(profile) = workspace.issued_to(&id, generation) {
                     profile.session.pending_extension = Some(ExtensionWarning {
                         format,
                         named,
@@ -413,6 +419,8 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        // Shown only on the profile it was stored on, so that is its owner.
+        let owner = (profile.id.clone(), profile.generation);
         let Some(warning) = profile.session.pending_extension.take() else {
             return;
         };
@@ -430,7 +438,7 @@ impl Workspace {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.ask_path(name, format, engine, then, cx);
+                self.ask_path(owner, name, format, engine, then, cx);
             }
         }
     }
@@ -593,13 +601,14 @@ impl Workspace {
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
+        let owner = (id.clone(), generation);
         let engine = profile.config.engine();
         let format = format.effective(engine, &target);
         let then = move |workspace: &mut Workspace, path: PathBuf, cx: &mut Context<Workspace>| {
             workspace.start_export(&id, generation, format, refetch, target, path, cx);
         };
         let suggested = format!("{stem}.{}", format.extension_on(engine));
-        self.ask_path(suggested, format, engine, Box::new(then), cx);
+        self.ask_path(owner, suggested, format, engine, Box::new(then), cx);
     }
 
     /// Run `refetch` and stream its rows into `path`, once the save panel has
@@ -1057,19 +1066,19 @@ fn log_export(format: ExportFormat, ended: Result<usize, &Ended>) {
 /// What a finished export says it wrote: its rows, or, where it wrote none
 /// by design (`rows` is `None`), the structure it wrote instead.
 fn exported(rows: Option<usize>, format: ExportFormat, path: &Path) -> String {
-    let what = match rows {
-        Some(rows) => format!(
-            "{} {}",
-            group_thousands(rows as u64),
-            if rows == 1 { "row" } else { "rows" }
+    // The structure alone is DDL, with no INSERT in it.
+    let (what, label) = match rows {
+        Some(rows) => (
+            format!(
+                "{} {}",
+                group_thousands(rows as u64),
+                if rows == 1 { "row" } else { "rows" }
+            ),
+            format.label(),
         ),
-        None => "the structure".to_string(),
+        None => ("the structure".to_string(), "SQL"),
     };
-    format!(
-        "Exported {what} as {} to {}.",
-        format.label(),
-        path.display()
-    )
+    format!("Exported {what} as {label} to {}.", path.display())
 }
 
 impl Ended {
@@ -1521,7 +1530,7 @@ mod tests {
         );
         assert_eq!(
             exported(None, ExportFormat::Inserts, path),
-            "Exported the structure as INSERTs to schema.sql."
+            "Exported the structure as SQL to schema.sql."
         );
     }
 

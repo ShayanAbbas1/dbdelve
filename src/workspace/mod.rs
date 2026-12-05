@@ -321,6 +321,9 @@ pub(crate) struct Workspace {
     /// Profiles on an engine this build cannot open, held as they were read
     /// and written back by `remember_profiles`; never restored.
     pub(crate) unavailable: Vec<store::UnavailableProfile>,
+    /// Counts the grid's copies as they are asked for, so a copy that waits
+    /// for its table's fills does not overwrite one asked for after it.
+    pub(crate) copies: u64,
     /// Discovered once in `main`, before the profiles that name them load.
     pub(crate) plugins: Vec<&'static crate::db::Plugin>,
     pub(crate) settings: Settings,
@@ -609,6 +612,7 @@ impl Workspace {
         let mut workspace = Self {
             profiles: Vec::new(),
             unavailable: Vec::new(),
+            copies: 0,
             plugins,
             settings: Settings::default(),
             active: None,

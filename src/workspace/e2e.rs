@@ -11050,6 +11050,43 @@ fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppCo
     });
 }
 
+/// The save panel is modeless: a warning for a name chosen once another
+/// surface is in front waits on the profile whose export it is.
+#[gpui::test]
+fn an_extension_warning_waits_on_the_profile_that_asked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key);
+             insert into birds values (1);",
+        );
+        cx.simulate_input("select * from birds");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::Csv, cx);
+            workspace.export_results(crate::export::ExportFormat::Csv, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = None;
+            cx.notify();
+        });
+        let chosen = directory.join("rows.json");
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = Some(0);
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        quit(workspace, cx);
+    });
+}
+
 /// A name that ends like another format's file asks before it is written, and
 /// either saves the selected format under it or goes back to the save panel.
 #[gpui::test]
@@ -33120,9 +33157,13 @@ fn the_export_status_shows_while_exporting_and_a_click_cancels_it(cx: &mut TestA
 fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
-        let path = store::dbdelve_directory()
+        // A directory of its own, so whatever the writer staged beside the
+        // file is all that could be left in it.
+        let directory = store::dbdelve_directory()
             .expect("the test home has a data directory")
-            .join("cancelled.csv");
+            .join("cancelled-export");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("cancelled.csv");
         workspace.update(cx, |workspace, cx| {
             let (id, generation) = {
                 let profile = workspace.profile().unwrap();
@@ -33163,7 +33204,11 @@ fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.profile().unwrap().session.exporting.is_none());
         });
-        assert!(!path.exists(), "the partial file stayed behind");
+        let left: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "the export left {left:?} behind");
         quit(workspace, cx);
     });
 }

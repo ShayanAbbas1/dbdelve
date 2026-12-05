@@ -1749,6 +1749,7 @@ impl Workspace {
     /// the grid withholds the value while an input is open, where `cmd+c`
     /// belongs to the input's own text selection.
     pub(crate) fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
+        self.copies += 1;
         let Some(profile) = self.profile() else {
             return;
         };
@@ -1775,6 +1776,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let format = self.effective_export_format(cx);
+        let Some(picked) = self
+            .profile()
+            .and_then(|profile| profile.session.active_results())
+            .and_then(|results| results.read(cx).delegate().pick_copy(format))
+        else {
+            return;
+        };
         self.knowing_the_table_then(format == ExportFormat::Inserts, cx, move |workspace, cx| {
             let Some(results) = workspace
                 .profile()
@@ -1782,11 +1790,9 @@ impl Workspace {
             else {
                 return;
             };
-            let copied = results.read(cx).delegate().copy_as(format);
-            match copied {
-                Some(Ok(item)) => cx.write_to_clipboard(item),
-                Some(Err(message)) => workspace.note(message, cx),
-                None => {}
+            match results.read(cx).delegate().render_copy(format, &picked) {
+                Ok(item) => cx.write_to_clipboard(item),
+                Err(message) => workspace.note(message, cx),
             }
         });
     }
@@ -1795,13 +1801,16 @@ impl Workspace {
     /// table, for a copy as INSERTs that leaves those columns out as a file
     /// export does. Read on a session of its own and off this thread, once per
     /// grid. A read that fails leaves it unknown and the copy names every
-    /// column. Dropped if another grid came to the front meanwhile.
+    /// column. Dropped if another grid came to the front meanwhile, or if
+    /// another copy was asked for: its text is the newer one.
     fn knowing_the_table_then(
         &mut self,
         inserts: bool,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
+        self.copies += 1;
+        let asked = self.copies;
         let engine = self.engine();
         let relation = self.insert_target(cx).relation;
         let pending = self.profile().and_then(|profile| {
@@ -1838,7 +1847,7 @@ impl Workspace {
                     .profile()
                     .and_then(|profile| profile.session.active_results())
                     == Some(&results);
-                if in_front {
+                if in_front && workspace.copies == asked {
                     then(workspace, cx);
                 }
             });
@@ -1849,6 +1858,7 @@ impl Workspace {
     /// The active cell's row, whole values under a header, as TSV: what pastes
     /// into a spreadsheet as cells and into a ticket as something readable.
     pub(crate) fn copy_row(&mut self, _: &CopyRow, _: &mut Window, cx: &mut Context<Self>) {
+        self.copies += 1;
         let Some(results) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
@@ -1889,6 +1899,13 @@ impl Workspace {
     pub(crate) fn copy_rows(&mut self, action: &CopyRows, _: &mut Window, cx: &mut Context<Self>) {
         let kind = action.kind;
         let inserts = kind.format().0 == ExportFormat::Inserts;
+        let Some(picked) = self
+            .profile()
+            .and_then(|profile| profile.session.active_results())
+            .and_then(|results| results.read(cx).delegate().pick_rows_as(kind))
+        else {
+            return;
+        };
         self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
             let Some(results) = workspace
                 .profile()
@@ -1896,7 +1913,7 @@ impl Workspace {
             else {
                 return;
             };
-            let Some(item) = results.read(cx).delegate().rows_as(kind) else {
+            let Some(item) = results.read(cx).delegate().render_rows_as(kind, &picked) else {
                 return;
             };
             cx.write_to_clipboard(item);

@@ -342,6 +342,22 @@ fn rendered_with(
     Ok(String::from_utf8(written).expect("every piece written is a str"))
 }
 
+/// Copy Rows As Text: each value as read, a NULL as `NULL`, joined by tabs
+/// and line breaks, with no quoting and no line break after the last row.
+/// Not TSV: the `copy_rows_text` binding is a contract in users' keymaps, and
+/// this is the text it has always copied.
+pub fn text_rows(rows: &[Row]) -> String {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.unwrap_or("NULL"))
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(crate) fn csv_field(delimiter: char, value: &str) -> String {
     if value.contains(['"', delimiter, '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
@@ -834,7 +850,12 @@ impl<W: Write> Writer<W> {
                             continue;
                         }
                         if self.written > 0 {
-                            out.write_all(b", ")?;
+                            // Redis reads a comma after a closing quote as an
+                            // error, and arguments are separated by spaces.
+                            out.write_all(match engine.syntax() {
+                                Syntax::Redis => b" ",
+                                _ => b", ",
+                            })?;
                         }
                         let literal = match engine.syntax() {
                             Syntax::Sql => match columns.get(col_ix) {
@@ -1018,6 +1039,9 @@ mod tests {
         edit: Option<&EditTarget>,
         result: &QueryResult,
     ) -> String {
+        if kind == FixedCopy::Text {
+            return text_rows(&result.rows);
+        }
         let (format, header) = kind.format();
         let target = edit
             .map(|edit| InsertTarget::read_from(edit, &result.columns))
@@ -1084,7 +1108,15 @@ mod tests {
         let edit = edit_target(&["id", "note"]);
         let as_ = |kind| render_rows_as(kind, Engine::Postgres, Some(&edit), &result);
 
-        assert_eq!(as_(FixedCopy::Text), "7\tit's\n8\t\n");
+        assert_eq!(as_(FixedCopy::Text), "7\tit's\n8\tNULL");
+        let awkward = QueryResult {
+            rows: rows(vec![vec![Some("a\tb".into()), Some("\"q\"\nr".into())]]),
+            ..result.clone()
+        };
+        assert_eq!(
+            render_rows_as(FixedCopy::Text, Engine::Postgres, None, &awkward),
+            "a\tb\t\"q\"\nr"
+        );
         assert_eq!(as_(FixedCopy::Csv), "7,it's\n8,\n");
         assert_eq!(as_(FixedCopy::CsvWithHeader), "id,note\n7,it's\n8,\n");
         assert_eq!(
@@ -1740,7 +1772,7 @@ mod tests {
         assert_eq!(text(Engine::MongoDb, &nulls), "1, null, 5");
         assert_eq!(
             text(Engine::Redis, &people),
-            "\"1\", \"Ana\", \"1990\", \"2\", \"Andrea\", \"1996\""
+            "\"1\" \"Ana\" \"1990\" \"2\" \"Andrea\" \"1996\""
         );
         // Redis's own escapes, and bytes the driver spelled kept as spelled.
         let one = vec![column("v")];
@@ -1762,7 +1794,7 @@ mod tests {
                 vec![Some("a\u{1}b".into()), Some("\"\\xff\"".into())],
                 vec![vec!["string"], vec![crate::redis_cmd::edit::BYTES]],
             ),
-            "\"a\\x01b\", \"\\xff\""
+            "\"a\\x01b\" \"\\xff\""
         );
         // One line however it is handed over.
         let mut writer = writer(
