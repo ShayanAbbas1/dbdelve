@@ -59,7 +59,11 @@ Each CLI runs under a watchdog that is the consumer's own executable,
 re-executed with `SSM_TUNNEL_WATCHDOG` set. The integration is an **explicit
 early-entry hook**: `ssm_tunnel::dispatch_watchdog()` must be the first thing
 `main` does, before threads, a GUI or an async runtime start. It returns
-`None` in every process but the watchdog.
+`None` in every process but the watchdog. Opening a tunnel or probing tools
+in a process where it never ran fails with an error naming the hook; without
+that check the re-executed copy would run the consumer's own `main` again (a
+second app window, in DBDelve's case) and the tunnel would fail as if AWS were
+misconfigured.
 
 - **Unix:** the watchdog's stdin is a pipe only the owner holds. EOF (the owner
   dropped the tunnel, or died in any way, including `SIGKILL`) sends `SIGTERM`

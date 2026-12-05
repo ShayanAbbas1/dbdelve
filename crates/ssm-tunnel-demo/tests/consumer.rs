@@ -172,6 +172,32 @@ fn killing_the_consumer_releases_listener_and_descendants() {
 }
 
 #[test]
+fn a_consumer_without_the_hook_gets_a_clear_error_not_a_second_copy() {
+    let tools = Tools::new("hook");
+    let runs = tools.root.join("runs");
+    let output = tools
+        .demo(&[])
+        .env("SSM_TUNNEL_DEMO_SKIP_HOOK", "1")
+        .env("SSM_TUNNEL_DEMO_RUNS", &runs)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("dispatch_watchdog"), "{stderr}");
+    let runs = std::fs::read_to_string(runs).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        1,
+        "main ran again as a watchdog: {runs}"
+    );
+    assert!(
+        tools.events().is_empty(),
+        "the CLI ran: {:?}",
+        tools.events()
+    );
+}
+
+#[test]
 fn startup_failure_is_classified_without_raw_output() {
     let tools = Tools::new("fail");
     let output = tools

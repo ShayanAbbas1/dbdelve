@@ -5,16 +5,34 @@ use std::time::Duration;
 use std::{
     io::{self, Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 pub(crate) const COMMAND: &str = "SSM_TUNNEL_WATCHDOG";
+/// Set once `dispatch_watchdog` has run in this process and found it is not
+/// a watchdog. Without that, re-executing this binary would not reach the
+/// watchdog: it would run the consumer's own `main` a second time.
+static DISPATCHED: AtomicBool = AtomicBool::new(false);
+
+fn dispatched(dispatched: bool) -> io::Result<()> {
+    if dispatched {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "this program does not call ssm_tunnel::dispatch_watchdog() at the start of main, so it cannot supervise the AWS CLI",
+        ))
+    }
+}
 
 pub(crate) struct Process {
     pub child: Option<Child>,
 }
 impl Process {
     pub fn spawn(command: Command) -> io::Result<Self> {
+        dispatched(DISPATCHED.load(Ordering::Acquire))?;
         let program = command
             .get_program()
             .to_str()
@@ -101,8 +119,14 @@ impl Drop for Process {
 /// The supervisor re-executes [`std::env::current_exe`] with a private
 /// environment variable set; in that copy this runs the watchdog and returns
 /// its exit code. In every other process it returns `None` at once.
+///
+/// Opening a tunnel or probing tools in a process where this never ran fails
+/// with an error saying so, rather than starting a second copy of the program.
 pub fn dispatch_watchdog() -> Option<i32> {
-    let payload = std::env::var(COMMAND).ok()?;
+    let Ok(payload) = std::env::var(COMMAND) else {
+        DISPATCHED.store(true, Ordering::Release);
+        return None;
+    };
     // Also needed before Rust's runtime in the libtest constructor. Reporting
     // an exit into a closed output pipe must never bypass descendant cleanup.
     #[cfg(unix)]
@@ -199,6 +223,11 @@ fn run(payload: &str) -> io::Result<i32> {
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
 static BEFORE_LIBTEST: extern "C" fn() = {
     extern "C" fn before() {
+        // First, as in a real main: the fixtures below never carry the
+        // watchdog variable, and the owner fixture needs the hook to spawn.
+        if let Some(code) = dispatch_watchdog() {
+            std::process::exit(code);
+        }
         if std::env::var_os("SSM_TUNNEL_TEST_OWNER").is_some() {
             let mut command = Command::new("/bin/sh");
             command
@@ -219,12 +248,19 @@ static BEFORE_LIBTEST: extern "C" fn() = {
         if let Some(code) = super::fake_cli() {
             std::process::exit(code);
         }
-        if let Some(code) = dispatch_watchdog() {
-            std::process::exit(code);
-        }
     }
     before
 };
+
+#[cfg(test)]
+mod hook_tests {
+    #[test]
+    fn spawning_without_the_hook_is_refused_with_a_reason() {
+        assert!(super::dispatched(true).is_ok());
+        let error = super::dispatched(false).unwrap_err();
+        assert!(error.to_string().contains("dispatch_watchdog"), "{error}");
+    }
+}
 
 #[cfg(all(test, unix, any(target_os = "macos", target_env = "gnu")))]
 mod tests {
