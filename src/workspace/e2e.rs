@@ -33515,19 +33515,16 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
         cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
         settle(cx);
         // A click never moves focus, so the field being typed in keeps it.
-        let dismiss = cx.debug_bounds("cleanup-dismiss-0").unwrap().center();
-        cx.simulate_click(dismiss, gpui::Modifiers::default());
-        settle(cx);
+        click_selector(cx, "cleanup-dismiss-0");
         assert!(manager.records()[0].dismissed);
         cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
-        // From the keyboard the button held focus, and the last notice takes
-        // it away: the form gets its lead field back.
+        // Once Tab has put it in the notice, the last notice takes it away
+        // however Dismiss is pressed: the form gets its lead field back.
         cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.dismiss_cleanup_notice(1, true, window, cx)
-            })
+            let notice = workspace.read(cx).cleanup_focus.clone();
+            notice.focus(window, cx);
         });
-        settle(cx);
+        click_selector(cx, "cleanup-dismiss-0");
         cx.update(|window, cx| assert!(lead.focus_handle(cx).is_focused(window)));
         cx.simulate_input("x");
         cx.update(|_, cx| assert_eq!(lead.read(cx).value(), "x"));
