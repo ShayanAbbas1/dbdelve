@@ -1464,8 +1464,10 @@ impl Workspace {
         // The palette is stacked over the dialogs and holds the keyboard
         // itself. A field inside the dialog in front keeps it, but not one in
         // a dialog another has just gone up over, or come down off with the
-        // focused button in it.
-        if self.palette.is_none() && (raised || !self.dialog_focus.contains_focused(window, cx)) {
+        // focused button in it. So does a cleanup notice button Tab reached.
+        let kept = self.dialog_focus.contains_focused(window, cx)
+            || self.cleanup_focus.contains_focused(window, cx);
+        if self.palette.is_none() && (raised || !kept) {
             self.dialog_focus.focus(window, cx);
         }
         Some(
@@ -1587,7 +1589,12 @@ impl Workspace {
         }
     }
 
-    fn step_dialog_button(&mut self, leftward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn step_dialog_button(
+        &mut self,
+        leftward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog_in_front.get() == Some("role-form") {
             self.step_role_form(leftward, window, cx);
             return;
@@ -1626,7 +1633,8 @@ impl Workspace {
                 false => window.focus_next(cx),
             }
             let focused = window.focused(cx);
-            let landed = self.dialog_focus.contains_focused(window, cx)
+            let landed = (self.dialog_focus.contains_focused(window, cx)
+                || self.cleanup_focus.contains_focused(window, cx))
                 && !passed_over
                     .iter()
                     .any(|handle| handle.contains_focused(window, cx));

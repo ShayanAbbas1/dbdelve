@@ -504,6 +504,9 @@ pub(crate) struct Workspace {
     /// The dialogs' own, so `enter` answers the one in front instead of
     /// editing the buffer or the grid it covers.
     pub(crate) dialog_focus: FocusHandle,
+    /// The cleanup notice's, which a dialog's Tab steps through as its own:
+    /// the notice stays usable above the dialogs that cover the database.
+    pub(crate) cleanup_focus: FocusHandle,
     /// Which dialog was in front last frame, so a change of it moves the
     /// keyboard to the one now there.
     pub(crate) dialog_in_front: std::cell::Cell<Option<&'static str>>,
@@ -717,6 +720,7 @@ impl Workspace {
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
+            cleanup_focus: cx.focus_handle(),
             dialog_in_front: std::cell::Cell::default(),
             dialog_choice: std::cell::Cell::default(),
             focus_before_dialog: std::cell::RefCell::default(),

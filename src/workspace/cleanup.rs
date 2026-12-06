@@ -1,5 +1,6 @@
 //! Remote cleanup notices are views of app-lifetime state, not the work's owner.
 use super::*;
+use crate::actions::{NextDialogButton, PreviousDialogButton};
 use crate::db::ssm::cleanup::{Manager, Outcome, Phase};
 use gpui_component::Disableable;
 
@@ -57,6 +58,33 @@ impl Workspace {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        let notice = self.cleanup_notice(t, cx)?;
+        Some(
+            notice
+                .track_focus(&self.cleanup_focus)
+                // A click here keeps the keyboard where it was: its buttons
+                // never take it on mouse down, and nor does the notice.
+                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                    window.prevent_default()
+                })
+                // Under a dialog Tab steps through the dialog and these
+                // buttons alike, and from here goes back into the dialog
+                // rather than to the editor it covers.
+                .when(self.dialog_in_front.get().is_some(), |notice| {
+                    notice
+                        .key_context("Dialog")
+                        .on_action(cx.listener(
+                            |workspace, _: &PreviousDialogButton, window, cx| {
+                                workspace.step_dialog_button(true, window, cx)
+                            },
+                        ))
+                        .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
+                            workspace.step_dialog_button(false, window, cx)
+                        }))
+                }),
+        )
+    }
+    fn cleanup_notice(&self, t: Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let records = self.cleanup.records();
         let pending = records
             .iter()

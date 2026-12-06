@@ -33291,6 +33291,90 @@ fn ssm_cleanup_reopens_from_the_keyboard_during_row_import(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn tab_reaches_the_cleanup_notice_from_the_row_import(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let file = store::dbdelve_directory().unwrap().join("birds.csv");
+        std::fs::write(&file, "name\nwren\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.cleanup.add(
+                crate::db::ssm::CleanupResult {
+                    outcome: crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                    session: Some("tabbed".into()),
+                    profile: None,
+                    region: None,
+                },
+                None,
+            );
+            let profile = w.profile().unwrap().id.clone();
+            w.open_import_file(
+                profile,
+                None,
+                "main".into(),
+                "birds".into(),
+                file,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        // Where each `tab` lands: in the notice, in the dialog, or (never)
+        // in the preview grid or the SQL behind their own `tab`.
+        let step = |keys: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            cx.update(|window, cx| {
+                let w = workspace.read(cx);
+                let dialog = w.profile().unwrap().session.import_rows.as_ref().unwrap();
+                assert!(!dialog.preview.focus_handle(cx).contains_focused(window, cx));
+                assert!(!dialog.sql.focus_handle(cx).contains_focused(window, cx));
+                if w.cleanup_focus.contains_focused(window, cx) {
+                    "notice"
+                } else {
+                    assert!(
+                        w.dialog_focus.contains_focused(window, cx),
+                        "focus left both"
+                    );
+                    "dialog"
+                }
+            })
+        };
+        let mut reached = false;
+        for _ in 0..40 {
+            if step("tab", cx) == "notice" {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "tab never reached the cleanup notice");
+        // A render does not take it back into the dialog.
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            )
+        });
+        // Tab goes on through the notice and back into the dialog, and
+        // shift-tab comes back to the notice.
+        let mut back = false;
+        for _ in 0..10 {
+            if step("tab", cx) == "dialog" {
+                back = true;
+                break;
+            }
+        }
+        assert!(back, "tab never left the notice");
+        assert_eq!(step("shift-tab", cx), "notice");
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppContext) {
     use crate::db::ssm::{CleanupResult, cleanup::Outcome};
     store::tests::with_home(|| {
