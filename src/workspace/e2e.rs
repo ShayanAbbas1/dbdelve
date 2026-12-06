@@ -33125,6 +33125,8 @@ fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    // This fixture needs the welcome surface, independent of the runner's PG* settings.
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
@@ -33549,12 +33551,15 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
                 click_selector(cx, "cleanup-dismiss-0");
             } else {
                 // Copy, Retry and Stop come first; only Dismiss ends the record.
+                let mut stops = 0;
                 while !manager.records()[record].dismissed {
+                    assert!(stops < 4, "enter never reached Dismiss");
                     assert!(in_notice(cx), "tab left the notice before Dismiss");
                     press(cx, "enter");
                     if !manager.records()[record].dismissed {
                         press(cx, "tab");
                     }
+                    stops += 1;
                 }
             }
             assert!(manager.records()[record].dismissed);
@@ -33562,6 +33567,55 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
         }
         cx.simulate_input("x");
         cx.update(|_, cx| assert_eq!(lead.read(cx).value(), "x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_dismissal_in_another_window_hands_this_one_its_keyboard_back(cx: &mut TestAppContext) {
+    // This fixture needs the welcome surface, independent of the runner's PG* settings.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
+        for session in ["a", "b"] {
+            manager.add(
+                cleanup_result(crate::db::ssm::cleanup::Outcome::Unconfirmed, Some(session)),
+                None,
+            );
+        }
+        settle(cx);
+        let in_notice = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        for _ in 0..40 {
+            if in_notice(cx) {
+                break;
+            }
+            cx.update(|window, cx| window.focus_next(cx));
+            settle(cx);
+        }
+        assert!(in_notice(cx), "the keyboard never reached the notice");
+        // Another window dismisses the record whose button holds the keyboard.
+        manager.dismiss(0);
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).focus.contains_focused(window, cx),
+                "the keyboard went with the unmounted button"
+            )
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(
+            palette_mode(&workspace, cx).is_some(),
+            "bindings still dispatch"
+        );
         quit(workspace, cx);
     });
 }

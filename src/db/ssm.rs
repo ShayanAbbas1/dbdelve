@@ -276,28 +276,26 @@ fn command(config: &SsmTunnel, args: &[String]) -> Result<Command, DbError> {
             std::env::join_paths(paths).map_err(|e| plain_error(e.to_string()))?,
         )
         .env("AWS_PAGER", "")
-        .env("AWS_CLI_AUTO_PROMPT", "off");
+        .env("AWS_CLI_AUTO_PROMPT", "off")
+        // The errors are read, as a start's refusal or a cleanup's outcome,
+        // and `--output` sets only stdout's format. Older CLIs ignore this.
+        .env("AWS_CLI_ERROR_FORMAT", "legacy");
     Ok(command)
 }
 
 // Keep the established command environment when possible, but cleanup does
 // not require the Session Manager plugin itself.
 fn cleanup_command(config: &SsmTunnel, args: &[String]) -> Result<Command, DbError> {
-    let mut command = match command(config, args) {
-        Ok(command) => command,
-        Err(_) => {
-            let aws = executable(config.aws_cli.as_deref(), "aws")?;
-            let mut command = Command::new(aws);
-            command
-                .args(args)
-                .env("AWS_PAGER", "")
-                .env("AWS_CLI_AUTO_PROMPT", "off");
-            command
-        }
-    };
-    // --output controls stdout, not errors. Older CLIs ignore this environment setting.
-    command.env("AWS_CLI_ERROR_FORMAT", "legacy");
-    Ok(command)
+    command(config, args).or_else(|_| {
+        let aws = executable(config.aws_cli.as_deref(), "aws")?;
+        let mut command = Command::new(aws);
+        command
+            .args(args)
+            .env("AWS_PAGER", "")
+            .env("AWS_CLI_AUTO_PROMPT", "off")
+            .env("AWS_CLI_ERROR_FORMAT", "legacy");
+        Ok(command)
+    })
 }
 
 #[derive(Default)]
@@ -895,25 +893,29 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_pins_error_format_with_and_without_plugin() {
+    fn start_and_cleanup_pin_error_format_with_and_without_plugin() {
         let executable = std::env::current_exe().unwrap();
+        let format = |command: Command| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "AWS_CLI_ERROR_FORMAT")
+                .and_then(|(_, value)| value.map(std::ffi::OsStr::to_owned))
+        };
+        let legacy = Some(std::ffi::OsString::from("legacy"));
         for plugin in [
             executable.clone(),
             executable.with_extension("missing-plugin"),
         ] {
             let config = SsmTunnel {
                 aws_cli: Some(executable.clone()),
-                session_manager_plugin: Some(plugin),
+                session_manager_plugin: Some(plugin.clone()),
                 ..config()
             };
-            let command = cleanup_command(&config, &[]).unwrap();
-            assert_eq!(
-                command
-                    .get_envs()
-                    .find(|(key, _)| *key == "AWS_CLI_ERROR_FORMAT")
-                    .and_then(|(_, value)| value),
-                Some(std::ffi::OsStr::new("legacy"))
-            );
+            assert_eq!(format(cleanup_command(&config, &[]).unwrap()), legacy);
+            // A start needs the plugin, and reads a refusal from stderr.
+            if plugin == executable {
+                assert_eq!(format(command(&config, &[]).unwrap()), legacy);
+            }
         }
     }
     #[test]

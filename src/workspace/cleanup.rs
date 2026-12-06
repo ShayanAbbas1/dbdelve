@@ -37,10 +37,29 @@ impl Workspace {
         // unmounts with the last notice.
         let held = self.cleanup_focus.contains_focused(window, cx);
         self.cleanup.dismiss(id);
+        if held || self.form.is_none() {
+            self.hand_back_keyboard(window, cx);
+        }
+        cx.notify();
+    }
+    /// Redraws after the shared cleanup changed, which another window may
+    /// have done: a record dismissed there unmounts the button this window's
+    /// keyboard was on, and with nothing focused every binding is dead.
+    pub(super) fn redraw_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cleanup_focus.contains_focused(window, cx) {
+            cx.on_next_frame(window, |workspace, window, cx| {
+                if !workspace.focus.contains_focused(window, cx) {
+                    workspace.hand_back_keyboard(window, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+    /// The form takes the keyboard back as it does from the palette, and
+    /// without one the view in front does.
+    fn hand_back_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.form.as_mut() {
-            // The form takes it back as it does from the palette.
-            Some(form) if held => form.needs_focus = Some(form.lead_field()),
-            Some(_) => {}
+            Some(form) => form.needs_focus = Some(form.lead_field()),
             None => {
                 self.focus.focus(window, cx);
                 self.refocus_front();

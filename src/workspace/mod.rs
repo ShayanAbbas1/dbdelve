@@ -613,9 +613,14 @@ impl Workspace {
 
         let cleanup = cx.default_global::<cleanup::SharedCleanup>().0.clone();
         let mut updates = cleanup.subscribe();
-        let cleanup_updates = cx.spawn(async move |workspace, cx| {
+        let cleanup_updates = cx.spawn_in(window, async move |workspace, cx| {
             while updates.changed().await.is_ok() {
-                if workspace.update(cx, |_, cx| cx.notify()).is_err() {
+                if workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.redraw_cleanup(window, cx)
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
