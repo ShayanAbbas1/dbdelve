@@ -30,10 +30,26 @@ impl Workspace {
         self.refocus_front();
         cx.notify();
     }
-    fn dismiss_cleanup_notice(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_cleanup_notice(
+        &mut self,
+        id: usize,
+        keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cleanup.dismiss(id);
-        self.focus.focus(window, cx);
-        self.refocus_front();
+        match self.form.as_mut() {
+            // A button never takes focus on mouse down, so a click leaves it
+            // in the form field being typed in.
+            Some(_) if !keyboard => {}
+            // The button held it, and unmounts with the last notice; the
+            // form takes it back as it does from the palette.
+            Some(form) => form.needs_focus = Some(form.lead_field()),
+            None => {
+                self.focus.focus(window, cx);
+                self.refocus_front();
+            }
+        }
         cx.notify();
     }
     pub(super) fn render_cleanup_notice(
@@ -131,7 +147,7 @@ impl Workspace {
                     .on_click(cx.listener(move |workspace, _, _, cx| { workspace.cleanup.stop(id); cx.notify(); })))
                 .child(cleanup_button("cleanup-dismiss", "Dismiss", true, t)
                     .debug_selector(|| "cleanup-dismiss-0".into())
-                    .on_click(cx.listener(move |workspace, _, window, cx| workspace.dismiss_cleanup_notice(id, window, cx))))
+                    .on_click(cx.listener(move |workspace, event: &gpui::ClickEvent, window, cx| workspace.dismiss_cleanup_notice(id, event.is_keyboard(), window, cx))))
                 .when(remaining > 0, |row| row.child(format!("{remaining} more"))))
             .child("Dismiss hides this notice; pending cleanup stays available while DBDelve is open."))
     }

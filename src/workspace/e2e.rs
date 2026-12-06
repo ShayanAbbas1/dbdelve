@@ -33391,6 +33391,56 @@ fn ssm_cleanup_observer_does_not_keep_early_failed_attempt_alive(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &mut TestAppContext) {
+    use crate::db::ssm::{CleanupResult, cleanup::Outcome};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
+        for session in ["a", "b"] {
+            manager.add(
+                CleanupResult {
+                    outcome: Outcome::Unconfirmed,
+                    session: Some(session.into()),
+                    profile: None,
+                    region: None,
+                },
+                None,
+            );
+        }
+        settle(cx);
+        let (host, lead) = cx.update(|_, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            (form.host.clone(), form.lead_field())
+        });
+        cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        // A click never moves focus, so the field being typed in keeps it.
+        let dismiss = cx.debug_bounds("cleanup-dismiss-0").unwrap().center();
+        cx.simulate_click(dismiss, gpui::Modifiers::default());
+        settle(cx);
+        assert!(manager.records()[0].dismissed);
+        cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
+        // From the keyboard the button held focus, and the last notice takes
+        // it away: the form gets its lead field back.
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.dismiss_cleanup_notice(1, true, window, cx)
+            })
+        });
+        settle(cx);
+        cx.update(|window, cx| assert!(lead.focus_handle(cx).is_focused(window)));
+        cx.simulate_input("x");
+        cx.update(|_, cx| assert_eq!(lead.read(cx).value(), "x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppContext) {
     use crate::db::ssm::{CleanupResult, cleanup::Outcome};
     store::tests::with_home(|| {
