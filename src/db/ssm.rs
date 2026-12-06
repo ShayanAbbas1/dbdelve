@@ -712,14 +712,25 @@ fn terminate(config: &SsmTunnel, session: &str) -> cleanup::Outcome {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.process
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .stop();
+        // Read before stopping it: a CLI that ended without being told to,
+        // say because AWS refused StartSession, and never printed a session
+        // ID started no session, so there is nothing to terminate or warn
+        // about. One stopped on cancel or timeout might have.
+        let ended_unasked = {
+            let mut process = self.process.lock().unwrap_or_else(|p| p.into_inner());
+            let ended = !process.stopped
+                && (self.output.lock().unwrap_or_else(|p| p.into_inner()).closed
+                    || !process.running());
+            process.stop();
+            ended
+        };
         let output = self.output.clone();
         let config = self.config.clone();
         thread::spawn(move || {
             let session = cleanup_session(&output, Duration::from_secs(1));
+            if session.is_none() && ended_unasked {
+                return;
+            }
             let outcome = session
                 .as_deref()
                 .map_or(cleanup::Outcome::MissingId, |session| {
@@ -1355,6 +1366,54 @@ mod lifecycle_tests {
         let result = cleanup_result(receiver);
         assert_eq!(result.outcome, cleanup::Outcome::MissingId);
         assert!(result.session.is_none());
+    }
+
+    #[test]
+    fn a_refused_start_reports_no_cleanup_but_a_cancelled_one_does() {
+        // The fake CLI exits 1 without printing a session ID, as the AWS CLI
+        // does when StartSession is refused.
+        let mut fixture = Fixture::new("fail");
+        let attempt = ConnectAttempt::default();
+        fixture.config.attempt = Some(attempt.clone());
+        let mut receiver = attempt.observe_cleanup();
+        assert!(
+            Tunnel::open(&fixture.config, "db.example", 5432)
+                .err()
+                .unwrap()
+                .message
+                .contains("ended before it was ready")
+        );
+        // With every owner of the attempt gone, the sender closes unless a
+        // report was sent.
+        drop(attempt);
+        fixture.config.attempt = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            match receiver.try_recv() {
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "the attempt was never released");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.map(|result| result.outcome),
+            }
+        };
+        assert_eq!(
+            outcome,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+
+        let mut fixture = Fixture::new("hang");
+        let attempt = ConnectAttempt::default();
+        fixture.config.attempt = Some(attempt.clone());
+        let receiver = attempt.observe_cleanup();
+        let worker = thread::spawn(move || Tunnel::open(&fixture.config, "db.example", 5432));
+        thread::sleep(Duration::from_millis(200));
+        attempt.cancel();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(
+            cleanup_result(receiver).outcome,
+            cleanup::Outcome::MissingId
+        );
     }
 
     #[test]

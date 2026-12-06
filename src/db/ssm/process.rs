@@ -12,6 +12,8 @@ const COMMAND: &str = "DBDELVE_SSM_COMMAND";
 
 pub(super) struct Process {
     pub child: Option<Child>,
+    /// Told to stop by its owner, rather than ending on its own.
+    pub stopped: bool,
 }
 impl Process {
     pub fn spawn(command: Command) -> io::Result<Self> {
@@ -61,9 +63,11 @@ impl Process {
         }
         Ok(Self {
             child: Some(crate::db::spawn(&mut helper)?),
+            stopped: false,
         })
     }
     pub fn stop(&mut self) {
+        self.stopped = true;
         if let Some(child) = &mut self.child {
             drop(child.stdin.take());
         }
@@ -467,6 +471,7 @@ mod windows_tests {
             .stdout(Stdio::piped());
         let mut process = Process {
             child: Some(crate::db::spawn(&mut command).unwrap()),
+            stopped: false,
         };
         let stdout = process.child.as_mut().unwrap().stdout.take().unwrap();
         let (send, receive) = mpsc::channel();
