@@ -32928,6 +32928,9 @@ fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) 
             THREADED_BLOCKING.set(false);
         }
     }
+    // Left alone, CI's live job would open a real connection from `PG*`
+    // before the fake tools are in place.
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         cx.executor().allow_parking();
@@ -32938,6 +32941,7 @@ fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) 
         let plugin = root.join("session-manager-plugin");
         let started = root.join("started");
         let release = root.join("release-cleanup");
+        let terminated = root.join("terminated");
         let opening = matches!(
             scenario,
             SsmCleanupScenario::ClosedFormTest
@@ -32950,7 +32954,8 @@ fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) 
             "exit 1"
         };
         std::fs::write(&aws, format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo aws-cli/2.0.0; exit; fi\nif [ \"$2\" = terminate-session ]; then while [ ! -e '{}' ]; do sleep 0.01; done; exit 1; fi\necho 'Starting session with SessionId: lifecycle-session'\ntouch '{}'\n{startup}\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo aws-cli/2.0.0; exit; fi\nif [ \"$2\" = terminate-session ]; then echo \"$3 $4\" >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 1; fi\necho 'Starting session with SessionId: lifecycle-session'\ntouch '{}'\n{startup}\n",
+            terminated.display().to_string().replace('\'', "'\\''"),
             release.display().to_string().replace('\'', "'\\''"),
             started.display().to_string().replace('\'', "'\\''"),
         )).unwrap();
@@ -33057,6 +33062,12 @@ fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) 
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.cleanup_notices().len(), 1)
         });
+        // The fake fails every termination alike, so only this proves the
+        // notice is about the session that was actually asked to end.
+        assert_eq!(
+            std::fs::read_to_string(&terminated).unwrap(),
+            "--session-id lifecycle-session\n"
+        );
         quit(workspace, cx);
     });
 }
@@ -33544,9 +33555,12 @@ fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppConte
         settle(cx);
         let dismiss = cx.debug_bounds("cleanup-dismiss-0").unwrap();
         // Another window dismissed A, but this window still displays its old button.
-        cx.update(|window, cx| {
+        let changes = cx.update(|window, cx| {
             use gpui::InputEvent;
             manager.dismiss(0);
+            // Subscribed after the direct dismissal, so a change seen below
+            // can only be the click's own.
+            let changes = manager.subscribe();
             // Dispatch against the rendered frame before processing the shared-state
             // notification, exactly the stale-window interval under test.
             window.dispatch_event(
@@ -33570,8 +33584,15 @@ fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppConte
                 .to_platform_input(),
                 cx,
             );
+            changes
         });
         settle(cx);
+        // Dismissing an already dismissed record still notifies: without this,
+        // a click that never reached the button would pass as well.
+        assert!(
+            changes.has_changed().unwrap(),
+            "the click never reached Dismiss"
+        );
         assert!(manager.records()[0].dismissed);
         assert!(!manager.records()[1].dismissed);
         quit(workspace, cx);
