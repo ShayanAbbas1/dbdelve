@@ -8790,7 +8790,8 @@ dependencies = [
 [[package]]
 name = "ssm-tunnel"
 version = "0.1.0"
-source = "git+https://github.com/enkhjile/ssm-tunnel?rev=9b1f1313decbddacc9d1bbbc22b17a6d6aab5f87#9b1f1313decbddacc9d1bbbc22b17a6d6aab5f87"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9942edbc1d88634cd24e1a5ea41a99a8d93daaa322278d19299966b71b5e662"
 dependencies = [
  "libc",
  "serde_json",

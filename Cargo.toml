@@ -366,9 +366,8 @@ sqlformat = { version = "=0.5.0", default-features = false }
 dbdelve-plugin-protocol = { path = "plugins/protocol" }
 # AWS SSM remote-host forwarding: tool discovery, the CLI, its watchdog and
 # remote termination. DBDelve keeps the saved settings, the handshake and TLS
-# identity, retry scheduling and the cleanup notices. Pinned by commit until
-# its first crates.io release, then by `=` like the rest.
-ssm-tunnel = { git = "https://github.com/enkhjile/ssm-tunnel", rev = "9b1f1313decbddacc9d1bbbc22b17a6d6aab5f87" }
+# identity, retry scheduling and the cleanup notices.
+ssm-tunnel = "=0.1.0"
 # A plugin's Arrow batches, turned into the text the grid shows. `arrow-cast`
 # for display formatting only; all four are already in the graph through
 # duckdb, at the version it locks.
@@ -412,7 +411,7 @@ gpui_platform = { version = "=0.3.9", package = "gpui-pre-platform", features = 
 
 [dev-dependencies]
 # Lets the cleanup notice tests hand an attempt a report without AWS tools.
-ssm-tunnel = { git = "https://github.com/enkhjile/ssm-tunnel", rev = "9b1f1313decbddacc9d1bbbc22b17a6d6aab5f87", features = ["test-support"] }
+ssm-tunnel = { version = "=0.1.0", features = ["test-support"] }
 # Headless keyboard regressions exercise GPUI's real focus and action dispatch.
 gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 # The SQL snapshots are the net that lets the engine-spec refactor prove it
