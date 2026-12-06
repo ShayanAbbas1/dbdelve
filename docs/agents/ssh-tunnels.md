@@ -273,8 +273,12 @@ connection attempt when its tunnel is finally dropped. The workspace subscribes
 for each SSM connect and form test, independently of the form and profile
 generation, so cancellation, failure, and reconnect cannot discard the result.
 Background cleanup waits up to one second for a late stdout session ID, ending
-early on stdout EOF; local teardown does not wait for that drain. A session
-whose ID never arrives still produces an uncertainty notice.
+early once both pipes reach EOF; local teardown does not wait for that drain. A
+session whose ID never arrives still produces an uncertainty notice, with one
+exception: a CLI that exited on its own after AWS answered StartSession with an
+error (`cleanup::service_error`) started no session, so nothing is reported. A
+CLI that exited without that answer, as when the network lost the response, or
+one stopped on cancel or timeout, still reports a missing ID.
 An app-global coordinator retains unresolved results after notification dismissal
 and after the originating window closes. Typed outcomes distinguish authentication,
 permission, transient network/service failures, missing IDs, confirmation, and an

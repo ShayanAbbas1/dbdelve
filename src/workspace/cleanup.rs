@@ -147,24 +147,26 @@ impl Workspace {
             .child(div().debug_selector(move || profile_selector.clone()).child(format!("{profile} · Region: {region} (account and effective region unverified)")))
             .child(result.session.as_ref().map_or_else(|| "Session ID unavailable".to_string(), |id| format!("Session ID: {id}")))
             .child(div().flex().flex_wrap().items_center().gap(px(layout::SPACE_SM))
-                .children(result.session.clone().map(|session| cleanup_button("cleanup-copy", "Copy session ID", true, t)
+                .children(result.session.clone().map(|session| cleanup_button(("cleanup-copy", id), "Copy session ID", true, t)
                     .debug_selector(|| "cleanup-copy-0".into())
                     .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(session.clone()))))))
-                .child(cleanup_button("cleanup-retry", "Retry", record.can_retry, t)
+                .child(cleanup_button(("cleanup-retry", id), "Retry", record.can_retry, t)
                     .debug_selector(|| "cleanup-retry".into())
                     .on_click(cx.listener(move |workspace, _, _, cx| { workspace.cleanup.retry(id); cx.notify(); })))
-                .child(cleanup_button("cleanup-stop", "Stop retrying", busy, t)
+                .child(cleanup_button(("cleanup-stop", id), "Stop retrying", busy, t)
                     .debug_selector(|| "cleanup-stop".into())
                     .on_click(cx.listener(move |workspace, _, _, cx| { workspace.cleanup.stop(id); cx.notify(); })))
-                .child(cleanup_button("cleanup-dismiss", "Dismiss", true, t)
+                .child(cleanup_button(("cleanup-dismiss", id), "Dismiss", true, t)
                     .debug_selector(|| "cleanup-dismiss-0".into())
                     .on_click(cx.listener(move |workspace, _, window, cx| workspace.dismiss_cleanup_notice(id, window, cx))))
                 .when(remaining > 0, |row| row.child(format!("{remaining} more"))))
             .child("Dismiss hides this notice; pending cleanup stays available while DBDelve is open."))
     }
 }
+/// `id` names the record too where the button acts on one: a press held while
+/// the notice moves on to the next record is not that record's click.
 fn cleanup_button(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,
     enabled: bool,
     t: Theme,

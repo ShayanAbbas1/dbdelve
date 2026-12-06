@@ -306,7 +306,10 @@ struct Output {
     session: Option<String>,
     last_diagnostic: Option<String>,
     closed: bool,
-    stdout_done: bool,
+    /// AWS answered StartSession with an error, so it started no session.
+    refused: bool,
+    /// How many of the CLI's two pipes have reached their end.
+    pipes_done: u8,
 }
 impl Output {
     fn line(&mut self, line: &str, stdout: bool) {
@@ -329,6 +332,9 @@ impl Output {
         {
             self.port = Some(port);
             self.session = Some(session.into());
+        }
+        if !stdout && cleanup::service_error(&line, "StartSession").is_some() {
+            self.refused = true;
         }
         if stdout
             && (line.starts_with("Exiting session with sessionId:")
@@ -445,9 +451,7 @@ fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, stdout:
                 .unwrap_or_else(|p| p.into_inner())
                 .line(&String::from_utf8_lossy(&line), stdout);
         }
-        if stdout {
-            output.lock().unwrap_or_else(|p| p.into_inner()).stdout_done = true;
-        }
+        output.lock().unwrap_or_else(|p| p.into_inner()).pipes_done += 1;
     });
 }
 
@@ -458,7 +462,7 @@ fn cleanup_session(output: &Mutex<Output>, timeout: Duration) -> Option<String> 
     loop {
         {
             let output = output.lock().unwrap_or_else(|p| p.into_inner());
-            if output.session.is_some() || output.stdout_done || Instant::now() >= deadline {
+            if output.session.is_some() || output.pipes_done == 2 || Instant::now() >= deadline {
                 return output.session.clone();
             }
         }
@@ -713,9 +717,10 @@ fn terminate(config: &SsmTunnel, session: &str) -> cleanup::Outcome {
 impl Drop for Tunnel {
     fn drop(&mut self) {
         // Read before stopping it: a CLI that ended without being told to,
-        // say because AWS refused StartSession, and never printed a session
-        // ID started no session, so there is nothing to terminate or warn
-        // about. One stopped on cancel or timeout might have.
+        // because AWS answered StartSession with an error, started no
+        // session, so there is nothing to terminate or warn about. One that
+        // ended without that answer, or was stopped on cancel or timeout,
+        // might have.
         let ended_unasked = {
             let mut process = self.process.lock().unwrap_or_else(|p| p.into_inner());
             let ended = !process.stopped
@@ -728,7 +733,8 @@ impl Drop for Tunnel {
         let config = self.config.clone();
         thread::spawn(move || {
             let session = cleanup_session(&output, Duration::from_secs(1));
-            if session.is_none() && ended_unasked {
+            let refused = output.lock().unwrap_or_else(|p| p.into_inner()).refused;
+            if session.is_none() && ended_unasked && refused {
                 return;
             }
             let outcome = session
@@ -780,9 +786,10 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_returns_on_stdout_eof_before_timeout() {
+    fn cleanup_returns_on_pipes_eof_before_timeout() {
         let output = Arc::new(Mutex::new(Output::default()));
         drain(std::io::empty(), output.clone(), true);
+        drain(std::io::empty(), output.clone(), false);
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
         assert_eq!(cleanup_session(&output, timeout), None);
@@ -1108,8 +1115,18 @@ fn fake_cli() -> Option<i32> {
     }
     let behavior = std::env::var("DBDELVE_TEST_SSM_BEHAVIOR").unwrap();
     if behavior == "fail" {
-        let _ = writeln!(std::io::stderr(), "TargetNotConnected");
-        return Some(1);
+        let _ = writeln!(
+            std::io::stderr(),
+            "\nAn error occurred (TargetNotConnected) when calling the StartSession operation: i-0123 is not connected."
+        );
+        return Some(254);
+    }
+    if behavior == "lost" {
+        let _ = writeln!(
+            std::io::stderr(),
+            "\nConnection was closed before we received a valid response from endpoint URL: \"https://ssm.example\"."
+        );
+        return Some(255);
     }
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1369,9 +1386,9 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn a_refused_start_reports_no_cleanup_but_a_cancelled_one_does() {
-        // The fake CLI exits 1 without printing a session ID, as the AWS CLI
-        // does when StartSession is refused.
+    fn a_refused_start_reports_no_cleanup_but_a_lost_or_cancelled_one_does() {
+        // The fake CLI exits without printing a session ID, after AWS's
+        // StartSession error as the AWS CLI reports it.
         let mut fixture = Fixture::new("fail");
         let attempt = ConnectAttempt::default();
         fixture.config.attempt = Some(attempt.clone());
@@ -1400,6 +1417,17 @@ mod lifecycle_tests {
         assert_eq!(
             outcome,
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+
+        // A response the network lost may have started a session all the same.
+        let mut fixture = Fixture::new("lost");
+        let attempt = ConnectAttempt::default();
+        fixture.config.attempt = Some(attempt.clone());
+        let receiver = attempt.observe_cleanup();
+        assert!(Tunnel::open(&fixture.config, "db.example", 5432).is_err());
+        assert_eq!(
+            cleanup_result(receiver).outcome,
+            cleanup::Outcome::MissingId
         );
 
         let mut fixture = Fixture::new("hang");

@@ -2884,79 +2884,91 @@ impl Render for Workspace {
             .text_size(px(layout::chrome(layout::TEXT_MD)))
             .flex()
             .flex_col()
-            .child(titlebar(
-                t,
-                profile.color.filter(|_| self.settings.color_titlebar),
-                std::iter::once({
-                    let mode = profile.mode;
-                    let silenced = profile
-                        .confirmed
-                        .iter()
-                        .map(|kind| kind.label())
-                        .chain(profile.confirmed_stale.then_some("stale rows"))
-                        .collect::<Vec<_>>();
-                    ui::mode_pill(t, mode)
-                        .dropdown_menu(move |menu, _, _| {
-                            let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
-                                menu.menu_with_check(
-                                    option.label(),
-                                    option == mode,
-                                    Box::new(SetMode { mode: option }),
-                                )
-                            });
-                            // Absent unless this connection has actually
-                            // silenced something: suppression is per
-                            // connection, so the way back out belongs on the
-                            // connection, and one it never asked to reset is
-                            // one entry with nothing to do.
-                            if silenced.is_empty() {
-                                menu
-                            } else {
-                                menu.separator().menu(
-                                    format!(
-                                        "Reset silenced confirmations ({})",
-                                        silenced.join(", ")
-                                    ),
-                                    Box::new(ResetConfirmations),
-                                )
-                            }
+            // Dialogs cover only the database surface below, so the cleanup
+            // notice above it stays usable; the titlebar's controls wait on
+            // the dialog like the surface does.
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(titlebar(
+                        t,
+                        profile.color.filter(|_| self.settings.color_titlebar),
+                        std::iter::once({
+                            let mode = profile.mode;
+                            let silenced = profile
+                                .confirmed
+                                .iter()
+                                .map(|kind| kind.label())
+                                .chain(profile.confirmed_stale.then_some("stale rows"))
+                                .collect::<Vec<_>>();
+                            ui::mode_pill(t, mode)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
+                                        menu.menu_with_check(
+                                            option.label(),
+                                            option == mode,
+                                            Box::new(SetMode { mode: option }),
+                                        )
+                                    });
+                                    // Absent unless this connection has actually
+                                    // silenced something: suppression is per
+                                    // connection, so the way back out belongs on the
+                                    // connection, and one it never asked to reset is
+                                    // one entry with nothing to do.
+                                    if silenced.is_empty() {
+                                        menu
+                                    } else {
+                                        menu.separator().menu(
+                                            format!(
+                                                "Reset silenced confirmations ({})",
+                                                silenced.join(", ")
+                                            ),
+                                            Box::new(ResetConfirmations),
+                                        )
+                                    }
+                                })
+                                .into_any_element()
                         })
-                        .into_any_element()
-                })
-                .chain(update_pill)
-                .collect(),
-                [
-                    icon_button(
-                        "toggle-sidebar",
-                        icon::SIDEBAR,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.toggle_sidebar(&ToggleSidebar, window, cx);
-                    }))
-                    .into_any_element(),
-                    self.render_connection_name(cx),
-                ]
-                .into_iter()
-                .chain(self.render_breadcrumb(cx))
-                .collect(),
-                vec![
-                    icon_button(
-                        "open-settings",
-                        icon::SETTINGS,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .tooltip("Settings")
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSettings), cx);
-                    })
-                    .into_any_element(),
-                ],
-            ))
+                        .chain(update_pill)
+                        .collect(),
+                        [
+                            icon_button(
+                                "toggle-sidebar",
+                                icon::SIDEBAR,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "toggle-sidebar".into())
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.toggle_sidebar(&ToggleSidebar, window, cx);
+                            }))
+                            .into_any_element(),
+                            self.render_connection_name(cx),
+                        ]
+                        .into_iter()
+                        .chain(self.render_breadcrumb(cx))
+                        .collect(),
+                        vec![
+                            icon_button(
+                                "open-settings",
+                                icon::SETTINGS,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .tooltip("Settings")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenSettings), cx);
+                            })
+                            .into_any_element(),
+                        ],
+                    ))
+                    .when(self.dialog_in_front.get().is_some(), |bar| {
+                        bar.child(div().absolute().inset_0().occlude())
+                    }),
+            )
             .children(self.render_cleanup_notice(t, cx))
             .children(self.render_queries_notice(t, cx))
             // Dialogs cover the database surface, leaving app-wide cleanup actions usable.

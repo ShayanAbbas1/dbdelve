@@ -33116,6 +33116,52 @@ fn ssm_cleanup_survives_cancelling_a_running_form_test(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut TestAppContext) {
+    use crate::db::ssm::{
+        SsmTunnel,
+        cleanup::{Manager, Outcome, Phase},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    store::tests::with_home(|| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let manager = Manager::with_runner(
+            move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Outcome::Confirmed
+            },
+            [std::time::Duration::from_secs(60); 3],
+        );
+        cx.update(|cx| cx.set_global(super::cleanup::SharedCleanup(manager.clone())));
+        let (workspace, cx) = launch(cx);
+        for session in ["a", "b"] {
+            manager.add(
+                cleanup_result(Outcome::PermissionDenied, Some(session)),
+                Some(SsmTunnel::default()),
+            );
+        }
+        settle(cx);
+        let retry = cx.debug_bounds("cleanup-retry").unwrap().center();
+        cx.simulate_mouse_down(retry, gpui::MouseButton::Left, gpui::Modifiers::default());
+        // Another window dismisses A, and this one draws B under the press.
+        manager.dismiss(0);
+        settle(cx);
+        cx.simulate_mouse_up(retry, gpui::MouseButton::Left, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.records()[1].phase, Phase::Paused);
+        // A press and release on B is B's Retry.
+        click_selector(cx, "cleanup-retry");
+        drive_until(cx, |_| manager.records()[1].phase == Phase::Confirmed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestAppContext) {
     use crate::db::ssm::{
         CleanupResult, SsmTunnel,
@@ -33244,6 +33290,39 @@ fn ssm_cleanup_reopens_from_the_keyboard_during_row_import(cx: &mut TestAppConte
             workspace.read_with(cx, |w, _| assert!(!w.cleanup.records()[0].dismissed));
             assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
         }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let file = store::dbdelve_directory().unwrap().join("birds.csv");
+        std::fs::write(&file, "name\nwren\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.cleanup.add(
+                cleanup_result(crate::db::ssm::cleanup::Outcome::Unconfirmed, None),
+                None,
+            );
+            w.open_import_file(
+                front_id(w),
+                None,
+                "main".into(),
+                "birds".into(),
+                file,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        let hidden = workspace.read_with(cx, |w, _| w.sidebar_hidden);
+        click_selector(cx, "toggle-sidebar");
+        workspace.read_with(cx, |w, _| assert_eq!(w.sidebar_hidden, hidden));
+        click_selector(cx, "cleanup-dismiss-0");
+        workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
         quit(workspace, cx);
     });
 }
@@ -33435,7 +33514,7 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
             })
         });
         let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
-        for session in ["a", "b"] {
+        for session in ["a", "b", "c"] {
             manager.add(cleanup_result(Outcome::Unconfirmed, Some(session)), None);
         }
         settle(cx);
@@ -33449,14 +33528,38 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
         click_selector(cx, "cleanup-dismiss-0");
         assert!(manager.records()[0].dismissed);
         cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
-        // Once Tab has put it in the notice, the last notice takes it away
-        // however Dismiss is pressed: the form gets its lead field back.
-        cx.update(|window, cx| {
-            let notice = workspace.read(cx).cleanup_focus.clone();
-            notice.focus(window, cx);
-        });
-        click_selector(cx, "cleanup-dismiss-0");
-        cx.update(|window, cx| assert!(lead.focus_handle(cx).is_focused(window)));
+        // Once Tab has put it in the notice, Dismiss hands it back to the form
+        // however it is pressed: clicked, or with `enter` from the keyboard.
+        let in_notice = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        for record in [1, 2] {
+            let mut tabs = 0;
+            while !in_notice(cx) {
+                assert!(tabs < 40, "tab never reached the cleanup notice");
+                press(cx, "tab");
+                tabs += 1;
+            }
+            if record == 1 {
+                click_selector(cx, "cleanup-dismiss-0");
+            } else {
+                // Copy, Retry and Stop come first; only Dismiss ends the record.
+                while !manager.records()[record].dismissed {
+                    assert!(in_notice(cx), "tab left the notice before Dismiss");
+                    press(cx, "enter");
+                    if !manager.records()[record].dismissed {
+                        press(cx, "tab");
+                    }
+                }
+            }
+            assert!(manager.records()[record].dismissed);
+            cx.update(|window, cx| assert!(lead.focus_handle(cx).is_focused(window)));
+        }
         cx.simulate_input("x");
         cx.update(|_, cx| assert_eq!(lead.read(cx).value(), "x"));
         quit(workspace, cx);

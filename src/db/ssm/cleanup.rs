@@ -9,6 +9,27 @@ pub enum Outcome {
     Unconfirmed,
 }
 
+/// The code of the error AWS answered `operation` with, when `line` is the
+/// CLI's report of one: an answer, so the call did nothing, unlike a request
+/// the network lost on the way back.
+pub(super) fn service_error<'a>(line: &'a str, operation: &str) -> Option<&'a str> {
+    let line = line.trim();
+    let line = line
+        .strip_prefix("aws: [ERROR]:")
+        .map_or(line, str::trim_start);
+    let (code, suffix) = line
+        .strip_prefix("An error occurred (")?
+        .split_once(&format!(") when calling the {operation} operation"))?;
+    let header_matches = suffix.starts_with(':')
+        || suffix
+            .strip_prefix(" (reached max retries: ")
+            .and_then(|rest| rest.split_once("):"))
+            .is_some_and(|(count, _)| {
+                !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+            });
+    header_matches.then_some(code)
+}
+
 pub(super) fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &str) -> Outcome {
     if stdout.len() > 16 * 1024 || stderr.len() > 16 * 1024 {
         return Outcome::Unconfirmed;
@@ -24,23 +45,7 @@ pub(super) fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &st
         return Outcome::Unconfirmed;
     };
     let error = error.trim();
-    let error = error
-        .strip_prefix("aws: [ERROR]:")
-        .map_or(error, str::trim_start);
-    if let Some(rest) = error.strip_prefix("An error occurred (")
-        && let Some((code, suffix)) =
-            rest.split_once(") when calling the TerminateSession operation")
-    {
-        let header_matches = suffix.starts_with(':')
-            || suffix
-                .strip_prefix(" (reached max retries: ")
-                .and_then(|rest| rest.split_once("):"))
-                .is_some_and(|(count, _)| {
-                    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
-                });
-        if !header_matches {
-            return Outcome::Unconfirmed;
-        }
+    if let Some(code) = service_error(error, "TerminateSession") {
         return match code {
             "ExpiredToken"
             | "ExpiredTokenException"
@@ -62,6 +67,9 @@ pub(super) fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &st
             _ => Outcome::Unconfirmed,
         };
     }
+    let error = error
+        .strip_prefix("aws: [ERROR]:")
+        .map_or(error, str::trim_start);
     if error.starts_with("Unable to locate credentials.")
         || error.starts_with("Error loading SSO Token:")
         || error.starts_with("Token has expired and refresh failed")
@@ -347,6 +355,34 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         mpsc,
     };
+    #[test]
+    fn service_error_names_only_an_answer_to_the_operation_asked() {
+        for (line, code) in [
+            (
+                "An error occurred (TargetNotConnected) when calling the StartSession operation: i-0123",
+                Some("TargetNotConnected"),
+            ),
+            (
+                "aws: [ERROR]: An error occurred (ThrottlingException) when calling the StartSession operation (reached max retries: 4): slow down",
+                Some("ThrottlingException"),
+            ),
+            (
+                "An error occurred (AccessDenied) when calling the TerminateSession operation: denied",
+                None,
+            ),
+            (
+                "An error occurred (AccessDenied) when calling the StartSession operation (reached max retries: x): denied",
+                None,
+            ),
+            (
+                "Connection was closed before we received a valid response from endpoint URL: \"https://ssm.example\".",
+                None,
+            ),
+        ] {
+            assert_eq!(service_error(line, "StartSession"), code, "{line}");
+        }
+    }
+
     #[test]
     fn cleanup_classifies_only_recognized_failures() {
         for (diagnostic, expected) in [
