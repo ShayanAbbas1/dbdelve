@@ -1,6 +1,5 @@
 //! Remote cleanup notices are views of app-lifetime state, not the work's owner.
 use super::*;
-use crate::actions::{NextDialogButton, PreviousDialogButton};
 use crate::db::ssm::cleanup::{Manager, Outcome, Phase};
 use gpui_component::Disableable;
 
@@ -19,11 +18,7 @@ impl Workspace {
             .collect()
     }
     pub(crate) fn pending_cleanup_count(&self) -> usize {
-        self.cleanup
-            .records()
-            .iter()
-            .filter(|r| r.phase != Phase::Confirmed)
-            .count()
+        self.cleanup.pending_count()
     }
     pub(super) fn show_pending_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cleanup.reopen();
@@ -71,25 +66,13 @@ impl Workspace {
                 // buttons alike, and from here goes back into the dialog
                 // rather than to the editor it covers.
                 .when(self.dialog_in_front.get().is_some(), |notice| {
-                    notice
-                        .key_context("Dialog")
-                        .on_action(cx.listener(
-                            |workspace, _: &PreviousDialogButton, window, cx| {
-                                workspace.step_dialog_button(true, window, cx)
-                            },
-                        ))
-                        .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
-                            workspace.step_dialog_button(false, window, cx)
-                        }))
+                    Self::dialog_steps(notice.key_context("Dialog"), cx)
                 }),
         )
     }
     fn cleanup_notice(&self, t: Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let records = self.cleanup.records();
-        let pending = records
-            .iter()
-            .filter(|r| r.phase != Phase::Confirmed)
-            .count();
+        let pending = self.cleanup.pending_count();
         let Some(record) = records
             .iter()
             .filter(|r| !r.dismissed)
@@ -150,7 +133,7 @@ impl Workspace {
             Phase::Stopped => "Retries stopped. The AWS session may still be active.",
             Phase::Confirmed => "The remote session is closed.",
         };
-        let busy = matches!(record.phase, Phase::Scheduled | Phase::Running);
+        let busy = record.busy();
         let remaining = records
             .iter()
             .filter(|r| !r.dismissed)

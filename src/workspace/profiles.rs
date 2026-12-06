@@ -1313,7 +1313,7 @@ impl Workspace {
         let attempt = crate::db::ConnectAttempt::default();
         config.set_connect_attempt(attempt.clone());
         let guard = attempt.guard();
-        let cleanup = config.ssm().map(|config| (attempt.clone(), config.clone()));
+        let cleanup = config.ssm().cloned();
         let engine = config.target().label();
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
@@ -1381,8 +1381,8 @@ impl Workspace {
             });
         });
         form.test = Some(ConnectionTest::Running(task, guard));
-        if let Some((attempt, config)) = cleanup {
-            self.observe_ssm_cleanup(&attempt, Some(config), cx);
+        if let Some(ssm) = cleanup {
+            self.observe_ssm_cleanup(&attempt, Some(ssm), cx);
         }
         cx.notify();
     }
@@ -2572,8 +2572,8 @@ impl Workspace {
         let script = profile.behaviour.startup_script.clone();
         let ran_script = script.clone();
         let engine_of = config.engine();
-        if config.ssm().is_some() {
-            self.observe_ssm_cleanup(&attempt, config.ssm().cloned(), cx);
+        if let Some(ssm) = config.ssm().cloned() {
+            self.observe_ssm_cleanup(&attempt, Some(ssm), cx);
         }
         // The sidebar draws the tree whenever there are saved queries, so the
         // old catalog's rows have to leave it with the catalog.

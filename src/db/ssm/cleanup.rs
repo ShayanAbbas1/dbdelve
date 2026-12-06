@@ -88,7 +88,7 @@ pub(super) fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &st
 
 use super::{CleanupResult, SsmTunnel};
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -111,16 +111,22 @@ pub struct Record {
     pub can_retry: bool,
 }
 
+impl Record {
+    /// A worker owns the record from its scheduling until it settles a phase.
+    pub fn busy(&self) -> bool {
+        matches!(self.phase, Phase::Scheduled | Phase::Running)
+    }
+}
+
 struct Pending {
     record: Record,
     config: Option<SsmTunnel>,
-    worker: bool,
     stopped: bool,
 }
 
 impl Pending {
     fn can_retry(&self) -> bool {
-        !self.worker
+        !self.record.busy()
             && self.config.is_some()
             && self.record.result.session.is_some()
             && self.record.result.outcome != Outcome::MissingId
@@ -184,12 +190,18 @@ impl Manager {
             })
             .collect()
     }
-    pub fn add(&self, result: CleanupResult, mut config: Option<SsmTunnel>) {
+    pub fn pending_count(&self) -> usize {
+        self.0
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.record.phase != Phase::Confirmed)
+            .count()
+    }
+    pub fn add(&self, result: CleanupResult, config: Option<SsmTunnel>) {
         if result.outcome == Outcome::Confirmed {
             return;
-        }
-        if let Some(config) = &mut config {
-            config.attempt = None;
         }
         let retry =
             result.outcome == Outcome::Transient && result.session.is_some() && config.is_some();
@@ -208,7 +220,6 @@ impl Manager {
                 can_retry: false,
             },
             config,
-            worker: retry,
             stopped: false,
         });
         drop(pending);
@@ -239,7 +250,6 @@ impl Manager {
         if !p.can_retry() {
             return false;
         }
-        p.worker = true;
         p.stopped = false;
         p.record.dismissed = false;
         p.record.phase = Phase::Running;
@@ -250,7 +260,7 @@ impl Manager {
     }
     pub fn stop(&self, id: usize) {
         if let Some(p) = self.0.pending.lock().unwrap().get_mut(id)
-            && p.worker
+            && p.record.busy()
         {
             p.stopped = true;
         }
@@ -262,6 +272,14 @@ impl Manager {
         std::thread::spawn(move || manager.work(id, immediate));
     }
     fn work(&self, id: usize, immediate: bool) {
+        let (mut pending, phase) = self.attempts(id, immediate);
+        pending[id].record.phase = phase;
+        drop(pending);
+        self.changed();
+    }
+    /// Runs the retry cycle and returns the phase it settles in, with the lock
+    /// still held so the outcome and the phase change together.
+    fn attempts(&self, id: usize, immediate: bool) -> (MutexGuard<'_, Vec<Pending>>, Phase) {
         // The initial attempt already ran in Tunnel::drop. Manual Retry starts a fresh cycle.
         let delays = immediate
             .then_some(Duration::ZERO)
@@ -284,14 +302,10 @@ impl Manager {
                     .unwrap()
                     .0;
             }
-            let p = &mut pending[id];
-            if p.stopped {
-                p.worker = false;
-                p.record.phase = Phase::Stopped;
-                drop(pending);
-                self.changed();
-                return;
+            if pending[id].stopped {
+                return (pending, Phase::Stopped);
             }
+            let p = &mut pending[id];
             p.record.phase = Phase::Running;
             let config = p.config.clone().expect("retry requires configuration");
             let session = p
@@ -306,30 +320,23 @@ impl Manager {
             let mut pending = self.0.pending.lock().unwrap();
             let p = &mut pending[id];
             p.record.result.outcome = outcome;
-            if p.stopped || outcome != Outcome::Transient {
-                p.worker = false;
-                p.record.phase = if outcome == Outcome::Confirmed {
-                    Phase::Confirmed
-                } else if p.stopped {
-                    Phase::Stopped
-                } else {
-                    Phase::Paused
-                };
-                drop(pending);
-                self.changed();
-                return;
-            }
+            let settled = if outcome == Outcome::Confirmed {
+                Phase::Confirmed
+            } else if p.stopped {
+                Phase::Stopped
+            } else if outcome != Outcome::Transient {
+                Phase::Paused
+            } else {
+                continue;
+            };
+            return (pending, settled);
         }
-        let mut pending = self.0.pending.lock().unwrap();
-        let p = &mut pending[id];
-        p.worker = false;
-        p.record.phase = if p.stopped {
-            Phase::Stopped
-        } else {
-            Phase::Exhausted
+        let pending = self.0.pending.lock().unwrap();
+        let settled = match pending[id].stopped {
+            true => Phase::Stopped,
+            false => Phase::Exhausted,
         };
-        drop(pending);
-        self.changed();
+        (pending, settled)
     }
 }
 
