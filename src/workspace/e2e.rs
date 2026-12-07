@@ -33477,12 +33477,16 @@ fn ssm_cleanup_observer_does_not_keep_early_failed_attempt_alive(cx: &mut TestAp
         };
         workspace.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
         settle(cx);
-        let probe = attempt.observe_cleanup();
+        let mut probe = std::pin::pin!(attempt.observe_cleanup());
         drop(config);
         drop(attempt);
         // The watch closes only once every handle on the attempt is gone, so
-        // the detached observer holds none.
-        assert_eq!(probe.wait_timeout(std::time::Duration::from_secs(1)), None);
+        // a closed watch, not a quiet one, proves the observer holds none.
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            std::future::Future::poll(probe.as_mut(), &mut poll),
+            std::task::Poll::Ready(None)
+        );
         settle(cx);
         assert_eq!(workspace.read_with(cx, |w, _| w.pending_cleanup_count()), 0);
         quit(workspace, cx);
@@ -33588,7 +33592,13 @@ fn a_dismissal_in_another_window_hands_this_one_its_keyboard_back(cx: &mut TestA
         }
         assert!(in_notice(cx), "the keyboard never reached the notice");
         // Another window dismisses the record whose button holds the keyboard.
-        manager.dismiss(0);
+        // A real frame runs its callbacks before it draws, while the test
+        // platform draws first, so run them here before the draw.
+        cx.update(|window, cx| {
+            manager.dismiss(0);
+            workspace.update(cx, |w, cx| w.redraw_cleanup(window, cx));
+            window.simulate_next_frame(cx);
+        });
         settle(cx);
         cx.update(|window, cx| {
             assert!(

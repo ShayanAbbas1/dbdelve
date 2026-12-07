@@ -47,10 +47,14 @@ impl Workspace {
     /// keyboard was on, and with nothing focused every binding is dead.
     pub(super) fn redraw_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cleanup_focus.contains_focused(window, cx) {
-            cx.on_next_frame(window, |workspace, window, cx| {
-                if !workspace.focus.contains_focused(window, cx) {
-                    workspace.hand_back_keyboard(window, cx);
-                }
+            // A frame runs its callbacks before it draws, so the button is
+            // still there in this one; the next one sees what it drew.
+            cx.on_next_frame(window, |_, window, cx| {
+                cx.on_next_frame(window, |workspace, window, cx| {
+                    if !workspace.focus.contains_focused(window, cx) {
+                        workspace.hand_back_keyboard(window, cx);
+                    }
+                });
             });
         }
         cx.notify();
