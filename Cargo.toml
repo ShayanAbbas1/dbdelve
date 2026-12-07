@@ -516,8 +516,9 @@ gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # washes for the hover and selection inside it. Its `theme/mod.rs` also maps
 # the OS "always show scrollbars" setting to `ScrollbarMode::Always` instead of
 # `Hover`, so a user who asked the system to always show scrollbars gets a bar
-# at rest rather than only under the pointer. Every change is marked
-# `dbdelve patch`; re-apply them on a gpui-component bump.
+# at rest rather than only under the pointer. Its Linux window frame takes the
+# app's border colour instead of a hard-coded pair of greys. Every change is
+# marked `dbdelve patch`; re-apply them on a gpui-component bump.
 gpui-component = { path = "vendor/gpui-component" }
 
 # GPUI does layout, text shaping and scene building on the CPU every frame, so
