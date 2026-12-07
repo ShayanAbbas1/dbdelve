@@ -5562,12 +5562,11 @@ pub(super) mod at_once {
 /// The lock cannot reach a spawn inside a dependency, so it narrows the race
 /// rather than closing it: the defence is that a plugin's death is read from
 /// its exit, not from its stdout closing (`external::host`).
+///
+/// The lock itself is `ssm_tunnel::spawn`'s, so the SSM watchdog's spawns and
+/// DBDelve's take turns under one lock rather than racing under two.
 pub(crate) fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-    static SPAWNING: Mutex<()> = Mutex::new(());
-    let _alone = SPAWNING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    command.spawn()
+    ssm_tunnel::spawn(command)
 }
 
 #[cfg(test)]

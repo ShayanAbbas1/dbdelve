@@ -662,7 +662,8 @@ impl Workspace {
                             Some(Status::Found(path)) => format!("Detected: {}", path.display()),
                             Some(Status::Missing) => "Not detected".to_owned(),
                             Some(Status::WrongExecutable(_)) => "Wrong executable".to_owned(),
-                            Some(Status::Unavailable(_)) => "Couldn’t run executable".to_owned(),
+                            // Unavailable, and any status a newer ssm-tunnel adds.
+                            Some(_) => "Couldn’t run executable".to_owned(),
                         };
                         let row = row.child(
                             div()
@@ -1285,7 +1286,8 @@ impl Workspace {
                 Some(ToolStatus::Found(_)) => "Found",
                 Some(ToolStatus::Missing) => "Missing",
                 Some(ToolStatus::WrongExecutable(_)) => "Wrong executable",
-                Some(ToolStatus::Unavailable(_)) => "Couldn’t run",
+                // Unavailable, and any status a newer ssm-tunnel adds.
+                Some(_) => "Couldn’t run",
                 None => "Checking…",
             };
             let mut row = div().flex().flex_col().gap(px(layout::SPACE_XS))
@@ -1465,11 +1467,11 @@ impl Workspace {
         // itself. A field inside the dialog in front keeps it, but not one in
         // a dialog another has just gone up over, or come down off with the
         // focused button in it.
-        if self.palette.is_none() && (raised || !self.dialog_focus.contains_focused(window, cx)) {
+        if self.palette.is_none() && (raised || !self.dialogs_hold_keyboard(window, cx)) {
             self.dialog_focus.focus(window, cx);
         }
         Some(
-            div()
+            Self::dialog_steps(div(), cx)
                 .absolute()
                 .inset_0()
                 .track_focus(&self.dialog_focus)
@@ -1482,14 +1484,6 @@ impl Workspace {
                         true => workspace.confirm_dialog(&ConfirmDialog, window, cx),
                         false => cx.propagate(),
                     }
-                }))
-                .on_action(
-                    cx.listener(|workspace, _: &PreviousDialogButton, window, cx| {
-                        workspace.step_dialog_button(true, window, cx);
-                    }),
-                )
-                .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
-                    workspace.step_dialog_button(false, window, cx);
                 }))
                 .children(dialogs)
                 .into_any_element(),
@@ -1587,6 +1581,26 @@ impl Workspace {
         }
     }
 
+    /// Whether the keyboard is somewhere the dialogs' Tab order reaches: in
+    /// the dialogs, or in a cleanup notice shown above them.
+    fn dialogs_hold_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.dialog_focus.contains_focused(window, cx)
+            || self.cleanup_focus.contains_focused(window, cx)
+    }
+
+    /// `tab` and `shift-tab` through the dialogs, on anything in their Tab order.
+    pub(super) fn dialog_steps(element: Div, cx: &mut Context<Self>) -> Div {
+        element
+            .on_action(
+                cx.listener(|workspace, _: &PreviousDialogButton, window, cx| {
+                    workspace.step_dialog_button(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
+                workspace.step_dialog_button(false, window, cx)
+            }))
+    }
+
     fn step_dialog_button(&mut self, leftward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_in_front.get() == Some("role-form") {
             self.step_role_form(leftward, window, cx);
@@ -1626,7 +1640,7 @@ impl Workspace {
                 false => window.focus_next(cx),
             }
             let focused = window.focused(cx);
-            let landed = self.dialog_focus.contains_focused(window, cx)
+            let landed = self.dialogs_hold_keyboard(window, cx)
                 && !passed_over
                     .iter()
                     .any(|handle| handle.contains_focused(window, cx));
