@@ -9,8 +9,27 @@ pub(crate) mod cleanup;
 pub(crate) use ssm_tunnel::dependencies;
 pub use ssm_tunnel::{
     Attempt as ConnectAttempt, AttemptGuard as ConnectGuard, Cleanup as CleanupResult,
-    dispatch_watchdog as helper,
 };
+
+/// The watchdog variable DBDelve used from 0.7.3 until the move to the
+/// `ssm-tunnel` crate. An older DBDelve still running after an in-place update
+/// re-executes the new binary with it; unanswered, that opens a second
+/// DBDelve instead of a watchdog.
+const LEGACY_WATCHDOG: &str = "DBDELVE_SSM_COMMAND";
+
+/// Runs the watchdog in a process the SSM code re-executed; `main` calls it
+/// before anything else, with no other thread running.
+pub fn helper() -> Option<i32> {
+    if let Some(payload) = std::env::var_os(LEGACY_WATCHDOG) {
+        // SAFETY: called first thing in `main`, or before libtest in tests,
+        // so no other thread can be reading the environment.
+        unsafe {
+            std::env::remove_var(LEGACY_WATCHDOG);
+            std::env::set_var("SSM_TUNNEL_WATCHDOG", payload);
+        }
+    }
+    ssm_tunnel::dispatch_watchdog()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsmTunnel {
@@ -76,7 +95,7 @@ impl Tunnel {
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
 static BEFORE_LIBTEST: extern "C" fn() = {
     extern "C" fn before() {
-        if let Some(code) = ssm_tunnel::dispatch_watchdog() {
+        if let Some(code) = helper() {
             std::process::exit(code);
         }
     }
@@ -106,5 +125,28 @@ mod tests {
                 .unwrap_err()
                 .contains("managed instance ID")
         );
+    }
+
+    /// Mirrors the hook above: libtest then runs no test, so a broken
+    /// mapping shows as missing output rather than a recursive run.
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    #[test]
+    fn legacy_watchdog_variable_runs_the_watchdog() {
+        use std::process::{Command, Stdio};
+        let payload = serde_json::to_string(&("sh", ["-c", "echo legacy-watchdog"])).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "no-such-test"])
+            .env(LEGACY_WATCHDOG, payload)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let output = child.wait_with_output().unwrap();
+        drop(stdin);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("legacy-watchdog"), "{stdout}");
+        assert!(!stdout.contains("running 0 tests"), "{stdout}");
+        assert!(output.status.success());
     }
 }

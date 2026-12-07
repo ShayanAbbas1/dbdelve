@@ -33597,6 +33597,41 @@ fn reopening_cleanup_with_a_click_leaves_the_keyboard_in_the_form_field(cx: &mut
 }
 
 #[gpui::test]
+fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_a_dialog_field(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let file = store::dbdelve_directory().unwrap().join("birds.csv");
+        std::fs::write(&file, "name\nwren\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                None,
+            ));
+            w.open_import_file(
+                front_id(w),
+                None,
+                "main".into(),
+                "birds".into(),
+                file,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        let skip_lines = workspace.read_with(cx, |workspace, _| {
+            let dialog = workspace.profile().unwrap().session.import_rows.as_ref();
+            dialog.unwrap().inputs.skip_lines.clone()
+        });
+        cx.update(|window, cx| skip_lines.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        click_selector(cx, "cleanup-dismiss-0");
+        workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
+        cx.update(|window, cx| assert!(skip_lines.focus_handle(cx).is_focused(window)));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_dismissal_in_another_window_hands_this_one_its_keyboard_back(cx: &mut TestAppContext) {
     // This fixture needs the welcome surface, independent of the runner's PG* settings.
     crate::IGNORE_ENVIRONMENT.set(true);

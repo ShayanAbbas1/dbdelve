@@ -42,7 +42,7 @@ impl Workspace {
     ) {
         let held = self.cleanup_focus.contains_focused(window, cx);
         change(&self.cleanup);
-        if held || self.form.is_none() {
+        if held {
             self.hand_back_keyboard(window, cx);
         }
         cx.notify();
