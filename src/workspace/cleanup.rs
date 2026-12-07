@@ -21,10 +21,7 @@ impl Workspace {
         self.cleanup.pending_count()
     }
     pub(super) fn show_pending_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cleanup.reopen();
-        self.focus.focus(window, cx);
-        self.refocus_front();
-        cx.notify();
+        self.keep_keyboard(window, cx, |cleanup| cleanup.reopen());
     }
     pub(super) fn dismiss_cleanup_notice(
         &mut self,
@@ -32,11 +29,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A button never takes focus on mouse down, so a click leaves it in
-        // the form field being typed in; one Tab reached holds it, and
-        // unmounts with the last notice.
+        self.keep_keyboard(window, cx, |cleanup| cleanup.dismiss(id));
+    }
+    /// A button never takes focus on mouse down, so a click leaves it in the
+    /// form field being typed in; one Tab reached holds it, and unmounts with
+    /// the button the change replaces.
+    fn keep_keyboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&Manager),
+    ) {
         let held = self.cleanup_focus.contains_focused(window, cx);
-        self.cleanup.dismiss(id);
+        change(&self.cleanup);
         if held || self.form.is_none() {
             self.hand_back_keyboard(window, cx);
         }

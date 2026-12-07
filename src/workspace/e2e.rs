@@ -33562,6 +33562,41 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
 }
 
 #[gpui::test]
+fn reopening_cleanup_with_a_click_leaves_the_keyboard_in_the_form_field(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
+        manager.add(cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            None,
+        ));
+        manager.dismiss(0);
+        settle(cx);
+        let host = cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().host.clone());
+        cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        click_selector(cx, "cleanup-pending");
+        assert!(!manager.records()[0].dismissed, "the notice reopened");
+        cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
+        let before = cx.update(|_, cx| host.read(cx).value().to_string());
+        cx.simulate_input("x");
+        cx.update(|_, cx| {
+            assert_ne!(
+                host.read(cx).value().as_ref(),
+                before,
+                "typing reached the field"
+            )
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_dismissal_in_another_window_hands_this_one_its_keyboard_back(cx: &mut TestAppContext) {
     // This fixture needs the welcome surface, independent of the runner's PG* settings.
     crate::IGNORE_ENVIRONMENT.set(true);
