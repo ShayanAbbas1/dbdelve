@@ -69,7 +69,8 @@ whether or not encryption is tried again, so neither retries it.
 - **DBDelve's own SQL runs under its own session options, not yours.** A
   preview, a grid edit or a catalog or structure query sets `XACT_ABORT ON`,
   `QUOTED_IDENTIFIER ON`, `ANSI_NULLS ON`, `ANSI_WARNINGS ON`,
-  `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `DATEFORMAT ymd` for that one
+  `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0`, `DATEFORMAT ymd`, `ANSI_PADDING
+  ON`, `CONCAT_NULL_YIELDS_NULL ON` and `NUMERIC_ROUNDABORT OFF` for that one
   statement only, so whatever you `SET` yourself is exactly as you left it
   afterwards. Your own SQL runs as you typed it, and the check DBDelve makes
   before it (for the types below) compiles it under your options too; the one

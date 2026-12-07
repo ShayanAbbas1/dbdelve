@@ -4,6 +4,7 @@
 //! grouped by concern in the sibling modules, which are parts of this same
 //! inherent impl rather than types of their own.
 
+mod cleanup;
 mod commands;
 mod diagrams;
 #[cfg(test)]
@@ -11,10 +12,15 @@ mod e2e;
 mod editing;
 mod exports;
 use exports::ExportMenu;
+use transactions::Leaving;
+pub(crate) use transactions::answer_quit_from_app;
 mod files;
+mod filter_picker;
 mod filters;
 mod folders;
 mod forms;
+mod grant_edits;
+mod grants_dialog;
 mod import_dialog;
 mod import_rows;
 mod modes;
@@ -26,9 +32,18 @@ mod query_move;
 mod sidebar;
 mod stable_import;
 mod tabs;
+mod timers;
+mod transactions;
+mod users;
 mod welcome;
 
 use std::collections::{HashMap, HashSet};
+
+/// How often [`Workspace::reload_themes`] looks at the theme directory. Polled
+/// rather than watched: reading a few small files a second costs nothing measurable, and
+/// a watcher would add a dependency and per-platform event quirks (an atomic
+/// replace arrives as create, rename and remove) for no gain at this size.
+const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 use crate::export::ClipboardFormat;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -39,9 +54,14 @@ pub(crate) use import_dialog::PreviewGrid;
 pub(crate) use profiles::unavailable_reason;
 pub(crate) use projects::project_name_refusal;
 pub(crate) use queries::error_in_buffer;
+pub(crate) use users::RolesSide;
+pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
 use crate::channel::Channel;
-use crate::connection_form::{Origin, passphrase_to_persist, password_to_persist};
+use crate::connection_form::{
+    Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
+    proxy_password_to_persist,
+};
 use crate::session::{catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
 use crate::sidebar::{
@@ -117,6 +137,9 @@ pub(crate) struct Settings {
     pub(crate) show_host: bool,
     /// Whether either tree shows sizes, and whether any is read.
     pub(crate) show_sizes: bool,
+    /// Whether the results grid's headers show each column's type.
+    pub(crate) show_column_types: bool,
+    pub(crate) files_order: crate::explorer::FilesOrder,
 }
 
 impl Settings {
@@ -161,6 +184,8 @@ impl Default for Settings {
             density: Density::default(),
             show_host: true,
             show_sizes: true,
+            show_column_types: true,
+            files_order: crate::explorer::FilesOrder::default(),
         }
     }
 }
@@ -172,6 +197,10 @@ impl Settings {
 
     pub(crate) fn set_opacity_for(&mut self, theme: &Theme, opacity: f32) {
         let opacity = opacity.clamp(theme::OPACITY_MIN, theme::OPACITY_MAX);
+        // One entry per theme as `opacity_for` finds it: an older spelling
+        // left behind would answer again once the name changes back.
+        self.theme_opacity
+            .retain(|name, _| !name.eq_ignore_ascii_case(theme.name));
         self.theme_opacity.insert(theme.name.to_string(), opacity);
     }
 
@@ -234,7 +263,15 @@ pub(crate) fn opacity_for(
     fallback: f32,
     theme: &Theme,
 ) -> f32 {
-    theme_opacity.get(theme.name).copied().unwrap_or_else(|| {
+    // Case-blind after the exact name, as `restored_theme` finds the theme:
+    // a file whose name changed only in case keeps the opacity saved for it.
+    let saved = theme_opacity.get(theme.name).or_else(|| {
+        theme_opacity
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(theme.name))
+            .map(|(_, opacity)| opacity)
+    });
+    saved.copied().unwrap_or_else(|| {
         if theme.is_glass && theme.appearance == theme::Appearance::Light {
             theme.default_opacity()
         } else {
@@ -269,6 +306,19 @@ pub(crate) struct Workspace {
     /// nothing can be counted.
     #[cfg(test)]
     pub(crate) size_reads: usize,
+    /// How many routine reads were started, counted as `size_reads` is.
+    #[cfg(test)]
+    pub(crate) routine_reads: usize,
+    /// The schemas whose relations were read one at a time, in order.
+    #[cfg(test)]
+    pub(crate) relation_reads: Vec<String>,
+    /// How many whole catalog reads were started, counted as `size_reads` is.
+    #[cfg(test)]
+    pub(crate) catalog_reads: usize,
+    /// How many keep-alive rounds pinged, which run on the blocking pool where
+    /// nothing can be counted.
+    #[cfg(test)]
+    pub(crate) pings: usize,
     /// Profiles on an engine this build cannot open, held as they were read
     /// and written back by `remember_profiles`; never restored.
     pub(crate) unavailable: Vec<store::UnavailableProfile>,
@@ -371,7 +421,8 @@ pub(crate) struct Workspace {
     /// What `note` says while there is no connection and no form to say it
     /// on: the welcome surface's line.
     pub(crate) welcome_notice: Option<String>,
-    pub(crate) cleanup_notices: Vec<crate::db::ssm::CleanupResult>,
+    pub(crate) cleanup: crate::db::ssm::cleanup::Manager,
+    _cleanup_updates: gpui::Task<()>,
     pub(crate) queries_notice: Option<query_move::QueriesNotice>,
     /// Statements written for data files opened before their profile had
     /// connected: profile id, query tab, statement. Run once it has.
@@ -426,6 +477,18 @@ pub(crate) struct Workspace {
     /// Numbers each Show DDL read, so an answer that comes back after the
     /// dialog was closed, or put up for another object, is not drawn.
     pub(crate) last_ddl_request: u64,
+    /// The filter picker: one connection's include list being edited. Only a
+    /// connection node's Filter Databases and the palette's command open it,
+    /// and only its own Save Filter, Discard Changes and `escape` end it.
+    pub(crate) filter_picker: Option<filter_picker::FilterPicker>,
+    /// Numbers each picker open, so a listing that lands after the dialog
+    /// closed, or after another went up, is not applied.
+    pub(crate) last_filter_request: u64,
+    /// The New User, New Role, Edit or Reset Password dialog.
+    pub(crate) role_form: Option<RoleForm>,
+    /// The Show Grants dialog.
+    pub(crate) grants_view: Option<GrantsView>,
+    pub(crate) last_grants_request: u64,
     /// The opacity field in the settings panel. Kept here rather than built
     /// with the card, because an input is state the user is part-way through
     /// typing into and a fresh one every frame would swallow the keystroke.
@@ -441,6 +504,9 @@ pub(crate) struct Workspace {
     /// The dialogs' own, so `enter` answers the one in front instead of
     /// editing the buffer or the grid it covers.
     pub(crate) dialog_focus: FocusHandle,
+    /// The cleanup notice's, which a dialog's Tab steps through as its own:
+    /// the notice stays usable above the dialogs that cover the database.
+    pub(crate) cleanup_focus: FocusHandle,
     /// Which dialog was in front last frame, so a change of it moves the
     /// keyboard to the one now there.
     pub(crate) dialog_in_front: std::cell::Cell<Option<&'static str>>,
@@ -457,9 +523,18 @@ pub(crate) struct Workspace {
     pub(crate) update: Option<update::Update>,
     /// The launch check and the ones after it; dropped, they stop.
     update_checks: Option<gpui::Task<()>>,
+    /// [`Self::reload_themes`]; dropped with the window, it stops.
+    theme_reloads: Option<gpui::Task<()>>,
+    /// The [`theme::user::revision`] this window last wore.
+    themes_revision: u64,
     /// Something `profiles.toml` holds changed and is waiting on
     /// [`Self::remember_profiles_soon`]'s timer, so quitting writes it.
     pub(crate) profiles_unsaved: bool,
+    /// Whether Quit is asking first, a transaction being open that quitting
+    /// would roll back.
+    pub(crate) quit_prompt: bool,
+    /// What the quit question's Quit does: quit, or the restart that asked.
+    pub(crate) leaving: Leaving,
     /// That timer; replaced, the one before it stops.
     profiles_save: Option<gpui::Task<()>>,
 }
@@ -536,6 +611,20 @@ impl Workspace {
             .observe_button_layout_changed(|window, _| window.refresh())
             .detach();
 
+        let cleanup = cx.default_global::<cleanup::SharedCleanup>().0.clone();
+        let mut updates = cleanup.subscribe();
+        let cleanup_updates = cx.spawn_in(window, async move |workspace, cx| {
+            while updates.changed().await.is_ok() {
+                if workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.redraw_cleanup(window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut workspace = Self {
             profiles: Vec::new(),
             unavailable: Vec::new(),
@@ -593,7 +682,8 @@ impl Workspace {
             stable_connections: stable_import::stable_connections(),
             stable_import: None,
             welcome_notice: None,
-            cleanup_notices: Vec::new(),
+            cleanup,
+            _cleanup_updates: cleanup_updates,
             queries_notice: None,
             runs_on_connect: Vec::new(),
             sql_directory: None,
@@ -611,6 +701,11 @@ impl Workspace {
             theme_before_preview: None,
             ddl_view: None,
             last_ddl_request: 0,
+            filter_picker: None,
+            last_filter_request: 0,
+            role_form: None,
+            grants_view: None,
+            last_grants_request: 0,
             opacity_input,
             #[cfg(test)]
             held: Vec::new(),
@@ -618,10 +713,19 @@ impl Workspace {
             opened: Vec::new(),
             #[cfg(test)]
             size_reads: 0,
+            #[cfg(test)]
+            routine_reads: 0,
+            #[cfg(test)]
+            relation_reads: Vec::new(),
+            #[cfg(test)]
+            catalog_reads: 0,
+            #[cfg(test)]
+            pings: 0,
             focus: cx.focus_handle(),
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
+            cleanup_focus: cx.focus_handle(),
             dialog_in_front: std::cell::Cell::default(),
             dialog_choice: std::cell::Cell::default(),
             focus_before_dialog: std::cell::RefCell::default(),
@@ -629,7 +733,11 @@ impl Workspace {
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
+            theme_reloads: None,
+            themes_revision: 0,
             profiles_unsaved: false,
+            quit_prompt: false,
+            leaving: Leaving::Quit,
             profiles_save: None,
         };
 
@@ -737,6 +845,13 @@ impl Workspace {
                     Density::from_slug(stored_settings.sidebar_density.as_deref());
                 workspace.settings.show_host = stored_settings.sidebar_show_host.unwrap_or(true);
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
+                workspace.settings.show_column_types =
+                    stored_settings.grid_show_types.unwrap_or(true);
+                cx.set_global(result_grid::ShowColumnTypes(
+                    workspace.settings.show_column_types,
+                ));
+                workspace.settings.files_order =
+                    crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -821,6 +936,7 @@ impl Workspace {
         if workspace.settings.check_for_updates {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
+        workspace.theme_reloads = Some(Self::reload_themes(window, cx));
 
         // A rebind capture takes the next keystroke whatever it is, and an
         // interceptor is the only place that can give it one: GPUI matches a
@@ -890,6 +1006,13 @@ impl Workspace {
         // would wait for background work to finish. The profiles only when a
         // write is pending: written unasked, they would put this session's
         // copy over one another instance saved since.
+        // Closing the one window quits, so it asks as Quit does.
+        let closing = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            closing
+                .update(cx, |workspace, cx| workspace.may_quit(cx))
+                .unwrap_or(true)
+        });
         cx.on_app_quit(|workspace: &mut Self, cx: &mut Context<Self>| {
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
@@ -1174,6 +1297,24 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn set_show_column_types(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.settings.show_column_types == show {
+            return;
+        }
+        self.settings.show_column_types = show;
+        cx.set_global(result_grid::ShowColumnTypes(show));
+        if !show {
+            for profile in &self.profiles {
+                for grid in profile.session.grids() {
+                    grid.update(cx, |table, _| table.delegate_mut().hide_types());
+                }
+            }
+        }
+        self.remember_profiles(cx);
+        // Every grid is its own entity, and none of their rows changed.
+        cx.refresh_windows();
+    }
+
     pub(crate) fn set_check_for_updates(&mut self, check: bool, cx: &mut Context<Self>) {
         if self.settings.check_for_updates == check {
             return;
@@ -1210,6 +1351,35 @@ impl Workspace {
                 cx.background_executor().timer(update::RECHECK).await;
             }
         })
+    }
+
+    /// Every [`THEME_RECHECK`], so a theme file another app or the user writes
+    /// shows without a restart.
+    fn reload_themes(window: &mut Window, cx: &mut Context<Self>) -> gpui::Task<()> {
+        cx.spawn_in(window, async move |workspace, cx| {
+            loop {
+                cx.background_executor().timer(THEME_RECHECK).await;
+                spawn_blocking(cx.background_executor(), theme::user::reload).await;
+                if workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.wear_reloaded_themes(window, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// Against the revision rather than the reload's own word, so a change
+    /// another reload -- an import's -- picked up first is still worn here.
+    pub(crate) fn wear_reloaded_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = theme::user::revision();
+        if revision != self.themes_revision {
+            self.themes_revision = revision;
+            self.reinstall_user_theme(window, cx);
+        }
     }
 
     /// Update and restart: from [`update::State::Ready`], or again after a
@@ -1262,7 +1432,7 @@ impl Workspace {
             _ = workspace.update(cx, |workspace, cx| match installed {
                 Ok(installed) => {
                     tracing::info!("restarting into the update");
-                    restart_into(installed, cx);
+                    workspace.leave(Leaving::Restart(Some(installed)), cx);
                 }
                 Err(reason) => {
                     if let Some(update) = workspace.update.as_mut() {
@@ -1352,15 +1522,20 @@ impl Workspace {
             }
             update::State::Superseded(installed) => {
                 let installed = installed.clone();
+                let workspace = cx.weak_entity();
                 (
                     "Restart to update".into(),
                     Rc::new(move |menu| {
                         let installed = installed.clone();
+                        let workspace = workspace.clone();
                         menu.label(format!("{name} was updated since it started."))
-                            .item(
-                                PopupMenuItem::new(format!("Restart {name}"))
-                                    .on_click(move |_, _, cx| restart_into(installed.clone(), cx)),
-                            )
+                            .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
+                                move |_, _, cx| {
+                                    let leaving = Leaving::Restart(Some(installed.clone()));
+                                    _ = workspace
+                                        .update(cx, |workspace, cx| workspace.leave(leaving, cx));
+                                },
+                            ))
                             .separator()
                             .link("Release notes", url.clone())
                     }),
@@ -1574,115 +1749,6 @@ impl Workspace {
     }
 }
 
-impl Workspace {
-    fn dismiss_cleanup_notice(
-        &mut self,
-        _: &gpui::ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.cleanup_notices.is_empty() {
-            return;
-        }
-        self.cleanup_notices.remove(0);
-        // A mouse click too: a button never takes focus on mouse-down, so one
-        // tabbed to earlier still holds it as the notice unmounts.
-        if self.cleanup_notices.is_empty() {
-            self.focus.focus(window, cx);
-            self.refocus_front();
-        }
-        cx.notify();
-    }
-
-    fn render_cleanup_notice(&self, t: Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let result = self.cleanup_notices.first()?;
-        let profile = result.profile.as_deref().map_or_else(
-            || "Profile: AWS CLI configuration".to_string(),
-            |profile| format!("Configured profile: {profile}"),
-        );
-        let profile_selector = format!("cleanup-profile: {profile}");
-        let region = result.region.as_deref().unwrap_or("AWS CLI configuration");
-        let session = result.session.clone();
-        let remaining = self.cleanup_notices.len().saturating_sub(1);
-        Some(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .px(px(layout::SPACE_MD))
-                .py(px(layout::SPACE_SM))
-                .border_b_1()
-                .border_color(t.border)
-                .flex()
-                .flex_col()
-                .gap(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .text_color(t.text_muted)
-                .child("AWS session termination could not be confirmed. Check the session in AWS.")
-                .child(
-                    div()
-                        .debug_selector(move || profile_selector.clone())
-                        .child(format!(
-                            "{profile} · Region: {region} (account and effective region unverified)"
-                        )),
-                )
-                .child(session.as_ref().map_or_else(
-                    || "Session ID unavailable".to_string(),
-                    |id| format!("Session ID: {id}"),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(layout::SPACE_SM))
-                        .children(session.map(|id| {
-                            div()
-                                .rounded(px(layout::RADIUS_CONTROL))
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.element_active)
-                                .child(
-                                    ui::button(
-                                        ("cleanup-copy", 0usize),
-                                        "Copy session ID",
-                                        Tone::Primary,
-                                        Control::Compact,
-                                        t,
-                                    )
-                                    .debug_selector(|| "cleanup-copy-0".to_string())
-                                    .on_click(cx.listener(
-                                        move |_, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                id.clone(),
-                                            ))
-                                        },
-                                    )),
-                                )
-                        }))
-                        .child(
-                            div()
-                                .rounded(px(layout::RADIUS_CONTROL))
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.element_active)
-                                .child(
-                                    ui::button(
-                                        ("cleanup-dismiss", 0usize),
-                                        "Dismiss",
-                                        Tone::Primary,
-                                        Control::Compact,
-                                        t,
-                                    )
-                                    .debug_selector(|| "cleanup-dismiss-0".to_string())
-                                    .on_click(cx.listener(Self::dismiss_cleanup_notice)),
-                                ),
-                        )
-                        .when(remaining > 0, |row| row.child(format!("{remaining} more"))),
-                ),
-        )
-    }
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
@@ -1824,6 +1890,9 @@ impl Render for Workspace {
                     // keystroke. The window still has to hold focus, or the
                     // bindings that leave this tab go with it -- as it does
                     // for the last object tab of all, closed.
+                    Some(ObjectBody::Users { view, .. }) => {
+                        Focus::Users(view.read(cx).focus_handle().clone())
+                    }
                     Some(ObjectBody::Routine(_)) | None => Focus::Window,
                 },
             };
@@ -1860,7 +1929,7 @@ impl Render for Workspace {
             Some(Focus::Buffer(editor)) => editor.focus_handle(cx).focus(window, cx),
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
-            Some(Focus::Diagram(handle)) => handle.focus(window, cx),
+            Some(Focus::Diagram(handle) | Focus::Users(handle)) => handle.focus(window, cx),
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}
         }
@@ -1922,6 +1991,9 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::previous_profile))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                // Every surface, or Quit reaches the app's own and quits
+                // unasked over an open transaction.
+                .on_action(cx.listener(Self::quit))
                 // Without a titlebar of its own the form has no drag handle at
                 // all, since the platform's is transparent.
                 .child(titlebar(t, None, Vec::new(), Vec::new(), Vec::new()))
@@ -1936,6 +2008,8 @@ impl Render for Workspace {
                     [
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
+                        // Closing the window asks from every surface.
+                        ("quit", self.render_quit(cx)),
                     ],
                     window,
                     cx,
@@ -1970,6 +2044,7 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::zoom_editor_in))
                 .on_action(cx.listener(Self::zoom_editor_out))
                 .on_action(cx.listener(Self::reset_editor_zoom))
+                .on_action(cx.listener(Self::quit))
                 .child(titlebar(
                     t,
                     None,
@@ -1984,6 +2059,8 @@ impl Render for Workspace {
                     [
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
+                        // Closing the window asks from every surface.
+                        ("quit", self.render_quit(cx)),
                     ],
                     window,
                     cx,
@@ -1991,6 +2068,7 @@ impl Render for Workspace {
                 .children(self.palette.clone());
         };
         let failed = matches!(profile.state, ProfileState::Failed(_));
+        let idle = matches!(profile.state, ProfileState::Idle);
         let status = match &profile.state {
             ProfileState::Idle => "Connection is idle.".to_string(),
             ProfileState::Connecting { .. } => {
@@ -2061,6 +2139,7 @@ impl Render for Workspace {
         let view_sorting = views::render_view_sorting(profile, cx);
         let edit_mode = views::render_edit_mode(profile, cx);
         let apply_label = views::apply_label(views::view_edit_mode(profile));
+        let transaction = views::render_transaction(profile, cx);
         let hidden_columns = views::render_hidden_columns(profile, cx);
         let relation = profile
             .session
@@ -2261,10 +2340,11 @@ impl Render for Workspace {
                     .text_color(if failed { t.danger } else { t.text_muted })
                     .child(status),
             )
-            .when(failed, |group| {
+            .when(failed || idle, |group| {
                 group.child(
                     div()
                         .flex_shrink_0()
+                        .debug_selector(|| "reconnect-button".into())
                         .child(ui::reconnect_button("reconnect", t)),
                 )
             });
@@ -2331,6 +2411,7 @@ impl Render for Workspace {
             || paging.is_some()
             || view_sorting.is_some()
             || edit_mode.is_some()
+            || transaction.is_some()
             || hidden_columns.is_some()
             || query_status.is_some()
             || refreshable_snapshot
@@ -2385,6 +2466,7 @@ impl Render for Workspace {
                         .flex()
                         .items_center()
                         .gap(px(layout::SPACE_SM))
+                        .children(transaction)
                         .children(view_sorting)
                         .children(hidden_columns)
                         .children(left_stats.map(|stats| {
@@ -2738,6 +2820,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::search_everything))
             .on_action(cx.listener(Self::cycle_mode))
+            .on_action(cx.listener(Self::toggle_auto_commit))
+            .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::commit_transaction))
+            .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::switch_connection))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::toggle_sidebar))
@@ -2803,103 +2889,129 @@ impl Render for Workspace {
             .text_size(px(layout::chrome(layout::TEXT_MD)))
             .flex()
             .flex_col()
-            .child(titlebar(
-                t,
-                profile.color.filter(|_| self.settings.color_titlebar),
-                std::iter::once({
-                    let mode = profile.mode;
-                    let silenced = profile
-                        .confirmed
-                        .iter()
-                        .map(|kind| kind.label())
-                        .chain(profile.confirmed_stale.then_some("stale rows"))
-                        .collect::<Vec<_>>();
-                    ui::mode_pill(t, mode)
-                        .dropdown_menu(move |menu, _, _| {
-                            let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
-                                menu.menu_with_check(
-                                    option.label(),
-                                    option == mode,
-                                    Box::new(SetMode { mode: option }),
-                                )
-                            });
-                            // Absent unless this connection has actually
-                            // silenced something: suppression is per
-                            // connection, so the way back out belongs on the
-                            // connection, and one it never asked to reset is
-                            // one entry with nothing to do.
-                            if silenced.is_empty() {
-                                menu
-                            } else {
-                                menu.separator().menu(
-                                    format!(
-                                        "Reset silenced confirmations ({})",
-                                        silenced.join(", ")
-                                    ),
-                                    Box::new(ResetConfirmations),
-                                )
-                            }
+            // Dialogs cover only the database surface below, so the cleanup
+            // notice above it stays usable; the titlebar's controls wait on
+            // the dialog like the surface does.
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(titlebar(
+                        t,
+                        profile.color.filter(|_| self.settings.color_titlebar),
+                        std::iter::once({
+                            let mode = profile.mode;
+                            let silenced = profile
+                                .confirmed
+                                .iter()
+                                .map(|kind| kind.label())
+                                .chain(profile.confirmed_stale.then_some("stale rows"))
+                                .collect::<Vec<_>>();
+                            ui::mode_pill(t, mode)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
+                                        menu.menu_with_check(
+                                            option.label(),
+                                            option == mode,
+                                            Box::new(SetMode { mode: option }),
+                                        )
+                                    });
+                                    // Absent unless this connection has actually
+                                    // silenced something: suppression is per
+                                    // connection, so the way back out belongs on the
+                                    // connection, and one it never asked to reset is
+                                    // one entry with nothing to do.
+                                    if silenced.is_empty() {
+                                        menu
+                                    } else {
+                                        menu.separator().menu(
+                                            format!(
+                                                "Reset silenced confirmations ({})",
+                                                silenced.join(", ")
+                                            ),
+                                            Box::new(ResetConfirmations),
+                                        )
+                                    }
+                                })
+                                .into_any_element()
                         })
-                        .into_any_element()
-                })
-                .chain(update_pill)
-                .collect(),
-                [
-                    icon_button(
-                        "toggle-sidebar",
-                        icon::SIDEBAR,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.toggle_sidebar(&ToggleSidebar, window, cx);
-                    }))
-                    .into_any_element(),
-                    self.render_connection_name(cx),
-                ]
-                .into_iter()
-                .chain(self.render_breadcrumb(cx))
-                .collect(),
-                vec![
-                    icon_button(
-                        "open-settings",
-                        icon::SETTINGS,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .tooltip("Settings")
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSettings), cx);
-                    })
-                    .into_any_element(),
-                ],
-            ))
+                        .chain(update_pill)
+                        .collect(),
+                        [
+                            icon_button(
+                                "toggle-sidebar",
+                                icon::SIDEBAR,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "toggle-sidebar".into())
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.toggle_sidebar(&ToggleSidebar, window, cx);
+                            }))
+                            .into_any_element(),
+                            self.render_connection_name(cx),
+                        ]
+                        .into_iter()
+                        .chain(self.render_breadcrumb(cx))
+                        .collect(),
+                        vec![
+                            icon_button(
+                                "open-settings",
+                                icon::SETTINGS,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .tooltip("Settings")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenSettings), cx);
+                            })
+                            .into_any_element(),
+                        ],
+                    ))
+                    .when(self.dialog_in_front.get().is_some(), |bar| {
+                        bar.child(div().absolute().inset_0().occlude())
+                    }),
+            )
             .children(self.render_cleanup_notice(t, cx))
             .children(self.render_queries_notice(t, cx))
-            .child(self.beside_settings(main_pane, cx))
-            .children(self.dialog_layer(
-                [
-                    ("show-ddl", self.render_show_ddl(cx)),
-                    ("apply-review", self.render_apply_review(cx)),
-                    ("import-rows", self.render_import_rows(window, cx)),
-                    ("delete", self.render_delete_confirmation(cx)),
-                    ("discard", self.render_discard_confirmation(cx)),
-                    ("unsaved", self.render_unsaved_confirmation(cx)),
-                    ("overwrite", self.render_overwrite_confirmation(cx)),
-                    ("forget-file", self.render_forget_file(cx)),
-                    ("schema-export", self.render_schema_export(cx)),
-                    ("pending-export", self.render_pending_export(cx)),
-                    ("pending-run", self.render_pending_run(cx)),
-                    ("queue-failure", self.render_queue_failure(cx)),
-                    ("stale-edit", self.render_stale_edit(cx)),
-                    ("import-choice", self.render_import_choice(cx)),
-                    ("stable-import", self.render_stable_import(cx)),
-                ],
-                window,
-                cx,
-            ))
+            // Dialogs cover the database surface, leaving app-wide cleanup actions usable.
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.beside_settings(main_pane, cx))
+                    .children(self.dialog_layer(
+                        [
+                            ("show-ddl", self.render_show_ddl(cx)),
+                            ("filter-picker", self.render_filter_picker(window, cx)),
+                            ("show-grants", self.render_show_grants(cx)),
+                            ("role-form", self.render_role_form(cx)),
+                            ("apply-review", self.render_apply_review(cx)),
+                            ("import-rows", self.render_import_rows(window, cx)),
+                            ("delete", self.render_delete_confirmation(cx)),
+                            ("discard", self.render_discard_confirmation(cx)),
+                            ("forget-file", self.render_forget_file(cx)),
+                            ("schema-export", self.render_schema_export(cx)),
+                            ("end-transaction", self.render_end_transaction(cx)),
+                            ("import-choice", self.render_import_choice(cx)),
+                            // Below the quit question, which its Restart can raise:
+                            // the question has to be the dialog in front then.
+                            ("stable-import", self.render_stable_import(cx)),
+                            ("quit", self.render_quit(cx)),
+                            ("pending-export", self.render_pending_export(cx)),
+                            ("pending-run", self.render_pending_run(cx)),
+                            ("queue-failure", self.render_queue_failure(cx)),
+                            ("stale-edit", self.render_stale_edit(cx)),
+                        ],
+                        window,
+                        cx,
+                    )),
+            )
             .children(self.palette.clone())
             .children(self.render_reference_popup(cx))
     }
@@ -2999,6 +3111,10 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
     // thread and fails a test woken from any other, so the end-to-end tests
     // get the work inline, as one blocking task at a time.
     if executor.is_test() {
+        #[cfg(test)]
+        if e2e::THREADED_BLOCKING.get() {
+            return e2e::threaded_work(executor, work);
+        }
         return executor.spawn(async move { work() });
     }
     executor.spawn(blocking::unblock(work))
@@ -3184,14 +3300,6 @@ pub(crate) fn opacity_from_percent_input(typed: &str, current: f32) -> f32 {
     (percent / 100.0).clamp(theme::OPACITY_MIN, theme::OPACITY_MAX)
 }
 
-/// Through the platform's quit, as Quit goes, so buffers and profiles are
-/// written on the way out exactly as they are then.
-fn restart_into(installed: std::path::PathBuf, cx: &mut App) {
-    update::before_restart();
-    cx.set_restart_path(installed);
-    cx.restart();
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -3240,6 +3348,7 @@ mod tests {
             password: String::new(),
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
         }))
         .unwrap();
@@ -3361,6 +3470,23 @@ mod tests {
         settings.set_opacity_for(&second, 0.6);
         assert_eq!(settings.opacity_for(&first), 0.9);
         assert_eq!(settings.opacity_for(&second), 0.6);
+    }
+
+    #[test]
+    fn an_opacity_saved_under_one_spelling_replaces_the_others() {
+        let spelled = |name| {
+            let mut theme = Theme::black();
+            theme.name = name;
+            theme
+        };
+        let other = Theme::dark();
+        let mut settings = Settings::default();
+        settings.set_opacity_for(&other, 0.9);
+        settings.set_opacity_for(&spelled("Rewritten"), 0.6);
+        settings.set_opacity_for(&spelled("REWRITTEN"), 0.8);
+        assert_eq!(settings.opacity_for(&spelled("Rewritten")), 0.8);
+        assert_eq!(settings.opacity_for(&other), 0.9);
+        assert_eq!(settings.theme_opacity.len(), 2);
     }
 
     #[test]

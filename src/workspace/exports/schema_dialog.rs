@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 
-use gpui::{ElementId, SharedString};
+use gpui::{ElementId, ScrollHandle, SharedString};
 use gpui_component::checkbox::Checkbox;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
 use super::schema::{Ordered, SchemaRequest, cycle_refusal, export_order};
 use super::*;
@@ -22,6 +23,7 @@ pub(crate) struct SchemaExportDialog {
     pub(crate) keys: Loading<HashMap<String, Vec<ForeignKey>>>,
     /// Which read `keys` waits for, so a closed dialog's read is dropped.
     pub(crate) generation: u64,
+    tables_scroll: ScrollHandle,
 }
 
 pub(crate) enum Loading<T> {
@@ -40,6 +42,7 @@ impl SchemaExportDialog {
             rows: true,
             keys: Loading::Reading,
             generation,
+            tables_scroll: ScrollHandle::default(),
         }
     }
 
@@ -147,10 +150,27 @@ impl Workspace {
     /// lists is left out, as the file's header says; a partitioned table is
     /// named in the dialog too. Each table's foreign keys are read behind it, so
     /// it can say what the tables ticked point at and leave unwritten.
-    pub(crate) fn open_schema_export(&mut self, schema: String, cx: &mut Context<Self>) {
+    ///
+    /// `database` is the one the schema was listed under. The export names no
+    /// database and reads the connection's own, so, as a relation's export,
+    /// it is refused when that is no longer the one: a switch that landed
+    /// while the menu or the palette was up would otherwise write another
+    /// database's schema of the same name.
+    pub(crate) fn open_schema_export(
+        &mut self,
+        database: Option<String>,
+        schema: String,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.profile() else {
             return;
         };
+        if let Some(refusal) =
+            super::export_moved_refusal(database.as_deref(), profile.active_database())
+        {
+            self.note(refusal, cx);
+            return;
+        }
         let engine = profile.config.engine();
         let refused = |reason: &str| format!("The schema was not exported: {reason}");
         if profile.config.target().exports_schema().is_none() {
@@ -378,31 +398,42 @@ impl Workspace {
                                 .child(select_all)
                                 .child(select_none),
                         )
+                        // The bar shows at rest, not only while scrolling: a
+                        // list cut off at a row boundary reads as complete.
                         .child(
                             div()
-                                .id("schema-export-tables")
-                                .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap(px(layout::SPACE_XS))
-                                .children(open.tables.iter().enumerate().map(
-                                    |(index, (name, ticked))| {
-                                        checkbox(
-                                            ("schema-export-table", index),
-                                            name.clone(),
-                                            *ticked,
-                                            move |dialog, on| {
-                                                if let Some((_, ticked)) =
-                                                    dialog.tables.get_mut(index)
-                                                {
-                                                    *ticked = on;
-                                                }
+                                .relative()
+                                .child(
+                                    div()
+                                        .id("schema-export-tables")
+                                        .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&open.tables_scroll)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(layout::SPACE_XS))
+                                        .children(open.tables.iter().enumerate().map(
+                                            |(index, (name, ticked))| {
+                                                checkbox(
+                                                    ("schema-export-table", index),
+                                                    name.clone(),
+                                                    *ticked,
+                                                    move |dialog, on| {
+                                                        if let Some((_, ticked)) =
+                                                            dialog.tables.get_mut(index)
+                                                        {
+                                                            *ticked = on;
+                                                        }
+                                                    },
+                                                    cx,
+                                                )
                                             },
-                                            cx,
-                                        )
-                                    },
-                                )),
+                                        )),
+                                )
+                                .child(
+                                    Scrollbar::vertical(&open.tables_scroll)
+                                        .mode(ScrollbarMode::Always),
+                                ),
                         )
                         .children(
                             notes

@@ -17,7 +17,9 @@ use gpui::{
 };
 use gpui_base::{
     SelectableText,
-    actions::{SelectNextColumn, SelectPrevColumn},
+    actions::{
+        SelectDown, SelectNextColumn, SelectPageDown, SelectPageUp, SelectPrevColumn, SelectUp,
+    },
 };
 use gpui_component::{
     ActiveTheme, Disableable, ElementExt, FocusableExt, IconName, RopeExt, Sizable, ThemeStyled,
@@ -37,11 +39,12 @@ use gpui_component::{
 use crate::{
     InsertForm, TabKey, Workspace,
     actions::{
-        AcceptCompletion, AddFilter, CancelQuery, CopyCell, CopySelection, CustomRowLimit,
-        ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard, LimitTarget, NewQuery,
-        NewRow, NextPage, PreviousPage, RemoveFilter, RunQuery, SaveQuery, SetDefaultRowLimit,
-        SetEditMode, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetQueryLimit, SetRowLimit,
-        ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
+        AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
+        CustomRowLimit, ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard,
+        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, RemoveFilter, RollbackTransaction,
+        RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
+        SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit, ToggleComment,
+        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -865,6 +868,14 @@ fn render_object(
             .cached(gpui::StyleRefinement::default().size_full())
             .into_any_element();
     }
+    // Drawn again only when it changes, as the diagram is: not on every
+    // frame of the window around it.
+    if let ObjectBody::Users { view, .. } = &tab.body {
+        return view
+            .clone()
+            .cached(gpui::StyleRefinement::default().size_full())
+            .into_any_element();
+    }
     if let ObjectBody::Structure {
         structure, grid, ..
     } = &tab.body
@@ -1422,6 +1433,22 @@ fn clock(elapsed: std::time::Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// A capture for a library key that steps the row: picked cells leave the
+/// library no row to step from, so it gets the ring's first. Not stopped, so
+/// the library then steps it. The grid's own keys only, not a menu's over it.
+fn ring_to_library_first<A: gpui::Action>(
+    results: &Entity<TableState<ResultGrid>>,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let results = results.clone();
+    move |_, window, cx| {
+        results.update(cx, |table, cx| {
+            if table.focus_handle(cx).is_focused(window) {
+                result_grid::ring_to_library(table, cx);
+            }
+        })
+    }
+}
+
 /// The results plane: the brightest tone, because the data is the point.
 ///
 /// A short status is centred and set in the app face -- it is a sentence
@@ -1710,6 +1737,10 @@ fn render_results(
                         results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
                     }
                 })
+                .capture_action(ring_to_library_first::<SelectDown>(results))
+                .capture_action(ring_to_library_first::<SelectUp>(results))
+                .capture_action(ring_to_library_first::<SelectPageDown>(results))
+                .capture_action(ring_to_library_first::<SelectPageUp>(results))
                 .on_action(cx.listener(Workspace::hide_column))
                 .on_action(cx.listener(Workspace::toggle_pin_column))
                 .on_action(cx.listener(Workspace::show_all_columns))
@@ -3260,6 +3291,92 @@ pub(crate) fn apply_label(mode: Option<EditMode>) -> &'static str {
     }
 }
 
+/// Transaction control: whether each statement commits on its own, and the
+/// way to end one that is open.
+///
+/// Only where the engine has a transaction for the user to drive, and only on
+/// a live connection: every control here writes a statement into the buffer
+/// and runs it, and with nothing connected there is nothing to run it on.
+pub(crate) fn render_transaction(
+    profile: &Profile,
+    cx: &mut Context<Workspace>,
+) -> Option<AnyElement> {
+    if profile.config.engine().begins_transaction().is_none() || profile.connection().is_none() {
+        return None;
+    }
+    let t = *theme(cx);
+    let (auto_commit, open) = (profile.auto_commit, profile.in_transaction);
+    // Only Roll back ends a failed transaction: a COMMIT would roll it back.
+    let failed = profile.transaction_failed();
+    let mut control = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_XS))
+        .child(
+            div()
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_faint)
+                .child("Tx"),
+        )
+        .children([(true, "Auto"), (false, "Manual")].map(|(choice, label)| {
+            choice_chip(
+                ("auto-commit", choice as usize),
+                label,
+                choice == auto_commit,
+                cx,
+                move |workspace, window, cx| {
+                    // One action that flips, two chips that name a side:
+                    // clicking the one already lit would flip it away from
+                    // what it says. Read now rather than at render, since a
+                    // run since then may have changed it.
+                    let current = workspace.profile().map(|profile| profile.auto_commit);
+                    if current.is_some_and(|current| current != choice) {
+                        workspace.toggle_auto_commit(&ToggleAutoCommit, window, cx);
+                    }
+                },
+            )
+        }));
+    if open {
+        control = control
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(t.text_muted)
+                    .child(match failed {
+                        true => "failed",
+                        false => "open",
+                    }),
+            )
+            .children((!failed).then(|| {
+                button(
+                    "commit-transaction",
+                    "Commit",
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                    workspace.commit_transaction(&CommitTransaction, window, cx);
+                }))
+            }))
+            .child(
+                button(
+                    "rollback-transaction",
+                    "Roll back",
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                    workspace.rollback_transaction(&RollbackTransaction, window, cx);
+                })),
+            );
+    }
+    Some(control.into_any_element())
+}
+
 /// The tab strip. It sits directly above the tab's surface and starts where the
 /// editor's text does, so a tab labels the surface under it rather than the
 /// window: the active one is lifted to the editor's tone, the rest are names
@@ -3612,6 +3729,7 @@ fn render_tab_strip(
                     match object.body {
                         ObjectBody::Structure { .. } => icon::STRUCTURE,
                         ObjectBody::Diagram { .. } => icon::DIAGRAM,
+                        ObjectBody::Users { .. } => icon::USERS,
                         _ => object.kind.map_or(icon::TABLE, object_icon),
                     },
                 ))
@@ -3969,6 +4087,7 @@ fn diagram_button(
         return None;
     }
     let command = Command::ShowDiagram {
+        database: tab.database.clone(),
         schema: tab.schema.clone(),
         centre: Some(tab.name.clone()),
     };

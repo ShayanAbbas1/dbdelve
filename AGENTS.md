@@ -41,9 +41,13 @@ require it, stop and raise it instead.
    whose writes must run behind their guard, and on one of an SQL engine whose
    apply is verified, which a copy in the buffer would run without; Import
    Rows shows every statement before any runs; Explain prefixes a copy, never
-   the buffer; Format Query rewrites on command only, at the token level
-   (`sqlformat`, or `mql::format` on MongoDB), never an AST round-trip, which
-   drops every comment the user wrote. Row mode is the one exception: on a
+   the buffer; transaction control (Toggle Auto-commit, Commit, Roll Back)
+   appends its `BEGIN`, `COMMIT` and `ROLLBACK` to the buffer and runs them
+   from there, which is why auto-commit is a switch over statements the user
+   can read rather than a `BEGIN` on the wire they cannot; Format Query
+   rewrites on command only, at the token level (`sqlformat`, or
+   `mql::format` on MongoDB), never an AST round-trip, which drops every
+   comment the user wrote. Row mode is the one exception: on a
    relation tab whose view the user has put in Row mode, a row's `UPDATE` is
    sent when the user leaves the row, presses Save, or takes an action that
    saves it first, with no buffer and no dialog, and nothing else sends it (a
@@ -58,8 +62,9 @@ require it, stop and raise it instead.
    key (on a table with no primary key, by all of the row's values as read, a
    NULL as `IS NULL`, and only when exactly one row matches), shown before it
    runs (`sql::delete_row`),
-   or as one `DELETE` per row the user marked in a reviewed draft, each naming
-   that row's key. The explorer's Copy DROP and Copy TRUNCATE put text on the clipboard and
+   or as one `DELETE` per row the user marked in a reviewed draft or selected
+   for a reviewed Delete row, each naming that row's key. The explorer's Copy
+   DROP and Copy TRUNCATE put text on the clipboard and
    nothing else. It never writes into a statement it cannot parse whole: `sql::with_order_by` refuses rather
    than guessing at a clause boundary, because a corrupted statement is worse
    than an unsorted grid.
@@ -86,11 +91,13 @@ require it, stop and raise it instead.
    equality leaves the grid read-only and says why; it is never left out of the
    `WHERE`, and no unique key, rowid or subset of the columns stands in for the
    rest. **Multi-row deletion by predicate is not admitted.**
-   A reviewed draft may carry one `DELETE` per marked row, each naming its own
-   key and table, checked against the parse tree (`sql::draft_deletes_match`)
-   and counted against the marks, inside the `BEGIN`/`COMMIT` multi-row edits
-   use (MongoDB has no transaction: its draft runs one statement at a time, in
-   order, and stops at the first failure), never one predicate covering several.
+   A reviewed draft may carry one `DELETE` per marked row, and a reviewed
+   Delete row one per selected row (written as a draft's marks are), each
+   naming its own key and table, checked against the parse tree
+   (`sql::draft_deletes_match`) and counted against the marks or the
+   selection, inside the `BEGIN`/`COMMIT` multi-row edits use (MongoDB has no
+   transaction: its draft runs one statement at a time, in order, and stops at
+   the first failure), never one predicate covering several.
 
 3. **No environment-specific behaviour.** No vendor binary names in error
    strings, no assumption that a loopback host means plaintext, no hardcoded
@@ -366,8 +373,9 @@ Read the file a task touches before changing that area:
 - `docs/agents/stack.md`: **dependencies**: why each `default-features = false`,
   how the tokio-based drivers stay off GPUI's executor, and where the MongoDB
   and Redis code lives.
-- `docs/agents/ssh-tunnels.md`: **SSH tunnels**: the system-`ssh` forward, its
-  readiness check, watchdog and TLS naming, and the ODBC string rewrite.
+- `docs/agents/ssh-tunnels.md`: **SSH tunnels, SSM and proxies**: the
+  system-`ssh` forward, its readiness check, watchdog and TLS naming, the ODBC
+  string rewrite, and the SSM and SOCKS5/HTTP proxy forwards.
 - `docs/agents/dev-databases.md`: **dev databases** beyond the URLs above:
   SQLite and DuckDB seeds, Snowflake's mock and live tests, Db2 and psqlODBC
   through the bridge, moving ports, and telling a half-seeded container from a

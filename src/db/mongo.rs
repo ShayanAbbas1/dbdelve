@@ -42,9 +42,9 @@ use tokio::sync::oneshot;
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, CancelToken, Catalog, Cell, Column, ColumnDefinition, DbError, Drift,
-    EditTarget, Fetch, FetchedCell, Index, IndexKind, MISSING, NamedDefinition, QueryResult,
-    Relation, RelationKind, Row, Schema, ServerConfig, Sizes, SslMode, Statistics, StepKind,
-    Stopped, Structure, VerifiedStep, plain_error,
+    EditTarget, Fetch, FetchedCell, Index, IndexKind, MISSING, NamedDefinition, Properties,
+    QueryResult, Relation, RelationKind, Row, Schema, ServerConfig, Sizes, SslMode, Statistics,
+    StepKind, Stopped, Structure, VerifiedStep, plain_error,
 };
 use crate::mql::{self, Arg, Call, CursorMethod, DbMethod, Method, Show, Target, Value};
 
@@ -220,8 +220,11 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
             // A URL has nowhere to say either; the form is where they are set.
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
+            time_zone: None,
+            properties: Properties::default(),
         },
         srv,
         options,
@@ -324,7 +327,8 @@ pub(super) fn target_options(options: &str) -> String {
 
 /// A key in `options` that the profile's own fields decide, named in the
 /// error rather than silently overridden by them.
-fn owned_option(options: &str, tunnelled: bool) -> Option<String> {
+/// `through` names the tunnel or proxy the profile connects through, if any.
+fn owned_option(options: &str, through: Option<&str>) -> Option<String> {
     options
         .trim()
         .trim_start_matches('?')
@@ -336,13 +340,13 @@ fn owned_option(options: &str, tunnelled: bool) -> Option<String> {
                 Some(format!(
                     "Options sets {key}, which the Encryption setting decides on MongoDB."
                 ))
-            } else if tunnelled
+            } else if let Some(through) = through
                 && lowered == "directconnection"
                 && !value.eq_ignore_ascii_case("true")
             {
                 Some(format!(
-                    "Options sets {key}={value}, but an SSH tunnel reaches one server, so the \
-                     connection through it is direct."
+                    "Options sets {key}={value}, but through {through} DBDelve reaches one \
+                     server, so the connection is direct."
                 ))
             } else {
                 None
@@ -402,19 +406,19 @@ fn unreachable_through_a_tunnel(config: &MongoConfig) -> Option<DbError> {
         return None;
     }
     if config.srv || config.seed_list() {
-        return Some(plain_error(
-            "A seed list or an SRV name cannot be reached through an SSH tunnel: the tunnel \
-             forwards one port to one server."
-                .into(),
-        ));
+        return Some(plain_error(format!(
+            "A seed list or an SRV name cannot be reached through {}: DBDelve forwards one \
+             port to one server through it.",
+            server.transport()
+        )));
     }
     server.sslmode.checks_certificate().then(|| {
         plain_error(format!(
-            "sslmode={} cannot be honoured through an {} tunnel on MongoDB: the driver checks \
-             the certificate against the address it dials, which is the tunnel's loopback \
+            "sslmode={} cannot be honoured through {} on MongoDB: the driver checks the \
+             certificate against the address it dials, which is the forward's loopback \
              address rather than {}.",
             server.sslmode.as_str(),
-            if server.ssm.is_some() { "SSM" } else { "SSH" },
+            server.transport(),
             server.host
         ))
     })
@@ -475,7 +479,10 @@ impl Connection {
             return Err(plain_error("SSM is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
         }
         let server = &config.server;
-        if let Some(error) = owned_option(&config.options, server.has_tunnel()) {
+        if let Some(error) = owned_option(
+            &config.options,
+            server.has_tunnel().then(|| server.transport()),
+        ) {
             return Err(plain_error(error));
         }
         // Before the tunnel, which may have cost a hardware-key touch.
@@ -1369,6 +1376,7 @@ impl Connection {
         Ok(super::Databases {
             names,
             current: Some(self.database.clone()).filter(|name| !name.is_empty()),
+            left_out: 0,
         })
     }
 
@@ -1393,6 +1401,7 @@ impl Connection {
                 sequences: Vec::new(),
             }],
             database: None,
+            ..Default::default()
         })
     }
 
@@ -3278,14 +3287,16 @@ mod tests {
             "authSource=admin&SSL=false",
             "tlsCAFile=/ca.pem",
         ] {
-            assert!(owned_option(options, false).is_some(), "{options}");
+            assert!(owned_option(options, None).is_some(), "{options}");
         }
-        let error = owned_option("directConnection=false", true).unwrap();
+        let proxy = Some("a proxy");
+        let error = owned_option("directConnection=false", proxy).unwrap();
         assert!(error.contains("directConnection=false"), "{error}");
-        assert_eq!(owned_option("directConnection=false", false), None);
-        assert_eq!(owned_option("directConnection=true", true), None);
-        assert_eq!(owned_option("authSource=admin&replicaSet=rs0", true), None);
-        assert_eq!(owned_option("", true), None);
+        assert!(error.contains("through a proxy"), "{error}");
+        assert_eq!(owned_option("directConnection=false", None), None);
+        assert_eq!(owned_option("directConnection=true", proxy), None);
+        assert_eq!(owned_option("authSource=admin&replicaSet=rs0", proxy), None);
+        assert_eq!(owned_option("", proxy), None);
     }
 
     #[test]
@@ -3371,6 +3382,43 @@ mod tests {
             },
             ..config
         }
+    }
+
+    #[test]
+    fn a_proxy_meets_the_tunnels_refusals_and_names_itself() {
+        let proxied = |config: MongoConfig, sslmode| MongoConfig {
+            server: ServerConfig {
+                sslmode,
+                proxy: Some(crate::db::proxy::Proxy {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    ..Default::default()
+                }),
+                ..config.server
+            },
+            ..config
+        };
+        let Err(error) = Connection::open(&proxied(mongo("h1:1,h2:2", None), SslMode::Disable))
+        else {
+            panic!("a seed list connected through a proxy");
+        };
+        assert!(
+            error.message.contains("seed list") && error.message.contains("through a proxy"),
+            "{}",
+            error.message
+        );
+        let Err(error) =
+            Connection::open(&proxied(mongo("db.example.test", None), SslMode::VerifyCa))
+        else {
+            panic!("verify-ca through a proxy connected");
+        };
+        assert!(
+            error
+                .message
+                .starts_with("sslmode=verify-ca cannot be honoured through a proxy on MongoDB"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -5370,6 +5418,46 @@ mod tests {
         // with exactly the ones it holds a role on.
         assert_eq!(databases.names, ["dbdelve_archive", "dbdelve_dev"]);
         assert_eq!(databases.current.as_deref(), Some("dbdelve_dev"));
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MONGO_URL"]
+    fn live_the_include_list_lists_only_the_matched_databases() {
+        use crate::db::{Include, Levels};
+        let connection = crate::db::Connection::MongoDb(live());
+        let shown = |entries: &[&str]| {
+            let list = entries.iter().map(|entry| entry.to_string()).collect();
+            Include::from_stored(list, Vec::new()).resolve(
+                Levels::DatabaseHoldsObjects,
+                Some("dbdelve_dev"),
+                None,
+            )
+        };
+
+        let narrowed = shown(&["nothing*"]);
+        let listed = connection
+            .databases(Engine::MongoDb, &narrowed)
+            .expect("databases should list");
+        assert_eq!(listed.names, ["dbdelve_dev"]);
+        assert_eq!(listed.left_out, 1);
+        assert_eq!(listed.current.as_deref(), Some("dbdelve_dev"));
+
+        let both = connection
+            .databases(Engine::MongoDb, &shown(&["dbdelve_arch*"]))
+            .expect("databases should list");
+        assert_eq!(both.names, ["dbdelve_archive", "dbdelve_dev"]);
+        assert_eq!(both.left_out, 0);
+
+        let unfiltered = connection
+            .catalog(&crate::db::Shown::everything())
+            .expect("the catalog should read");
+        let narrowed = connection
+            .catalog(&narrowed)
+            .expect("the catalog should read");
+        assert_eq!(
+            narrowed, unfiltered,
+            "one database's own catalog is not narrowed"
+        );
     }
 
     #[test]

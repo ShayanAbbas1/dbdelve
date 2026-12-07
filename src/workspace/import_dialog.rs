@@ -21,6 +21,7 @@ use crate::import_rows::{
 };
 use crate::result_grid::NULL_LABEL;
 use crate::session::{ImportDialog, ImportPhase};
+use crate::ui::lines;
 
 /// The rows the preview holds at once. Validation still covers the whole file.
 pub(crate) const PREVIEW_ROWS: usize = 100;
@@ -1362,12 +1363,6 @@ fn import_header(dialog: &ImportDialog, cx: &mut Context<Workspace>) -> impl Int
                 .child(dialog.target_name()),
         )
         .children(rows.map(|rows| div().flex_shrink_0().child(rows)))
-}
-
-/// One child per line: a single child carrying newlines is one run of text to
-/// the layout.
-fn lines(text: &str) -> impl Iterator<Item = gpui::Div> + '_ {
-    text.lines().map(|line| div().child(line.to_string()))
 }
 
 /// What stops the import, if anything: the reason the button is disabled.

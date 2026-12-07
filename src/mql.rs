@@ -4784,6 +4784,25 @@ mod tests {
         assert!(delete_row("c", &[], &[]).is_err());
     }
 
+    /// A batch of several deletes says it is not one transaction, since a
+    /// Delete row over selected documents has no draft to say so; one alone
+    /// has nothing to add.
+    #[test]
+    fn several_generated_deletes_are_reviewed_as_not_atomic() {
+        let engine = crate::db::Engine::MongoDb;
+        let two = crate::sql::draft_batch(
+            engine,
+            &[draft_delete(&oid(1)), draft_delete(&oid(2))],
+            &[],
+            &[],
+        )
+        .expect("two deletes are written");
+        assert_eq!(engine.review_notes(&two).len(), 1, "{two}");
+        let one = crate::sql::draft_batch(engine, &[draft_delete(&oid(1))], &[], &[])
+            .expect("one delete is written");
+        assert!(engine.review_notes(&one).is_empty(), "{one}");
+    }
+
     fn draft_delete(id: &str) -> crate::sql::DraftDelete {
         crate::sql::DraftDelete {
             schema: "dbdelve_dev".into(),

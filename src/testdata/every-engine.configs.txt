@@ -14,7 +14,13 @@ legacy Postgres(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
+            time_zone: None,
+            properties: Properties {
+                application_name: None,
+                connect_timeout: None,
+            },
         },
         service: None,
     },
@@ -50,9 +56,15 @@ pg Postgres(
                 },
             ),
             ssm: None,
+            proxy: None,
             schema: Some(
                 "billing",
             ),
+            time_zone: None,
+            properties: Properties {
+                application_name: None,
+                connect_timeout: None,
+            },
         },
         service: None,
     },
@@ -71,7 +83,13 @@ alias Postgres(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
+            time_zone: None,
+            properties: Properties {
+                application_name: None,
+                connect_timeout: None,
+            },
         },
         service: Some(
             "reports",
@@ -93,7 +111,13 @@ mysql MySql(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
     },
 )
 maria MariaDb(
@@ -111,7 +135,13 @@ maria MariaDb(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
     },
 )
 lite Sqlite {
@@ -166,9 +196,15 @@ mssql SqlServer(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: Some(
             "dbo",
         ),
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
     },
 )
 mongo MongoDb(
@@ -185,7 +221,13 @@ mongo MongoDb(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
+            time_zone: None,
+            properties: Properties {
+                application_name: None,
+                connect_timeout: None,
+            },
         },
         srv: true,
         options: "retryWrites=true&w=majority",
@@ -209,7 +251,13 @@ redis Redis(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
     },
 )
 clk ClickHouse(
@@ -238,6 +286,44 @@ clk ClickHouse(
             },
         ),
         ssm: None,
+        proxy: None,
         schema: None,
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
+    },
+)
+proxied MySql(
+    ServerConfig {
+        host: "db.internal",
+        port: Some(
+            3306,
+        ),
+        database: "app",
+        user: "app",
+        password: "",
+        password_command: None,
+        sslmode: Prefer,
+        root_certificate: None,
+        statement_timeout: 0,
+        ssh: None,
+        ssm: None,
+        proxy: Some(
+            Proxy {
+                kind: HttpConnect,
+                host: "proxy.example.test",
+                port: 3128,
+                user: "relay",
+                ..
+            },
+        ),
+        schema: None,
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
     },
 )

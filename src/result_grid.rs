@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
+    App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
@@ -159,6 +159,21 @@ pub(crate) enum StepRow {
     Added(usize),
 }
 
+/// What Delete row does on a grid, which turns on its tab, its view and its
+/// target, none of which the grid can see: whether the row menu offers it, and
+/// what the entry says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowDeletes {
+    #[default]
+    Not,
+    /// One `DELETE`, of the active row, reviewed.
+    One,
+    /// One `DELETE` per selected row, reviewed as one batch.
+    Selected,
+    /// The selected rows' deletion marks toggled, in a Draft view.
+    Marks,
+}
+
 /// A grid's schema and table, and the columns a new row of it fills as
 /// column/type pairs — what the New row form is built from.
 pub type InsertTarget = (String, String, Vec<(String, String)>);
@@ -170,6 +185,19 @@ pub struct GridSelection {
     anchor: Option<usize>,
     from_gutter: bool,
     row: Option<usize>,
+    cells: Vec<CellPick>,
+    columns: std::collections::BTreeSet<usize>,
+    cell_anchor: Option<(usize, usize)>,
+    column_anchor: Option<usize>,
+    emptied: bool,
+}
+
+/// Cells picked by one click, as indices into `result.rows` and `columns`:
+/// `rows` under each of `cols`.
+#[derive(Clone, Debug, PartialEq)]
+struct CellPick {
+    rows: std::ops::RangeInclusive<usize>,
+    cols: Vec<usize>,
 }
 
 /// The columns a grid hides and pins, and the binary ones it parses, by name,
@@ -366,6 +394,9 @@ pub struct ResultGrid {
     /// The grid's family and scale the widths were fitted in, or `None` while
     /// they are fitted to `Advances::estimated`.
     face: Option<(SharedString, f32)>,
+    /// Whether the headers draw their column's type, as [`ShowColumnTypes`]
+    /// was when the widths were last fitted.
+    show_types: bool,
     advances: Advances,
     /// A fitted width changed since the table last read the widths, which it
     /// does only on a refresh.
@@ -511,6 +542,26 @@ pub struct ResultGrid {
     /// Whether the gutter made the row selection. A click on a cell selects
     /// its row too, and `cmd+c` there means the cell.
     rows_from_gutter: bool,
+    /// The cells picked, one click each: a cell alone or a shift-click's
+    /// rectangle, never one entry per cell, so a rectangle down a whole
+    /// result costs what one cell does. Their rows are `selected_rows` too,
+    /// which every row action reads, so a cell selection changes what a copy
+    /// cuts to and nothing else ([`Self::covered`]).
+    cell_picks: Vec<CellPick>,
+    /// The columns `cell_picks` are in, kept beside them: every drawn cell
+    /// asks whether it is covered on every frame.
+    cell_cols: std::collections::BTreeSet<usize>,
+    /// The whole columns picked from the header, by index into `columns`. A
+    /// column selection selects no row: it is for copying.
+    selected_cols: std::collections::BTreeSet<usize>,
+    /// The cell a shift-click on a cell extends a rectangle from.
+    cell_anchor: Option<(usize, usize)>,
+    /// The column a shift-click on a header extends a span from.
+    column_anchor: Option<usize>,
+    /// Set when a toggle took out the last row, cell or column picked, until
+    /// the ring moves: the ring is then on what the user took out, and a copy
+    /// or a row action takes nothing rather than it.
+    emptied: bool,
     /// A row the pointer has just selected itself. Telling the library about
     /// it echoes back as `TableEvent::SelectRow`, which must not collapse the
     /// range or toggle the click just made the way a keyboard move does.
@@ -543,6 +594,9 @@ pub struct ResultGrid {
     /// Whether the rows are a table's that Import Rows writes into, marked the
     /// way the structure's keys are, so the cell menu offers a paste.
     takes_imports: bool,
+    /// What Delete row does here, written by the workspace beside
+    /// `row_washes`, so the row menu can offer it under the right name.
+    row_deletes: RowDeletes,
     /// The table's own focus handle, recorded by the right click that opens the
     /// row menu. The menu dispatches its action into whatever holds focus, and
     /// `context_menu` is handed the delegate alone -- the table is mid-update
@@ -716,6 +770,7 @@ impl ResultGrid {
             widest: vec![0; result.columns.len()],
             fitted_rows: 0,
             face: None,
+            show_types: true,
             advances: Advances::estimated(),
             resized: false,
             sort: Vec::new(),
@@ -750,6 +805,12 @@ impl ResultGrid {
             selected_rows: std::collections::BTreeSet::new(),
             row_selection_anchor: None,
             rows_from_gutter: false,
+            cell_picks: Vec::new(),
+            cell_cols: std::collections::BTreeSet::new(),
+            selected_cols: std::collections::BTreeSet::new(),
+            cell_anchor: None,
+            column_anchor: None,
+            emptied: false,
             pointer_row: None,
             selected_row: None,
             reference_anchor: None,
@@ -759,6 +820,7 @@ impl ResultGrid {
             binary_forms: Vec::new(),
             edits_bytes: false,
             takes_imports: false,
+            row_deletes: RowDeletes::Not,
             focus: None,
         };
         grid.refit();
@@ -949,6 +1011,7 @@ impl ResultGrid {
 
     pub fn append_rows(&mut self, rows: Vec<db::Row>) {
         self.result.rows.extend(rows);
+        self.ring_onto_picked_column();
         if self.fitted_rows < FITTED_ROWS {
             self.refit();
         }
@@ -1133,6 +1196,7 @@ impl ResultGrid {
             .columns
             .get(col)
             .and_then(|column| column.data_type.as_deref())
+            .filter(|_| self.show_types)
             .map_or(0., |data_type| {
                 layout::SPACE_XS + self.data_type_width(&data_type.to_uppercase())
             });
@@ -1146,6 +1210,22 @@ impl ResultGrid {
             + self.columns[col].name.chars().count() as f32 * self.advances.name
             + data_type
             + icon
+    }
+
+    /// A width carried over was fitted with the type labels' room in it, and
+    /// as a floor it would keep that room after they are hidden. Called on the
+    /// toggle only: a grid built for a rerun starts out showing types, so its
+    /// first draw cannot tell a toggle from a setting that was already off.
+    /// Refitted now rather than at the next draw, so a rerun landing on a tab
+    /// not drawn since carries the narrow widths.
+    pub(crate) fn hide_types(&mut self) {
+        self.show_types = false;
+        for sizing in &mut self.sizing {
+            if let Sizing::Fitted { floor } = sizing {
+                *floor = 0.;
+            }
+        }
+        self.refit();
     }
 
     fn data_type_width(&self, label: &str) -> f32 {
@@ -1476,6 +1556,7 @@ impl ResultGrid {
     /// the first click and a range can be extended from either surface.
     fn click_row(&mut self, row: usize, shift: bool, toggle: bool) {
         self.rows_from_gutter = false;
+        self.clear_cell_selection();
         if shift {
             let anchor = *self.row_selection_anchor.get_or_insert(row);
             let (start, end) = (anchor.min(row), anchor.max(row));
@@ -1490,6 +1571,7 @@ impl ResultGrid {
                 self.selected_rows.insert(row);
             }
             self.row_selection_anchor = Some(row);
+            self.emptied = self.selected_rows.is_empty();
             return;
         }
         self.selected_rows.clear();
@@ -1497,14 +1579,309 @@ impl ResultGrid {
         self.row_selection_anchor = Some(row);
     }
 
+    /// A click on a cell. A plain click picks the cell alone; `toggle` (cmd,
+    /// Ctrl elsewhere) adds or removes it; `shift` picks the rectangle from the
+    /// anchor to it, added to what is picked when `toggle` is held too. The
+    /// rows the cells are in become the row selection, so a row action acts
+    /// on the rows the user sees picked.
+    ///
+    /// A toggle on a painted cell takes it out, never adds it, and a cell
+    /// still covered where a picked row meets a picked column takes its row
+    /// out with it ([`Self::unpick`]). Picked whole columns are dropped first,
+    /// so under them a toggle starts a cell pick from the ring instead. Rows the gutter picked stay
+    /// rows: a modified click there toggles or extends them, as it did
+    /// before cells could be picked.
+    ///
+    /// Moves the ring itself, after reading it: a modified click with nothing
+    /// picked starts from the cell the ring is on, so it adds to what the
+    /// user already had rather than starting over.
+    fn click_cell(&mut self, row: usize, col: usize, shift: bool, toggle: bool) {
+        // Not once the gutter took its last row out: a cmd-click then starts
+        // picking cells, as it would with nothing picked.
+        if (shift || toggle) && self.rows_from_gutter && !self.selected_rows.is_empty() {
+            self.set_active(row, col);
+            self.click_row(row, shift, toggle);
+            self.rows_from_gutter = true;
+            return;
+        }
+        self.selected_cols.clear();
+        self.column_anchor = None;
+        if !toggle || self.cell_picks.is_empty() {
+            self.cell_picks.clear();
+            self.cell_cols.clear();
+            self.selected_rows.clear();
+            if shift || toggle {
+                self.cell_anchor = self.cell_anchor.or(self.active);
+            }
+            // Not a ring a toggle emptied: it is on the cell the user took out.
+            if toggle
+                && !self.emptied
+                && let Some((row, col)) = self.active
+            {
+                self.pick(row..=row, vec![col]);
+            }
+        }
+        let ring = self.active;
+        let mut removed = false;
+        if shift {
+            let (from_row, from_col) = *self.cell_anchor.get_or_insert((row, col));
+            let cols = self.view_span(from_col, col);
+            self.pick(from_row.min(row)..=from_row.max(row), cols);
+        } else {
+            removed = toggle && self.covers(row, col);
+            match removed {
+                true => self.unpick(row, col),
+                false => self.pick(row..=row, vec![col]),
+            }
+            self.cell_anchor = Some((row, col));
+        }
+        self.rows_from_gutter = false;
+        self.row_selection_anchor = self.cell_anchor.map(|(row, _)| row);
+        if !removed {
+            self.set_active(row, col);
+            return;
+        }
+        // The ring stays on a cell still picked, or goes to the nearest one,
+        // so a copy of one cell is a copy of what is shown picked.
+        match ring
+            .filter(|&(row, col)| self.covers(row, col))
+            .or_else(|| self.nearest_picked(ring.unwrap_or((row, col))))
+        {
+            Some((row, col)) => self.set_active(row, col),
+            None => self.emptied = true,
+        }
+    }
+
+    fn pick(&mut self, rows: std::ops::RangeInclusive<usize>, cols: Vec<usize>) {
+        self.selected_rows.extend(rows.clone());
+        self.cell_cols.extend(cols.iter().copied());
+        self.cell_picks.push(CellPick { rows, cols });
+    }
+
+    /// Uncovers the cell at `row`, `col`: every pick holding it loses it, a
+    /// pick of one row the column and a taller one the row. Where the cell
+    /// is still covered after that, by a row of one pick crossing a column of
+    /// another, every pick holding its row loses the row instead, or the
+    /// toggle would change nothing the user can see.
+    fn unpick(&mut self, row: usize, col: usize) {
+        let picks = self.cell_picks.clone();
+        self.take_out(row, Some(col));
+        if self.covers(row, col) {
+            self.cell_picks = picks;
+            self.take_out(row, None);
+        }
+    }
+
+    /// Takes `row` out of every pick holding it, or with `col`, the one cell
+    /// out of every pick holding that.
+    fn take_out(&mut self, row: usize, col: Option<usize>) {
+        for pick in std::mem::take(&mut self.cell_picks) {
+            if !(pick.rows.contains(&row) && col.is_none_or(|col| pick.cols.contains(&col))) {
+                self.cell_picks.push(pick);
+                continue;
+            }
+            let (top, bottom) = (*pick.rows.start(), *pick.rows.end());
+            if let Some(col) = col
+                && top == bottom
+            {
+                let cols: Vec<usize> = pick.cols.into_iter().filter(|&c| c != col).collect();
+                if !cols.is_empty() {
+                    self.cell_picks.push(CellPick { cols, ..pick });
+                }
+                continue;
+            }
+            if top < row {
+                self.cell_picks.push(CellPick {
+                    rows: top..=row - 1,
+                    cols: pick.cols.clone(),
+                });
+            }
+            if row < bottom {
+                self.cell_picks.push(CellPick {
+                    rows: row + 1..=bottom,
+                    cols: pick.cols,
+                });
+            }
+        }
+        match self.cell_picks.iter().any(|pick| pick.rows.contains(&row)) {
+            true => self.selected_rows.insert(row),
+            false => self.selected_rows.remove(&row),
+        };
+        self.cell_cols = self
+            .cell_picks
+            .iter()
+            .flat_map(|pick| pick.cols.iter().copied())
+            .collect();
+    }
+
+    /// The drawn cell still picked nearest `row`, `col`: in its column, else in
+    /// its row, else the first.
+    fn nearest_picked(&self, (row, col): (usize, usize)) -> Option<(usize, usize)> {
+        if self.cell_cols.contains(&col) && self.position_of(col).is_some() {
+            let above = self.selected_rows.range(..row).next_back();
+            let below = self.selected_rows.range(row..).next();
+            let nearest = match (above, below) {
+                (Some(&above), Some(&below)) => match row - above <= below - row {
+                    true => above,
+                    false => below,
+                },
+                (above, below) => *above.or(below)?,
+            };
+            return Some((nearest, col));
+        }
+        let mut drawn = self
+            .view
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| self.cell_cols.contains(col));
+        if self.selected_rows.contains(&row) {
+            let at = self.position_of(col).unwrap_or(0);
+            let (_, &col) = drawn.min_by_key(|(position, _)| position.abs_diff(at))?;
+            return Some((row, col));
+        }
+        let (_, &col) = drawn.next()?;
+        Some((*self.selected_rows.first()?, col))
+    }
+
+    /// A cmd-click (Ctrl elsewhere) or shift-click on a column's header, the
+    /// way [`Self::click_cell`] picks cells. A plain header click sorts, so it
+    /// never comes here. Picking a column picks no row: the copy covers every
+    /// row, and a row action still acts on the ring's.
+    fn click_column(&mut self, col: usize, shift: bool, toggle: bool) {
+        self.selected_rows.clear();
+        self.row_selection_anchor = None;
+        self.rows_from_gutter = false;
+        self.cell_picks.clear();
+        self.cell_cols.clear();
+        self.cell_anchor = None;
+        if shift {
+            let from = *self
+                .column_anchor
+                .get_or_insert(self.active.map_or(col, |(_, col)| col));
+            if !toggle {
+                self.selected_cols.clear();
+            }
+            self.selected_cols.extend(self.view_span(from, col));
+        } else {
+            if !self.selected_cols.remove(&col) {
+                self.selected_cols.insert(col);
+            }
+            self.column_anchor = Some(col);
+        }
+        // A column picked again on a result with no rows yet leaves the ring
+        // where it is, so the marker cannot wait for the ring to move.
+        self.emptied = self.selected_cols.is_empty();
+        if self.emptied {
+            return;
+        }
+        // Onto the column, as a sorting header click moves it: the copies the
+        // palette offers are asked of the ring, which a sort in memory drops.
+        if self.rows_total() > 0 {
+            self.set_active(self.active.map_or(0, |(row, _)| row), col);
+        }
+    }
+
+    /// A column picked before any row came had no cell for the ring, which
+    /// the palette's copies are asked of: once rows are here, the ring lands
+    /// on it as a header click would have put it.
+    fn ring_onto_picked_column(&mut self) {
+        if self.active.is_none()
+            && !self.emptied
+            && self.rows_total() > 0
+            && let Some(col) = self
+                .column_anchor
+                .filter(|col| self.selected_cols.contains(col))
+                .into_iter()
+                .chain(self.selected_cols.iter().copied())
+                .find(|&col| self.position_of(col).is_some())
+        {
+            self.set_active(0, col);
+        }
+    }
+
+    /// The shown columns from `from` to `to` in the order they are drawn, or
+    /// `to` alone when `from` is hidden now.
+    fn view_span(&self, from: usize, to: usize) -> Vec<usize> {
+        match (self.position_of(from), self.position_of(to)) {
+            (Some(a), Some(b)) => self.view[a.min(b)..=a.max(b)].to_vec(),
+            _ => vec![to],
+        }
+    }
+
+    /// Whether the user picked cells or columns rather than rows: a copy then
+    /// cuts to them ([`Self::covered`]) and they are painted one by one. One
+    /// cell is the ring's, which is a row selection as it always was.
+    fn picks_cells(&self) -> bool {
+        !self.selected_cols.is_empty()
+            || (!self.cell_picks.is_empty()
+                && (self.selected_rows.len() > 1 || self.cell_cols.len() > 1))
+    }
+
+    /// Whether a cell is in what a copy takes ([`Self::covered`]), so what is
+    /// painted picked is exactly what is copied: a cell nobody clicked is
+    /// covered where a picked cell's row meets another picked cell's column.
+    fn cell_picked(&self, row: usize, col: usize) -> bool {
+        self.picks_cells() && self.covers(row, col)
+    }
+
+    /// [`Self::cell_picked`] for one cell picked too.
+    fn covers(&self, row: usize, col: usize) -> bool {
+        self.selected_cols.contains(&col)
+            || (self.cell_cols.contains(&col) && self.selected_rows.contains(&row))
+    }
+
+    /// The rows and the columns a cell or column selection covers, each in
+    /// the order the grid shows them: every row holding a picked cell, or
+    /// every row once a whole column is picked, under every shown column that
+    /// holds a picked cell. A copy takes the values where they cross, so two
+    /// cells in different rows and columns copy two rows of two fields.
+    /// `None` where the selection is whole rows. An added row is left out,
+    /// being no row of the result.
+    pub fn covered(&self) -> Option<(Vec<usize>, Vec<usize>)> {
+        if !self.picks_cells() {
+            return None;
+        }
+        let rows = match self.selected_cols.is_empty() {
+            true => self
+                .selected_rows
+                .range(..self.fetched_rows())
+                .copied()
+                .collect(),
+            false => (0..self.fetched_rows()).collect(),
+        };
+        let cols = self
+            .view
+            .iter()
+            .copied()
+            .filter(|col| self.selected_cols.contains(col) || self.cell_cols.contains(col))
+            .collect();
+        Some((rows, cols))
+    }
+
+    /// A shift-click on row `row`'s gutter, for a test that picks several rows.
+    #[cfg(test)]
+    pub(crate) fn extend_row_selection(&mut self, row: usize) {
+        self.click_row(row, true, false);
+    }
+
+    /// A cmd-click on row `row`'s gutter, which leaves the ring where it was.
+    #[cfg(test)]
+    pub(crate) fn toggle_row_selection(&mut self, row: usize) {
+        self.click_row(row, false, true);
+    }
+
     /// What a right click does to the selection: a row already in it is left
     /// untouched, so the menu acts on the selection the user made; a row
     /// outside it becomes the whole selection, the way a plain left click
     /// would -- so "Copy Row(s) As" never copies a selection the click
     /// landed nowhere near.
-    fn right_click_row(&mut self, row: usize) {
-        if !self.selected_rows.contains(&row) {
-            self.click_row(row, false, false);
+    fn right_click_cell(&mut self, row: usize, col: usize) {
+        let kept = match self.picks_cells() {
+            true => self.cell_picked(row, col),
+            false => self.selected_rows.contains(&row),
+        };
+        if !kept {
+            self.click_cell(row, col, false, false);
         }
     }
 
@@ -1517,6 +1894,11 @@ impl ResultGrid {
             anchor: self.row_selection_anchor,
             from_gutter: self.rows_from_gutter,
             row: self.selected_row,
+            cells: self.cell_picks.clone(),
+            columns: self.selected_cols.clone(),
+            cell_anchor: self.cell_anchor,
+            column_anchor: self.column_anchor,
+            emptied: self.emptied,
         }
     }
 
@@ -1529,8 +1911,24 @@ impl ResultGrid {
             row < rows && col < columns && self.position_of(col).is_some()
         }) && selection.rows.iter().all(|row| *row < rows)
             && selection.anchor.is_none_or(|row| row < rows)
-            && selection.row.is_none_or(|row| row < rows);
-        if !fits || (selection.active.is_none() && selection.rows.is_empty()) {
+            && selection.row.is_none_or(|row| row < rows)
+            && selection
+                .cells
+                .iter()
+                .all(|pick| *pick.rows.end() < rows && pick.cols.iter().all(|&col| col < columns))
+            && selection
+                .cell_anchor
+                .is_none_or(|(row, col)| row < rows && col < columns)
+            && selection
+                .columns
+                .iter()
+                .chain(&selection.column_anchor)
+                .all(|&col| col < columns);
+        if !fits
+            || (selection.active.is_none()
+                && selection.rows.is_empty()
+                && selection.columns.is_empty())
+        {
             return false;
         }
         self.active = selection.active;
@@ -1538,13 +1936,35 @@ impl ResultGrid {
         self.row_selection_anchor = selection.anchor;
         self.rows_from_gutter = selection.from_gutter;
         self.selected_row = selection.row;
+        self.cell_cols = selection
+            .cells
+            .iter()
+            .flat_map(|pick| pick.cols.iter().copied())
+            .collect();
+        self.cell_picks = selection.cells;
+        self.selected_cols = selection.columns;
+        self.cell_anchor = selection.cell_anchor;
+        self.column_anchor = selection.column_anchor;
+        self.emptied = selection.emptied;
+        self.ring_onto_picked_column();
         true
     }
 
+    /// Drops the rows, cells and columns picked: each names a position.
     pub fn clear_row_selection(&mut self) {
         self.selected_rows.clear();
         self.row_selection_anchor = None;
         self.rows_from_gutter = false;
+        self.emptied = false;
+        self.clear_cell_selection();
+    }
+
+    fn clear_cell_selection(&mut self) {
+        self.cell_picks.clear();
+        self.cell_cols.clear();
+        self.selected_cols.clear();
+        self.cell_anchor = None;
+        self.column_anchor = None;
     }
 
     pub fn mark_takes_imports(&mut self, takes: bool) {
@@ -1553,6 +1973,44 @@ impl ResultGrid {
 
     pub fn takes_imports(&self) -> bool {
         self.takes_imports
+    }
+
+    pub fn set_row_deletes(&mut self, deletes: RowDeletes) {
+        self.row_deletes = deletes;
+    }
+
+    /// The row menu's Delete entry for the rows picked, or `None` where Delete
+    /// row is not offered: rows written back nowhere, a surface that takes no
+    /// delete, or several rows picked where only one is deleted at a time. A
+    /// Draft view's counts the fetched rows it marks or unmarks; the added rows
+    /// picked with them are removed, and named only when they are all it does.
+    pub fn delete_label(&self) -> Option<String> {
+        self.result.edit.as_ref()?;
+        Some(match self.row_deletes {
+            RowDeletes::Not => return None,
+            RowDeletes::One | RowDeletes::Selected => {
+                match (self.row_deletes, self.selected_row_indices().len()) {
+                    (_, 0) | (RowDeletes::One, 2..) => return None,
+                    (_, 1) => "Delete Row\u{2026}".into(),
+                    (_, n) => format!("Delete {n} Rows\u{2026}"),
+                }
+            }
+            RowDeletes::Marks => {
+                let picked = self.selected_draft_rows();
+                let (fetched, added): (Vec<usize>, Vec<usize>) = picked
+                    .into_iter()
+                    .partition(|&row| row < self.fetched_rows());
+                match (fetched.len(), added.len()) {
+                    (0, 0) => return None,
+                    (0, 1) => "Remove Added Row".into(),
+                    (0, n) => format!("Remove {n} Added Rows"),
+                    (1, _) if self.all_marked(&fetched) => "Unmark Row for Deletion".into(),
+                    (n, _) if self.all_marked(&fetched) => format!("Unmark {n} Rows for Deletion"),
+                    (1, _) => "Mark Row for Deletion".into(),
+                    (n, _) => format!("Mark {n} Rows for Deletion"),
+                }
+            }
+        })
     }
 
     pub fn mark_primary_key(&mut self, columns: &[String]) {
@@ -2034,8 +2492,17 @@ impl ResultGrid {
     /// in row order. Every row of a multi-row selection, or else the active
     /// cell's row alone -- so the entry works exactly as it did before there
     /// was a selection to make plural.
+    ///
+    /// Picked cells or columns cut it to the rows and columns they cover
+    /// ([`Self::covered`]), but an `INSERT` takes its rows whole: one that
+    /// names some of a table's columns fails on any other that takes no NULL
+    /// and has no default.
     pub fn rows_as(&self, kind: RowsAs) -> Option<ClipboardItem> {
-        let result = self.rows_of(&self.selected_row_indices())?;
+        let result = match self.covered() {
+            Some((rows, _)) if kind == RowsAs::InsertSql => self.rows_of(&rows)?,
+            Some((rows, cols)) => self.cells_of(&rows, &cols)?,
+            None => self.rows_of(&self.selected_row_indices())?,
+        };
         let text = export::render_rows_as(kind, self.engine, self.result.edit.as_ref(), &result);
         let header = !matches!(kind, RowsAs::Text | RowsAs::Csv);
         Some(copied_row_slice(
@@ -2051,8 +2518,13 @@ impl ResultGrid {
     /// Copy Results writes them, once the gutter has picked rows or more than
     /// one is selected; the active cell otherwise, as Copy Cell does.
     pub fn copy(&self) -> Option<ClipboardItem> {
-        if self.editing.is_some() {
+        if self.editing.is_some() || self.emptied {
             return None;
+        }
+        if let Some((rows, cols)) = self.covered() {
+            let result = self.cells_of(&rows, &cols)?;
+            let text = export::render(export::Format::Tsv, &result);
+            return Some(copied_rows(text, &result));
         }
         if self.copies_rows() {
             let rows: Vec<usize> = self
@@ -2092,6 +2564,49 @@ impl ResultGrid {
         })
     }
 
+    /// `rows` of the result under `cols` alone, in that order, as a result of
+    /// their own.
+    fn cells_of(&self, rows: &[usize], cols: &[usize]) -> Option<QueryResult> {
+        if rows.is_empty() || cols.is_empty() {
+            return None;
+        }
+        let pick = |row: &db::Row| {
+            let cells: Vec<Option<&str>> = row.iter().collect();
+            db::Row::new(cols.iter().map(|&col| cells.get(col).copied().flatten())).ok()
+        };
+        Some(QueryResult {
+            columns: cols
+                .iter()
+                .filter_map(|&col| self.result.columns.get(col).cloned())
+                .collect(),
+            rows: rows
+                .iter()
+                .filter_map(|&row| self.result.rows.get(row).and_then(pick))
+                .collect(),
+            cell_types: rows
+                .iter()
+                .filter_map(|&row| self.result.cell_types.get(row))
+                .map(|types| {
+                    cols.iter()
+                        .map(|&col| types.get(col).copied().unwrap_or_default())
+                        .collect()
+                })
+                .collect(),
+            ..QueryResult::default()
+        })
+    }
+
+    /// How many rows "Copy Rows As" copies, for its label.
+    pub fn copied_row_count(&self) -> usize {
+        if !self.picks_cells() {
+            return self.selected_row_indices().len();
+        }
+        match self.selected_cols.is_empty() {
+            true => self.selected_rows.range(..self.fetched_rows()).count(),
+            false => self.fetched_rows(),
+        }
+    }
+
     /// The rows "Copy Rows As" works on: every row the user has selected in
     /// the gutter, in order, or the active cell's row alone when nothing has
     /// been. An added row is left out, being no row of the result.
@@ -2105,6 +2620,9 @@ impl ResultGrid {
     /// [`Self::selected_row_indices`] with the added rows kept: what Delete
     /// row acts on in a Draft view, where an added row is removed.
     pub fn selected_draft_rows(&self) -> Vec<usize> {
+        if self.emptied {
+            return Vec::new();
+        }
         match self.row_selection_anchor.is_some() {
             true => self.selected_rows.iter().copied().collect(),
             false => self.active.map(|(row, _)| row).into_iter().collect(),
@@ -2162,7 +2680,20 @@ impl ResultGrid {
         if self.rows_total() == 0 {
             return;
         }
-        self.set_active(self.active.map_or(0, |(row, _)| row), col);
+        // An arrow, a tab or a sorting header click: each moves the ring off
+        // the cells picked onto its own row, as `up` and `down` do. Rows the
+        // gutter or a plain click picked stay picked. Rows a toggle emptied
+        // leave no selection, so the ring's row is the one.
+        let row = self.active.map_or(0, |(row, _)| row);
+        if self.picks_cells() {
+            self.selected_rows = std::collections::BTreeSet::from([row]);
+            self.row_selection_anchor = Some(row);
+        } else if self.selected_rows.is_empty() {
+            self.row_selection_anchor = None;
+            self.rows_from_gutter = false;
+        }
+        self.clear_cell_selection();
+        self.set_active(row, col);
     }
 
     /// Move the ring to a cell. An input open on some other cell goes with it:
@@ -2174,6 +2705,7 @@ impl ResultGrid {
     /// the workspace ([`Self::take_left_row`]), which decides what the view's
     /// edit mode does about it.
     fn set_active(&mut self, row: usize, col: usize) {
+        self.emptied = false;
         let closing = self
             .editing
             .as_ref()
@@ -2816,7 +3348,7 @@ impl ResultGrid {
             }
         }
         let fetched_picked: Vec<usize> = picked.into_iter().filter(|&row| row < fetched).collect();
-        if fetched_picked.iter().all(|row| self.marked.contains(row)) {
+        if self.all_marked(&fetched_picked) {
             for row in &fetched_picked {
                 self.marked.remove(row);
             }
@@ -2828,6 +3360,12 @@ impl ResultGrid {
             }
         }
         true
+    }
+
+    /// Whether every one of fetched `rows` is marked, which is when
+    /// [`Self::toggle_marks`] takes their marks back rather than adding them.
+    fn all_marked(&self, rows: &[usize]) -> bool {
+        rows.iter().all(|row| self.marked.contains(row))
     }
 
     /// The `DELETE` each marked row is written as, in grid order, each named by
@@ -2845,20 +3383,27 @@ impl ResultGrid {
     fn deletable(&self) -> Vec<(usize, crate::sql::DraftDelete)> {
         self.marked
             .iter()
-            .filter_map(|&row| {
-                let (schema, table, keys, null_keys) = self.row_key(row)?;
-                Some((
-                    row,
-                    crate::sql::DraftDelete {
-                        schema,
-                        table,
-                        keys,
-                        null_keys,
-                        types: self.row_types(row),
-                    },
-                ))
-            })
+            .filter_map(|&row| Some((row, self.draft_delete(row)?)))
             .collect()
+    }
+
+    /// The `DELETE` of each of `rows`, as a marked row's is written, for a
+    /// Delete row over several selected rows. `None` when any of them cannot
+    /// be named by its key: deleting the rest would be a subset of what was
+    /// asked.
+    pub(crate) fn deletes_of(&self, rows: &[usize]) -> Option<Vec<crate::sql::DraftDelete>> {
+        rows.iter().map(|&row| self.draft_delete(row)).collect()
+    }
+
+    fn draft_delete(&self, row: usize) -> Option<crate::sql::DraftDelete> {
+        let (schema, table, keys, null_keys) = self.row_key(row)?;
+        Some(crate::sql::DraftDelete {
+            schema,
+            table,
+            keys,
+            null_keys,
+            types: self.row_types(row),
+        })
     }
 
     /// The change after the ring in reading order (before it, when `back`),
@@ -3982,6 +4527,12 @@ pub(crate) fn relaid(table: &mut TableState<ResultGrid>, cx: &mut Context<TableS
     }
 }
 
+/// The Settings choice of whether the grid's headers show each column's type.
+/// Unset reads as shown.
+pub(crate) struct ShowColumnTypes(pub bool);
+
+impl gpui::Global for ShowColumnTypes {}
+
 /// Fit the columns in the face the grid is drawn in, measured once per family
 /// and size, and have the table take any width that changed. Called as the grid
 /// is drawn and before the table lays it out, so rows that just arrived are
@@ -3991,10 +4542,17 @@ pub(crate) fn fit_to_face(
     cx: &mut Context<TableState<ResultGrid>>,
 ) {
     let face = (fonts(cx).grid.clone(), layout::grid(1.));
+    let show_types = cx
+        .try_global::<ShowColumnTypes>()
+        .is_none_or(|shown| shown.0);
     let grid = table.delegate_mut();
-    if grid.face.as_ref() != Some(&face) {
+    let refaced = grid.face.as_ref() != Some(&face);
+    if refaced {
         grid.advances = Advances::measured(&face.0, cx);
         grid.face = Some(face);
+    }
+    if refaced || grid.show_types != show_types {
+        grid.show_types = show_types;
         grid.refit();
     }
     if std::mem::take(&mut grid.resized) {
@@ -4051,16 +4609,30 @@ pub(crate) fn take_keyboard(
     cx: &mut Context<TableState<ResultGrid>>,
 ) {
     table.focus_handle(cx).focus(window, cx);
-    if table.delegate().rows_total() == 0 || table.selected_row().is_some() {
+    if table.delegate().active.is_some() {
+        // The library's row would paint the ring's whole row over the cells.
+        if !table.delegate().picks_cells() {
+            ring_to_library(table, cx);
+        }
+    } else if table.delegate().rows_total() > 0 && table.selected_row().is_none() {
+        table.set_selected_row(0, cx);
+    }
+}
+
+/// Tell the library the ring's row when it holds none, which picked cells
+/// leave it ([`ResultGrid::picks_cells`]): its `up`, `down` and page keys
+/// step from that row, and from none they jump from the first.
+pub(crate) fn ring_to_library(
+    table: &mut TableState<ResultGrid>,
+    cx: &mut Context<TableState<ResultGrid>>,
+) {
+    if table.selected_row().is_some() {
         return;
     }
-    let row = match table.delegate().active {
-        Some((row, _)) => {
-            table.delegate_mut().pointer_row = Some(row);
-            row
-        }
-        None => 0,
+    let Some((row, _)) = table.delegate().active else {
+        return;
     };
+    table.delegate_mut().pointer_row = Some(row);
     table.set_selected_row(row, cx);
 }
 
@@ -4291,7 +4863,9 @@ impl TableDelegate for ResultGrid {
         let row = row.when(washes && self.is_marked(row_ix), |row| {
             row.child(div().absolute().size_full().bg(t.deleted))
         });
-        if !self.selected_rows.contains(&row_ix) {
+        // Picked cells wear the selection themselves (`data_td`); their rows
+        // keep it only in the gutter.
+        if !self.selected_rows.contains(&row_ix) || self.picks_cells() {
             return row;
         }
         row.child(div().absolute().size_full().bg(t.selection))
@@ -4470,7 +5044,7 @@ impl TableDelegate for ResultGrid {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |table, event: &gpui::MouseDownEvent, window, cx| {
-                            click_row(table, row_ix, event, window, cx);
+                            click_row(table, row_ix, None, event, window, cx);
                             table.delegate_mut().rows_from_gutter = true;
                         }),
                     )
@@ -4543,7 +5117,7 @@ impl TableDelegate for ResultGrid {
         // "Copy Row" is redundant beside this once it reads as one row: the
         // submenu's own "Text" entry already puts the same TSV on the
         // clipboard.
-        let rows_as_label = match self.selected_row_indices().len() {
+        let rows_as_label = match self.copied_row_count() {
             1 => "Copy Row As",
             _ => "Copy Rows As",
         };
@@ -4608,9 +5182,13 @@ impl TableDelegate for ResultGrid {
                 ))
             })
             .when(!stages.is_empty(), PopupMenu::separator);
+        let delete = self.delete_label();
         stages
             .into_iter()
             .fold(menu, |menu, (label, action)| menu.menu(label, action))
+            .when_some(delete, |menu, label| {
+                menu.separator().menu(label, Box::new(crate::DeleteRow))
+            })
     }
 }
 
@@ -4621,9 +5199,9 @@ impl ResultGrid {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let (muted, faint, text) = {
+        let (muted, faint, text, selection) = {
             let t = theme(cx);
-            (t.text_muted, t.text_faint, t.text)
+            (t.text_muted, t.text_faint, t.text, t.selection)
         };
         let key = self
             .sort
@@ -4634,6 +5212,7 @@ impl ResultGrid {
 
         let base = div()
             .id(("column-header", col_ix))
+            .debug_selector(move || format!("column-header-{col_ix}"))
             .h_full()
             // Not `size_full`: the header cell clips, and the resize handle
             // lives at its trailing edge.
@@ -4657,7 +5236,10 @@ impl ResultGrid {
             // window is a row of names the user has to lean in to read; which
             // column the sort is on is already said by the arrow, in a way that
             // survives being glanced at.
-            .text_color(text);
+            .text_color(text)
+            .when(self.selected_cols.contains(&col_ix), |header| {
+                header.bg(selection)
+            });
 
         base.children(self.key_icon(col_ix, ConnectionColor::Yellow.swatch()))
             .child(
@@ -4672,6 +5254,7 @@ impl ResultGrid {
                     .columns
                     .get(col_ix)
                     .and_then(|column| column.data_type.clone())
+                    .filter(|_| self.show_types)
                     .map(|data_type| {
                         let label = data_type.to_uppercase();
                         // Only the room the name leaves: from no width of its
@@ -4736,9 +5319,21 @@ impl ResultGrid {
             )
             // The click goes to the workspace, which knows whether this view
             // is sorted by the server -- a change to the SQL and a re-run --
-            // or in memory.
-            .on_click(cx.listener(move |_, _, window, cx| {
-                window.dispatch_action(Box::new(crate::SortColumn { column: col_ix }), cx);
+            // or in memory. A modified click picks the column instead, and
+            // stops here so the library's own header click does not select
+            // the column over it.
+            .on_click(cx.listener(move |table, event: &ClickEvent, window, cx| {
+                let modifiers = event.modifiers();
+                if !(modifiers.shift || modifiers.secondary()) {
+                    window.dispatch_action(Box::new(crate::SortColumn { column: col_ix }), cx);
+                    return;
+                }
+                cx.stop_propagation();
+                table.focus_handle(cx).focus(window, cx);
+                table
+                    .delegate_mut()
+                    .click_column(col_ix, modifiers.shift, modifiers.secondary());
+                table.clear_selection(cx);
             }))
     }
 
@@ -4777,6 +5372,17 @@ impl ResultGrid {
             .when(self.active == Some((row_ix, col_ix)), |cell| {
                 cell.border_color(active_ring)
             })
+            // Over the pending-edit wash, as a row's selection is.
+            .when(self.cell_picked(row_ix, col_ix), |cell| {
+                cell.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(palette.selection),
+                )
+            })
             .flex()
             .items_center()
             .child(
@@ -4801,9 +5407,16 @@ impl ResultGrid {
                     let handle = table.focus_handle(cx);
                     handle.focus(window, cx);
                     let grid = table.delegate_mut();
+                    grid.right_click_cell(row_ix, col_ix);
                     grid.set_active(row_ix, col_ix);
-                    grid.right_click_row(row_ix);
                     grid.focus = Some(handle);
+                    // Picked cells are painted one by one, and the library's
+                    // row would paint the whole row over them. Its event still
+                    // has to come: it is what stages an input the move closed.
+                    if grid.picks_cells() {
+                        table.clear_selection(cx);
+                        return;
+                    }
                     grid.pointer_row = Some(row_ix);
                     table.set_selected_row(row_ix, cx);
                 }),
@@ -4831,8 +5444,7 @@ impl ResultGrid {
                         window.prevent_default();
                         return;
                     }
-                    table.delegate_mut().set_active(row_ix, col_ix);
-                    click_row(table, row_ix, event, window, cx);
+                    click_row(table, row_ix, Some(col_ix), event, window, cx);
                 }),
             );
 
@@ -5062,20 +5674,31 @@ impl ResultGrid {
     }
 }
 
+/// A left press on a row's gutter, or on its cell at `col`.
 fn click_row(
     table: &mut TableState<ResultGrid>,
     row: usize,
+    col: Option<usize>,
     event: &gpui::MouseDownEvent,
     window: &mut Window,
     cx: &mut Context<TableState<ResultGrid>>,
 ) {
     table.focus_handle(cx).focus(window, cx);
-    table
-        .delegate_mut()
-        .click_row(row, event.modifiers.shift, event.modifiers.secondary());
+    let (shift, toggle) = (event.modifiers.shift, event.modifiers.secondary());
+    let grid = table.delegate_mut();
+    match col {
+        Some(col) => {
+            grid.click_cell(row, col, shift, toggle);
+        }
+        None => grid.click_row(row, shift, toggle),
+    }
     // Both states paint blue. Updating the library on mouse-up leaves its
     // old highlight behind, indefinitely if the button is released elsewhere.
-    if table.delegate().selected_rows.contains(&row) {
+    // Picked cells are painted one by one, which a row of the library's
+    // would paint over whole.
+    if table.delegate().picks_cells() {
+        table.clear_selection(cx);
+    } else if table.delegate().selected_rows.contains(&row) {
         table.delegate_mut().pointer_row = Some(row);
         table.set_selected_row(row, cx);
     } else {
@@ -5484,6 +6107,43 @@ mod tests {
             },
             Mode::ReadWrite,
         )
+    }
+
+    /// The row menu names what Delete row does for the rows picked, and offers
+    /// nothing where several are picked and only one is deleted at a time.
+    #[test]
+    fn the_delete_entry_is_named_by_what_it_does_to_the_rows_picked() {
+        let mut grid = editable_grid();
+        grid.click_row(0, false, false);
+        assert_eq!(grid.delete_label(), None, "no surface pushed a delete");
+        for (deletes, one, both) in [
+            (RowDeletes::One, Some("Delete Row\u{2026}"), None),
+            (
+                RowDeletes::Selected,
+                Some("Delete Row\u{2026}"),
+                Some("Delete 2 Rows\u{2026}"),
+            ),
+            (
+                RowDeletes::Marks,
+                Some("Mark Row for Deletion"),
+                Some("Mark 2 Rows for Deletion"),
+            ),
+        ] {
+            grid.set_row_deletes(deletes);
+            grid.click_row(0, false, false);
+            assert_eq!(grid.delete_label().as_deref(), one, "{deletes:?}");
+            grid.click_row(1, true, false);
+            assert_eq!(grid.delete_label().as_deref(), both, "{deletes:?}");
+        }
+        assert!(grid.toggle_marks(&[0, 1]));
+        assert_eq!(
+            grid.delete_label().as_deref(),
+            Some("Unmark 2 Rows for Deletion")
+        );
+        // An emptied selection picks nothing, whatever the ring is on.
+        grid.click_row(0, false, true);
+        grid.click_row(1, false, true);
+        assert_eq!(grid.delete_label(), None);
     }
 
     #[test]
@@ -8216,6 +8876,48 @@ mod tests {
     }
 
     #[test]
+    fn hidden_types_leave_a_header_only_its_name() {
+        let mut grid = measured(
+            vec![typed("created_at", "timestamp with time zone")],
+            Vec::new(),
+        );
+        grid.show_types = false;
+        grid.refit();
+        assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
+        assert!(grid.resized);
+    }
+
+    #[test]
+    fn hiding_types_narrows_a_column_whose_width_was_carried_over() {
+        let typed_header = px(25. + 100. + 4. + 240. + 16.);
+        let mut grid = measured(
+            vec![typed("created_at", "timestamp with time zone")],
+            Vec::new(),
+        );
+        grid.sizing[0] = Sizing::Fitted {
+            floor: f32::from(typed_header),
+        };
+        grid.refit();
+        assert_eq!(grid.columns[0].width, typed_header);
+
+        grid.hide_types();
+        assert_eq!(grid.columns[0].width, px(25. + 100. + 16.));
+        assert_eq!(grid.layout().1[0].width, px(25. + 100. + 16.));
+    }
+
+    #[test]
+    fn a_rerun_with_types_hidden_keeps_the_width_it_carried() {
+        let mut grid = measured(vec![column("v")], vec![vec![Some("short".into())]]);
+        grid.carry_widths(&[ColumnWidth {
+            width: px(300.),
+            dragged: false,
+        }]);
+        grid.show_types = false;
+        grid.refit();
+        assert_eq!(grid.columns[0].width, px(300.));
+    }
+
+    #[test]
     fn a_key_column_makes_room_for_its_icon() {
         let mut grid = measured(vec![column("identifier")], vec![]);
         let plain = grid.columns[0].width;
@@ -8412,13 +9114,381 @@ mod tests {
         // stale selection from before.
         let mut grid = four_row_grid();
         grid.click_row(1, false, false);
-        grid.right_click_row(3);
+        grid.right_click_cell(3, 0);
         assert_eq!(grid.selected_row_indices(), vec![3]);
 
         grid.click_row(1, false, false);
         grid.click_row(2, true, false);
-        grid.right_click_row(2);
+        grid.right_click_cell(2, 0);
         assert_eq!(grid.selected_row_indices(), vec![1, 2]);
+    }
+
+    fn people_grid() -> ResultGrid {
+        ResultGrid::new(
+            QueryResult {
+                columns: ["id", "name", "email", "created_at"].map(column).to_vec(),
+                rows: rows(
+                    (0..4)
+                        .map(|row| {
+                            ["id", "name", "email", "at"]
+                                .map(|field| Some(format!("{field}{row}")))
+                                .to_vec()
+                        })
+                        .collect(),
+                ),
+                ..QueryResult::default()
+            },
+            Mode::ReadWrite,
+        )
+    }
+
+    fn copied_text(grid: &ResultGrid) -> Option<String> {
+        grid.rows_as(RowsAs::Text).and_then(|item| item.text())
+    }
+
+    /// Two cells in different rows and columns copy two rows of two fields:
+    /// the values where the rows and the columns they cover cross.
+    #[test]
+    fn picked_cells_copy_the_rows_and_columns_they_cover() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 1, false, false);
+        grid.click_cell(3, 3, false, true);
+        assert_eq!(grid.covered(), Some((vec![1, 3], vec![1, 3])));
+        // Painted as copied: the crossings nobody clicked too, and nothing else.
+        assert!(grid.cell_picked(1, 3) && grid.cell_picked(3, 1));
+        assert!(!grid.cell_picked(2, 1) && !grid.cell_picked(1, 2));
+        assert_eq!(
+            copied_text(&grid).as_deref(),
+            Some("name1\tat1\nname3\tat3")
+        );
+        assert_eq!(grid.copied_row_count(), 2);
+        // The rows are what a row action acts on.
+        assert_eq!(grid.selected_row_indices(), vec![1, 3]);
+
+        // An INSERT takes its rows whole.
+        let inserts = grid
+            .rows_as(RowsAs::InsertSql)
+            .and_then(|item| item.text())
+            .unwrap();
+        assert!(
+            inserts.contains("id1") && inserts.contains("email3"),
+            "{inserts}"
+        );
+
+        // Toggled back to one cell, the selection is the ring's row again.
+        grid.click_cell(3, 3, false, true);
+        assert_eq!(grid.covered(), None);
+        assert_eq!(grid.selected_row_indices(), vec![1]);
+    }
+
+    /// A toggle that leaves one cell copies that cell, and one that leaves
+    /// none copies nothing: never the cell the toggle just took out.
+    #[test]
+    fn a_toggled_off_cell_is_never_what_a_copy_takes() {
+        let mut grid = people_grid();
+        let copied = |grid: &ResultGrid| grid.copy().and_then(|item| item.text());
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(2, 3, false, true);
+        grid.click_cell(2, 3, false, true);
+        assert_eq!(grid.active(), Some((0, 1)));
+        assert_eq!(copied(&grid).as_deref(), Some("name0"));
+
+        grid.click_cell(0, 1, false, true);
+        assert_eq!(copied(&grid), None);
+        assert!(grid.rows_as(RowsAs::Text).is_none());
+    }
+
+    /// The last column toggled off copies nothing, and neither does the last
+    /// cell, until the ring moves: then the cell it moved to copies.
+    #[test]
+    fn an_emptied_selection_copies_nothing_until_the_ring_moves() {
+        let mut grid = people_grid();
+        let copied = |grid: &ResultGrid| grid.copy().and_then(|item| item.text());
+        grid.click_column(2, false, true);
+        grid.click_column(2, false, true);
+        assert_eq!(copied(&grid), None);
+        assert!(grid.rows_as(RowsAs::Text).is_none());
+
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(0, 1, false, true);
+        assert_eq!(copied(&grid), None);
+        grid.select_col(2);
+        assert_eq!(copied(&grid).as_deref(), Some("email0"));
+        assert_eq!(grid.selected_row_indices(), vec![0]);
+    }
+
+    /// A column picked again before any row arrives copies once rows do.
+    #[test]
+    fn a_column_picked_again_before_rows_arrive_copies_them() {
+        let mut grid = people_grid();
+        let rows = std::mem::take(&mut grid.result.rows);
+        grid.click_column(2, false, true);
+        grid.click_column(2, false, true);
+        grid.click_column(2, false, true);
+        grid.append_rows(rows);
+        assert_eq!(grid.active(), Some((0, 2)));
+        let copied = grid.copy().and_then(|item| item.text());
+
+        // The finished result, a fresh grid, takes the ring the same way.
+        let mut early = people_grid();
+        let _ = early.take_rows();
+        early.click_column(2, false, true);
+        let mut fresh = people_grid();
+        assert!(fresh.select(early.selection()));
+        assert_eq!(fresh.active(), Some((0, 2)));
+        assert_eq!(
+            copied.as_deref(),
+            Some("email\nemail0\nemail1\nemail2\nemail3\n")
+        );
+    }
+
+    /// A refreshed grid keeps an emptied selection empty.
+    #[test]
+    fn an_emptied_selection_stays_empty_across_a_refresh() {
+        let mut grid = people_grid();
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(0, 1, false, true);
+        let mut fresh = people_grid();
+        assert!(fresh.select(grid.selection()));
+        assert_eq!(fresh.copy().and_then(|item| item.text()), None);
+    }
+
+    /// A column picked with no ring, as a sort in memory leaves it, puts the
+    /// ring on that column, which the palette's copies are asked of.
+    #[test]
+    fn a_picked_column_takes_the_ring() {
+        let mut grid = people_grid();
+        assert_eq!(grid.active(), None);
+        grid.click_column(2, false, true);
+        assert_eq!(grid.active(), Some((0, 2)));
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![2])));
+    }
+
+    #[test]
+    fn a_shift_click_picks_the_rectangle_from_the_anchor_in_drawn_order() {
+        let mut grid = people_grid();
+        grid.click_cell(2, 2, false, false);
+        grid.click_cell(0, 1, true, false);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2], vec![1, 2])));
+        // A hidden column is not drawn, so it is neither spanned nor copied.
+        grid.hide_column(2);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2], vec![1])));
+    }
+
+    /// A modified click after the gutter picked rows adds to those rows, whole,
+    /// and takes a row out or extends them as a click in the gutter would.
+    #[test]
+    fn a_toggled_cell_adds_to_rows_the_gutter_picked() {
+        let mut grid = people_grid();
+        grid.click_row(0, false, false);
+        grid.rows_from_gutter = true;
+        grid.click_cell(2, 1, false, true);
+        assert_eq!(grid.covered(), None);
+        assert_eq!(grid.selected_row_indices(), vec![0, 2]);
+        assert_eq!(
+            copied_text(&grid).as_deref(),
+            Some("id0\tname0\temail0\tat0\nid2\tname2\temail2\tat2")
+        );
+
+        grid.click_cell(0, 3, false, true);
+        assert_eq!(grid.selected_row_indices(), vec![2]);
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("id\tname\temail\tcreated_at\nid2\tname2\temail2\tat2\n")
+        );
+
+        grid.click_cell(3, 0, true, false);
+        assert_eq!(grid.covered(), None);
+        assert_eq!(grid.selected_row_indices(), vec![0, 1, 2, 3]);
+    }
+
+    /// Once the gutter has taken its last row out, a cmd-click on a cell
+    /// picks that cell, not its row.
+    #[test]
+    fn a_cmd_click_after_the_gutter_emptied_picks_the_cell() {
+        let mut grid = people_grid();
+        grid.click_row(3, false, false);
+        grid.rows_from_gutter = true;
+        grid.click_row(3, false, true);
+        grid.rows_from_gutter = true;
+        grid.click_cell(1, 2, false, true);
+        assert!(!grid.rows_from_gutter);
+        assert_eq!(grid.selected_row_indices(), vec![1]);
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("email1")
+        );
+    }
+
+    /// A shift-click down a long result is one rectangle, not a cell per row
+    /// and column, and a toggle inside it splits it rather than walking it.
+    #[test]
+    fn a_rectangle_is_kept_as_one_pick_however_many_cells_it_covers() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: ["a", "b", "c", "d"].map(column).to_vec(),
+                rows: rows((0..10_000).map(|_| vec![Some("x".into()); 4]).collect()),
+                ..QueryResult::default()
+            },
+            Mode::ReadWrite,
+        );
+        grid.click_cell(0, 0, false, false);
+        grid.click_cell(9_999, 3, true, false);
+        assert_eq!(grid.cell_picks.len(), 1);
+        assert_eq!(grid.copied_row_count(), 10_000);
+
+        grid.click_cell(5_000, 2, false, true);
+        assert_eq!(grid.cell_picks.len(), 2);
+        assert_eq!(grid.copied_row_count(), 9_999);
+        assert!(!grid.cell_picked(5_000, 0) && grid.cell_picked(5_001, 0));
+
+        let mut fresh = ResultGrid::new(grid.result.clone(), Mode::ReadWrite);
+        assert!(fresh.select(grid.selection()));
+        assert_eq!(fresh.cell_picks, grid.cell_picks);
+        assert_eq!(fresh.covered(), grid.covered());
+    }
+
+    /// Inside a rectangle a cell cannot leave alone, so a toggle takes its
+    /// row out; the ring stays on a cell still picked, or goes to the
+    /// nearest one, in its column first.
+    #[test]
+    fn a_toggle_inside_a_rectangle_takes_its_row_out() {
+        let mut grid = people_grid();
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(3, 2, true, false);
+        assert_eq!(grid.active(), Some((3, 2)));
+
+        grid.click_cell(2, 1, false, true);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 3], vec![1, 2])));
+        assert!(!grid.cell_picked(2, 1) && !grid.cell_picked(2, 2));
+        assert_eq!(grid.active(), Some((3, 2)), "still picked, so it stays");
+
+        grid.click_cell(3, 1, false, true);
+        assert_eq!(grid.covered(), Some((vec![0, 1], vec![1, 2])));
+        assert_eq!(grid.active(), Some((1, 2)), "the nearest in its column");
+        assert_eq!(
+            copied_text(&grid).as_deref(),
+            Some("name0\temail0\nname1\temail1")
+        );
+    }
+
+    /// A cmd-click on a crossing nobody clicked takes its row out rather than
+    /// adding a pick that changes nothing painted.
+    #[test]
+    fn a_cmd_click_on_a_crossing_takes_its_row_out() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 1, false, false);
+        grid.click_cell(3, 3, false, true);
+        assert!(grid.cell_picked(1, 3));
+        grid.click_cell(1, 3, false, true);
+        assert!(!grid.covers(1, 3) && !grid.covers(1, 1));
+        assert_eq!(grid.selected_row_indices(), vec![3]);
+        assert_eq!(grid.active(), Some((3, 3)));
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("at3")
+        );
+    }
+
+    /// A cell in one rectangle whose row another rectangle also covers
+    /// leaves with its row, from both.
+    #[test]
+    fn a_cmd_click_where_rectangles_overlap_takes_the_row_from_both() {
+        let mut grid = people_grid();
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(2, 2, true, false);
+        grid.click_cell(1, 3, false, true);
+        grid.click_cell(3, 3, true, true);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![1, 2, 3])));
+        grid.click_cell(1, 1, false, true);
+        assert!(!grid.cell_picked(1, 1));
+        assert_eq!(grid.covered(), Some((vec![0, 2, 3], vec![1, 2, 3])));
+    }
+
+    /// A one-row rectangle loses just the cell toggled, and the ring goes to
+    /// the nearest cell left in its row.
+    #[test]
+    fn a_toggle_in_a_one_row_rectangle_takes_the_cell_out() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 0, false, false);
+        grid.click_cell(1, 3, true, false);
+        grid.click_cell(1, 3, false, true);
+        assert_eq!(grid.covered(), Some((vec![1], vec![0, 1, 2])));
+        assert_eq!(grid.active(), Some((1, 2)));
+    }
+
+    /// An arrow off picked cells leaves the ring's row alone selected, as
+    /// `up` and `down` do, and off rows the gutter picked leaves them picked.
+    #[test]
+    fn an_arrow_off_picked_cells_selects_the_rings_row_alone() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 1, false, false);
+        grid.click_cell(3, 3, false, true);
+        grid.select_col(2);
+        assert_eq!(grid.covered(), None);
+        assert_eq!(grid.selected_rows, [3].into());
+        assert_eq!(grid.row_selection_anchor, Some(3));
+        assert_eq!(
+            grid.copy().and_then(|item| item.text()).as_deref(),
+            Some("email3")
+        );
+
+        grid.click_row(0, false, false);
+        grid.click_row(2, true, false);
+        grid.rows_from_gutter = true;
+        grid.select_col(1);
+        assert_eq!(grid.selected_row_indices(), vec![0, 1, 2]);
+    }
+
+    /// A plain click keeps its row through an arrow, so the gutter extends
+    /// from it.
+    #[test]
+    fn an_arrow_after_a_plain_click_keeps_its_row_for_the_gutter() {
+        let mut grid = people_grid();
+        grid.click_cell(1, 2, false, false);
+        grid.select_col(3);
+        assert_eq!(grid.selected_rows, [1].into());
+        assert_eq!(grid.row_selection_anchor, Some(1));
+        grid.click_row(3, true, false);
+        assert_eq!(grid.selected_row_indices(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn picked_columns_copy_every_row_and_pick_no_row() {
+        let mut grid = people_grid();
+        grid.set_active(2, 0);
+        grid.click_column(1, false, true);
+        grid.click_column(3, false, true);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![1, 3])));
+        assert_eq!(grid.copied_row_count(), 4);
+        let json = grid
+            .rows_as(RowsAs::Json)
+            .and_then(|item| item.text())
+            .unwrap();
+        assert!(
+            json.contains("name0") && json.contains("at3") && !json.contains("email"),
+            "{json}"
+        );
+        // Delete row acts on the ring's row, as after any header click.
+        assert_eq!(grid.selected_row_indices(), vec![2]);
+
+        grid.click_column(2, true, false);
+        assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![2, 3])));
+
+        // An arrow moves the ring off what was picked.
+        grid.select_col(0);
+        assert_eq!(grid.covered(), None);
+    }
+
+    #[test]
+    fn a_cell_selection_survives_a_refresh_that_keeps_its_cells() {
+        let mut grid = people_grid();
+        grid.click_cell(0, 1, false, false);
+        grid.click_cell(1, 2, false, true);
+        let picked = grid.covered();
+        let mut fresh = people_grid();
+        assert!(fresh.select(grid.selection()));
+        assert_eq!(fresh.covered(), picked);
     }
 
     #[test]

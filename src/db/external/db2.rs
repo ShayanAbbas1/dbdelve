@@ -64,6 +64,7 @@ fn config() -> ExternalConfig {
         password: env::var("dbdelve_ODBC_DB2_PASSWORD").unwrap_or_default(),
         statement_timeout: 0,
         ssm: None,
+        proxy: None,
         ssh: None,
     }
 }
@@ -236,7 +237,7 @@ fn live_db2_structure_reads_a_composite_key_an_index_and_foreign_keys() {
     }
     let schema = schema();
 
-    let catalog = connection.catalog().unwrap();
+    let catalog = connection.catalog(&crate::db::Shown::everything()).unwrap();
     let relations = &catalog
         .schemas
         .iter()

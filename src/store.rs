@@ -166,11 +166,76 @@ pub struct StoredProfile {
     /// order they were picked. Same rules as `open_rows`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_rows: Vec<String>,
-    /// The `.sql` files last opened or saved on this connection, newest
-    /// first, each resolved through its links: the sidebar's Files group.
-    /// Left out when empty, so a profile without any is written as before.
+    /// The `.sql` files last opened or saved on this connection, most
+    /// recently used first, each resolved through its links: the sidebar's
+    /// Files group. Left out when empty, so a profile without any is written
+    /// as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_files: Vec<PathBuf>,
+    /// The same files in the order each entered the list, which the Files
+    /// group can be sorted by. Its own list rather than a reordering of
+    /// `recent_files`, which an older build reads as most recently used
+    /// first and evicts from the end of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_added: Vec<PathBuf>,
+    /// The databases of the server this profile shows: exact names or `*`/`?`
+    /// globs, case ignored. Empty shows every database. A scalar array, so it
+    /// comes before `ssh`. Left out when empty, which is every profile written
+    /// before the filter existed; a build without the key drops it on its next
+    /// save, and the profile then shows everything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_databases: Vec<String>,
+    /// The schemas this profile shows, by the same rules as `include_databases`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_schemas: Vec<String>,
+    /// The relations each schema shows, one entry per schema: see
+    /// [`StoredTableFilter`]. Left out when empty, so a profile without any
+    /// is written as it always was; a build without the key drops it on its
+    /// next save, and the profile then shows every relation. Entries pass
+    /// through `Include::with_tables` on load, as the two lists above pass
+    /// through `Include::from_stored`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "readable_entries"
+    )]
+    pub include_tables: Vec<StoredTableFilter>,
+    /// The slug of the connect-time loads this profile runs; absent is every
+    /// load, which is every profile written before the setting existed. A slug
+    /// this build cannot read reads as every load, so a newer build's value
+    /// costs this one field and nothing else. A scalar, so it comes before `ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_depth: Option<String>,
+    /// User SQL run on connect and on every session beside it, gated first.
+    /// Plain text like the query history, not a secret store; a hand-edited
+    /// one is judged at every connect, never trusted from disk. A scalar, so
+    /// it comes before `ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_script: Option<String>,
+    /// Seconds between pings of the sessions this profile holds open, so an
+    /// idle cut-off between here and the server does not close them. Absent is
+    /// off, which is every profile written before the setting existed; a value
+    /// under 10, or on an engine that keeps no session, reads as off. A scalar,
+    /// so it comes before `ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_alive_seconds: Option<u32>,
+    /// Whole minutes without use after which this profile closes its
+    /// sessions. Absent is off, which is every profile written
+    /// before the setting existed; 0 reads as off. The unit is in the name so a
+    /// later change of unit is a rename. A scalar, so it comes before `ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_minutes: Option<u32>,
+    /// The session time zone this profile connects with: a name or an offset,
+    /// checked when read. Absent leaves the server's own. A scalar, so it comes
+    /// before `ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    /// The driver settings this profile sets, allow-listed per engine when
+    /// read. An inline array of pairs, never a table, so it stays before
+    /// `ssh`. Left out when empty, which is every profile written before the
+    /// setting existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub driver_properties: Vec<(String, String)>,
     /// The SSH tunnel this profile dials through, or absent for a direct
     /// connection -- which is every profile written before tunnels existed. A
     /// table, so it has to come after every scalar above. Nothing secret is in
@@ -179,6 +244,10 @@ pub struct StoredProfile {
     pub ssh: Option<SshTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssm: Option<crate::db::SsmTunnel>,
+    /// The proxy this profile dials through. Its password is skipped here and
+    /// kept in the Keychain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<crate::db::proxy::Proxy>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -206,19 +275,23 @@ pub struct StoredProfile {
     pub folds: BTreeMap<String, bool>,
 }
 
-/// Older readers ignore unknown fields, including `ssm`, but their engine
-/// field is a string. A table makes them hold this profile back (or refuse
-/// the file), even on their plain-reader fallback, before any connection.
+/// Older readers ignore unknown fields, including `ssm` and `proxy`, but
+/// their engine field is a string. A table makes them hold this profile back
+/// (or refuse the file), even on their plain-reader fallback, before any
+/// connection. A proxy's guard is a key no SSM-aware build knows, so one of
+/// those holds a proxied profile back too, SSM or not, rather than connecting
+/// around the proxy.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoredEngine {
     Plain(String),
-    Ssm { ssm: SsmEngine },
+    Ssm { ssm: GuardedEngine },
+    Proxy { proxy: GuardedEngine },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct SsmEngine {
+pub struct GuardedEngine {
     engine: Option<String>,
 }
 
@@ -228,7 +301,9 @@ impl std::ops::Deref for StoredEngine {
     fn deref(&self) -> &str {
         match self {
             Self::Plain(engine) => engine,
-            Self::Ssm { ssm } => ssm.engine.as_deref().unwrap_or("postgres"),
+            Self::Ssm { ssm: guarded } | Self::Proxy { proxy: guarded } => {
+                guarded.engine.as_deref().unwrap_or("postgres")
+            }
         }
     }
 }
@@ -245,17 +320,31 @@ impl From<&str> for StoredEngine {
     }
 }
 
+impl StoredEngine {
+    /// `engine` behind the guard a profile with these transports is written
+    /// with, or `None` for one that needs none.
+    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool) -> Option<Self> {
+        let guarded = GuardedEngine {
+            engine: engine.map(str::to_owned),
+        };
+        if proxy {
+            Some(Self::Proxy { proxy: guarded })
+        } else if ssm {
+            Some(Self::Ssm { ssm: guarded })
+        } else {
+            None
+        }
+    }
+}
+
 impl StoredProfile {
     fn persisted_engine(&self) -> Option<StoredEngine> {
-        if self.ssm.is_some() {
-            Some(StoredEngine::Ssm {
-                ssm: SsmEngine {
-                    engine: self.engine.as_deref().map(str::to_owned),
-                },
-            })
-        } else {
-            self.engine.clone()
-        }
+        StoredEngine::guarded(
+            self.engine.as_deref(),
+            self.ssm.is_some(),
+            self.proxy.is_some(),
+        )
+        .or_else(|| self.engine.clone())
     }
 }
 
@@ -270,16 +359,31 @@ impl Serialize for StoredProfile {
 impl<'de> Deserialize<'de> for StoredProfile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut profile = Self::deserialize(deserializer)?;
-        if let Some(StoredEngine::Ssm { ssm }) = &profile.engine {
-            if profile.ssm.is_none() {
-                return Err(serde::de::Error::custom(
-                    "SSM engine requires an SSM tunnel",
-                ));
+        match &profile.engine {
+            Some(StoredEngine::Ssm { .. }) if profile.ssm.is_none() => Err(
+                serde::de::Error::custom("SSM engine requires an SSM tunnel"),
+            ),
+            Some(StoredEngine::Proxy { .. }) if profile.proxy.is_none() => {
+                Err(serde::de::Error::custom("proxy engine requires a proxy"))
             }
-            profile.engine = ssm.engine.clone().map(StoredEngine::Plain);
+            Some(StoredEngine::Ssm { ssm: guarded } | StoredEngine::Proxy { proxy: guarded }) => {
+                profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
+                Ok(profile)
+            }
+            _ => Ok(profile),
         }
-        Ok(profile)
     }
+}
+
+/// One schema's table list, as `db::TableFilter` holds it. `database` is left
+/// out where the schema has no database over it in the tree.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct StoredTableFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    pub schema: String,
+    #[serde(default)]
+    pub tables: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -364,7 +468,8 @@ pub struct StoredShortcut {
 pub struct StoredQueryTab {
     pub id: u64,
     /// A saved query's name, as a build before file tabs wrote it. Read once,
-    /// into [`Self::path`], and never written.
+    /// into [`Self::path`], kept on the restored tab to tell its scratch from
+    /// an older build's, and never written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The file this tab is bound to, or absent for an untitled one.
@@ -388,8 +493,10 @@ pub struct StoredQueryTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     /// A file tab left with unsaved text: [`crate::sql_file::text_hash`] of
-    /// the file's text that text was written against. A file that reads
-    /// differently at relaunch was changed meanwhile, and the tab asks.
+    /// the file's text that text was written against, empty for a file gone.
+    /// A file that reads differently at relaunch was changed meanwhile, and
+    /// the tab asks. Never absent on such a tab, which is how a scratch file
+    /// a build before file tabs left beside a clean one is told apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_hash: Option<String>,
     /// Keep Mine was chosen and nothing saved since, so Save still asks.
@@ -740,6 +847,10 @@ pub struct StoredSettings {
     /// at all. Absent reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_show_sizes: Option<bool>,
+    /// Whether the results grid's headers show each column's type. Absent
+    /// reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_show_types: Option<bool>,
     /// Whether the offer to move the saved queries out of the support
     /// directory was turned down or taken. Absent until either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -750,6 +861,11 @@ pub struct StoredSettings {
     /// written while the default is classic. A scalar, above the tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_mode: Option<String>,
+    /// How the sidebar's Files group orders its rows: `name` or `added`.
+    /// Absent, or a slug this build cannot read, reads as name. Not written
+    /// while it is name. A scalar, above the tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_order: Option<String>,
     /// Keybinding overrides, keyed by the action id in
     /// `keybindings::REGISTRY`. Only the ones a user actually changed --
     /// everything else stays on whatever the running build defaults to.
@@ -813,7 +929,8 @@ pub struct ProfileList {
 /// [`StoredProfile`], since the keys it needs may be ones this build has
 /// never heard of; only what the palette shows is read out of its table, and
 /// the table is written back with its keys sorted. The only migration here
-/// is the downgrade guard for an earlier development build's SSM profile.
+/// is the downgrade guard for an earlier development build's SSM profile
+/// and a hand-written proxied one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnavailableProfile {
     pub id: String,
@@ -883,22 +1000,19 @@ impl UnavailableProfile {
 
 impl Serialize for UnavailableProfile {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // A development SSM profile can be held back because its plugin is
-        // absent. It still needs the guard before an older build with that
-        // plugin installed sees it. Change only its legacy engine spelling;
-        // unknown fields and already-guarded/future engine tables stay whole.
-        if self.table.contains_key("ssm")
-            && self.table.get("engine").is_none_or(toml::Value::is_str)
+        // A development SSM profile, or a hand-written proxied one, can be
+        // held back because its plugin is absent. It still needs the guard
+        // before an older build with that plugin installed sees it. Change
+        // only its legacy engine spelling; unknown fields and
+        // already-guarded/future engine tables stay whole.
+        let spelled = self.table.get("engine");
+        if spelled.is_none_or(toml::Value::is_str)
+            && let Some(engine) = StoredEngine::guarded(
+                spelled.and_then(toml::Value::as_str),
+                self.table.contains_key("ssm"),
+                self.table.contains_key("proxy"),
+            )
         {
-            let engine = StoredEngine::Ssm {
-                ssm: SsmEngine {
-                    engine: self
-                        .table
-                        .get("engine")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned),
-                },
-            };
             let mut table = self.table.clone();
             table.insert(
                 "engine".into(),
@@ -1408,7 +1522,34 @@ pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Result<(), Stri
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
-/// Both of a profile's secrets, the password and the key passphrase.
+/// The password a profile's proxy is logged in to with, read as [`password`]
+/// is.
+pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
+    secret(Secret::ProxyPassword, profile_id)
+}
+
+pub fn set_proxy_password(profile_id: &str, password: &str) -> Result<(), String> {
+    set_secret(Secret::ProxyPassword, profile_id, password)
+}
+
+/// A profile that no longer has a proxy login keeps no proxy password: on the
+/// macOS vault one left behind holds the vault at a version older builds
+/// cannot read.
+pub fn delete_proxy_password(profile_id: &str) -> Result<(), String> {
+    let variant = variant_name()?;
+    let failed = |error: String| format!("Could not delete the proxy password: {error}");
+    if secrets::ONE_ITEM {
+        return secrets::VAULTS
+            .delete(&SystemKeychain, &variant, Secret::ProxyPassword, profile_id)
+            .map_err(failed);
+    }
+    match keychain_entry(Secret::ProxyPassword, &variant, profile_id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
+/// Every one of a profile's secrets.
 pub fn delete_secrets(profile_id: &str) {
     let Ok(variant) = variant_name() else {
         return;
@@ -1417,7 +1558,7 @@ pub fn delete_secrets(profile_id: &str) {
         secrets::VAULTS.forget(&SystemKeychain, &variant, profile_id);
         return;
     }
-    for kind in Secret::BOTH {
+    for kind in Secret::ALL {
         if let Ok(entry) = keychain_entry(kind, &variant, profile_id) {
             let _ = entry.delete_credential();
         }
@@ -1430,6 +1571,11 @@ pub fn delete_secrets(profile_id: &str) {
 /// service can spell this one either.
 fn passphrase_service(variant: &str) -> String {
     format!("{variant}/ssh-passphrase")
+}
+
+/// Apart from the others for the reason [`passphrase_service`] is.
+fn proxy_password_service(variant: &str) -> String {
+    format!("{variant}/proxy-password")
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
@@ -3578,9 +3724,20 @@ user = "shayan"
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
                 ssm: None,
+                proxy: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
+                recent_added: Vec::new(),
                 selected_rows: Vec::new(),
+                include_databases: Vec::new(),
+                include_schemas: Vec::new(),
+                include_tables: Vec::new(),
+                introspection_depth: None,
+                startup_script: None,
+                keep_alive_seconds: None,
+                idle_timeout_minutes: None,
+                time_zone: None,
+                driver_properties: Vec::new(),
                 ssh: None,
                 open_queries: Vec::new(),
                 open_objects: Vec::new(),
@@ -3640,9 +3797,20 @@ user = "shayan"
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: vec![
@@ -3790,9 +3958,20 @@ open_objects = []
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: Vec::new(),
@@ -3866,6 +4045,7 @@ open_objects = []
     fn recent_files_round_trip_before_the_tables_and_an_old_file_reads_none() {
         let mut profile = a_stored_profile();
         profile.recent_files = vec!["/work/orders.sql".into(), "/work/daily.sql".into()];
+        profile.recent_added = vec!["/work/daily.sql".into(), "/work/orders.sql".into()];
         profile.ssh = Some(SshTunnel {
             host: "bastion".into(),
             ..Default::default()
@@ -3881,11 +4061,18 @@ open_objects = []
         );
         let decoded = decode_profiles(&text, &[]).expect("the file loads");
         assert_eq!(decoded.profiles[0].recent_files, profile.recent_files);
+        assert_eq!(decoded.profiles[0].recent_added, profile.recent_added);
+        assert!(
+            text.find("recent_added")
+                .is_some_and(|added| added < tunnel)
+        );
 
         let bare = written_alone(a_stored_profile());
         assert!(!bare.contains("recent_files"), "{bare}");
+        assert!(!bare.contains("recent_added"), "{bare}");
         let old = decode_profiles(&bare, &[]).expect("an older file loads");
         assert!(old.profiles[0].recent_files.is_empty());
+        assert!(old.profiles[0].recent_added.is_empty());
     }
 
     #[test]
@@ -3904,6 +4091,314 @@ open_objects = []
             connection_folders(&["Prod", "prod", "Prod/", "Dev", "Prod 2"]),
             ["Prod", "prod 2", "Prod-", "Dev", "Prod 2 2"]
         );
+    }
+
+    #[test]
+    fn the_include_lists_round_trip_before_ssh_and_an_old_file_reads_unfiltered() {
+        let mut profile = a_stored_profile();
+        profile.include_databases = vec!["app*".into(), "Billing".into()];
+        profile.include_schemas = vec!["public".into(), "tenant_?".into()];
+        profile.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        let text = written_alone(profile.clone());
+        let databases = text
+            .find("include_databases")
+            .expect("the database list is written");
+        let schemas = text.find("include_schemas").expect("so is the schema list");
+        let tunnel = text.find("[profiles.ssh]").expect("and the tunnel");
+        assert!(
+            databases < tunnel && schemas < tunnel,
+            "TOML cannot emit a scalar after a table, so both come before `ssh`:\n{text}"
+        );
+        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        assert_eq!(
+            decoded.profiles[0].include_databases,
+            profile.include_databases
+        );
+        assert_eq!(decoded.profiles[0].include_schemas, profile.include_schemas);
+        assert_eq!(
+            written_alone(decoded.profiles[0].clone()),
+            text,
+            "saving what was saved changes nothing"
+        );
+
+        let bare = written_alone(a_stored_profile());
+        assert!(
+            !bare.contains("include_databases") && !bare.contains("include_schemas"),
+            "a profile with none is written as it always was:\n{bare}"
+        );
+        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        assert!(old.profiles[0].include_databases.is_empty());
+        assert!(old.profiles[0].include_schemas.is_empty());
+        let golden = include_str!("testdata/every-engine.resaved.toml");
+        assert_eq!(resaved(include_str!("testdata/every-engine.toml")), golden);
+        assert!(
+            !golden.contains("include_databases") && !golden.contains("include_schemas"),
+            "the fixtures hold neither key"
+        );
+    }
+
+    #[test]
+    fn the_table_lists_round_trip_with_the_include_lists_and_an_old_file_has_none() {
+        let mut profile = a_stored_profile();
+        profile.include_schemas = vec!["public".into()];
+        profile.include_tables = vec![
+            StoredTableFilter {
+                database: Some("app".into()),
+                schema: "public".into(),
+                tables: vec!["users".into(), "audit_*".into()],
+            },
+            StoredTableFilter {
+                database: None,
+                schema: "main".into(),
+                tables: vec!["t?".into()],
+            },
+        ];
+        profile.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        let text = written_alone(profile.clone());
+        assert!(
+            text.contains("[[profiles.include_tables]]"),
+            "one table of its own per schema:\n{text}"
+        );
+        let second = text.rfind("[[profiles.include_tables]]").unwrap();
+        assert!(
+            !text[second..]
+                .lines()
+                .take(3)
+                .any(|line| line.starts_with("database")),
+            "a list with no database leaves the key out:\n{text}"
+        );
+        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        assert_eq!(decoded.profiles[0].include_tables, profile.include_tables);
+        assert_eq!(
+            written_alone(decoded.profiles[0].clone()),
+            text,
+            "saving what was saved changes nothing"
+        );
+
+        let bare = written_alone(a_stored_profile());
+        assert!(
+            !bare.contains("include_tables"),
+            "a profile with none is written as it always was:\n{bare}"
+        );
+        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        assert!(old.profiles[0].include_tables.is_empty());
+        let golden = include_str!("testdata/every-engine.resaved.toml");
+        assert!(!golden.contains("include_tables"));
+    }
+
+    #[test]
+    fn the_introspection_depth_round_trips_before_ssh_and_an_unknown_slug_reads_as_sizes() {
+        use crate::session::Depth;
+        let mut profile = a_stored_profile();
+        profile.introspection_depth = Some("relations".into());
+        profile.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        let text = written_alone(profile.clone());
+        let depth = text
+            .find("introspection_depth = \"relations\"")
+            .expect("the depth is written");
+        let tunnel = text.find("[profiles.ssh]").expect("and the tunnel");
+        assert!(
+            depth < tunnel,
+            "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
+        );
+        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        assert_eq!(
+            decoded.profiles[0].introspection_depth,
+            profile.introspection_depth
+        );
+        assert_eq!(
+            written_alone(decoded.profiles[0].clone()),
+            text,
+            "saving what was saved changes nothing"
+        );
+
+        let bare = written_alone(a_stored_profile());
+        assert!(
+            !bare.contains("introspection_depth"),
+            "a profile at the default is written as it always was:\n{bare}"
+        );
+        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        assert_eq!(old.profiles[0].introspection_depth, None);
+
+        // A slug a newer build wrote costs this one field and nothing else.
+        let newer = text.replace("\"relations\"", "\"everything\"");
+        let decoded = decode_profiles(&newer, &[]).expect("the profile still loads");
+        assert_eq!(decoded.profiles[0].name, "Dev");
+        let read = decoded.profiles[0]
+            .introspection_depth
+            .as_deref()
+            .and_then(Depth::from_slug);
+        assert_eq!(read.unwrap_or_default(), Depth::Sizes);
+
+        let golden = include_str!("testdata/every-engine.resaved.toml");
+        assert_eq!(resaved(include_str!("testdata/every-engine.toml")), golden);
+        assert!(
+            !golden.contains("introspection_depth"),
+            "the fixtures hold no such key"
+        );
+    }
+
+    #[test]
+    fn the_startup_script_round_trips_before_ssh() {
+        let mut profile = a_stored_profile();
+        profile.startup_script =
+            Some("SET search_path TO app, public;\nSET TIME ZONE 'UTC';".into());
+        profile.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        let text = written_alone(profile.clone());
+        let script = text.find("startup_script").expect("the script is written");
+        let tunnel = text.find("[profiles.ssh]").expect("and the tunnel");
+        assert!(
+            script < tunnel,
+            "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
+        );
+        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        assert_eq!(
+            decoded.profiles[0].startup_script, profile.startup_script,
+            "a script comes back byte for byte"
+        );
+        assert_eq!(
+            written_alone(decoded.profiles[0].clone()),
+            text,
+            "saving what was saved changes nothing"
+        );
+
+        let bare = written_alone(a_stored_profile());
+        assert!(
+            !bare.contains("startup_script"),
+            "a profile with none is written as it always was:\n{bare}"
+        );
+        let golden = include_str!("testdata/every-engine.resaved.toml");
+        assert_eq!(resaved(include_str!("testdata/every-engine.toml")), golden);
+        assert!(!golden.contains("startup_script"));
+    }
+
+    #[test]
+    fn the_keep_alive_round_trips_before_ssh() {
+        let mut profile = a_stored_profile();
+        profile.keep_alive_seconds = Some(120);
+        profile.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        let text = written_alone(profile.clone());
+        let at = text
+            .find("keep_alive_seconds = 120")
+            .expect("it is written");
+        let tunnel = text.find("[profiles.ssh]").expect("and the tunnel");
+        assert!(
+            at < tunnel,
+            "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
+        );
+        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        assert_eq!(decoded.profiles[0].keep_alive_seconds, Some(120));
+        assert_eq!(
+            written_alone(decoded.profiles[0].clone()),
+            text,
+            "saving what was saved changes nothing"
+        );
+
+        let bare = written_alone(a_stored_profile());
+        assert!(
+            !bare.contains("keep_alive"),
+            "a profile with none is written as it always was:\n{bare}"
+        );
+        let golden = include_str!("testdata/every-engine.resaved.toml");
+        assert_eq!(resaved(include_str!("testdata/every-engine.toml")), golden);
+        assert!(!golden.contains("keep_alive"));
+    }
+
+    #[test]
+    fn the_idle_timeout_round_trips_before_ssh() {
+        let mut profile = a_stored_profile();
+        profile.idle_timeout_minutes = Some(30);
+        profile.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        let text = written_alone(profile.clone());
+        let at = text
+            .find("idle_timeout_minutes = 30")
+            .expect("it is written");
+        let tunnel = text.find("[profiles.ssh]").expect("and the tunnel");
+        assert!(
+            at < tunnel,
+            "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
+        );
+        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        assert_eq!(decoded.profiles[0].idle_timeout_minutes, Some(30));
+        assert_eq!(
+            written_alone(decoded.profiles[0].clone()),
+            text,
+            "saving what was saved changes nothing"
+        );
+
+        let bare = written_alone(a_stored_profile());
+        assert!(
+            !bare.contains("idle_timeout"),
+            "a profile with none is written as it always was:\n{bare}"
+        );
+        let golden = include_str!("testdata/every-engine.resaved.toml");
+        assert_eq!(resaved(include_str!("testdata/every-engine.toml")), golden);
+        assert!(!golden.contains("idle_timeout"));
+    }
+
+    #[test]
+    fn the_time_zone_and_driver_properties_round_trip_before_ssh() {
+        let mut profile = a_stored_profile();
+        profile.time_zone = Some("Europe/Paris".into());
+        profile.driver_properties = vec![
+            ("application_name".into(), "billing".into()),
+            ("connect_timeout".into(), "5".into()),
+        ];
+        profile.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        let text = written_alone(profile.clone());
+        let tunnel = text.find("[profiles.ssh]").expect("the tunnel is written");
+        for key in ["time_zone = ", "driver_properties = "] {
+            let at = text.find(key).expect("the key is written");
+            assert!(
+                at < tunnel,
+                "TOML cannot emit a scalar after a table, so {key} comes before `ssh`:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("driver_properties = [") && !text.contains("[profiles.driver_properties"),
+            "an inline array of pairs, never a table:\n{text}"
+        );
+        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        assert_eq!(decoded.profiles[0].time_zone, profile.time_zone);
+        assert_eq!(
+            decoded.profiles[0].driver_properties,
+            profile.driver_properties
+        );
+        assert_eq!(
+            written_alone(decoded.profiles[0].clone()),
+            text,
+            "saving what was saved changes nothing"
+        );
+
+        let bare = written_alone(a_stored_profile());
+        assert!(
+            !bare.contains("time_zone") && !bare.contains("driver_properties"),
+            "a profile with neither is written as it always was:\n{bare}"
+        );
+        let golden = include_str!("testdata/every-engine.resaved.toml");
+        assert_eq!(resaved(include_str!("testdata/every-engine.toml")), golden);
+        assert!(!golden.contains("time_zone") && !golden.contains("driver_properties"));
     }
 
     #[test]
@@ -4231,12 +4726,145 @@ folder = "Hot"
         );
     }
 
+    fn a_proxy() -> crate::db::proxy::Proxy {
+        crate::db::proxy::Proxy {
+            kind: crate::db::proxy::ProxyKind::HttpConnect,
+            host: "proxy.example.test".into(),
+            port: 3128,
+            user: "relay".into(),
+            password: None,
+        }
+    }
+
+    #[test]
+    fn proxied_profiles_are_unreadable_by_readers_without_the_proxy() {
+        // v0.1.0 and v0.7.2 decode engine as Option<String>, and the builds
+        // since SSM as a string or an `ssm` guard. Spelled out here, like the
+        // SSM check above, so a change to StoredProfile cannot move them.
+        #[derive(Debug, Deserialize)]
+        struct LegacyProfile {
+            #[serde(default)]
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum SsmAwareEngine {
+            Plain(String),
+            Ssm { ssm: SsmAwareGuard },
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct SsmAwareGuard {
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct SsmAwareProfile {
+            #[serde(default)]
+            engine: Option<SsmAwareEngine>,
+        }
+        let direct = toml::to_string(&a_stored_profile()).unwrap();
+        let legacy: LegacyProfile = toml::from_str(&direct).unwrap();
+        assert_eq!(legacy.engine.as_deref(), Some("postgres"));
+        let aware: SsmAwareProfile = toml::from_str(&direct).unwrap();
+        assert!(matches!(aware.engine, Some(SsmAwareEngine::Plain(_))));
+        let ssm = crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        };
+        for engine in [None, Some("postgres"), Some("mysql"), Some("plugin:odbc")] {
+            for ssm in [None, Some(ssm.clone())] {
+                let mut profile = a_stored_profile();
+                profile.engine = engine.map(Into::into);
+                profile.ssm = ssm;
+                profile.proxy = Some(a_proxy());
+                let text = toml::to_string(&profile).unwrap();
+                assert!(toml::from_str::<LegacyProfile>(&text).is_err(), "{text}");
+                assert!(toml::from_str::<SsmAwareProfile>(&text).is_err(), "{text}");
+                assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_guard_requires_its_proxy_even_on_the_plain_reader_fallback() {
+        let profile = stub("proxied", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { proxy = { engine = 'postgres' } }",
+        );
+        for payload in [
+            "",
+            "proxy = {}\n",
+            "proxy = false\n",
+            "ssm = { target = 'i-0123456789abcdef0' }\n",
+        ] {
+            for extra in ["", "odd = { '$__toml_private_datetime' = 'not a date' }\n"] {
+                let text = format!("{profile}{payload}{extra}");
+                assert!(decode_profiles(&text, &[]).is_err(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_guard_survives_an_old_readers_unavailable_profile_round_trip() {
+        let mut profile = a_stored_profile();
+        profile.proxy = Some(a_proxy());
+        let mut list = decode_profiles(&written_alone(a_stored_profile()), &[]).unwrap();
+        list.profiles[0].id = "direct".into();
+        list.profiles.push(profile.clone());
+        let text = encode_profiles(&list).unwrap();
+        let tags: Tags = toml::from_str(&text).unwrap();
+        assert!(matches!(
+            tags.profiles[1].engine,
+            Some(toml::Value::Table(_))
+        ));
+        let old = decode_mixed(&text, &[false, true]).unwrap();
+        assert_eq!(old.profiles, [list.profiles[0].clone()]);
+        assert_eq!(old.unavailable.len(), 1);
+        let upgraded = decode_profiles(&encode_profiles(&old).unwrap(), &[]).unwrap();
+        assert!(upgraded.unavailable.is_empty());
+        assert_eq!(upgraded, list);
+        let held = UnavailableProfile::held_back(&profile, std::iter::empty()).unwrap();
+        assert!(held.table["engine"]["proxy"].is_table());
+    }
+
+    #[test]
+    fn an_unavailable_proxied_profile_acquires_the_guard_on_save() {
+        let text = ODBC.split("[profiles.ssh]").next().unwrap().to_owned()
+            + "proxy = { kind = 'socks5', host = 'proxy.example.test', port = 1080 }\n";
+        let unavailable = decode_profiles(&text, &[]).unwrap();
+        assert!(unavailable.profiles.is_empty());
+        let saved = encode_profiles(&unavailable).unwrap();
+        let written: toml::Table = toml::from_str(&saved).unwrap();
+        assert!(written["profiles"][0]["engine"]["proxy"].is_table());
+        let plugins = [odbc_plugin()];
+        let upgraded = decode_profiles(&saved, &plugins).unwrap();
+        assert_eq!(upgraded, decode_profiles(&text, &plugins).unwrap());
+        assert!(upgraded.profiles[0].proxy.is_some());
+    }
+
+    #[test]
+    fn a_proxy_password_is_never_written() {
+        let mut profile = a_stored_profile();
+        profile.proxy = Some(crate::db::proxy::Proxy {
+            password: Some("correct horse".into()),
+            ..a_proxy()
+        });
+        let text = toml::to_string(&profile).unwrap();
+        assert!(!text.contains("correct horse"), "{text}");
+        assert!(!text.contains("password"), "{text}");
+        let decoded: StoredProfile = toml::from_str(&text).unwrap();
+        assert_eq!(decoded.proxy, Some(a_proxy()));
+    }
+
     #[test]
     fn an_ssh_tunnel_with_every_field_survives_the_round_trip_through_toml() {
         let profile = StoredProfile {
             ssm: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
             ssh: Some(SshTunnel {
                 host: "dbdelve-bastion".into(),
@@ -4268,6 +4896,7 @@ folder = "Hot"
             ssm: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
             ssh: Some(SshTunnel {
                 host: "dbdelve-bastion".into(),
@@ -4336,6 +4965,7 @@ folder = "Hot"
             ssm: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
             ssh: Some(SshTunnel {
                 host: "dbdelve-bastion".into(),
@@ -4462,9 +5092,20 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: vec![StoredObject {
@@ -4551,9 +5192,20 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: vec![StoredObject {
@@ -4626,9 +5278,20 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: Vec::new(),
@@ -4747,9 +5410,20 @@ open_objects = []
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: vec![StoredObject {
@@ -4842,8 +5516,10 @@ open_objects = []
                 sidebar_density: Some("compact".into()),
                 sidebar_show_host: Some(false),
                 sidebar_show_sizes: Some(false),
+                grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
+                files_order: Some("added".into()),
                 custom_keybindings: Some(HashMap::from([(
                     "apply_edits".to_string(),
                     "cmd-shift-s".to_string(),
@@ -4897,9 +5573,20 @@ open_objects = []
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
+                    proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
+                    recent_added: Vec::new(),
                     selected_rows: Vec::new(),
+                    include_databases: Vec::new(),
+                    include_schemas: Vec::new(),
+                    include_tables: Vec::new(),
+                    introspection_depth: None,
+                    startup_script: None,
+                    keep_alive_seconds: None,
+                    idle_timeout_minutes: None,
+                    time_zone: None,
+                    driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
                     open_objects: Vec::new(),
@@ -4939,9 +5626,20 @@ open_objects = []
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
+                    proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
+                    recent_added: Vec::new(),
                     selected_rows: Vec::new(),
+                    include_databases: Vec::new(),
+                    include_schemas: Vec::new(),
+                    include_tables: Vec::new(),
+                    introspection_depth: None,
+                    startup_script: None,
+                    keep_alive_seconds: None,
+                    idle_timeout_minutes: None,
+                    time_zone: None,
+                    driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
                     open_objects: Vec::new(),
@@ -5042,6 +5740,28 @@ open_objects = []
     }
 
     #[test]
+    fn the_grid_type_labels_setting_round_trips_and_an_old_file_reads_none() {
+        let list =
+            decode_profiles("[settings]\ngrid_show_types = false\n", &[]).expect("the file loads");
+        let settings = list.settings.as_ref().expect("settings");
+        assert_eq!(settings.grid_show_types, Some(false));
+        let text = encode_profiles(&list).expect("the file encodes");
+        assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
+
+        let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
+            .expect("the file loads");
+        assert_eq!(
+            old.settings.as_ref().expect("settings").grid_show_types,
+            None
+        );
+        assert!(
+            !encode_profiles(&old)
+                .expect("it encodes")
+                .contains("grid_show_types")
+        );
+    }
+
+    #[test]
     fn the_sidebar_display_settings_round_trip_and_an_old_file_reads_the_defaults() {
         let file = "[settings]\nsidebar_density = \"compact\"\nsidebar_show_host = false\n\
                     sidebar_show_sizes = false\n";
@@ -5118,13 +5838,23 @@ open_objects = []
     /// `DBDELVE_VARIANT` is process-wide too, and every other test here reads
     /// it through `dbdelve_directory`.
     #[test]
-    fn no_variant_is_named_like_another_variants_passphrase_service() {
-        for variant in ["dbdelve", "dbdelve-dev", "dbdelve-x.ssh-passphrase"] {
-            let service = passphrase_service(variant);
-            assert_ne!(service, variant);
-            let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
-            assert!(unsafe_component(suffix).is_some(), "{service}");
+    fn no_variant_is_named_like_another_variants_secret_service() {
+        for variant in [
+            "dbdelve",
+            "dbdelve-dev",
+            "dbdelve-x.ssh-passphrase",
+            "dbdelve-x.proxy-password",
+        ] {
+            for service in [passphrase_service(variant), proxy_password_service(variant)] {
+                assert_ne!(service, variant);
+                let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
+                assert!(unsafe_component(suffix).is_some(), "{service}");
+            }
         }
+        assert_ne!(
+            passphrase_service("dbdelve"),
+            proxy_password_service("dbdelve")
+        );
     }
 
     #[test]
@@ -5798,9 +6528,20 @@ active = true
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: vec![
                 StoredQueryTab {
@@ -6428,9 +7169,20 @@ name = \"accounts\"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: vec![
@@ -6559,9 +7311,20 @@ name = \"accounts\"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
+            recent_added: Vec::new(),
             selected_rows: Vec::new(),
+            include_databases: Vec::new(),
+            include_schemas: Vec::new(),
+            include_tables: Vec::new(),
+            introspection_depth: None,
+            startup_script: None,
+            keep_alive_seconds: None,
+            idle_timeout_minutes: None,
+            time_zone: None,
+            driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
             open_objects: vec![object],
