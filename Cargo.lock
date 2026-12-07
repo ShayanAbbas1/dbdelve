@@ -2162,6 +2162,7 @@ dependencies = [
  "serde_json",
  "sqlformat",
  "sqlparser",
+ "ssm-tunnel",
  "tar",
  "tiberius",
  "time",
@@ -8784,6 +8785,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "ssm-tunnel"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d81d88db0c37b088720e14e00b894b04731adcb393b360aa579e4c10ae28c3b"
+dependencies = [
+ "libc",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

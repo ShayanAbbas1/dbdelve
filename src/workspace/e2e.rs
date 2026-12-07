@@ -1543,12 +1543,24 @@ fn cleanup_result(
     outcome: crate::db::ssm::cleanup::Outcome,
     session: Option<&str>,
 ) -> crate::db::ssm::CleanupResult {
-    crate::db::ssm::CleanupResult {
-        outcome,
-        session: session.map(Into::into),
-        profile: None,
-        region: None,
+    ssm_cleanup_result(outcome, session.map(Into::into), None, None)
+}
+
+/// A cleanup report as a tunnel would deliver it for these settings.
+fn ssm_cleanup_result(
+    outcome: crate::db::ssm::cleanup::Outcome,
+    session: Option<String>,
+    profile: Option<String>,
+    region: Option<String>,
+) -> crate::db::ssm::CleanupResult {
+    let config = crate::db::ssm::SsmTunnel {
+        target: "i-0123456789abcdef0".into(),
+        profile,
+        region,
+        ..Default::default()
     }
+    .config();
+    crate::db::ssm::CleanupResult::new(&config, session, outcome)
 }
 
 /// Reopens dismissed cleanup notices through the palette, as a person does.
@@ -14258,15 +14270,12 @@ fn ssm_cleanup_notice_copies_only_session_id_and_preserves_other_notice(cx: &mut
         let (workspace, cx) = launch(cx);
         workspace.update(cx, |workspace, cx| {
             workspace.welcome_notice = Some("Existing notice".into());
-            workspace.cleanup.add(
-                crate::db::ssm::CleanupResult {
-                    outcome: crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                    session: Some("alice-123".into()),
-                    profile: Some("development".into()),
-                    region: None,
-                },
+            workspace.cleanup.add(ssm_cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("alice-123".into()),
+                Some("development".into()),
                 None,
-            );
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14294,10 +14303,10 @@ fn ssm_cleanup_notice_without_session_has_no_copy_action(cx: &mut TestAppContext
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         workspace.update(cx, |workspace, cx| {
-            workspace.cleanup.add(
-                cleanup_result(crate::db::ssm::cleanup::Outcome::Unconfirmed, None),
+            workspace.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
                 None,
-            );
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14312,13 +14321,10 @@ fn ssm_cleanup_notice_survives_form_and_connected_workspace(cx: &mut TestAppCont
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         workspace.update(cx, |workspace, cx| {
-            workspace.cleanup.add(
-                cleanup_result(
-                    crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                    Some("alice-123"),
-                ),
-                None,
-            );
+            workspace.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("alice-123"),
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14361,10 +14367,10 @@ fn dismiss_after_tab_keeps_actions_available(cx: &mut TestAppContext, keyboard: 
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         workspace.update(cx, |workspace, cx| {
-            workspace.cleanup.add(
-                cleanup_result(crate::db::ssm::cleanup::Outcome::Unconfirmed, None),
+            workspace.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
                 None,
-            );
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14408,7 +14414,7 @@ fn ssm_disconnect_delivers_failed_cleanup_notice(cx: &mut TestAppContext) {
         let attempt = crate::db::ConnectAttempt::default();
         attempt.finish().unwrap();
         let profile_index = workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, None, cx);
+            workspace.observe_ssm_cleanup(&attempt, cx);
             let index = workspace.active.unwrap();
             let profile = &mut workspace.profiles[index];
             assert!(matches!(profile.state, ProfileState::Connected(_)));
@@ -14424,12 +14430,12 @@ fn ssm_disconnect_delivers_failed_cleanup_notice(cx: &mut TestAppContext) {
             assert!(workspace.cleanup_notices().is_empty());
         });
         // Deliver after disconnect returns, as the background AWS request does.
-        let result = crate::db::ssm::CleanupResult {
-            outcome: crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            session: Some("alice-123".into()),
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        };
+        let result = ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            Some("alice-123".into()),
+            Some("development".into()),
+            Some("test-region".into()),
+        );
         attempt.report_cleanup(result.clone());
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
@@ -14448,7 +14454,7 @@ fn ssm_disconnect_does_not_warn_after_successful_cleanup(cx: &mut TestAppContext
         let attempt = crate::db::ConnectAttempt::default();
         attempt.finish().unwrap();
         workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, None, cx);
+            workspace.observe_ssm_cleanup(&attempt, cx);
             let index = workspace.active.unwrap();
             let profile = &mut workspace.profiles[index];
             assert!(matches!(profile.state, ProfileState::Connected(_)));
@@ -14458,12 +14464,12 @@ fn ssm_disconnect_does_not_warn_after_successful_cleanup(cx: &mut TestAppContext
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.active.is_none());
         });
-        attempt.report_cleanup(crate::db::ssm::CleanupResult {
-            outcome: crate::db::ssm::cleanup::Outcome::Confirmed,
-            session: Some("alice-123".into()),
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        });
+        attempt.report_cleanup(ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Confirmed,
+            Some("alice-123".into()),
+            Some("development".into()),
+            Some("test-region".into()),
+        ));
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.cleanup_notices().is_empty())
@@ -14480,7 +14486,7 @@ fn ssm_disconnect_while_connecting_delivers_missing_session_notice(cx: &mut Test
         let (workspace, cx) = launch_on_sqlite(cx);
         let attempt = crate::db::ConnectAttempt::default();
         workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, None, cx);
+            workspace.observe_ssm_cleanup(&attempt, cx);
             let profile = workspace.profile_mut().unwrap();
             profile.state = ProfileState::Connecting {
                 _attempt: attempt.guard(),
@@ -14492,12 +14498,12 @@ fn ssm_disconnect_while_connecting_delivers_missing_session_notice(cx: &mut Test
             assert!(workspace.active.is_none());
             assert!(workspace.cleanup_notices().is_empty());
         });
-        let result = crate::db::ssm::CleanupResult {
-            outcome: crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            session: None,
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        };
+        let result = ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            None,
+            Some("development".into()),
+            Some("test-region".into()),
+        );
         attempt.report_cleanup(result.clone());
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
@@ -14528,15 +14534,15 @@ fn ssm_disconnect_delivers_cleanup_completed_before_subscription(cx: &mut TestAp
             };
         });
         // The worker can finish cleanup before the UI processes its connect failure.
-        let result = crate::db::ssm::CleanupResult {
-            outcome: crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            session: None,
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        };
+        let result = ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            None,
+            Some("development".into()),
+            Some("test-region".into()),
+        );
         attempt.report_cleanup(result.clone());
         workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, None, cx)
+            workspace.observe_ssm_cleanup(&attempt, cx)
         });
         disconnect(cx);
         settle(cx);
@@ -33092,7 +33098,7 @@ fn ssm_cleanup_survives_cancelling_a_running_form_test(cx: &mut TestAppContext) 
         let (workspace, cx) = launch_on_sqlite(cx);
         let attempt = crate::db::ConnectAttempt::default();
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.observe_ssm_cleanup(&attempt, None, cx);
+            workspace.observe_ssm_cleanup(&attempt, cx);
             let mut form = ConnectionForm::new(None, window, cx);
             let task = cx.spawn(async move |_, _| std::future::pending::<()>().await);
             form.test = Some(crate::connection_form::ConnectionTest::Running(
@@ -33117,10 +33123,7 @@ fn ssm_cleanup_survives_cancelling_a_running_form_test(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut TestAppContext) {
-    use crate::db::ssm::{
-        SsmTunnel,
-        cleanup::{Manager, Outcome, Phase},
-    };
+    use crate::db::ssm::cleanup::{Manager, Outcome, Phase};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -33131,7 +33134,7 @@ fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let manager = Manager::with_runner(
-            move |_, _| {
+            move |_: &crate::db::ssm::CleanupResult| {
                 count.fetch_add(1, Ordering::SeqCst);
                 Outcome::Confirmed
             },
@@ -33140,10 +33143,7 @@ fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut
         cx.update(|cx| cx.set_global(super::cleanup::SharedCleanup(manager.clone())));
         let (workspace, cx) = launch(cx);
         for session in ["a", "b"] {
-            manager.add(
-                cleanup_result(Outcome::PermissionDenied, Some(session)),
-                Some(SsmTunnel::default()),
-            );
+            manager.add(cleanup_result(Outcome::PermissionDenied, Some(session)));
         }
         settle(cx);
         let retry = cx.debug_bounds("cleanup-retry").unwrap().center();
@@ -33166,7 +33166,7 @@ fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut
 #[gpui::test]
 fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestAppContext) {
     use crate::db::ssm::{
-        CleanupResult, SsmTunnel,
+        CleanupResult,
         cleanup::{Manager, Outcome, Phase},
     };
     use std::sync::{
@@ -33179,9 +33179,9 @@ fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestA
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let manager = Manager::with_runner(
-            move |config, session| {
-                assert_eq!(config.profile.as_deref(), Some("original"));
-                assert_eq!(session, "test-session");
+            move |result: &CleanupResult| {
+                assert_eq!(result.profile.as_deref(), Some("original"));
+                assert_eq!(result.session.as_deref(), Some("test-session"));
                 count.fetch_add(1, Ordering::SeqCst);
                 Outcome::Confirmed
             },
@@ -33192,18 +33192,12 @@ fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestA
         workspace.read_with(cx, |w, _| {
             assert!(w.form.is_none() && w.profiles.is_empty(), "welcome fixture");
         });
-        manager.add(
-            CleanupResult {
-                outcome: Outcome::AuthenticationRequired,
-                session: Some("test-session".into()),
-                profile: Some("original".into()),
-                region: None,
-            },
-            Some(SsmTunnel {
-                profile: Some("original".into()),
-                ..Default::default()
-            }),
-        );
+        manager.add(ssm_cleanup_result(
+            Outcome::AuthenticationRequired,
+            Some("test-session".into()),
+            Some("original".into()),
+            None,
+        ));
         settle(cx);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         click_selector(cx, "cleanup-dismiss-0");
@@ -33226,15 +33220,12 @@ fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestA
         click_selector(cx, "cleanup-retry");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(workspace.read_with(cx, |w, _| w.pending_cleanup_count()), 0);
-        manager.add(
-            CleanupResult {
-                outcome: Outcome::PermissionDenied,
-                session: Some("pending-session".into()),
-                profile: Some("pending".into()),
-                region: None,
-            },
+        manager.add(ssm_cleanup_result(
+            Outcome::PermissionDenied,
+            Some("pending-session".into()),
+            Some("pending".into()),
             None,
-        );
+        ));
         manager.dismiss(1);
         settle(cx);
         show_pending_cleanup_from_palette(&workspace, cx);
@@ -33260,10 +33251,10 @@ fn ssm_cleanup_reopens_from_the_keyboard_during_row_import(cx: &mut TestAppConte
         let file = store::dbdelve_directory().unwrap().join("birds.csv");
         std::fs::write(&file, "name\nwren\n").unwrap();
         workspace.update_in(cx, |w, window, cx| {
-            w.cleanup.add(
-                cleanup_result(crate::db::ssm::cleanup::Outcome::MissingId, None),
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::MissingId,
                 None,
-            );
+            ));
             w.cleanup.dismiss(0);
             w.open_import_file(
                 front_id(w),
@@ -33303,10 +33294,10 @@ fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut Tes
         let file = store::dbdelve_directory().unwrap().join("birds.csv");
         std::fs::write(&file, "name\nwren\n").unwrap();
         workspace.update_in(cx, |w, window, cx| {
-            w.cleanup.add(
-                cleanup_result(crate::db::ssm::cleanup::Outcome::Unconfirmed, None),
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
                 None,
-            );
+            ));
             w.open_import_file(
                 front_id(w),
                 None,
@@ -33336,13 +33327,10 @@ fn tab_reaches_the_cleanup_notice_from_the_row_import(cx: &mut TestAppContext) {
         let file = store::dbdelve_directory().unwrap().join("birds.csv");
         std::fs::write(&file, "name\nwren\n").unwrap();
         workspace.update_in(cx, |w, window, cx| {
-            w.cleanup.add(
-                cleanup_result(
-                    crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                    Some("tabbed"),
-                ),
-                None,
-            );
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("tabbed"),
+            ));
             w.open_import_file(
                 front_id(w),
                 None,
@@ -33418,7 +33406,7 @@ fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppC
         let attempt = crate::db::ConnectAttempt::default();
         let other = cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), window, cx)));
         let weak = other.downgrade();
-        other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, None, cx));
+        other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
         drop(other);
         settle(cx);
         assert!(weak.upgrade().is_none(), "originating workspace released");
@@ -33435,19 +33423,16 @@ fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppC
 
 #[gpui::test]
 fn ssm_cleanup_notice_actions_fit_large_fonts_and_wrapped_metadata(cx: &mut TestAppContext) {
-    use crate::db::ssm::{CleanupResult, cleanup::Outcome};
+    use crate::db::ssm::cleanup::Outcome;
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         workspace.update(cx, |w, _| {
-            w.cleanup.add(
-                CleanupResult {
-                    outcome: Outcome::PermissionDenied,
-                    session: Some(format!("{}-123", "long-session-".repeat(8))),
-                    profile: Some("long profile with spaces ".repeat(12)),
-                    region: Some("ap-northeast-1".into()),
-                },
-                None,
-            )
+            w.cleanup.add(ssm_cleanup_result(
+                Outcome::PermissionDenied,
+                Some(format!("{}-123", "long-session-".repeat(8))),
+                Some("long profile with spaces ".repeat(12)),
+                Some("ap-northeast-1".into()),
+            ))
         });
         for font in [13., 17.] {
             workspace.update(cx, |w, cx| {
@@ -33484,21 +33469,20 @@ fn ssm_cleanup_observer_does_not_keep_early_failed_attempt_alive(cx: &mut TestAp
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         let attempt = crate::db::ConnectAttempt::default();
-        workspace.update(cx, |w, cx| {
-            w.observe_ssm_cleanup(
-                &attempt,
-                Some(crate::db::ssm::SsmTunnel {
-                    attempt: Some(attempt.clone()),
-                    ..Default::default()
-                }),
-                cx,
-            )
-        });
+        // As a connect's config holds it until validation or a missing tool
+        // fails before a Tunnel exists to report cleanup.
+        let config = crate::db::ssm::SsmTunnel {
+            attempt: Some(attempt.clone()),
+            ..Default::default()
+        };
+        workspace.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
         settle(cx);
-        // Validation or a missing tool can fail before a Tunnel exists to report cleanup.
-        // The detached observer must not retain its own channel's sender in the config.
-        assert_eq!(attempt.owner_count(), 1);
+        let probe = attempt.observe_cleanup();
+        drop(config);
         drop(attempt);
+        // The watch closes only once every handle on the attempt is gone, so
+        // the detached observer holds none.
+        assert_eq!(probe.wait_timeout(std::time::Duration::from_secs(1)), None);
         settle(cx);
         assert_eq!(workspace.read_with(cx, |w, _| w.pending_cleanup_count()), 0);
         quit(workspace, cx);
@@ -33516,8 +33500,10 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
             })
         });
         let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
-        for session in ["a", "b", "c"] {
-            manager.add(cleanup_result(Outcome::Unconfirmed, Some(session)), None);
+        // No session ID, so nothing can be retried: Enter on Retry must not
+        // reach the AWS CLI on the machine running the tests.
+        for _ in 0..3 {
+            manager.add(cleanup_result(Outcome::Unconfirmed, None));
         }
         settle(cx);
         let (host, lead) = cx.update(|_, cx| {
@@ -33550,7 +33536,7 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
             if record == 1 {
                 click_selector(cx, "cleanup-dismiss-0");
             } else {
-                // Copy, Retry and Stop come first; only Dismiss ends the record.
+                // Retry and Stop come first, disabled; only Dismiss ends the record.
                 let mut stops = 0;
                 while !manager.records()[record].dismissed {
                     assert!(stops < 4, "enter never reached Dismiss");
@@ -33579,10 +33565,10 @@ fn a_dismissal_in_another_window_hands_this_one_its_keyboard_back(cx: &mut TestA
         let (workspace, cx) = launch(cx);
         let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
         for session in ["a", "b"] {
-            manager.add(
-                cleanup_result(crate::db::ssm::cleanup::Outcome::Unconfirmed, Some(session)),
-                None,
-            );
+            manager.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some(session),
+            ));
         }
         settle(cx);
         let in_notice = |cx: &mut VisualTestContext| {
@@ -33627,7 +33613,7 @@ fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppConte
         let (workspace, cx) = launch(cx);
         let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
         for session in ["a", "b"] {
-            manager.add(cleanup_result(Outcome::Unconfirmed, Some(session)), None);
+            manager.add(cleanup_result(Outcome::Unconfirmed, Some(session)));
         }
         settle(cx);
         let dismiss = cx.debug_bounds("cleanup-dismiss-0").unwrap();

@@ -140,7 +140,8 @@ impl Workspace {
             Outcome::MissingId => {
                 "Session ID unavailable. Check your sessions in AWS; automatic cleanup is not possible."
             }
-            Outcome::Unconfirmed => {
+            // Unconfirmed, and any outcome a newer ssm-tunnel adds.
+            _ => {
                 "AWS session termination could not be confirmed. Check your CLI configuration or the session in AWS."
             }
         };

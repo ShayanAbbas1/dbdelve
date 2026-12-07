@@ -240,7 +240,16 @@ opening another socket. Both transport selections must reach the same TLS,
 MongoDB discovery, and ODBC endpoint safety gates. A profile containing both
 is refused, never given precedence silently.
 
-`ssm` invokes the installed CLI with argument vectors and JSON parameters,
+The forwarding itself lives in the
+[`ssm-tunnel`](https://github.com/enkhjile/ssm-tunnel) crate (see its
+README); `db::ssm` is DBDelve's adapter: the saved `SsmTunnel`
+settings, their mapping to `ssm_tunnel::Config`, and errors as `DbError`.
+DBDelve keeps the profile, downgrade protection, the handshake, TLS identity,
+retry scheduling (`db::ssm::cleanup::Manager`) and the notices; the crate
+owns tool discovery, the CLI, readiness, the watchdog, cancellation,
+liveness, diagnostics and termination outcomes.
+
+The crate invokes the installed CLI with argument vectors and JSON parameters,
 using `localPortNumber=0`. The Session Manager plugin prints its assigned port
 after binding `localhost`; that stdout line, not a TCP probe or StartSession
 banner, is the readiness signal. The AWS CLI waits synchronously for its plugin.
@@ -249,17 +258,19 @@ CLI cannot leave a seemingly live tunnel during that wait. Unknown readiness
 output times out. Raw output must never reach logs or errors: a CLI traceback
 can include the plugin's argv and AWS session token.
 
-A re-exec watchdog runs before GPUI starts. Its stdin belongs to the app;
+A re-exec watchdog runs before GPUI starts: `main` calls
+`db::ssm_helper` (`ssm_tunnel::dispatch_watchdog`) first. Its stdin belongs to the app;
 EOF ends the CLI's process group on Unix, or closes its Windows Job Object.
 It clears inherited signal masks on Unix, gives the plugin a brief TERM grace
 period, and kills the whole group afterward. SIGPIPE is ignored so reporting
-child exit cannot interrupt cleanup. Its libtest constructor runs the same
-entry point before the test harness. On Windows the watchdog joins its own
+child exit cannot interrupt cleanup. A libtest constructor in `db::ssm` (and
+in the crate's own tests) runs the same entry point before the test harness.
+`db::spawn` takes `ssm_tunnel::spawn`'s lock, so both spawn under one lock. On Windows the watchdog joins its own
 kill-on-close job before spawning the CLI, so the CLI and plugin inherit job
 membership from birth. Closing the job ends the watchdog as well as its children;
 no spawn-to-assignment window is left in this SSM path.
 
-A `ConnectAttempt` is runtime-only, never serialized. The form's Running test
+A `ConnectAttempt` (`ssm_tunnel::Attempt`) is runtime-only, never serialized. The form's Running test
 and profile's Connecting state own cancellation guards; replacing either
 cancels the old attempt. Completion atomically disarms cancellation so dropping
 the guard cannot close a successful connection. The token travels in SSM's
@@ -276,9 +287,10 @@ Background cleanup waits up to one second for a late stdout session ID, ending
 early once both pipes reach EOF; local teardown does not wait for that drain. A
 session whose ID never arrives still produces an uncertainty notice, with one
 exception: a CLI that exited on its own after AWS answered StartSession with an
-error (`cleanup::service_error`) started no session, so nothing is reported. A
-CLI that exited without that answer, as when the network lost the response, or
-one stopped on cancel or timeout, still reports a missing ID.
+error, or for want of credentials, started no session, so nothing is reported
+(the crate's `start_refused`). A CLI that exited without that answer, as when
+the network lost the response, or one stopped on cancel or timeout, still
+reports a missing ID.
 An app-global coordinator retains unresolved results after notification dismissal
 and after the originating window closes. Typed outcomes distinguish authentication,
 permission, transient network/service failures, missing IDs, confirmation, and an

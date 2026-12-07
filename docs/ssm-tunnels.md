@@ -109,10 +109,10 @@ bounded cycle. **Stop retrying** cancels future attempts, but an in-flight reque
 may still complete. **Dismiss** only hides the notice: cleanup continues, and the
 pending entry or **Show pending AWS session cleanup** palette command reopens it.
 Missing session IDs require checking AWS manually. When AWS refuses to start the
-session, with an error such as a disconnected target or denied access, no
-session exists and no notice appears. AWS idle timeout can close the
-channel without explicitly terminating the session or immediately removing it
-from the active list.
+session, with an error such as a disconnected target or denied access, or the
+CLI finds no credentials, no session exists and no notice appears. AWS idle
+timeout can close the channel without explicitly terminating the session or
+immediately removing it from the active list.
 
 **Downgrading:** SSM profiles are saved with a non-string engine guard
 (`[profiles.engine.ssm]`) as well as their tunnel settings. Older releases
