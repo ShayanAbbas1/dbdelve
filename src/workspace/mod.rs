@@ -1907,7 +1907,14 @@ impl Render for Workspace {
         // Before the tab's own focus, and separately: the form is a surface of
         // its own, and a field it just unmounted took the window's only
         // dispatch path with it.
-        if let Some(input) = self.form.as_mut().and_then(|form| form.needs_focus.take()) {
+        if let Some(form) = &mut self.form
+            && let Some(mut input) = form.needs_focus.take()
+        {
+            // Password is disabled while a command supplies it, and a
+            // disabled field takes no typing.
+            if input == form.password && form.typed_password_command(cx).is_some() {
+                input = form.password_command.clone();
+            }
             input.focus_handle(cx).focus(window, cx);
         }
         // Asked for by name rather than read off what holds focus: that is

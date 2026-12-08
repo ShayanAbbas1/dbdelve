@@ -29286,6 +29286,42 @@ fn disable_hands_focus_back_from_the_client_certificate(cx: &mut TestAppContext)
     });
 }
 
+/// Password is disabled while a command supplies it, so the keyboard goes to
+/// the command instead.
+#[gpui::test]
+fn disable_hands_focus_to_the_password_command_when_one_is_typed(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                form.password_command
+                    .update(cx, |input, cx| input.set_value("echo secret", window, cx));
+                form.client_key.focus_handle(cx).focus(window, cx);
+            })
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.set_sslmode(crate::db::SslMode::Disable);
+            cx.notify();
+        });
+        settle(cx);
+        let command = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .password_command
+                .clone()
+        });
+        assert!(cx.update(|window, cx| command.focus_handle(cx).is_focused(window)));
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn changing_sslmode_invalidates_connection_test_results(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
