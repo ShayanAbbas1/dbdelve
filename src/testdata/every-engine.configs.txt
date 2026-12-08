@@ -325,6 +325,8 @@ proxied MySql(
         password_command: None,
         sslmode: Prefer,
         root_certificate: None,
+        client_certificate: None,
+        client_key: None,
         statement_timeout: 0,
         ssh: None,
         ssm: None,

@@ -13773,6 +13773,15 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
         assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::Socks5));
         cx.simulate_input("proxy.internal");
+        // The proxy kinds sit below the fold of the form's scroll area.
+        let fold = cx.debug_bounds("tunnel-kind-3").expect("option drawn");
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: fold.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-200.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
         select(cx, "proxy-kind-1");
         select(cx, "ssh-tunnel");
         assert_eq!(picked(cx), (Transport::Ssh, ProxyKind::HttpConnect));
@@ -33757,7 +33766,7 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
         for record in [1, 2] {
             let mut tabs = 0;
             while !in_notice(cx) {
-                assert!(tabs < 40, "tab never reached the cleanup notice");
+                assert!(tabs < 60, "tab never reached the cleanup notice");
                 press(cx, "tab");
                 tabs += 1;
             }
