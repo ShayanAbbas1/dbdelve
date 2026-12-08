@@ -305,6 +305,23 @@ Decided, and not to be re-litigated:
   its service or `PGSSLMODE` sets. libpq checks a root certificate on any
   encrypted connection, so `require` with one reads as `verify-ca`, which the
   line under Require says too, and `prefer` with one is refused.
+- **A Postgres profile can present a client certificate** (`sslcert` and
+  `sslkey` in a URL or a service, the form's Client certificate and Client key,
+  `PGSSLCERT` and `PGSSLKEY`), both or neither once resolved, which
+  `tls::connector` hands rustls as its client auth on every connection it
+  encrypts. On an SSH socket `prefer` never encrypts, libpq's own reading of a
+  socket, so none is sent there. Beside a service the form keeps a lone
+  certificate or key, since the service may name the other half; the connector
+  checks the pair that results. Only `Target::takes_client_certificate` targets show the
+  fields: every other engine's TLS is its driver's. Where it parts from libpq
+  it fails closed, because a server that requires a certificate answers one
+  that is missing only with a failed login: no default
+  `~/.postgresql/postgresql.crt` or `.key` is read, so what is presented is
+  what the profile names; a named file that is not there is an error where
+  libpq skips it; and `disable` with a certificate is refused where libpq
+  ignores it. The key file's permissions are not checked as libpq's are: the
+  check refuses a working file without securing it. PEM files only, the key
+  unencrypted: libpq's DER keys and `sslpassword` are not read.
 - **A password command is run at every login, inside `src/db/`**
   (`ServerConfig::login_password`, `password_command.rs`), never once at
   connect: an IAM token lasts minutes, and a side session, MySQL's `KILL QUERY`

@@ -13696,6 +13696,58 @@ fn ssm_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_url_fills_the_client_certificate_only_where_its_engine_takes_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let fill = |cx: &mut VisualTestContext, url: &str| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let form = workspace.form.as_ref().unwrap();
+                    form.url
+                        .update(cx, |input, cx| input.set_value(url, window, cx));
+                    workspace.fill_from_url(window, cx);
+                })
+            });
+        };
+        let client = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let form = workspace.read(cx).form.as_ref().unwrap();
+                (
+                    form.client_certificate.read(cx).value().to_string(),
+                    form.client_key.read(cx).value().to_string(),
+                )
+            })
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_ref().unwrap();
+                form.client_certificate
+                    .update(cx, |input, cx| input.set_value("/typed.crt", window, cx));
+                form.client_key
+                    .update(cx, |input, cx| input.set_value("/typed.key", window, cx));
+            })
+        });
+
+        fill(cx, "mysql://ada@db.example.test/orders");
+        assert_eq!(client(cx), ("/typed.crt".into(), "/typed.key".into()));
+
+        fill(
+            cx,
+            "postgresql://ada@db.example.test/orders?sslmode=require&sslcert=/url.crt",
+        );
+        assert_eq!(client(cx), ("/url.crt".into(), String::new()));
+
+        fill(
+            cx,
+            "postgresql://ada@db.example.test/orders?sslmode=require&sslkey=/url.key",
+        );
+        assert_eq!(client(cx), (String::new(), "/url.key".into()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
@@ -13721,6 +13773,15 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
         assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::Socks5));
         cx.simulate_input("proxy.internal");
+        // The proxy kinds sit below the fold of the form's scroll area.
+        let fold = cx.debug_bounds("tunnel-kind-3").expect("option drawn");
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: fold.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-200.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
         select(cx, "proxy-kind-1");
         select(cx, "ssh-tunnel");
         assert_eq!(picked(cx), (Transport::Ssh, ProxyKind::HttpConnect));
@@ -29172,9 +29233,11 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
         }));
 
         type Field = fn(&ConnectionForm) -> &Entity<InputState>;
-        let fields: [(&str, Field); 4] = [
+        let fields: [(&str, Field); 6] = [
             ("password", |f| &f.password),
             ("root_certificate", |f| &f.root_certificate),
+            ("client_certificate", |f| &f.client_certificate),
+            ("client_key", |f| &f.client_key),
             ("statement_timeout", |f| &f.statement_timeout),
             ("ssh_host", |f| &f.ssh_host),
         ];
@@ -29201,6 +29264,60 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
                 );
             }
         }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn disable_hands_focus_back_from_the_client_certificate(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                assert!(form.shows_client_certificate());
+                form.set_sslmode(crate::db::SslMode::Disable);
+                assert!(!form.shows_client_certificate());
+                assert_eq!(form.needs_focus.as_ref(), Some(&form.password));
+            });
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Password is disabled while a command supplies it, so the keyboard goes to
+/// the command instead.
+#[gpui::test]
+fn disable_hands_focus_to_the_password_command_when_one_is_typed(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                form.password_command
+                    .update(cx, |input, cx| input.set_value("echo secret", window, cx));
+                form.client_key.focus_handle(cx).focus(window, cx);
+            })
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.set_sslmode(crate::db::SslMode::Disable);
+            cx.notify();
+        });
+        settle(cx);
+        let command = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .password_command
+                .clone()
+        });
+        assert!(cx.update(|window, cx| command.focus_handle(cx).is_focused(window)));
         quit(workspace, cx);
     });
 }
@@ -33705,7 +33822,7 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
         for record in [1, 2] {
             let mut tabs = 0;
             while !in_notice(cx) {
-                assert!(tabs < 40, "tab never reached the cleanup notice");
+                assert!(tabs < 60, "tab never reached the cleanup notice");
                 press(cx, "tab");
                 tabs += 1;
             }

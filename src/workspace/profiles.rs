@@ -759,21 +759,36 @@ impl Workspace {
             | ConnectionConfig::SqlServer(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
-            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => vec![
-                (&form.name, name.clone()),
-                (&form.host, server.host.clone()),
-                (
-                    &form.port,
-                    server.port.map(|port| port.to_string()).unwrap_or_default(),
-                ),
-                (&form.database, server.database.clone()),
-                (&form.user, server.user.clone()),
-                (&form.password, server.password.clone()),
-                (
-                    &form.root_certificate,
-                    server.root_certificate.clone().unwrap_or_default(),
-                ),
-            ],
+            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
+                let mut fields = vec![
+                    (&form.name, name.clone()),
+                    (&form.host, server.host.clone()),
+                    (
+                        &form.port,
+                        server.port.map(|port| port.to_string()).unwrap_or_default(),
+                    ),
+                    (&form.database, server.database.clone()),
+                    (&form.user, server.user.clone()),
+                    (&form.password, server.password.clone()),
+                    (
+                        &form.root_certificate,
+                        server.root_certificate.clone().unwrap_or_default(),
+                    ),
+                ];
+                if config.target().takes_client_certificate() {
+                    fields.extend([
+                        (
+                            &form.client_certificate,
+                            server.client_certificate.clone().unwrap_or_default(),
+                        ),
+                        (
+                            &form.client_key,
+                            server.client_key.clone().unwrap_or_default(),
+                        ),
+                    ]);
+                }
+                fields
+            }
             // `from_url` refuses the scheme, so no URL arrives as one.
             ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
         };
@@ -4312,6 +4327,10 @@ fn stored_config(
         | Engine::MongoDb
         | Engine::Redis => {
             let (time_zone, properties, _) = stored_session_settings(stored, engine);
+            let client = |path: &Option<String>| {
+                path.clone()
+                    .filter(|_| Target::built_in(engine).takes_client_certificate())
+            };
             let server = ServerConfig {
                 host: stored.host.clone(),
                 port: stored.port,
@@ -4322,6 +4341,8 @@ fn stored_config(
                 password_command: stored_password_command(stored, engine),
                 sslmode,
                 root_certificate: stored.root_certificate.clone(),
+                client_certificate: client(&stored.client_certificate),
+                client_key: client(&stored.client_key),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
@@ -4607,6 +4628,35 @@ region = 'ap-northeast-1'
         stored.ssh = None;
         stored.engine = Some("sqlite".into());
         assert!(restored_config(&stored, SslMode::VerifyFull, &[]).is_err());
+    }
+
+    #[test]
+    fn a_client_certificate_is_restored_only_where_the_target_sends_one() {
+        let text = r#"[[profiles]]
+id = 'cert'
+name = 'Certified'
+host = 'db.internal'
+port = 5432
+database = 'app'
+user = 'reader'
+client_certificate = '/c.pem'
+client_key = '/k.pem'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let client = |stored: &store::StoredProfile| {
+            let (config, _) = restored_config(stored, SslMode::Require, &[]).unwrap();
+            let server = config.server().unwrap().clone();
+            (server.client_certificate, server.client_key)
+        };
+        assert_eq!(
+            client(&stored),
+            (Some("/c.pem".into()), Some("/k.pem".into()))
+        );
+        stored.engine = Some("mysql".into());
+        assert_eq!(client(&stored), (None, None));
     }
 
     #[test]
