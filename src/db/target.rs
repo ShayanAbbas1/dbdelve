@@ -115,7 +115,9 @@ impl Target {
     }
 
     /// Whether a profile can present a client certificate in its TLS
-    /// handshake: only where DBDelve builds that handshake itself.
+    /// handshake: only where `tls::connector` builds the rustls config.
+    /// ClickHouse hands ureq its roots alone, and every other engine's TLS is
+    /// its driver's.
     pub fn takes_client_certificate(self) -> bool {
         self.driver == Driver::BuiltIn && self.engine == Engine::Postgres
     }
