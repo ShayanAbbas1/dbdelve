@@ -129,6 +129,7 @@ enum SettingId {
     SidebarDensity,
     SidebarShowHost,
     SidebarShowSizes,
+    SidebarShowCounts,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
@@ -302,6 +303,16 @@ fn setting_rows() -> Vec<SettingRow> {
              for the connection in front. Off, DBDelve does not read sizes at \
              all.",
             &["sidebar", "tree", "bytes", "disk", "statistics"],
+        ),
+        row(
+            SettingId::SidebarShowCounts,
+            SettingsTab::General,
+            "Sidebar",
+            "Show counts",
+            "Rows in the connections tree show how many items they hold, in \
+             parentheses after the name, as (3 of 10) where a filter hides \
+             some.",
+            &["sidebar", "tree", "number", "total", "filter"],
         ),
         row(
             SettingId::CheckForUpdates,
@@ -1075,6 +1086,12 @@ fn render_control(
                 workspace.set_show_sizes(show, cx);
             }))
             .into_any_element(),
+        SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_counts;
+                workspace.set_show_counts(show, cx);
+            }))
+            .into_any_element(),
         SettingId::MatchSystemAppearance => switch(
             "match-system-appearance",
             settings.match_system_appearance,
@@ -1346,6 +1363,7 @@ mod tests {
         assert!(found("density").contains(&SettingId::SidebarDensity));
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
+        assert!(found("counts").contains(&SettingId::SidebarShowCounts));
     }
 
     #[test]
@@ -1428,7 +1446,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 24);
+        assert_eq!(found("!keyboard").len(), 25);
     }
 
     #[test]

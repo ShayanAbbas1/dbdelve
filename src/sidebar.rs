@@ -829,13 +829,19 @@ pub(crate) struct SidebarTree {
     pub(crate) hidden: HashMap<String, String>,
 }
 
-/// What a row's count slot says: `count`, or `count of total` where a filter
-/// left some out.
-pub(crate) fn count_label(count: usize, total: Option<usize>) -> String {
+/// How many of a row's items show: `count`, or `count of total` where a
+/// filter left some out. The palette's hints read it bare.
+pub(crate) fn count_text(count: usize, total: Option<usize>) -> String {
     match total {
         Some(total) => format!("{count} of {total}"),
         None => count.to_string(),
     }
+}
+
+/// What a row says beside its name. In parentheses so it reads as a note on
+/// the name, apart from the sizes in the column at the right.
+pub(crate) fn count_label(count: usize, total: Option<usize>) -> String {
+    format!("({})", count_text(count, total))
 }
 
 /// What a loaded schema or database with nothing in it says in its one row.
@@ -3017,9 +3023,11 @@ mod tests {
 
     #[test]
     fn a_count_reads_shown_of_total_from_counts_alone() {
-        assert_eq!(count_label(4, Some(38)), "4 of 38");
-        assert_eq!(count_label(0, Some(38)), "0 of 38");
-        assert_eq!(count_label(38, None), "38");
+        assert_eq!(count_label(4, Some(38)), "(4 of 38)");
+        assert_eq!(count_label(0, Some(38)), "(0 of 38)");
+        assert_eq!(count_label(38, None), "(38)");
+        assert_eq!(count_text(4, Some(38)), "4 of 38");
+        assert_eq!(count_text(38, None), "38");
 
         let counted = |names: [String; 2]| {
             let listed = Listed {
@@ -3117,7 +3125,7 @@ mod tests {
         assert_eq!(tree.totals.get(&schema_id), Some(&5), "2 of 5");
         assert_eq!(
             count_label(2, tree.totals.get(&schema_id).copied()),
-            "2 of 5"
+            "(2 of 5)"
         );
 
         let unfiltered = build(

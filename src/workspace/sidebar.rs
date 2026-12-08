@@ -994,10 +994,11 @@ impl Workspace {
         let menu_workspace = workspace.clone();
         let menu_shortcuts = shortcuts.clone();
         let menu_selected = selected.clone();
-        let (density, show_host, show_sizes) = (
+        let (density, show_host, show_sizes, show_counts) = (
             self.settings.density,
             self.settings.show_host,
             self.settings.show_sizes,
+            self.settings.show_counts,
         );
         let tree = render_tree(&self.connections.tree, move |index, entry, _, _, cx| {
             let t = *theme(cx);
@@ -1135,6 +1136,10 @@ impl Workspace {
             let host = connection
                 .map(|(_, look)| look.host.as_str())
                 .filter(|host| show_host && !host.is_empty());
+            let count = counts
+                .get(id)
+                .filter(|_| show_counts)
+                .map(|count| model::count_label(*count, totals.get(id).copied()));
             // The fill sits under the row's own content; `ListItem` draws the
             // selection and the hover over it, so a selected row still reads
             // as selected.
@@ -1203,32 +1208,61 @@ impl Workspace {
                                 None => row_icon(t, path).into_any_element(),
                             })
                         })
-                        .child(match pinned_group {
-                            // The tree gives every row the height of its first:
-                            // the empty text keeps this one a line tall.
-                            true => div().flex_1().flex().items_center().child("\u{200B}"),
-                            // A host after the name takes the room the name
-                            // leaves, so the name shortens only once the host
-                            // has none.
-                            false => {
-                                let name = div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .when(host.is_none(), |name| name.flex_1())
-                                    .child(label);
-                                match connection {
-                                    Some((profile, _)) => {
-                                        let profile = profile.to_string();
-                                        name.debug_selector(move || {
-                                            format!("connections-name-{profile}")
+                        // The count sits right after the name as a note on
+                        // it, and never shortens; the name does, once the
+                        // host after them both has given up its room.
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_XS))
+                                .min_w_0()
+                                .when(connection.zip(host).is_none(), |named| named.flex_1())
+                                .map(|named| match pinned_group {
+                                    // The tree gives every row the height of
+                                    // its first: the empty text keeps this one
+                                    // a line tall.
+                                    true if count.is_none() => named.child("\u{200B}"),
+                                    true => named,
+                                    false => {
+                                        let name = div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(label);
+                                        named.child(match connection {
+                                            Some((profile, _)) => {
+                                                let profile = profile.to_string();
+                                                name.debug_selector(move || {
+                                                    format!("connections-name-{profile}")
+                                                })
+                                            }
+                                            None => name,
                                         })
                                     }
-                                    None => name,
-                                }
-                            }
-                        })
+                                })
+                                .when_some(count, |named, count| {
+                                    let tag = connection.map(|(profile, _)| profile.to_string());
+                                    named.child(
+                                        div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .text_color(t.text_faint)
+                                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                            .when_some(tag, |count, profile| {
+                                                count.debug_selector(move || {
+                                                    format!("connections-count-{profile}")
+                                                })
+                                            })
+                                            .child(count),
+                                    )
+                                }),
+                        )
+                        // The host takes only the room the name leaves. A row
+                        // without one gives that room to the name, which keeps
+                        // the size and the dot at the right edge and adds no
+                        // gap of its own.
                         .when_some(connection.zip(host), |row, ((profile, _), host)| {
                             let profile = profile.to_string();
                             row.child(
@@ -1242,22 +1276,6 @@ impl Workspace {
                                     .text_size(px(layout::chrome(layout::TEXT_XS)))
                                     .debug_selector(move || format!("connections-host-{profile}"))
                                     .child(host.to_string()),
-                            )
-                        })
-                        .when_some(counts.get(id), |row, count| {
-                            let tag = connection.map(|(profile, _)| profile.to_string());
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .whitespace_nowrap()
-                                    .text_color(t.text_faint)
-                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
-                                    .when_some(tag, |count, profile| {
-                                        count.debug_selector(move || {
-                                            format!("connections-count-{profile}")
-                                        })
-                                    })
-                                    .child(model::count_label(*count, totals.get(id).copied())),
                             )
                         })
                         .when_some(

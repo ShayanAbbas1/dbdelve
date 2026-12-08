@@ -2477,7 +2477,7 @@ fn a_filtered_duckdb_connection_lists_one_of_its_two_databases_and_never_reads_t
             let row = connection_row("e2e");
             assert_eq!(workspace.connections.counts.get(&row), Some(&1));
             assert_eq!(workspace.connections.totals.get(&row), Some(&2));
-            assert_eq!(crate::sidebar::count_label(1, Some(2)), "1 of 2");
+            assert_eq!(crate::sidebar::count_label(1, Some(2)), "(1 of 2)");
 
             let profile = workspace.profile().expect("the connection is in front");
             assert_eq!(profile.databases.names, ["e2e"]);
@@ -2574,7 +2574,7 @@ fn a_database_row_says_how_many_of_its_schemas_the_filter_shows(cx: &mut TestApp
                 assert_eq!(workspace.connections.totals.get(&database), Some(&2));
             });
         };
-        assert_eq!(crate::sidebar::count_label(1, Some(2)), "1 of 2");
+        assert_eq!(crate::sidebar::count_label(1, Some(2)), "(1 of 2)");
         check(&workspace, cx);
         workspace.update(cx, |workspace, cx| workspace.refresh_schema(cx));
         settle(cx);
@@ -4267,6 +4267,16 @@ fn the_filter_command_shows_the_count_the_tree_shows(cx: &mut TestAppContext) {
                 .map(|(_, hint)| hint)
         };
         assert_eq!(hint(cx).as_deref(), Some("1 of 2"));
+
+        workspace.update(cx, |workspace, cx| workspace.set_show_counts(false, cx));
+        settle(cx);
+        assert_eq!(
+            hint(cx).as_deref(),
+            Some(""),
+            "with Show counts off the tree draws none, so the hint reads none"
+        );
+        workspace.update(cx, |workspace, cx| workspace.set_show_counts(true, cx));
+        settle(cx);
 
         workspace.update(cx, |workspace, cx| {
             workspace
@@ -15111,8 +15121,8 @@ fn a_connection_row_carries_its_logo_status_and_colour(cx: &mut TestAppContext) 
         settle(cx);
         assert_eq!(profile_state(&workspace, cx, "a"), "connected");
 
-        let [logo, name, host, count, status] =
-            ["logo", "name", "host", "count", "status"].map(|kind| {
+        let [logo, name, count, host, status] =
+            ["logo", "name", "count", "host", "status"].map(|kind| {
                 connection_part(cx, kind, "a")
                     .unwrap_or_else(|| panic!("the row of `a` draws its {kind}"))
             });
@@ -15120,10 +15130,10 @@ fn a_connection_row_carries_its_logo_status_and_colour(cx: &mut TestAppContext) 
             connection_part(cx, "fill", "a").is_some(),
             "red fills its row"
         );
-        let lefts = [logo, name, host, count, status].map(|bounds| bounds.left());
+        let lefts = [logo, name, count, host, status].map(|bounds| bounds.left());
         assert!(
             lefts.windows(2).all(|pair| pair[0] < pair[1]),
-            "logo, name, host, count, status, left to right: {lefts:?}"
+            "logo, name, count, host, status, left to right: {lefts:?}"
         );
         assert_eq!(connection_dot(cx, "a"), Some("connected"));
 
@@ -15183,12 +15193,98 @@ fn a_long_host_gives_way_before_the_connection_name(cx: &mut TestAppContext) {
             "the name keeps its text"
         );
         assert!(
-            name.right() <= host.left(),
-            "the host starts after the name"
+            name.right() <= count.left(),
+            "the count starts after the name"
         );
         assert!(
-            host.right() <= count.left(),
-            "the host ends before the count"
+            count.right() <= host.left(),
+            "the host starts after the count"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_long_name_shortens_and_keeps_its_count_in_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "view_mode = \"complex\"",
+            &duckdb_profile("a", &"Birds".repeat(30), &directory.join("b.duckdb"), ""),
+        );
+        settle(cx);
+        let name_before = connection_part(cx, "name", "a").expect("the name is drawn");
+        let count_before = connection_part(cx, "count", "a").expect("the count is drawn");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let narrowest = gpui::px(crate::theme::layout::SIDEBAR_MIN_WIDTH);
+            workspace.sidebar_width.set(narrowest);
+            workspace
+                .shell_split
+                .update(cx, |state, cx| state.resize_panel(0, narrowest, window, cx));
+        });
+        settle(cx);
+
+        let name = connection_part(cx, "name", "a").expect("the name is drawn");
+        let count = connection_part(cx, "count", "a").expect("the count is drawn");
+        let status = connection_part(cx, "status", "a").expect("the dot is drawn");
+        assert!(
+            name.size.width < name_before.size.width,
+            "the name gave up its room"
+        );
+        assert_eq!(
+            count.size.width, count_before.size.width,
+            "the count keeps its text"
+        );
+        assert!(
+            name.right() <= count.left() && count.right() <= status.left(),
+            "the count sits whole between the name and the dot"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hiding_the_counts_drops_them_from_the_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "view_mode = \"complex\"\nsidebar_show_counts = false",
+            &duckdb_profile("a", "Birds", &directory.join("birds.duckdb"), ""),
+        );
+        settle(cx);
+        assert_eq!(profile_state(&workspace, cx, "a"), "connected");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                !workspace.settings.show_counts,
+                "the stored setting is read"
+            );
+            assert!(
+                workspace
+                    .connections
+                    .counts
+                    .contains_key(&connection_row("a")),
+                "the row has a count to show"
+            );
+        });
+        assert!(connection_part(cx, "count", "a").is_none());
+        assert!(connection_part(cx, "name", "a").is_some(), "the name stays");
+
+        workspace.update(cx, |workspace, cx| workspace.set_show_counts(true, cx));
+        settle(cx);
+        assert!(connection_part(cx, "count", "a").is_some());
+        let saved = store::peek_profiles(&[]).expect("the file reads");
+        assert_eq!(
+            saved
+                .settings
+                .and_then(|settings| settings.sidebar_show_counts),
+            Some(true)
         );
         quit(workspace, cx);
     });
