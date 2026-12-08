@@ -12,8 +12,11 @@ use gpui_component::{Root, input::InputState, tree::TreeEvent};
 use super::Workspace;
 use crate::{
     actions::{CancelQuery, Disconnect, ImportRowsFromClipboard, SubmitConnection},
-    connection_form::{ConnectionForm, ConnectionTest},
-    db::{CancelToken, ConnectionConfig, Engine, ExternalConfig, Fetch, RelationKind, SshTunnel},
+    connection_form::{ConnectionForm, ConnectionTest, Transport},
+    db::{
+        CancelToken, ConnectionConfig, Engine, ExternalConfig, Fetch, RelationKind, SshTunnel,
+        proxy::ProxyKind,
+    },
     explorer::{self, ObjectKind},
     keybindings,
     palette::{Command, Mode as PaletteMode, Scope},
@@ -1526,7 +1529,6 @@ fn connections_item(
     })
 }
 
-/// A click on the connections tree's row `index`.
 /// Clicks the control drawn under `selector` where it is, as a person does.
 fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
@@ -1536,6 +1538,45 @@ fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
     settle(cx);
 }
 
+/// A failed cleanup with no profile or region of its own.
+fn cleanup_result(
+    outcome: crate::db::ssm::cleanup::Outcome,
+    session: Option<&str>,
+) -> crate::db::ssm::CleanupResult {
+    ssm_cleanup_result(outcome, session.map(Into::into), None, None)
+}
+
+/// A cleanup report as a tunnel would deliver it for these settings.
+fn ssm_cleanup_result(
+    outcome: crate::db::ssm::cleanup::Outcome,
+    session: Option<String>,
+    profile: Option<String>,
+    region: Option<String>,
+) -> crate::db::ssm::CleanupResult {
+    let config = crate::db::ssm::SsmTunnel {
+        target: "i-0123456789abcdef0".into(),
+        profile,
+        region,
+        ..Default::default()
+    }
+    .config();
+    crate::db::ssm::CleanupResult::new(&config, session, outcome)
+}
+
+/// Reopens dismissed cleanup notices through the palette, as a person does.
+fn show_pending_cleanup_from_palette(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("secondary-shift-p");
+    settle(cx);
+    assert!(palette_mode(workspace, cx).is_some(), "palette opened");
+    cx.simulate_input("Show pending AWS session cleanup");
+    settle(cx);
+    assert_palette_matches(workspace, cx, &["Show pending AWS session cleanup"]);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(palette_mode(workspace, cx).is_none());
+}
+
+/// A click on the connections tree's row `index`.
 fn click_connections_row(cx: &mut VisualTestContext, index: usize) {
     // `debug_bounds` takes a `'static` selector; a test's few rows can leak.
     let selector: &'static str = format!("connections-row-{index}").leak();
@@ -5667,6 +5708,86 @@ fn tab_walks_the_import_dialog_and_its_buttons_answer_the_keyboard(cx: &mut Test
         assert_eq!(front_dialog(&workspace, cx), None);
         assert!(editor_has_keyboard(&workspace, cx));
 
+        quit(workspace, cx);
+    });
+}
+
+/// Cells picked apart copy the rows and the columns they cover, and columns
+/// picked from the header copy every row of them, through the real clicks.
+#[gpui::test]
+fn picked_cells_and_columns_copy_only_what_they_cover(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text, email text, created_at text);
+             insert into people values
+               (1, 'ana', 'a@x', 'd1'), (2, 'bo', 'b@x', 'd2'),
+               (3, 'cy', 'c@x', 'd3'), (4, 'di', 'd@x', 'd4');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+
+        let cell = |row: usize, col: usize, cx: &mut VisualTestContext| {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let gutter: &'static str = format!("row-number-{row}").leak();
+            let x = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center()
+                .x;
+            let y = cx
+                .debug_bounds(gutter)
+                .expect("the row is drawn")
+                .center()
+                .y;
+            gpui::point(x, y)
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+
+        // The name of the second row and the date of the fourth.
+        let from = cell(1, 1, cx);
+        cx.simulate_click(from, gpui::Modifiers::default());
+        let to = cell(3, 3, cx);
+        cx.simulate_click(to, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "name\tcreated_at\nbo\td2\ndi\td4\n");
+        cx.dispatch_action(crate::CopyRows {
+            kind: crate::export::RowsAs::Json,
+        });
+        settle(cx);
+        let json = copied(cx);
+        assert!(
+            json.contains("bo") && json.contains("d4") && !json.contains("@x"),
+            "{json}"
+        );
+
+        // `up` steps the ring from where it is, not from the first row.
+        cx.simulate_keystrokes("up secondary-c");
+        settle(cx);
+        assert_eq!(copied(cx), "d3");
+
+        // Two columns picked from the header: every row of them.
+        for col in [1, 3] {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let at = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center();
+            cx.simulate_click(at, gpui::Modifiers::secondary_key());
+            settle(cx);
+        }
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(
+            copied(cx),
+            "name\tcreated_at\nana\td1\nbo\td2\ncy\td3\ndi\td4\n"
+        );
         quit(workspace, cx);
     });
 }
@@ -10441,6 +10562,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 password: String::new(),
                 statement_timeout: timeout,
                 ssm: None,
+                proxy: None,
                 ssh,
             })
         };
@@ -10640,7 +10762,7 @@ fn duplicating_an_odbc_profile_keeps_its_password(cx: &mut TestAppContext) {
                 let form = ConnectionForm::duplicating(
                     profile,
                     "DSN copy".into(),
-                    [Some("hunter2".into()), None],
+                    [Some("hunter2".into()), None, None],
                     window,
                     cx,
                 );
@@ -10695,7 +10817,7 @@ fn the_forms_save_and_test_refuse_run_as_without_a_socket_directory(cx: &mut Tes
                     let form = ConnectionForm::duplicating(
                         profile,
                         "Copy".into(),
-                        [None, None],
+                        [None, None, None],
                         window,
                         cx,
                     );
@@ -10727,8 +10849,9 @@ fn turning_the_tunnel_off_from_key_passphrase_hands_the_keyboard_to_password(
         });
         settle(cx);
         let toggle_tunnel = |cx: &mut VisualTestContext| {
-            let enabled =
-                workspace.read_with(cx, |workspace, _| workspace.form.as_ref().unwrap().ssh);
+            let enabled = workspace.read_with(cx, |workspace, _| {
+                workspace.form.as_ref().unwrap().transport == Transport::Ssh
+            });
             let switch = cx
                 .debug_bounds(if enabled {
                     "tunnel-kind-0"
@@ -10757,7 +10880,10 @@ fn turning_the_tunnel_off_from_key_passphrase_hands_the_keyboard_to_password(
 
         toggle_tunnel(cx);
         let password = field(cx, |form| &form.password);
-        assert!(!workspace.read_with(cx, |workspace, _| workspace.form.as_ref().unwrap().ssh));
+        assert!(workspace.read_with(
+            cx,
+            |workspace, _| workspace.form.as_ref().unwrap().transport == Transport::Direct
+        ));
         assert!(cx.update(|window, cx| password.focus_handle(cx).is_focused(window)));
         cx.simulate_input("hunter2");
         assert_eq!(
@@ -12298,6 +12424,17 @@ fn palette_labels(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> 
             .map(str::to_string)
             .collect()
     })
+}
+
+fn assert_palette_matches(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    expected: &[&str],
+) {
+    workspace.read_with(cx, |workspace, cx| {
+        let palette = workspace.palette.as_ref().expect("the palette is up");
+        assert_eq!(palette.read(cx).matched_labels(), expected);
+    });
 }
 
 fn buffers_of(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
@@ -14306,7 +14443,7 @@ fn ssm_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         select(cx, "ssh-tunnel");
         assert!(workspace.read_with(cx, |workspace, _| {
             let form = workspace.form.as_ref().unwrap();
-            form.ssh && !form.ssm
+            form.transport == Transport::Ssh
         }));
         select(cx, "tunnel-kind-2");
         assert_eq!(
@@ -14316,7 +14453,7 @@ fn ssm_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         select(cx, "tunnel-kind-0");
         assert!(workspace.read_with(cx, |workspace, _| {
             let form = workspace.form.as_ref().unwrap();
-            !form.ssh && !form.ssm
+            form.transport == Transport::Direct
         }));
         quit(workspace, cx);
     });
@@ -14344,17 +14481,224 @@ fn ssm_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
                 });
                 let mut form =
                     crate::connection_form::ConnectionForm::new(Some(&config), window, cx);
-                assert!(form.ssm && !form.ssh);
+                assert_eq!(form.transport, Transport::Ssm);
                 let (_, reopened) = form.config(cx).unwrap();
                 assert_eq!(reopened.ssm(), config.ssm());
                 assert_eq!(reopened.server().unwrap().host, "private.example.test");
                 form.ssm_target
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 assert!(form.config(cx).is_err());
-                form.ssm = false;
+                form.transport = Transport::Direct;
                 assert!(form.config(cx).unwrap().1.ssm().is_none());
             });
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let picked = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let form = workspace.form.as_ref().unwrap();
+                (form.transport, form.proxy_kind)
+            })
+        };
+        select(cx, "tunnel-kind-3");
+        let host = cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().proxy_host.clone());
+        assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
+        assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::Socks5));
+        cx.simulate_input("proxy.internal");
+        select(cx, "proxy-kind-1");
+        select(cx, "ssh-tunnel");
+        assert_eq!(picked(cx), (Transport::Ssh, ProxyKind::HttpConnect));
+        select(cx, "tunnel-kind-3");
+        assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::HttpConnect));
+        assert_eq!(
+            cx.update(|_, cx| host.read(cx).value().to_string()),
+            "proxy.internal"
+        );
+        select(cx, "tunnel-kind-0");
+        assert_eq!(picked(cx).0, Transport::Direct);
+
+        // MongoDB offers no SSM, and Proxy keeps its place after the gap.
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_target(crate::db::Target::built_in(Engine::MongoDb));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("tunnel-kind-2").is_none());
+        select(cx, "tunnel-kind-3");
+        assert_eq!(picked(cx).0, Transport::Proxy);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let proxy = crate::db::proxy::Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "proxy.example.test".into(),
+            port: 3128,
+            user: "a@b.example".into(),
+            password: None,
+        };
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "private.example.test".into(),
+                user: "reader".into(),
+                proxy: Some(proxy.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Proxied".into(),
+                config.clone(),
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            // As a connect leaves it, filled from the Keychain.
+            let profile = workspace.profiles.last_mut().unwrap();
+            profile.config.proxy_mut().unwrap().password = Some("kept".into());
+        });
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            assert_eq!(form.transport, Transport::Proxy);
+            assert_eq!(form.proxy_password.read(cx).value(), "");
+            // Blank keeps the Keychain's, so the edit reads back as saved.
+            assert_eq!(form.config(cx).unwrap().1.proxy(), Some(&proxy));
+            form.proxy_port
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            assert_eq!(form.config(cx).unwrap_err(), "Proxy port is required.");
+            form.transport = Transport::Direct;
+            assert!(form.config(cx).unwrap().1.proxy().is_none());
+
+            let form = ConnectionForm::duplicating(
+                profile,
+                "Copy".into(),
+                [None, None, Some("copied".into())],
+                window,
+                cx,
+            );
+            assert_eq!(form.proxy_password.read(cx).unmask_value(), "copied");
+            assert_eq!(
+                form.config(cx).unwrap().1.proxy(),
+                Some(&crate::db::proxy::Proxy {
+                    password: Some("copied".into()),
+                    ..proxy.clone()
+                })
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_form_refuses_what_a_proxy_cannot_reach(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let config = ConnectionConfig::MySql(crate::db::ServerConfig {
+            host: "db.internal".into(),
+            user: "reader".into(),
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "proxy.example.test".into(),
+                port: 1080,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Proxied".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let form = ConnectionForm::editing(profile, window, cx);
+            assert!(form.config(cx).is_ok());
+            let refused = "A proxy reaches one TCP host and port: a Unix socket or a list of \
+                           hosts cannot be reached through it.";
+            for host in ["/tmp/mysql.sock", "db1.internal,db2.internal"] {
+                form.host
+                    .update(cx, |input, cx| input.set_value(host, window, cx));
+                assert_eq!(form.config(cx).unwrap_err(), refused, "{host}");
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Turning the proxy off with the keyboard in its password takes that row
+/// away, so the keyboard goes to Password rather than nowhere.
+#[gpui::test]
+fn turning_the_proxy_off_from_its_password_hands_the_keyboard_to_password(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+            });
+        });
+        settle(cx);
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let field = |cx: &mut VisualTestContext,
+                     field: fn(&ConnectionForm) -> &Entity<InputState>| {
+            cx.update(|_, cx| field(workspace.read(cx).form.as_ref().unwrap()).clone())
+        };
+
+        select(cx, "tunnel-kind-3");
+        let proxy_password = field(cx, |form| &form.proxy_password);
+        cx.update(|window, cx| proxy_password.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        cx.simulate_input("correct horse");
+        assert_eq!(
+            cx.update(|_, cx| proxy_password.read(cx).unmask_value().to_string()),
+            "correct horse"
+        );
+
+        select(cx, "tunnel-kind-0");
+        let password = field(cx, |form| &form.password);
+        assert!(cx.update(|window, cx| password.focus_handle(cx).is_focused(window)));
+        cx.simulate_input("hunter2");
+        assert_eq!(
+            cx.update(|_, cx| password.read(cx).unmask_value().to_string()),
+            "hunter2"
+        );
+
         quit(workspace, cx);
     });
 }
@@ -14367,7 +14711,7 @@ fn ssm_setup_checks_missing_tools_and_discards_edited_paths(cx: &mut TestAppCont
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_aws_cli.update(cx, |input, cx| {
                     input.set_value(
                         std::env::temp_dir()
@@ -14430,7 +14774,7 @@ fn ssm_setup_recheck_preserves_detected_path_layout(cx: &mut TestAppContext) {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_advanced = true;
                 // Invalid explicit paths keep this test independent of local tools.
                 for input in [&form.ssm_aws_cli, &form.ssm_plugin] {
@@ -14504,7 +14848,7 @@ fn ssm_setup_first_expansion_keeps_detail_rows_through_detection(cx: &mut TestAp
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 for input in [&form.ssm_aws_cli, &form.ssm_plugin] {
                     input.update(cx, |input, cx| input.set_value("relative-path", window, cx));
                 }
@@ -14563,7 +14907,7 @@ fn ssm_setup_long_paths_keep_one_line_at_larger_ui_fonts(cx: &mut TestAppContext
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_advanced = true;
                 form.ssm_dependencies = Some([
                     Status::Found("/aws".into()),
@@ -14646,7 +14990,7 @@ fn ssm_setup_advanced_collapse_restores_focus_and_keeps_paths(cx: &mut TestAppCo
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_advanced = true;
                 // Keep this focus test independent of installed tools.
                 form.ssm_dependencies = Some([
@@ -14686,7 +15030,7 @@ fn ssm_picker_selection_rechecks_tools_but_cancel_keeps_the_result(cx: &mut Test
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_dependencies = Some([Status::Missing, Status::Missing]);
                 form.ssm_aws_cli.clone()
             })
@@ -14736,7 +15080,7 @@ fn ssm_wrong_executable_offers_picker_before_installation_guide(cx: &mut TestApp
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
                 form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.ssm = true;
+                form.transport = Transport::Ssm;
                 form.ssm_dependencies = Some([
                     Status::WrongExecutable("Choose the aws executable.".into()),
                     Status::Unavailable("Version check timed out.".into()),
@@ -14766,14 +15110,12 @@ fn ssm_cleanup_notice_copies_only_session_id_and_preserves_other_notice(cx: &mut
         let (workspace, cx) = launch(cx);
         workspace.update(cx, |workspace, cx| {
             workspace.welcome_notice = Some("Existing notice".into());
-            workspace
-                .cleanup_notices
-                .push(crate::db::ssm::CleanupResult {
-                    accepted: false,
-                    session: Some("alice-123".into()),
-                    profile: Some("development".into()),
-                    region: None,
-                });
+            workspace.cleanup.add(ssm_cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("alice-123".into()),
+                Some("development".into()),
+                None,
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14789,7 +15131,7 @@ fn ssm_cleanup_notice_copies_only_session_id_and_preserves_other_notice(cx: &mut
         cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices.is_empty());
+            assert!(workspace.cleanup_notices().is_empty());
             assert_eq!(workspace.welcome_notice.as_deref(), Some("Existing notice"));
         });
         quit(workspace, cx);
@@ -14801,14 +15143,10 @@ fn ssm_cleanup_notice_without_session_has_no_copy_action(cx: &mut TestAppContext
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         workspace.update(cx, |workspace, cx| {
-            workspace
-                .cleanup_notices
-                .push(crate::db::ssm::CleanupResult {
-                    accepted: false,
-                    session: None,
-                    profile: None,
-                    region: None,
-                });
+            workspace.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                None,
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14823,14 +15161,10 @@ fn ssm_cleanup_notice_survives_form_and_connected_workspace(cx: &mut TestAppCont
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         workspace.update(cx, |workspace, cx| {
-            workspace
-                .cleanup_notices
-                .push(crate::db::ssm::CleanupResult {
-                    accepted: false,
-                    session: Some("alice-123".into()),
-                    profile: None,
-                    region: None,
-                });
+            workspace.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("alice-123"),
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14857,19 +15191,26 @@ fn ssm_cleanup_notice_survives_form_and_connected_workspace(cx: &mut TestAppCont
 
 #[gpui::test]
 fn ssm_cleanup_notice_keyboard_dismiss_keeps_actions_available(cx: &mut TestAppContext) {
+    dismiss_after_tab_keeps_actions_available(cx, true);
+}
+
+#[gpui::test]
+fn ssm_cleanup_notice_mouse_dismiss_after_tab_keeps_actions_available(cx: &mut TestAppContext) {
+    dismiss_after_tab_keeps_actions_available(cx, false);
+}
+
+/// Tab onto the notice's Dismiss, press it from the keyboard or the mouse, and
+/// the window still answers its shortcuts.
+fn dismiss_after_tab_keeps_actions_available(cx: &mut TestAppContext, keyboard: bool) {
     // CI's PG* settings must not replace this welcome-screen fixture.
     crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         workspace.update(cx, |workspace, cx| {
-            workspace
-                .cleanup_notices
-                .push(crate::db::ssm::CleanupResult {
-                    accepted: false,
-                    session: None,
-                    profile: None,
-                    region: None,
-                });
+            workspace.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                None,
+            ));
             cx.notify();
         });
         settle(cx);
@@ -14878,12 +15219,19 @@ fn ssm_cleanup_notice_keyboard_dismiss_keeps_actions_available(cx: &mut TestAppC
             window.focus_next(cx);
             window.draw(cx).clear(cx);
         });
-        press(cx, "enter");
+        if keyboard {
+            press(cx, "enter");
+        } else {
+            let dismiss = cx
+                .debug_bounds("cleanup-dismiss-0")
+                .expect("dismiss action");
+            cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        }
         // Focus restoration happens during rendering. Draw its dispatch path
         // before sending the next shortcut on the headless platform.
         cx.update(|window, cx| window.draw(cx).clear(cx));
         workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices.is_empty());
+            assert!(workspace.cleanup_notices().is_empty());
             assert!(workspace.form.is_none());
         });
         cx.update(|window, cx| {
@@ -14900,59 +15248,16 @@ fn ssm_cleanup_notice_keyboard_dismiss_keeps_actions_available(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn ssm_cleanup_notice_mouse_dismiss_after_tab_keeps_actions_available(cx: &mut TestAppContext) {
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace
-                .cleanup_notices
-                .push(crate::db::ssm::CleanupResult {
-                    accepted: false,
-                    session: None,
-                    profile: None,
-                    region: None,
-                });
-            cx.notify();
-        });
-        settle(cx);
-        cx.update(|window, cx| {
-            window.blur(cx);
-            window.focus_next(cx);
-            window.draw(cx).clear(cx);
-        });
-        let dismiss = cx
-            .debug_bounds("cleanup-dismiss-0")
-            .expect("dismiss action");
-        cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices.is_empty())
-        });
-        cx.update(|window, cx| {
-            assert!(
-                window.focused(cx).is_some(),
-                "a mouse dismiss must retain a keyboard dispatch path"
-            )
-        });
-        cx.simulate_keystrokes("secondary-shift-p");
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| assert!(workspace.palette.is_some()));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
 fn ssm_disconnect_delivers_failed_cleanup_notice(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         let attempt = crate::db::ConnectAttempt::default();
         attempt.finish().unwrap();
-        let profile_index = workspace.update(cx, |workspace, _| {
+        let profile_index = workspace.update(cx, |workspace, cx| {
+            workspace.observe_ssm_cleanup(&attempt, cx);
             let index = workspace.active.unwrap();
             let profile = &mut workspace.profiles[index];
             assert!(matches!(profile.state, ProfileState::Connected(_)));
-            profile.cleanup_attempt = Some(attempt.clone());
             index
         });
         disconnect(cx);
@@ -14962,20 +15267,19 @@ fn ssm_disconnect_delivers_failed_cleanup_notice(cx: &mut TestAppContext) {
                 workspace.profiles[profile_index].state,
                 ProfileState::Idle
             ));
-            assert!(workspace.profiles[profile_index].cleanup_attempt.is_none());
-            assert!(workspace.cleanup_notices.is_empty());
+            assert!(workspace.cleanup_notices().is_empty());
         });
         // Deliver after disconnect returns, as the background AWS request does.
-        let result = crate::db::ssm::CleanupResult {
-            accepted: false,
-            session: Some("alice-123".into()),
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        };
+        let result = ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            Some("alice-123".into()),
+            Some("development".into()),
+            Some("test-region".into()),
+        );
         attempt.report_cleanup(result.clone());
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.cleanup_notices, vec![result]);
+            assert_eq!(workspace.cleanup_notices(), vec![result]);
         });
         assert!(cx.debug_bounds("cleanup-copy-0").is_some());
         assert!(cx.debug_bounds("cleanup-dismiss-0").is_some());
@@ -14989,27 +15293,26 @@ fn ssm_disconnect_does_not_warn_after_successful_cleanup(cx: &mut TestAppContext
         let (workspace, cx) = launch_on_sqlite(cx);
         let attempt = crate::db::ConnectAttempt::default();
         attempt.finish().unwrap();
-        let profile_index = workspace.update(cx, |workspace, _| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.observe_ssm_cleanup(&attempt, cx);
             let index = workspace.active.unwrap();
             let profile = &mut workspace.profiles[index];
             assert!(matches!(profile.state, ProfileState::Connected(_)));
-            profile.cleanup_attempt = Some(attempt.clone());
             index
         });
         disconnect(cx);
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.active.is_none());
-            assert!(workspace.profiles[profile_index].cleanup_attempt.is_none());
         });
-        attempt.report_cleanup(crate::db::ssm::CleanupResult {
-            accepted: true,
-            session: Some("alice-123".into()),
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        });
+        attempt.report_cleanup(ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Confirmed,
+            Some("alice-123".into()),
+            Some("development".into()),
+            Some("test-region".into()),
+        ));
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices.is_empty())
+            assert!(workspace.cleanup_notices().is_empty())
         });
         assert!(cx.debug_bounds("cleanup-copy-0").is_none());
         assert!(cx.debug_bounds("cleanup-dismiss-0").is_none());
@@ -15022,9 +15325,9 @@ fn ssm_disconnect_while_connecting_delivers_missing_session_notice(cx: &mut Test
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         let attempt = crate::db::ConnectAttempt::default();
-        workspace.update(cx, |workspace, _| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.observe_ssm_cleanup(&attempt, cx);
             let profile = workspace.profile_mut().unwrap();
-            profile.cleanup_attempt = Some(attempt.clone());
             profile.state = ProfileState::Connecting {
                 _attempt: attempt.guard(),
             };
@@ -15033,18 +15336,18 @@ fn ssm_disconnect_while_connecting_delivers_missing_session_notice(cx: &mut Test
         assert!(attempt.is_cancelled());
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.active.is_none());
-            assert!(workspace.cleanup_notices.is_empty());
+            assert!(workspace.cleanup_notices().is_empty());
         });
-        let result = crate::db::ssm::CleanupResult {
-            accepted: false,
-            session: None,
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        };
+        let result = ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            None,
+            Some("development".into()),
+            Some("test-region".into()),
+        );
         attempt.report_cleanup(result.clone());
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.cleanup_notices, vec![result]);
+            assert_eq!(workspace.cleanup_notices(), vec![result]);
         });
         assert!(cx.debug_bounds("cleanup-copy-0").is_none());
         let dismiss = cx
@@ -15053,7 +15356,7 @@ fn ssm_disconnect_while_connecting_delivers_missing_session_notice(cx: &mut Test
         cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices.is_empty());
+            assert!(workspace.cleanup_notices().is_empty());
         });
         quit(workspace, cx);
     });
@@ -15066,24 +15369,26 @@ fn ssm_disconnect_delivers_cleanup_completed_before_subscription(cx: &mut TestAp
         let attempt = crate::db::ConnectAttempt::default();
         workspace.update(cx, |workspace, _| {
             let profile = workspace.profile_mut().unwrap();
-            profile.cleanup_attempt = Some(attempt.clone());
             profile.state = ProfileState::Connecting {
                 _attempt: attempt.guard(),
             };
         });
         // The worker can finish cleanup before the UI processes its connect failure.
-        let result = crate::db::ssm::CleanupResult {
-            accepted: false,
-            session: None,
-            profile: Some("development".into()),
-            region: Some("test-region".into()),
-        };
+        let result = ssm_cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            None,
+            Some("development".into()),
+            Some("test-region".into()),
+        );
         attempt.report_cleanup(result.clone());
+        workspace.update(cx, |workspace, cx| {
+            workspace.observe_ssm_cleanup(&attempt, cx)
+        });
         disconnect(cx);
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.active.is_none());
-            assert_eq!(workspace.cleanup_notices, vec![result]);
+            assert_eq!(workspace.cleanup_notices(), vec![result]);
         });
         assert!(cx.debug_bounds("cleanup-copy-0").is_none());
         assert!(cx.debug_bounds("cleanup-dismiss-0").is_some());
@@ -22587,6 +22892,54 @@ fn a_cell_being_typed_in_is_kept_when_its_row_is_clicked_away_from_in_row_mode(
     });
 }
 
+/// A right click on a picked cell moves the ring off the row being typed in,
+/// so it leaves that row as a left click would.
+#[gpui::test]
+fn a_right_click_on_a_picked_cell_leaves_the_row_being_typed_in(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        let cell = |row: usize, col: usize, cx: &mut VisualTestContext| {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let gutter: &'static str = format!("row-number-{row}").leak();
+            let x = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center()
+                .x;
+            let y = cx
+                .debug_bounds(gutter)
+                .expect("the row is drawn")
+                .center()
+                .y;
+            gpui::point(x, y)
+        };
+        let picked = cell(2, 2, cx);
+        cx.simulate_click(picked, gpui::Modifiers::default());
+        let typed = cell(0, 1, cx);
+        cx.simulate_click(typed, gpui::Modifiers::secondary_key());
+        settle(cx);
+        assert_eq!(ring_of(&grid, cx), Some((0, 1)));
+        cx.dispatch_action(crate::actions::EditCell);
+        settle(cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("robin");
+        settle(cx);
+
+        cx.simulate_mouse_down(picked, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(picked, gpui::MouseButton::Right, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(ring_of(&grid, cx), Some((2, 2)));
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        cx.simulate_keystrokes("escape");
+        quit(workspace, cx);
+    });
+}
+
 /// An input left untouched stages nothing when it closes, even when the cell
 /// under it changed since it opened, as a Row send landing changes it: its
 /// text is the old value, which was never typed.
@@ -29592,6 +29945,51 @@ fn editing_form_cancels_in_flight_connection_test(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn editing_a_connection_field_clears_what_save_or_test_refused(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let typed = cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_ref().unwrap();
+                [
+                    ("proxy port", form.proxy_port.clone()),
+                    ("keep-alive", form.keep_alive.clone()),
+                    ("idle timeout", form.idle_timeout.clone()),
+                    ("time zone", form.time_zone.clone()),
+                ]
+            })
+        });
+        let refused = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace.form.as_mut().unwrap().error = Some("refused".into());
+            });
+        };
+        let error = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.form.as_ref().unwrap().error.clone()
+            })
+        };
+        for (field, input) in typed {
+            refused(cx);
+            cx.update(|window, cx| input.update(cx, |input, cx| input.insert("1", window, cx)));
+            settle(cx);
+            assert_eq!(error(cx), None, "{field}");
+        }
+        refused(cx);
+        let properties = workspace.read_with(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().properties.clone()
+        });
+        cx.update(|window, cx| {
+            properties.update(cx, |input, cx| input.insert("a = b", window, cx))
+        });
+        settle(cx);
+        assert_eq!(error(cx), None, "driver properties");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn editing_display_name_preserves_connection_test_results(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
@@ -32245,9 +32643,9 @@ fn a_front_profile_that_went_idle_reconnects_on_run(cx: &mut TestAppContext) {
 
 /// Closes the front profile's sessions as the idle timer does.
 fn gone_idle_again(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    workspace.update(cx, |workspace, cx| {
+    workspace.update(cx, |workspace, _| {
         let index = workspace.active.expect("a profile is in front");
-        workspace.close_sessions(index, cx);
+        workspace.close_sessions(index);
     });
     settle(cx);
     assert_eq!(state_of(workspace, cx, "orders"), "idle");
@@ -33310,6 +33708,876 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
             (Vec::new(), both)
         );
 
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
+#[derive(Clone, Copy, Debug)]
+enum SsmCleanupScenario {
+    FailedConnect,
+    FailedFormTest,
+    ClosedFormTest,
+    Reconnect,
+    Disconnect,
+}
+
+// Opt in only for lifecycle tests that must act while a real process is running.
+thread_local! {
+    pub(super) static THREADED_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(super) fn threaded_work<T: Send + 'static>(
+    executor: &gpui::BackgroundExecutor,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> gpui::Task<T> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = send.send(work());
+    });
+    // Only the test thread wakes GPUI's deterministic scheduler.
+    executor.spawn(std::future::poll_fn(move |cx| match receive.try_recv() {
+        Ok(result) => std::task::Poll::Ready(result),
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            cx.waker().wake_by_ref();
+            std::thread::yield_now();
+            std::task::Poll::Pending
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("test worker panicked"),
+    }))
+}
+
+// These tests run only disposable shell tools: no AWS credentials or network.
+#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
+fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) {
+    use std::os::unix::fs::PermissionsExt;
+    struct ThreadedBlocking;
+    impl ThreadedBlocking {
+        fn new() -> Self {
+            THREADED_BLOCKING.set(true);
+            Self
+        }
+    }
+    impl Drop for ThreadedBlocking {
+        fn drop(&mut self) {
+            THREADED_BLOCKING.set(false);
+        }
+    }
+    // Left alone, CI's live job would open a real connection from `PG*`
+    // before the fake tools are in place.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        let _threaded = ThreadedBlocking::new();
+        let root = store::dbdelve_directory().unwrap().join("fake-ssm");
+        std::fs::create_dir_all(&root).unwrap();
+        let aws = root.join("aws");
+        let plugin = root.join("session-manager-plugin");
+        let started = root.join("started");
+        let release = root.join("release-cleanup");
+        let terminated = root.join("terminated");
+        let opening = matches!(
+            scenario,
+            SsmCleanupScenario::ClosedFormTest
+                | SsmCleanupScenario::Reconnect
+                | SsmCleanupScenario::Disconnect
+        );
+        let startup = if opening {
+            "while :; do sleep 1; done"
+        } else {
+            "exit 1"
+        };
+        std::fs::write(&aws, format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo aws-cli/2.0.0; exit; fi\nif [ \"$2\" = terminate-session ]; then echo \"$3 $4\" >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 1; fi\necho 'Starting session with SessionId: lifecycle-session'\ntouch '{}'\n{startup}\n",
+            terminated.display().to_string().replace('\'', "'\\''"),
+            release.display().to_string().replace('\'', "'\\''"),
+            started.display().to_string().replace('\'', "'\\''"),
+        )).unwrap();
+        std::fs::write(&plugin, "#!/bin/sh\necho 1.2.3.4\n").unwrap();
+        for tool in [&aws, &plugin] {
+            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "never-contacted.example.test".into(),
+                user: "reader".into(),
+                password: "fake".into(),
+                ssm: Some(crate::db::SsmTunnel {
+                    target: "i-0123456789abcdef0".into(),
+                    aws_cli: Some(aws),
+                    session_manager_plugin: Some(plugin),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let form_test = matches!(
+            scenario,
+            SsmCleanupScenario::FailedFormTest | SsmCleanupScenario::ClosedFormTest
+        );
+        let original = workspace.update_in(cx, |workspace, window, cx| {
+            let index = workspace.active.unwrap();
+            let original = workspace.profiles[index].config.clone();
+            if form_test {
+                workspace.form = Some(ConnectionForm::new(Some(&config), window, cx));
+                workspace.test_connection(&gpui::ClickEvent::default(), window, cx);
+            } else {
+                workspace.profiles[index].config = config;
+                workspace.begin_connect(index, cx);
+            }
+            cx.notify();
+            original
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() {
+            // Drain one task at a time: run_until_parked waits for the deliberately
+            // running connect job, preventing the test from cancelling it.
+            cx.executor().tick();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake CLI did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            if opening {
+                if form_test {
+                    assert!(matches!(
+                        workspace.form.as_ref().unwrap().test,
+                        Some(crate::connection_form::ConnectionTest::Running(..))
+                    ));
+                } else {
+                    assert!(matches!(
+                        workspace.profile().unwrap().state,
+                        ProfileState::Connecting { .. }
+                    ));
+                }
+            }
+            match scenario {
+                SsmCleanupScenario::ClosedFormTest => {
+                    workspace.form = None;
+                }
+                SsmCleanupScenario::Reconnect => {
+                    let index = workspace.active.unwrap();
+                    workspace.profiles[index].config = original;
+                    workspace.reconnect(index, cx);
+                }
+                SsmCleanupScenario::Disconnect => workspace.disconnect(&Disconnect, window, cx),
+                SsmCleanupScenario::FailedConnect | SsmCleanupScenario::FailedFormTest => {}
+            }
+            cx.notify();
+        });
+        std::fs::write(release, "").unwrap();
+        loop {
+            cx.executor().tick();
+            if workspace.read_with(cx, |workspace, _| !workspace.cleanup_notices().is_empty()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cleanup notice missing for {scenario:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.cleanup_notices().len(), 1);
+            assert_eq!(
+                workspace.cleanup_notices()[0].session.as_deref(),
+                Some("lifecycle-session")
+            );
+        });
+        // A later disconnect must not subscribe again or repeat the notice.
+        if workspace.read_with(cx, |workspace, _| workspace.active.is_some()) {
+            disconnect(cx);
+            settle(cx);
+        }
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.cleanup_notices().len(), 1)
+        });
+        // The fake fails every termination alike, so only this proves the
+        // notice is about the session that was actually asked to end.
+        assert_eq!(
+            std::fs::read_to_string(&terminated).unwrap(),
+            "--session-id lifecycle-session\n"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
+#[gpui::test]
+fn ssm_cleanup_after_failed_connect(cx: &mut TestAppContext) {
+    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::FailedConnect);
+}
+#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
+#[gpui::test]
+fn ssm_cleanup_after_failed_form_test(cx: &mut TestAppContext) {
+    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::FailedFormTest);
+}
+#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
+#[gpui::test]
+fn ssm_cleanup_after_closed_form_test(cx: &mut TestAppContext) {
+    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::ClosedFormTest);
+}
+#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
+#[gpui::test]
+fn ssm_cleanup_after_reconnect(cx: &mut TestAppContext) {
+    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::Reconnect);
+}
+#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
+#[gpui::test]
+fn ssm_cleanup_after_disconnect(cx: &mut TestAppContext) {
+    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::Disconnect);
+}
+
+#[gpui::test]
+fn ssm_cleanup_survives_cancelling_a_running_form_test(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let attempt = crate::db::ConnectAttempt::default();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.observe_ssm_cleanup(&attempt, cx);
+            let mut form = ConnectionForm::new(None, window, cx);
+            let task = cx.spawn(async move |_, _| std::future::pending::<()>().await);
+            form.test = Some(crate::connection_form::ConnectionTest::Running(
+                task,
+                attempt.guard(),
+            ));
+            workspace.form = Some(form);
+        });
+        workspace.update(cx, |workspace, _| workspace.form = None);
+        assert!(attempt.is_cancelled());
+        attempt.report_cleanup(cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            None,
+        ));
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.cleanup_notices().len(), 1);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut TestAppContext) {
+    use crate::db::ssm::cleanup::{Manager, Outcome, Phase};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    // This fixture needs the welcome surface, independent of the runner's PG* settings.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let manager = Manager::with_runner(
+            move |_: &crate::db::ssm::CleanupResult| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Outcome::Confirmed
+            },
+            [std::time::Duration::from_secs(60); 3],
+        );
+        cx.update(|cx| cx.set_global(super::cleanup::SharedCleanup(manager.clone())));
+        let (workspace, cx) = launch(cx);
+        for session in ["a", "b"] {
+            manager.add(cleanup_result(Outcome::PermissionDenied, Some(session)));
+        }
+        settle(cx);
+        let retry = cx.debug_bounds("cleanup-retry").unwrap().center();
+        cx.simulate_mouse_down(retry, gpui::MouseButton::Left, gpui::Modifiers::default());
+        // Another window dismisses A, and this one draws B under the press.
+        manager.dismiss(0);
+        settle(cx);
+        cx.simulate_mouse_up(retry, gpui::MouseButton::Left, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.records()[1].phase, Phase::Paused);
+        // A press and release on B is B's Retry.
+        click_selector(cx, "cleanup-retry");
+        drive_until(cx, |_| manager.records()[1].phase == Phase::Confirmed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestAppContext) {
+    use crate::db::ssm::{
+        CleanupResult,
+        cleanup::{Manager, Outcome, Phase},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    // This fixture needs the welcome surface, independent of the runner's PG* settings.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let manager = Manager::with_runner(
+            move |result: &CleanupResult| {
+                assert_eq!(result.profile.as_deref(), Some("original"));
+                assert_eq!(result.session.as_deref(), Some("test-session"));
+                count.fetch_add(1, Ordering::SeqCst);
+                Outcome::Confirmed
+            },
+            [std::time::Duration::from_secs(60); 3],
+        );
+        cx.update(|cx| cx.set_global(super::cleanup::SharedCleanup(manager.clone())));
+        let (workspace, cx) = launch(cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(w.form.is_none() && w.profiles.is_empty(), "welcome fixture");
+        });
+        manager.add(ssm_cleanup_result(
+            Outcome::AuthenticationRequired,
+            Some("test-session".into()),
+            Some("original".into()),
+            None,
+        ));
+        settle(cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        click_selector(cx, "cleanup-dismiss-0");
+        // Rebuild the dispatch path after focus returns from the dismissed button.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        settle(cx);
+        assert!(manager.records()[0].dismissed);
+        let pending = cx.debug_bounds("cleanup-pending").unwrap();
+        assert!(
+            pending.size.width < gpui::px(400.),
+            "pending entry should be compact"
+        );
+        show_pending_cleanup_from_palette(&workspace, cx);
+        assert!(!manager.records()[0].dismissed);
+        click_selector(cx, "cleanup-retry");
+        drive_until(cx, |_| manager.records()[0].phase == Phase::Confirmed);
+        settle(cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The same control stays mounted but cannot start another attempt after success.
+        click_selector(cx, "cleanup-retry");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(workspace.read_with(cx, |w, _| w.pending_cleanup_count()), 0);
+        manager.add(ssm_cleanup_result(
+            Outcome::PermissionDenied,
+            Some("pending-session".into()),
+            Some("pending".into()),
+            None,
+        ));
+        manager.dismiss(1);
+        settle(cx);
+        show_pending_cleanup_from_palette(&workspace, cx);
+        assert!(
+            cx.debug_bounds("cleanup-profile: Configured profile: pending")
+                .is_some(),
+            "pending work takes precedence over the earlier confirmation"
+        );
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(
+            palette_mode(&workspace, cx).is_some(),
+            "keyboard dispatch remains available"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ssm_cleanup_reopens_from_the_keyboard_during_row_import(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let file = store::dbdelve_directory().unwrap().join("birds.csv");
+        std::fs::write(&file, "name\nwren\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::MissingId,
+                None,
+            ));
+            w.cleanup.dismiss(0);
+            w.open_import_file(
+                front_id(w),
+                None,
+                "main".into(),
+                "birds".into(),
+                file,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        show_pending_cleanup_from_palette(&workspace, cx);
+        workspace.read_with(cx, |w, _| assert!(!w.cleanup.records()[0].dismissed));
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        for font in [13., 17.] {
+            workspace.update(cx, |w, cx| {
+                w.set_font_size(super::FontSlot::Chrome, font, cx)
+            });
+            settle(cx);
+            click_selector(cx, "cleanup-dismiss-0");
+            workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
+            assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+            click_selector(cx, "cleanup-pending");
+            workspace.read_with(cx, |w, _| assert!(!w.cleanup.records()[0].dismissed));
+            assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let file = store::dbdelve_directory().unwrap().join("birds.csv");
+        std::fs::write(&file, "name\nwren\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                None,
+            ));
+            w.open_import_file(
+                front_id(w),
+                None,
+                "main".into(),
+                "birds".into(),
+                file,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        let hidden = workspace.read_with(cx, |w, _| w.sidebar_hidden);
+        click_selector(cx, "toggle-sidebar");
+        workspace.read_with(cx, |w, _| assert_eq!(w.sidebar_hidden, hidden));
+        click_selector(cx, "cleanup-dismiss-0");
+        workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn tab_reaches_the_cleanup_notice_from_the_row_import(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let file = store::dbdelve_directory().unwrap().join("birds.csv");
+        std::fs::write(&file, "name\nwren\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some("tabbed"),
+            ));
+            w.open_import_file(
+                front_id(w),
+                None,
+                "main".into(),
+                "birds".into(),
+                file,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        // Where each `tab` lands: in the notice, in the dialog, or (never)
+        // in the preview grid or the SQL behind their own `tab`.
+        let step = |keys: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            cx.update(|window, cx| {
+                let w = workspace.read(cx);
+                let dialog = w.profile().unwrap().session.import_rows.as_ref().unwrap();
+                assert!(!dialog.preview.focus_handle(cx).contains_focused(window, cx));
+                assert!(!dialog.sql.focus_handle(cx).contains_focused(window, cx));
+                if w.cleanup_focus.contains_focused(window, cx) {
+                    "notice"
+                } else {
+                    assert!(
+                        w.dialog_focus.contains_focused(window, cx),
+                        "focus left both"
+                    );
+                    "dialog"
+                }
+            })
+        };
+        let mut reached = false;
+        for _ in 0..40 {
+            if step("tab", cx) == "notice" {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "tab never reached the cleanup notice");
+        // A render does not take it back into the dialog.
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            )
+        });
+        // Tab goes on through the notice and back into the dialog, and
+        // shift-tab comes back to the notice.
+        let mut back = false;
+        for _ in 0..10 {
+            if step("tab", cx) == "dialog" {
+                back = true;
+                break;
+            }
+        }
+        assert!(back, "tab never left the notice");
+        assert_eq!(step("shift-tab", cx), "notice");
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppContext) {
+    use crate::db::ssm::cleanup::Outcome;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let attempt = crate::db::ConnectAttempt::default();
+        let other = cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), window, cx)));
+        let weak = other.downgrade();
+        other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
+        drop(other);
+        settle(cx);
+        assert!(weak.upgrade().is_none(), "originating workspace released");
+        attempt.report_cleanup(cleanup_result(Outcome::MissingId, None));
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.pending_cleanup_count(), 1);
+            assert_eq!(w.cleanup_notices()[0].outcome, Outcome::MissingId);
+        });
+        assert!(cx.debug_bounds("cleanup-dismiss-0").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ssm_cleanup_notice_actions_fit_large_fonts_and_wrapped_metadata(cx: &mut TestAppContext) {
+    use crate::db::ssm::cleanup::Outcome;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update(cx, |w, _| {
+            w.cleanup.add(ssm_cleanup_result(
+                Outcome::PermissionDenied,
+                Some(format!("{}-123", "long-session-".repeat(8))),
+                Some("long profile with spaces ".repeat(12)),
+                Some("ap-northeast-1".into()),
+            ))
+        });
+        for font in [13., 17.] {
+            workspace.update(cx, |w, cx| {
+                w.set_font_size(super::FontSlot::Chrome, font, cx)
+            });
+            for width in [480., 1200.] {
+                cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1600.)));
+                settle(cx);
+                let status = cx.debug_bounds("cleanup-status").unwrap();
+                let progress = cx.debug_bounds("cleanup-progress").unwrap();
+                assert!(progress.top() >= status.bottom());
+                for selector in [
+                    "cleanup-copy-0",
+                    "cleanup-retry",
+                    "cleanup-stop",
+                    "cleanup-dismiss-0",
+                ] {
+                    let bounds = cx.debug_bounds(selector).unwrap();
+                    assert!(
+                        bounds.left() >= gpui::px(0.) && bounds.right() <= gpui::px(width),
+                        "{selector} at {font}/{width}: {bounds:?}"
+                    );
+                    assert!(bounds.top() >= progress.bottom());
+                    assert!(bounds.size.height >= gpui::px(font));
+                }
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ssm_cleanup_observer_does_not_keep_early_failed_attempt_alive(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let attempt = crate::db::ConnectAttempt::default();
+        // As a connect's config holds it until validation or a missing tool
+        // fails before a Tunnel exists to report cleanup.
+        let config = crate::db::ssm::SsmTunnel {
+            attempt: Some(attempt.clone()),
+            ..Default::default()
+        };
+        workspace.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
+        settle(cx);
+        let mut probe = std::pin::pin!(attempt.observe_cleanup());
+        drop(config);
+        drop(attempt);
+        // The watch closes only once every handle on the attempt is gone, so
+        // a closed watch, not a quiet one, proves the observer holds none.
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            std::future::Future::poll(probe.as_mut(), &mut poll),
+            std::task::Poll::Ready(None)
+        );
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.pending_cleanup_count()), 0);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &mut TestAppContext) {
+    use crate::db::ssm::cleanup::Outcome;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
+        // No session ID, so nothing can be retried: Enter on Retry must not
+        // reach the AWS CLI on the machine running the tests.
+        for _ in 0..3 {
+            manager.add(cleanup_result(Outcome::Unconfirmed, None));
+        }
+        settle(cx);
+        let (host, lead) = cx.update(|_, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            (form.host.clone(), form.lead_field())
+        });
+        cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        // A click never moves focus, so the field being typed in keeps it.
+        click_selector(cx, "cleanup-dismiss-0");
+        assert!(manager.records()[0].dismissed);
+        cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
+        // Once Tab has put it in the notice, Dismiss hands it back to the form
+        // however it is pressed: clicked, or with `enter` from the keyboard.
+        let in_notice = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        for record in [1, 2] {
+            let mut tabs = 0;
+            while !in_notice(cx) {
+                assert!(tabs < 40, "tab never reached the cleanup notice");
+                press(cx, "tab");
+                tabs += 1;
+            }
+            if record == 1 {
+                click_selector(cx, "cleanup-dismiss-0");
+            } else {
+                // Retry and Stop come first, disabled; only Dismiss ends the record.
+                let mut stops = 0;
+                while !manager.records()[record].dismissed {
+                    assert!(stops < 4, "enter never reached Dismiss");
+                    assert!(in_notice(cx), "tab left the notice before Dismiss");
+                    press(cx, "enter");
+                    if !manager.records()[record].dismissed {
+                        press(cx, "tab");
+                    }
+                    stops += 1;
+                }
+            }
+            assert!(manager.records()[record].dismissed);
+            cx.update(|window, cx| assert!(lead.focus_handle(cx).is_focused(window)));
+        }
+        cx.simulate_input("x");
+        cx.update(|_, cx| assert_eq!(lead.read(cx).value(), "x"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn reopening_cleanup_with_a_click_leaves_the_keyboard_in_the_form_field(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
+        manager.add(cleanup_result(
+            crate::db::ssm::cleanup::Outcome::Unconfirmed,
+            None,
+        ));
+        manager.dismiss(0);
+        settle(cx);
+        let host = cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().host.clone());
+        cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        click_selector(cx, "cleanup-pending");
+        assert!(!manager.records()[0].dismissed, "the notice reopened");
+        cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
+        let before = cx.update(|_, cx| host.read(cx).value().to_string());
+        cx.simulate_input("x");
+        cx.update(|_, cx| {
+            assert_ne!(
+                host.read(cx).value().as_ref(),
+                before,
+                "typing reached the field"
+            )
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_a_dialog_field(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let file = store::dbdelve_directory().unwrap().join("birds.csv");
+        std::fs::write(&file, "name\nwren\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.cleanup.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                None,
+            ));
+            w.open_import_file(
+                front_id(w),
+                None,
+                "main".into(),
+                "birds".into(),
+                file,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        let skip_lines = workspace.read_with(cx, |workspace, _| {
+            let dialog = workspace.profile().unwrap().session.import_rows.as_ref();
+            dialog.unwrap().inputs.skip_lines.clone()
+        });
+        cx.update(|window, cx| skip_lines.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        click_selector(cx, "cleanup-dismiss-0");
+        workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
+        cx.update(|window, cx| assert!(skip_lines.focus_handle(cx).is_focused(window)));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_dismissal_in_another_window_hands_this_one_its_keyboard_back(cx: &mut TestAppContext) {
+    // This fixture needs the welcome surface, independent of the runner's PG* settings.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
+        for session in ["a", "b"] {
+            manager.add(cleanup_result(
+                crate::db::ssm::cleanup::Outcome::Unconfirmed,
+                Some(session),
+            ));
+        }
+        settle(cx);
+        let in_notice = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .cleanup_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        for _ in 0..40 {
+            if in_notice(cx) {
+                break;
+            }
+            cx.update(|window, cx| window.focus_next(cx));
+            settle(cx);
+        }
+        assert!(in_notice(cx), "the keyboard never reached the notice");
+        // Another window dismisses the record whose button holds the keyboard.
+        // A real frame runs its callbacks before it draws, while the test
+        // platform draws first, so run them here before the draw.
+        cx.update(|window, cx| {
+            manager.dismiss(0);
+            workspace.update(cx, |w, cx| w.redraw_cleanup(window, cx));
+            window.simulate_next_frame(cx);
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).focus.contains_focused(window, cx),
+                "the keyboard went with the unmounted button"
+            )
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(
+            palette_mode(&workspace, cx).is_some(),
+            "bindings still dispatch"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppContext) {
+    use crate::db::ssm::cleanup::Outcome;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
+        for session in ["a", "b"] {
+            manager.add(cleanup_result(Outcome::Unconfirmed, Some(session)));
+        }
+        settle(cx);
+        let dismiss = cx.debug_bounds("cleanup-dismiss-0").unwrap();
+        // Another window dismissed A, but this window still displays its old button.
+        let changes = cx.update(|window, cx| {
+            use gpui::InputEvent;
+            manager.dismiss(0);
+            // Subscribed after the direct dismissal, so a change seen below
+            // can only be the click's own.
+            let changes = manager.subscribe();
+            // Dispatch against the rendered frame before processing the shared-state
+            // notification, exactly the stale-window interval under test.
+            window.dispatch_event(
+                gpui::MouseDownEvent {
+                    position: dismiss.center(),
+                    modifiers: gpui::Modifiers::default(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::MouseUpEvent {
+                    position: dismiss.center(),
+                    modifiers: gpui::Modifiers::default(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            changes
+        });
+        settle(cx);
+        // Dismissing an already dismissed record still notifies: without this,
+        // a click that never reached the button would pass as well.
+        assert!(
+            changes.has_changed().unwrap(),
+            "the click never reached Dismiss"
+        );
+        assert!(manager.records()[0].dismissed);
+        assert!(!manager.records()[1].dismissed);
         quit(workspace, cx);
     });
 }

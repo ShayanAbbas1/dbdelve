@@ -97,7 +97,6 @@ pub(crate) struct Profile {
     pub(crate) confirmed_stale: bool,
     pub(crate) generation: u64,
     pub(crate) state: ProfileState,
-    pub(crate) cleanup_attempt: Option<crate::db::ConnectAttempt>,
     /// Whether the server is known to hold this connection as `mode` says
     /// (`Connection::set_read_only`): set when a connect lands, which fails
     /// rather than open unheld, and by the latest hold `set_mode` sent, once
@@ -1145,6 +1144,7 @@ impl Profile {
             // profile written by an older build still loads with its buffer.
             open_query: None,
             ssm: self.config.ssm().cloned(),
+            proxy: self.config.proxy().cloned(),
             open_rows: self.open_rows.iter().take(OPEN_ROWS_CAP).cloned().collect(),
             selected_rows: self
                 .selected_rows

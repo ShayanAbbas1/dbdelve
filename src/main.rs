@@ -206,6 +206,7 @@ fn connection_config_from(
         // No `PG*` variable means it, and dbdelve is not inventing one.
         statement_timeout: 0,
         ssm: None,
+        proxy: None,
         ssh: None,
         schema: None,
         time_zone: None,

@@ -17,7 +17,9 @@ use gpui::{
 };
 use gpui_base::{
     SelectableText,
-    actions::{SelectNextColumn, SelectPrevColumn},
+    actions::{
+        SelectDown, SelectNextColumn, SelectPageDown, SelectPageUp, SelectPrevColumn, SelectUp,
+    },
 };
 use gpui_component::{
     ActiveTheme, Disableable, ElementExt, FocusableExt, IconName, RopeExt, Sizable, ThemeStyled,
@@ -1448,6 +1450,22 @@ fn clock(elapsed: std::time::Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// A capture for a library key that steps the row: picked cells leave the
+/// library no row to step from, so it gets the ring's first. Not stopped, so
+/// the library then steps it. The grid's own keys only, not a menu's over it.
+fn ring_to_library_first<A: gpui::Action>(
+    results: &Entity<TableState<ResultGrid>>,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let results = results.clone();
+    move |_, window, cx| {
+        results.update(cx, |table, cx| {
+            if table.focus_handle(cx).is_focused(window) {
+                result_grid::ring_to_library(table, cx);
+            }
+        })
+    }
+}
+
 /// The results plane: the brightest tone, because the data is the point.
 ///
 /// A short status is centred and set in the app face -- it is a sentence
@@ -1921,6 +1939,10 @@ fn render_result_body(
                         results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
                     }
                 })
+                .capture_action(ring_to_library_first::<SelectDown>(results))
+                .capture_action(ring_to_library_first::<SelectUp>(results))
+                .capture_action(ring_to_library_first::<SelectPageDown>(results))
+                .capture_action(ring_to_library_first::<SelectPageUp>(results))
                 .on_action(cx.listener(Workspace::hide_column))
                 .on_action(cx.listener(Workspace::toggle_pin_column))
                 .on_action(cx.listener(Workspace::show_all_columns))

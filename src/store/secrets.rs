@@ -1,4 +1,5 @@
-//! Where a build keeps its connections' passwords and key passphrases.
+//! Where a build keeps its connections' passwords, key passphrases and proxy
+//! passwords.
 //!
 //! On macOS they all live in one generic-password item per variant, the
 //! vault. A build is signed ad hoc, so "Always Allow" on an item trusts that
@@ -18,7 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
-use super::{data_root, passphrase_service};
+use super::{data_root, passphrase_service, proxy_password_service};
 
 /// Whether this platform keeps a build's secrets in one item.
 pub(crate) const ONE_ITEM: bool = cfg!(target_os = "macos");
@@ -96,15 +97,17 @@ fn described(error: &keyring::Error) -> String {
 pub(crate) enum Secret {
     Password,
     SshPassphrase,
+    ProxyPassword,
 }
 
 impl Secret {
-    pub(crate) const BOTH: [Self; 2] = [Self::Password, Self::SshPassphrase];
+    pub(crate) const ALL: [Self; 3] = [Self::Password, Self::SshPassphrase, Self::ProxyPassword];
 
     pub(crate) fn what(self) -> &'static str {
         match self {
             Self::Password => "password",
             Self::SshPassphrase => "SSH key passphrase",
+            Self::ProxyPassword => "proxy password",
         }
     }
 
@@ -115,6 +118,7 @@ impl Secret {
         match self {
             Self::Password => variant.to_string(),
             Self::SshPassphrase => passphrase_service(variant),
+            Self::ProxyPassword => proxy_password_service(variant),
         }
     }
 }
@@ -127,7 +131,9 @@ pub(crate) fn vault_service(variant: &str) -> String {
 
 const VAULT_ACCOUNT: &str = "vault";
 
-const VAULT_VERSION: u32 = 1;
+/// The newest vault this build reads. [`Vault::encode`] writes the oldest
+/// version that holds what the vault does.
+const VAULT_VERSION: u32 = 2;
 
 /// Every secret a build keeps, by profile id. Strict, as a vault read as
 /// empty or short would be written back that way at the next save.
@@ -152,6 +158,9 @@ struct Saved {
     password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh_passphrase: Option<String>,
+    /// New in version 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_password: Option<String>,
 }
 
 impl Saved {
@@ -159,6 +168,7 @@ impl Saved {
         match kind {
             Secret::Password => &mut self.password,
             Secret::SshPassphrase => &mut self.ssh_passphrase,
+            Secret::ProxyPassword => &mut self.proxy_password,
         }
     }
 }
@@ -169,6 +179,7 @@ impl Vault {
         match kind {
             Secret::Password => saved.password.as_deref(),
             Secret::SshPassphrase => saved.ssh_passphrase.as_deref(),
+            Secret::ProxyPassword => saved.proxy_password.as_deref(),
         }
     }
 
@@ -184,6 +195,15 @@ impl Vault {
         self.profiles.remove(profile_id);
     }
 
+    fn clear(&mut self, profile_id: &str, kind: Secret) {
+        if let Some(saved) = self.profiles.get_mut(profile_id) {
+            *saved.slot(kind) = None;
+            if *saved == Saved::default() {
+                self.profiles.remove(profile_id);
+            }
+        }
+    }
+
     fn decode(text: &str) -> Result<Self, String> {
         let unreadable = |_| "the saved item could not be read".to_string();
         let Version { version } = serde_json::from_str(text).map_err(unreadable)?;
@@ -197,7 +217,18 @@ impl Vault {
 
     fn encode(&self) -> String {
         let mut vault = self.clone();
-        vault.version = VAULT_VERSION;
+        // A version 1 reader refuses a field it does not know, and with it
+        // every password in the vault. Kept at 1 until a proxy password is
+        // saved, so a downgrade costs nothing until then, and then says why.
+        vault.version = if self
+            .profiles
+            .values()
+            .any(|saved| saved.proxy_password.is_some())
+        {
+            VAULT_VERSION
+        } else {
+            1
+        };
         serde_json::to_string(&vault).expect("a map of strings serializes")
     }
 
@@ -405,6 +436,22 @@ impl Vaults {
         Ok(())
     }
 
+    /// One secret of a profile, in the vault and in its item of its own.
+    pub(crate) fn delete(
+        &self,
+        keychain: &impl Keychain,
+        variant: &str,
+        kind: Secret,
+        profile_id: &str,
+    ) -> Result<(), String> {
+        let mut loaded = self.cache();
+        let _held = self.update(&mut loaded, keychain, variant, |vault| {
+            vault.clear(profile_id, kind)
+        })?;
+        delete_item(keychain, &kind.item_service(variant), profile_id);
+        Ok(())
+    }
+
     /// Every secret a profile keeps, in the vault and in items of its own.
     pub(crate) fn forget(&self, keychain: &impl Keychain, variant: &str, profile_id: &str) {
         let mut loaded = self.cache();
@@ -417,7 +464,7 @@ impl Vaults {
                 None
             }
         };
-        for kind in Secret::BOTH {
+        for kind in Secret::ALL {
             delete_item(keychain, &kind.item_service(variant), profile_id);
         }
     }
@@ -584,6 +631,7 @@ mod tests {
         let vault = vault_service(VARIANT);
         assert_ne!(vault, VARIANT);
         assert_ne!(vault, passphrase_service(VARIANT));
+        assert_ne!(vault, proxy_password_service(VARIANT));
         assert!(vault.contains('/'));
     }
 
@@ -624,6 +672,9 @@ mod tests {
             .write(&keychain, VARIANT, Secret::SshPassphrase, "a", "pass-a")
             .unwrap();
         vaults
+            .write(&keychain, VARIANT, Secret::ProxyPassword, "a", "proxy-a")
+            .unwrap();
+        vaults
             .write(&keychain, VARIANT, Secret::Password, "b", "")
             .unwrap();
 
@@ -631,12 +682,14 @@ mod tests {
         let read = |kind, id| fresh.read(&keychain, VARIANT, kind, id).unwrap();
         assert_eq!(read(Secret::Password, "a").as_deref(), Some("pw-a"));
         assert_eq!(read(Secret::SshPassphrase, "a").as_deref(), Some("pass-a"));
+        assert_eq!(read(Secret::ProxyPassword, "a").as_deref(), Some("proxy-a"));
         assert_eq!(
             read(Secret::Password, "b").as_deref(),
             Some(""),
             "a blank password is one"
         );
         assert_eq!(read(Secret::SshPassphrase, "b"), None);
+        assert_eq!(read(Secret::ProxyPassword, "b"), None);
         assert_eq!(read(Secret::Password, "c"), None);
 
         assert_eq!(keychain.len(), 1);
@@ -736,7 +789,7 @@ mod tests {
     fn a_vault_that_doesnt_parse_or_is_newer_is_never_written_over() {
         for text in [
             "not json",
-            r#"{"version":2,"profiles":{},"more":1}"#,
+            r#"{"version":3,"profiles":{},"more":1}"#,
             r#"{"version":1}"#,
             r#"{"version":1,"profile":{"a":{"password":"pw-a"}}}"#,
             r#"{"version":1,"profiles":{"a":{"pasword":"pw-a"}}}"#,
@@ -759,7 +812,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Vault::decode(r#"{"version":2,"profiles":{},"more":1}"#).unwrap_err(),
+            Vault::decode(r#"{"version":3,"profiles":{},"more":1}"#).unwrap_err(),
             "the saved item is from a newer DBDelve"
         );
         assert!(
@@ -768,6 +821,50 @@ mod tests {
                 .profiles
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_vault_is_written_as_version_1_until_it_holds_a_proxy_password() {
+        let keychain = FakeKeychain::default();
+        let vaults = Vaults::scratch();
+        let version = || {
+            let text = keychain.get("dbdelve/secrets", "vault").unwrap();
+            serde_json::from_str::<Version>(&text).unwrap().version
+        };
+        vaults
+            .write(&keychain, VARIANT, Secret::SshPassphrase, "a", "pass-a")
+            .unwrap();
+        assert_eq!(version(), 1);
+        vaults
+            .write(&keychain, VARIANT, Secret::ProxyPassword, "a", "proxy-a")
+            .unwrap();
+        assert_eq!(version(), 2);
+        assert_eq!(
+            vault_of(&keychain).get("a", Secret::ProxyPassword),
+            Some("proxy-a")
+        );
+        vaults.forget(&keychain, VARIANT, "a");
+        assert_eq!(version(), 1);
+    }
+
+    #[test]
+    fn deleting_the_only_proxy_password_returns_the_vault_to_version_1() {
+        let keychain = FakeKeychain::default();
+        let vaults = Vaults::scratch();
+        vaults
+            .write(&keychain, VARIANT, Secret::Password, "a", "pw-a")
+            .unwrap();
+        vaults
+            .write(&keychain, VARIANT, Secret::ProxyPassword, "a", "proxy-a")
+            .unwrap();
+        vaults
+            .delete(&keychain, VARIANT, Secret::ProxyPassword, "a")
+            .unwrap();
+        let text = keychain.get("dbdelve/secrets", "vault").unwrap();
+        assert_eq!(serde_json::from_str::<Version>(&text).unwrap().version, 1);
+        let vault = vault_of(&keychain);
+        assert_eq!(vault.get("a", Secret::ProxyPassword), None);
+        assert_eq!(vault.get("a", Secret::Password), Some("pw-a"));
     }
 
     #[test]
@@ -913,6 +1010,7 @@ mod tests {
         let keychain = FakeKeychain::with(&[
             ("dbdelve", "a", "old"),
             ("dbdelve/ssh-passphrase", "a", "pass-a"),
+            ("dbdelve/proxy-password", "a", "proxy-a"),
             ("dbdelve", "b", "pw-b"),
         ]);
         let vaults = Vaults::scratch();
@@ -925,7 +1023,7 @@ mod tests {
 
         vaults.forget(&keychain, VARIANT, "a");
 
-        for kind in Secret::BOTH {
+        for kind in Secret::ALL {
             assert_eq!(vaults.read(&keychain, VARIANT, kind, "a").unwrap(), None);
             assert_eq!(keychain.get(&kind.item_service(VARIANT), "a"), None);
         }

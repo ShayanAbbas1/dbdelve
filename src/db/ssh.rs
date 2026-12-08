@@ -569,7 +569,7 @@ fn piped_to(child: &mut Child) -> io::Result<TcpStream> {
 /// `io::copy` without its Linux `splice`: a blocking splice from a socket into
 /// a pipe holds the pipe's lock while it waits for more, so ssh could not read
 /// what the last one delivered, the driver's startup message among it.
-fn pump(from: &mut impl Read, to: &mut impl io::Write) -> io::Result<()> {
+pub(super) fn pump(from: &mut impl Read, to: &mut impl io::Write) -> io::Result<()> {
     let mut chunk = [0; 16 * 1024];
     loop {
         match from.read(&mut chunk) {

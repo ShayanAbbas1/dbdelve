@@ -816,7 +816,7 @@ fn copy_items(
 ) -> Vec<String> {
     let mut failed = Failed::default();
     for connection in connections {
-        for kind in Secret::BOTH {
+        for kind in Secret::ALL {
             let copied = keychain
                 .read(&kind.item_service(&from.variant), &connection.id)
                 .and_then(|secret| match secret {
@@ -866,7 +866,7 @@ fn copy_into_vault(
             }
         };
         for connection in connections {
-            for kind in Secret::BOTH {
+            for kind in Secret::ALL {
                 let secret = match stable.get(&connection.id, kind) {
                     Some(secret) => Ok(Some(secret.to_string())),
                     None => keychain.read(&kind.item_service(&from.variant), &connection.id),

@@ -1329,6 +1329,12 @@ pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// One child per line: a single child carrying newlines is one run of text to
+/// the layout.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = Div> + '_ {
+    text.lines().map(|line| div().child(line.to_string()))
+}
+
 /// `1234567` → `1,234,567`. Row counts are read at a glance, and groups are
 /// what keeps six digits legible.
 pub(crate) fn group_thousands(value: u64) -> String {

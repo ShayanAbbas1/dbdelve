@@ -131,13 +131,22 @@ impl Target {
             )
     }
 
-    /// SSM forwards TCP server or ODBC-string targets, never MongoDB: its
-    /// driver may redial without rechecking the tunnel.
-    pub fn takes_ssm_tunnel(self) -> bool {
+    /// A proxy forwards to a server's host and port or an ODBC string's: a
+    /// file has none, and Snowflake's driver dials its account itself.
+    pub fn takes_proxy(self) -> bool {
         matches!(
             self.fields(),
             super::Fields::Server | super::Fields::ConnectionString
-        ) && self.engine != Engine::MongoDb
+        )
+    }
+
+    /// SSM forwards what a proxy does, never MongoDB: its driver redials the
+    /// forward without asking `Tunnel::dial`, and the session manager can
+    /// exit and free the port while the tunnel is still held. A proxy's
+    /// forward is a listener in this process that keeps its port until the
+    /// tunnel drops, which a MongoDB connection does after its runtime.
+    pub fn takes_ssm_tunnel(self) -> bool {
+        self.takes_proxy() && self.engine != Engine::MongoDb
     }
 
     /// Whether a profile can carry a startup script: DBDelve's own driver
@@ -561,6 +570,22 @@ mod tests {
             version: "1".into(),
             executable: "dbdelve-odbc".into(),
         }))
+    }
+
+    #[test]
+    fn a_proxy_is_offered_wherever_a_host_and_port_are_forwarded() {
+        for engine in [Engine::Postgres, Engine::MongoDb, Engine::ClickHouse] {
+            assert!(Target::built_in(engine).takes_proxy(), "{engine:?}");
+        }
+        for engine in [Engine::Snowflake, Engine::Sqlite, Engine::DuckDb] {
+            assert!(!Target::built_in(engine).takes_proxy(), "{engine:?}");
+        }
+        let plugged = Target {
+            engine: Engine::Generic,
+            driver: Driver::Plugin(odbc()),
+        };
+        assert!(plugged.takes_proxy());
+        assert!(!Target::built_in(Engine::MongoDb).takes_ssm_tunnel());
     }
 
     #[test]

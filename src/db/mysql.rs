@@ -2322,10 +2322,10 @@ fn ssl_options(server: &ServerConfig) -> Option<SslOpts> {
 /// ever check the name against the loopback address (AGENTS.md, hard rule 6).
 fn unverifiable_through_a_tunnel(server: &ServerConfig, engine: Engine) -> DbError {
     plain_error(format!(
-        "sslmode=verify-full cannot be honoured through an {} tunnel on {}: \
+        "sslmode=verify-full cannot be honoured through {} on {}: \
          the driver checks the certificate against the address it dials, which is \
-         the tunnel's loopback address rather than {}.",
-        if server.ssm.is_some() { "SSM" } else { "SSH" },
+         the forward's loopback address rather than {}.",
+        server.transport(),
         engine.label(),
         server.host
     ))
@@ -4075,6 +4075,28 @@ ORDER BY 1, 2
             error
                 .message
                 .contains("cannot be honoured through an SSM tunnel")
+        );
+    }
+
+    #[test]
+    fn a_proxy_does_not_weaken_mysql_hostname_verification() {
+        let server = ServerConfig {
+            host: "db.example.test".into(),
+            sslmode: SslMode::VerifyFull,
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let error = Connection::open(&server, Engine::MySql).err().unwrap();
+        assert!(
+            error
+                .message
+                .starts_with("sslmode=verify-full cannot be honoured through a proxy on MySQL"),
+            "{}",
+            error.message
         );
     }
 

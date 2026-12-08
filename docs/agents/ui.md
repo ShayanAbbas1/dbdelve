@@ -169,6 +169,9 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
 - **Titlebar**: macOS and Windows get DBDelve's own strip over a transparent
   system titlebar (`ui::CLIENT_TITLEBAR`); Windows draws no buttons into it, so
   `ui::titlebar` draws them. Linux keeps the system bar.
+- **Window frame (Linux client-side decorations)**: `Theme::apply_to_components`
+  maps the frame's `window_border` token to the theme's `border`, so the frame
+  follows the palette instead of the library's hard-coded light/dark greys.
 - **Appearance**: with Match system appearance on, the window wears
   `Settings::light_theme` or `dark_theme` by the system's side, switched by
   `cx.observe_window_appearance` (`follow_system_appearance`). All three
@@ -295,9 +298,10 @@ curves, and hover states are instant. These things move:
   clock and curve (`Part::Form`, read off `ConnectionForm::opened`), over the
   same contours, which fade in only when the welcome surface was not already
   showing them (`ConnectionForm::backdrop_shown`). It stops asking for frames
-  at `form_entrance_ms`, and `reduce_motion` skips it. Its SSH and AWS SSM rows settle in
-  once over 220ms when the tunnel is switched on (`revealed`, keyed by the
-  transport and row, so switching transports replays the entrance). Neither repeats.
+  at `form_entrance_ms`, and `reduce_motion` skips it. Its tunnel rows (SSH,
+  AWS SSM, Proxy) settle in once over 220ms when a transport is picked
+  (`revealed`, keyed by transport and row, so switching transports replays
+  the entrance). Neither repeats.
 
 Anything else that moves needs raising first, and a second repeating animation
 means building the shared throttled clock and moving both onto it.
