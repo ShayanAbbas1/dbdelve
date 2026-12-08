@@ -576,6 +576,8 @@ impl ConnectionForm {
             &password_command,
             &password_expires,
             &root_certificate,
+            &client_certificate,
+            &client_key,
             &ssm_target,
             &ssm_profile,
             &ssm_region,

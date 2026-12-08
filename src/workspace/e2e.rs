@@ -29233,9 +29233,11 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
         }));
 
         type Field = fn(&ConnectionForm) -> &Entity<InputState>;
-        let fields: [(&str, Field); 4] = [
+        let fields: [(&str, Field); 6] = [
             ("password", |f| &f.password),
             ("root_certificate", |f| &f.root_certificate),
+            ("client_certificate", |f| &f.client_certificate),
+            ("client_key", |f| &f.client_key),
             ("statement_timeout", |f| &f.statement_timeout),
             ("ssh_host", |f| &f.ssh_host),
         ];
