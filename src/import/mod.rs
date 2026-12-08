@@ -11,7 +11,7 @@ mod tableplus;
 use serde::Deserialize;
 
 use crate::{
-    db::{ConnectionConfig, Engine, MongoConfig, ServerConfig, SslMode},
+    db::{ConnectionConfig, Engine, MongoConfig, ServerConfig, SslMode, Target},
     theme::ConnectionColor,
 };
 
@@ -188,6 +188,28 @@ pub(super) fn root_certificate(
         sslmode.as_str()
     ));
     None
+}
+
+/// Carried as found, a lone half included: the connector names the missing
+/// one when it connects, which says more than leaving both off would.
+pub(super) fn client_certificate(
+    target: Target,
+    server: &mut ServerConfig,
+    certificate: Option<String>,
+    key: Option<String>,
+    notes: &mut Vec<String>,
+) {
+    if certificate.is_none() && key.is_none() {
+        return;
+    }
+    if !target.takes_client_certificate() {
+        notes.push("client certificate left off: DBDelve doesn't send one".into());
+    } else if server.sslmode == SslMode::Disable {
+        notes.push("client certificate left off: SSL mode disable doesn't send one".into());
+    } else {
+        server.client_certificate = certificate;
+        server.client_key = key;
+    }
 }
 
 impl Report {
