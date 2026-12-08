@@ -1064,8 +1064,15 @@ impl ConnectionForm {
             placeholders(self.target())
         };
         let passphrase = password_placeholder(false, self.editing.is_some());
+        let client = if beside_a_service {
+            FROM_THE_SERVICE
+        } else {
+            "None"
+        };
         for (input, placeholder) in [
             (&self.root_certificate, SharedString::from(root_certificate)),
+            (&self.client_certificate, client.into()),
+            (&self.client_key, client.into()),
             (&self.password, password.into()),
             (&self.ssh_passphrase, passphrase.into()),
             (&self.proxy_password, passphrase.into()),
