@@ -29269,6 +29269,24 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn disable_hands_focus_back_from_the_client_certificate(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                assert!(form.shows_client_certificate());
+                form.set_sslmode(crate::db::SslMode::Disable);
+                assert!(!form.shows_client_certificate());
+                assert_eq!(form.needs_focus.as_ref(), Some(&form.password));
+            });
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn changing_sslmode_invalidates_connection_test_results(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);

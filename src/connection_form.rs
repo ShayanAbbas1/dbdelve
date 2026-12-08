@@ -283,8 +283,11 @@ impl ConnectionForm {
             return;
         }
         // Stepping down from a verifying mode unmounts the certificate field,
-        // which may be the one holding focus.
-        if self.sslmode.checks_certificate() && !mode.checks_certificate() {
+        // and Disable the client certificate's, either of which may be the one
+        // holding focus.
+        if (self.sslmode.checks_certificate() && !mode.checks_certificate())
+            || (mode == SslMode::Disable && self.shows_client_certificate())
+        {
             self.needs_focus = Some(self.password.clone());
         }
         self.sslmode = mode;
