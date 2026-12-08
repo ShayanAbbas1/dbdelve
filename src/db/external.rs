@@ -87,6 +87,7 @@ pub struct ExternalConfig {
     pub statement_timeout: u32,
     pub ssh: Option<SshTunnel>,
     pub ssm: Option<super::SsmTunnel>,
+    pub proxy: Option<super::proxy::Proxy>,
 }
 
 /// By hand, so no `{:?}` prints the password, nor the connection string, which
@@ -99,6 +100,7 @@ impl fmt::Debug for ExternalConfig {
             .field("user", &self.user)
             .field("statement_timeout", &self.statement_timeout)
             .field("ssh", &self.ssh)
+            .field("proxy", &self.proxy)
             .finish_non_exhaustive()
     }
 }
@@ -158,17 +160,21 @@ impl Connection {
                 config.speaks.label()
             )));
         }
-        let forward = match super::tunnel::selected(config.ssh.as_ref(), config.ssm.as_ref())? {
-            Some(ssh) => Some((
-                ssh,
+        let forward = match super::tunnel::selected(
+            config.ssh.as_ref(),
+            config.ssm.as_ref(),
+            config.proxy.as_ref(),
+        )? {
+            Some(transport) => Some((
+                transport,
                 odbc_string::endpoint(&config.connection).map_err(refused)?,
             )),
             None => None,
         };
         let tunnel = || {
             forward
-                .map(|(ssh, endpoint)| {
-                    Tunnel::open(ssh, &endpoint.host, endpoint.port).map(Arc::new)
+                .map(|(transport, endpoint)| {
+                    Tunnel::open(transport, &endpoint.host, endpoint.port).map(Arc::new)
                 })
                 .transpose()
         };
@@ -1195,6 +1201,7 @@ mod tests {
             password: String::new(),
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
         }
     }

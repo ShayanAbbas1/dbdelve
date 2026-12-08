@@ -331,6 +331,9 @@ pub(crate) fn schema_row_is_a_database(levels: Levels) -> bool {
 pub(crate) const LOADING: &str = "Loading…";
 
 /// How much of a connection is known.
+// Built for one rebuild and taken apart by it, and nearly always `Loaded`:
+// boxing would only add an allocation per listed connection.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Content {
     /// Never asked to load: it connects when first expanded.
     Unloaded,
@@ -811,6 +814,9 @@ pub(crate) struct SidebarTree {
     /// only when something was left out and no search text is typed. A row
     /// without one draws its bare count.
     pub(crate) totals: HashMap<String, usize>,
+    /// What each category row's objects add up to on disk, as
+    /// [`ExplorerTree::category_sizes`] has them, by row id.
+    pub(crate) category_sizes: HashMap<String, u64>,
     /// The connection and database rows built folded because nothing had
     /// loaded under them. Their closed state is the build's, not a fold anyone
     /// chose, so a stored open row is not overruled by it.
@@ -823,13 +829,19 @@ pub(crate) struct SidebarTree {
     pub(crate) hidden: HashMap<String, String>,
 }
 
-/// What a row's count slot says: `count`, or `count of total` where a filter
-/// left some out.
-pub(crate) fn count_label(count: usize, total: Option<usize>) -> String {
+/// How many of a row's items show: `count`, or `count of total` where a
+/// filter left some out. The palette's hints read it bare.
+pub(crate) fn count_text(count: usize, total: Option<usize>) -> String {
     match total {
         Some(total) => format!("{count} of {total}"),
         None => count.to_string(),
     }
+}
+
+/// What a row says beside its name. In parentheses so it reads as a note on
+/// the name, apart from the sizes in the column at the right.
+pub(crate) fn count_label(count: usize, total: Option<usize>) -> String {
+    format!("({})", count_text(count, total))
 }
 
 /// What a loaded schema or database with nothing in it says in its one row.
@@ -1049,6 +1061,7 @@ fn connection_item(
                 shortcuts,
                 left_out,
                 tables_left_out,
+                category_sizes,
             } = content;
             let mut rows = Rows {
                 profile: connection.id,
@@ -1056,6 +1069,7 @@ fn connection_item(
                 highlights,
                 shortcuts,
                 tables_left_out,
+                category_sizes,
                 folds,
                 filtering: search.filtering,
             };
@@ -1311,6 +1325,7 @@ fn others_items(
                     shortcuts,
                     left_out,
                     tables_left_out,
+                    category_sizes,
                 } = content;
                 let mut rows = Rows {
                     profile,
@@ -1318,6 +1333,7 @@ fn others_items(
                     highlights,
                     shortcuts,
                     tables_left_out,
+                    category_sizes,
                     folds,
                     filtering: search.filtering,
                 };
@@ -1453,6 +1469,7 @@ struct Rows<'a> {
     shortcuts: HashMap<String, Shortcut>,
     /// The relations a table list hid from each schema row, by unscoped row id.
     tables_left_out: HashMap<String, usize>,
+    category_sizes: HashMap<String, u64>,
     folds: &'a HashMap<String, bool>,
     /// There is text typed: every row with rows under it is open.
     filtering: bool,
@@ -1479,6 +1496,9 @@ fn scoped_item(
     );
     if let Some(ranges) = rows.highlights.remove(item.id.as_str()) {
         tree.highlights.insert(id.clone(), ranges);
+    }
+    if let Some(size) = rows.category_sizes.remove(item.id.as_str()) {
+        tree.category_sizes.insert(id.clone(), size);
     }
     let shortcut = rows.shortcuts.remove(item.id.as_str());
     // A folder of shortcuts counts its members even with none; an object and
@@ -2357,6 +2377,27 @@ mod tests {
     }
 
     #[test]
+    fn a_category_keeps_its_size_under_its_scoped_row_and_an_object_has_none() {
+        let sized = |name: &str, size| Relation {
+            size: Some(size),
+            ..relation(name, RelationKind::Table, None)
+        };
+        let tree = built(vec![listed(
+            "a",
+            "a",
+            Content::Loaded(content_of(vec![schema(
+                "main",
+                vec![sized("p", 2_048), sized("q", 1_024)],
+            )])),
+        )]);
+
+        assert_eq!(
+            tree.category_sizes,
+            HashMap::from([(scoped_row("a", None, "category-Tables-main"), 3_072)])
+        );
+    }
+
+    #[test]
     fn a_schema_counts_the_objects_in_its_kinds_and_a_database_its_schemas() {
         let content = || {
             content_of(vec![
@@ -2982,9 +3023,11 @@ mod tests {
 
     #[test]
     fn a_count_reads_shown_of_total_from_counts_alone() {
-        assert_eq!(count_label(4, Some(38)), "4 of 38");
-        assert_eq!(count_label(0, Some(38)), "0 of 38");
-        assert_eq!(count_label(38, None), "38");
+        assert_eq!(count_label(4, Some(38)), "(4 of 38)");
+        assert_eq!(count_label(0, Some(38)), "(0 of 38)");
+        assert_eq!(count_label(38, None), "(38)");
+        assert_eq!(count_text(4, Some(38)), "4 of 38");
+        assert_eq!(count_text(38, None), "38");
 
         let counted = |names: [String; 2]| {
             let listed = Listed {
@@ -3082,7 +3125,7 @@ mod tests {
         assert_eq!(tree.totals.get(&schema_id), Some(&5), "2 of 5");
         assert_eq!(
             count_label(2, tree.totals.get(&schema_id).copied()),
-            "2 of 5"
+            "(2 of 5)"
         );
 
         let unfiltered = build(

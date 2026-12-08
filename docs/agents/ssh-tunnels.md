@@ -240,7 +240,16 @@ opening another socket. Both transport selections must reach the same TLS,
 MongoDB discovery, and ODBC endpoint safety gates. A profile containing both
 is refused, never given precedence silently.
 
-`ssm` invokes the installed CLI with argument vectors and JSON parameters,
+The forwarding itself lives in the
+[`ssm-tunnel`](https://github.com/enkhjile/ssm-tunnel) crate (see its
+README); `db::ssm` is DBDelve's adapter: the saved `SsmTunnel`
+settings, their mapping to `ssm_tunnel::Config`, and errors as `DbError`.
+DBDelve keeps the profile, downgrade protection, the handshake, TLS identity,
+retry scheduling (`db::ssm::cleanup::Manager`) and the notices; the crate
+owns tool discovery, the CLI, readiness, the watchdog, cancellation,
+liveness, diagnostics and termination outcomes.
+
+The crate invokes the installed CLI with argument vectors and JSON parameters,
 using `localPortNumber=0`. The Session Manager plugin prints its assigned port
 after binding `localhost`; that stdout line, not a TCP probe or StartSession
 banner, is the readiness signal. The AWS CLI waits synchronously for its plugin.
@@ -249,17 +258,19 @@ CLI cannot leave a seemingly live tunnel during that wait. Unknown readiness
 output times out. Raw output must never reach logs or errors: a CLI traceback
 can include the plugin's argv and AWS session token.
 
-A re-exec watchdog runs before GPUI starts. Its stdin belongs to the app;
+A re-exec watchdog runs before GPUI starts: `main` calls
+`db::ssm_helper` (`ssm_tunnel::dispatch_watchdog`) first. Its stdin belongs to the app;
 EOF ends the CLI's process group on Unix, or closes its Windows Job Object.
 It clears inherited signal masks on Unix, gives the plugin a brief TERM grace
 period, and kills the whole group afterward. SIGPIPE is ignored so reporting
-child exit cannot interrupt cleanup. Its libtest constructor runs the same
-entry point before the test harness. On Windows the watchdog joins its own
+child exit cannot interrupt cleanup. A libtest constructor in `db::ssm` (and
+in the crate's own tests) runs the same entry point before the test harness.
+`db::spawn` takes `ssm_tunnel::spawn`'s lock, so both spawn under one lock. On Windows the watchdog joins its own
 kill-on-close job before spawning the CLI, so the CLI and plugin inherit job
 membership from birth. Closing the job ends the watchdog as well as its children;
 no spawn-to-assignment window is left in this SSM path.
 
-A `ConnectAttempt` is runtime-only, never serialized. The form's Running test
+A `ConnectAttempt` (`ssm_tunnel::Attempt`) is runtime-only, never serialized. The form's Running test
 and profile's Connecting state own cancellation guards; replacing either
 cancels the old attempt. Completion atomically disarms cancellation so dropping
 the guard cannot close a successful connection. The token travels in SSM's
@@ -269,9 +280,129 @@ Remote termination is best effort with its own three-second budget; local
 teardown never waits for AWS.
 
 SSM cleanup reports a bounded one-time termination result through the runtime
-connection attempt when an explicitly disconnected tunnel is finally dropped.
-Disconnect subscribes before cancelling an in-flight connection too, so a
-session whose ID has not arrived still produces an uncertainty notice.
-The window keeps unconfirmed results separately from other notices;
-profile and region are configured settings, not verified identity. No result
-is persisted, and the local watchdog never waits for the remote request.
+connection attempt when its tunnel is finally dropped. The workspace subscribes
+for each SSM connect and form test, independently of the form and profile
+generation, so cancellation, failure, and reconnect cannot discard the result.
+Background cleanup waits up to one second for a late stdout session ID, ending
+early once both pipes reach EOF; local teardown does not wait for that drain. A
+session whose ID never arrives still produces an uncertainty notice, with one
+exception: a CLI that exited on its own after AWS answered StartSession with an
+error, or for want of credentials, started no session, so nothing is reported
+(the crate's `start_refused`). A CLI that exited without that answer, as when
+the network lost the response, or one stopped on cancel or timeout, still
+reports a missing ID.
+An app-global coordinator retains unresolved results after notification dismissal
+and after the originating window closes. Typed outcomes distinguish authentication,
+permission, transient network/service failures, missing IDs, confirmation, and an
+unknown fallback. Only bounded, recognized CLI diagnostics classify failures;
+raw output is neither displayed nor logged. Success requires a matching SessionId
+in a successful JSON response.
+
+Transient failures get three retries after 2, 5, and 15 seconds; each command has
+a three-second CLI budget, followed by at most one second to drain a watchdog
+that already reported CLI exit. Authentication, permission, and unknown failures
+pause. Manual Retry starts a new bounded cycle, coalescing duplicate requests.
+Stop retrying wakes a scheduled wait; an in-flight command may finish, with
+confirmation taking precedence over the stop. Missing IDs cannot be retried.
+The immutable original CLI/profile/region selection is reused with the normal
+CLI credential provider chain, without storing or exporting credentials.
+
+Dismiss hides the notice but does not stop retries or remove pending cleanup.
+A pending entry and palette command reopen dismissed records. All windows share
+this app-lifetime state. Profile and region are configured settings, not verified
+identity; changes to external AWS configuration can affect later attempts. No
+result is persisted across app exit, separate app processes do not coordinate,
+and neither local teardown nor app exit waits for remote cleanup.
+
+## Proxy
+
+A SOCKS5 or HTTP CONNECT proxy is the third arm of `db::tunnel` beside SSH
+and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
+`Target::takes_proxy`: every server engine and ODBC plugin, not Snowflake
+(its driver dials the account itself) or a file.
+
+- **A loopback forwarder, not a stream handed to each driver.** The proxy
+  listens on `127.0.0.1:0` and relays each accepted socket through the proxy,
+  so every engine that already dials `Tunnel::dial` takes it with no driver
+  work, and every TLS-name decision above holds unchanged. Per-driver streams would mean a connector per driver, and the
+  ODBC bridge, in another process, has none to give.
+- **The database's name goes to the proxy unresolved** (SOCKS5 address type
+  3, or the IP type for a literal; CONNECT's `host:port`, IPv6 bracketed). The
+  host is often resolvable only beyond the proxy, and a lookup here would
+  hand the name to local DNS. A name over 255 bytes, SOCKS5's limit, is
+  refused for HTTP too, so the two kinds take the same profiles.
+- **The protocol code is DBDelve's own**, no crate: RFC 1928 CONNECT with
+  RFC 1929 username and password offered only when a user is set, and
+  CONNECT with Basic. Each is a page of code, where a crate would be another
+  pin to audit for what it resolves locally and how it times out. Every SOCKS reply code
+  is said in words; an HTTP status by its number, except the 407 and 401 of
+  a login. Bytes after CONNECT's header belong to the
+  database and are forwarded, not dropped; a header ended by bare LFs is
+  accepted, as RFC 9112 lets a recipient.
+- **One way in per profile.** `tunnel::selected` refuses any two of SSH, SSM
+  and a proxy rather than picking one. SSH through a proxy is
+  `~/.ssh/config`'s `ProxyCommand` (`nc -X 5 -x proxy:1080 %h %p`), which the
+  system `ssh` already reads. A Postgres `/` Host is refused through a proxy
+  (`ssh_socket_error`): the socket bridge is SSH's. On every engine the form
+  refuses at Save and Test the socket or host list connect would
+  (`proxy::target_error`), as it does for SSM.
+- **The TLS refusals are the tunnels'**, each message naming "a proxy"
+  (`ServerConfig::transport`): MySQL and Redis refuse `verify-full`, MongoDB
+  refuses `verify-ca`, `verify-full`, a seed list and an SRV name; Postgres,
+  SQL Server and ClickHouse keep the real name for TLS. Unlike SSM, MongoDB
+  may use a proxy: its driver redials the forward without asking `dial`, and
+  this forward is a listener in this process that keeps its port until the
+  tunnel drops, which a session manager that can exit is not.
+- **Nothing is sent at open.** A probe would cost a connection to the
+  database. A relay keeps the last handshake failure and `explain` appends
+  it after the driver's error, as ssh's stderr is; a success clears it, so a
+  later error that got through the proxy is not blamed on it. `explain` waits
+  up to 500 ms for a handshake still in flight, because a driver's own
+  timeout can fire before the relay has written why.
+- **8 s to reach the proxy and finish its handshake** (`REACHED_WITHIN`), one
+  deadline over every address the proxy's name resolves to and every read
+  and write, so a proxy trickling bytes cannot hold a connect. Each address
+  gets an even share of what is left (`connect_any`), not all of it: a first
+  address that drops packets, an AAAA record behind a firewall, would
+  otherwise spend the 8 s and leave the working one untried. The lookup
+  itself counts against the deadline but cannot be bounded, so a slow DNS
+  answer can overrun it. The 8 s sits inside
+  the 10 s SQL Server, MongoDB and Redis give a whole connect, so the proxy's
+  reason surfaces before a bare driver timeout. Everything through a proxy
+  gets 8 s to reach it even when a longer `connect_timeout` is set.
+- **The accept loop returns only on drop.** A failed accept or relay thread
+  (out of file descriptors) is recorded for `explain`, waited out and retried,
+  because returning frees the port, and MongoDB redials without asking
+  `dial`. A relay ends both directions when either ends: no database
+  protocol here half-closes, and a proxy holding its side open would keep the
+  other read, and its thread, forever.
+- **Accepted boundaries.** The loopback forward is dialable by any local
+  process, which then reaches that one database through the proxy with the
+  profile's proxy credentials: the boundary `ssh -L` already has. SOCKS5 and
+  Basic credentials cross the network to the proxy in clear; TLS to the proxy
+  itself is the `ponytail:` upgrade, marked in `proxy.rs`.
+- **A proxy's host and port retarget a profile; its user and kind do not**
+  (`ConnectionConfig::reaches`). The forward lands on the same database by
+  the same name whoever logs in to the proxy, so an edit to the login keeps
+  staged edits, as a password edit does.
+- **Stored behind a downgrade guard**: `engine = { proxy = { engine = … } }`
+  (`StoredEngine::Proxy`, `GuardedEngine`, shared with SSM's). Every older
+  build ignores the unknown `proxy` table, so without the guard it would
+  connect straight to the database, past the proxy. The guard is a key no
+  SSM-aware build knows, so those hold a proxied profile back too.
+  `proxy::Proxy` accepts unknown fields, so a future option or kind that an
+  older build must not connect without needs a guard key of its own, not just
+  a field.
+- **The proxy password is a third Keychain secret** (`Secret::ProxyPassword`,
+  `<variant>/proxy-password`), filled at connect and Test only when the proxy
+  has a user (`wants_saved_proxy_password`; `Proxy::validate` refuses a
+  password with none), carried by Duplicate and removed with the profile. An
+  edit that drops the proxy or its user deletes it, once `profiles.toml` is
+  written (`drops_saved_proxy_password`); only a proxy with a user can have
+  one, so no other edit touches the Keychain, which on Linux without a
+  Secret Service fails even a delete of nothing. A delete that fails, or is
+  skipped because that write failed, is not retried by a later save. On macOS the vault is written as version 2 only
+  while it holds a proxy password: a version 1 build refuses an unknown
+  field, and with it every password in the vault, so a downgrade costs
+  nothing until a proxy password exists, and then says why. Deleting the
+  last one, with its profile or as an orphan, writes version 1 again.

@@ -680,6 +680,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             // A URL has nowhere to say it; the form is where it is set.
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -898,14 +899,22 @@ fn socket_path(server: &ServerConfig) -> String {
     )
 }
 
-/// Why `server` cannot be reached over SSH as it says, if it cannot. Asked as
-/// a connection opens, so a profile edited by hand meets it too.
+/// Why `server` cannot be reached over SSH as it says, if it cannot, or a
+/// socket through a proxy, which only SSH can bridge. Asked as a connection
+/// opens, so a profile edited by hand meets it too.
 ///
 /// A Host starting with `/` is the socket directory on the SSH host, libpq's
 /// convention. Postgres offers TLS only over TCP, so a socket cannot honour a
 /// mode that insists on it (AGENTS.md, hard rule 6); SSH is what encrypts
 /// the way there.
 pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
+    if server.proxy.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
+             proxy."
+                .into(),
+        );
+    }
     let ssh_tunnel = server.ssh.as_ref()?;
     if !server.host.starts_with('/') {
         return ssh::run_as_needs_a_socket(ssh_tunnel);
@@ -3393,6 +3402,7 @@ mod tests {
             client_key: None,
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -3440,6 +3450,7 @@ mod tests {
             client_key: None,
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -4826,6 +4837,21 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_directory_through_a_proxy_is_refused() {
+        let server = ServerConfig {
+            host: "/var/run/postgresql".into(),
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            }),
+            ..config()
+        };
+        let error = ssh_socket_error(&server).unwrap();
+        assert!(error.contains("never through a proxy"), "{error}");
+    }
+
+    #[test]
     fn blank_password_is_omitted_not_sent_empty() {
         // An empty `password=''` is not the same as offering no password, and
         // IAM auth relies on the latter.
@@ -4884,6 +4910,7 @@ mod tests {
                     client_key: None,
                     statement_timeout: 0,
                     ssm: None,
+                    proxy: None,
                     ssh: None,
                     schema: None,
                     time_zone: None,
@@ -6647,6 +6674,65 @@ mod tests {
             .expect_err("the statement should be cancelled");
         assert!(error.message.contains("cancel"), "{}", error.message);
         assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    /// The compose database as a proxy beyond this machine reaches it, by its
+    /// service name, which nothing here can resolve.
+    fn live_proxied(proxy: crate::db::proxy::Proxy) -> ServerConfig {
+        ServerConfig {
+            host: "postgres".into(),
+            port: Some(5432),
+            proxy: Some(proxy),
+            ..live_config()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the dev bastion and Postgres configured through dbdelve_SSH_CONFIG and PG*"]
+    fn live_proxy_a_query_and_a_cancel_run_through_socks5() {
+        let socks = crate::db::proxy::live_socks5();
+        let connection =
+            Connection::open(&live_proxied(socks.proxy.clone())).expect("connection should open");
+        let sizes = connection
+            .sizes()
+            .expect("sizes should load through the proxy");
+        assert!(sizes["public"].contains_key("accounts"));
+        let canceller = connection.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            canceller.cancel().expect("the cancel request should send");
+        });
+        let error = connection
+            .query("SELECT pg_sleep(30)", Fetch::default())
+            .expect_err("the statement should be cancelled");
+        assert!(error.message.contains("cancel"), "{}", error.message);
+        assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires the dev HTTP proxy and Postgres configured through dbdelve_HTTP_PROXY_URL and PG*"]
+    fn live_proxy_a_query_runs_through_http_connect() {
+        let connection = Connection::open(&live_proxied(crate::db::proxy::live_http_connect()))
+            .expect("connection should open");
+        let result = connection
+            .query("SELECT 1 AS one", Fetch::default())
+            .expect("query should succeed");
+        assert_eq!(result.rows, vec![vec![Some("1".into())]]);
+    }
+
+    #[test]
+    #[ignore = "requires the dev HTTP proxy and Postgres configured through dbdelve_HTTP_PROXY_URL and PG*"]
+    fn live_proxy_a_wrong_proxy_password_fails_with_the_proxy_s_reason() {
+        let mut proxy = crate::db::proxy::live_http_connect();
+        proxy.password = Some("not the password".into());
+        let said = format!(
+            "\nThe HTTP proxy {}:{} refused the username and password (401).",
+            proxy.host, proxy.port
+        );
+        let Err(error) = Connection::open(&live_proxied(proxy)) else {
+            panic!("a wrong proxy password connected");
+        };
+        assert!(error.message.ends_with(&said), "{}", error.message);
     }
 
     #[test]

@@ -19,7 +19,8 @@ use super::folders::{DragLabel, DragShortcut};
 use super::welcome::{self, Part, Pose};
 use super::*;
 use crate::actions::{ConfirmDialog, NextDialogButton, PreviousDialogButton, TickDialogBox};
-use crate::connection_form::{ConnectionTest, Reported, dialects, suggested_dialect};
+use crate::connection_form::{ConnectionTest, Reported, Transport, dialects, suggested_dialect};
+use crate::db::proxy::ProxyKind;
 use crate::explorer::{
     ExplorerLeaf, FILES_GROUP, FilesOrder, Landing, Member, PINNED_GROUP, Pin, Shortcut,
     ShortcutDatabase, Shortcuts, is_schema_row, landing, relation_copies, saved_query,
@@ -321,6 +322,7 @@ impl Workspace {
                                         if form.srv && form.port.focus_handle(cx).is_focused(window) {
                                             form.needs_focus = Some(form.host.clone());
                                         }
+                                        form.error = None;
                                         form.test = None;
                                         cx.notify();
                                     }
@@ -521,14 +523,21 @@ impl Workspace {
             // Host and Port are the far end of the forward, which is easy to
             // read as this machine's view of the network.
             let socket = form.target().reaches_socket_over_ssh();
-            let hint = if form.ssm {
-                "Connect through an AWS managed instance. Database host and port are as that \
-                 instance sees them. AWS credentials come from the CLI; sign in first when using SSO."
-            } else if form.ssh {
-                "Connect through an SSH host. Database host and port are as the SSH host sees \
-                 them; localhost refers to the SSH host itself."
-            } else {
-                "Connect directly to the database."
+            let hint = match form.transport {
+                Transport::Ssm => {
+                    "Connect through an AWS managed instance. Database host and port are as that \
+                     instance sees them. AWS credentials come from the CLI; sign in first when \
+                     using SSO."
+                }
+                Transport::Ssh => {
+                    "Connect through an SSH host. Database host and port are as the SSH host sees \
+                     them; localhost refers to the SSH host itself."
+                }
+                Transport::Proxy => {
+                    "Connect through a SOCKS5 or HTTP proxy. Database host and port are as the \
+                     proxy sees them, and the host name is resolved by the proxy, not here."
+                }
+                Transport::Direct => "Connect directly to the database.",
             };
             let help = |text: &'static str| {
                 div()
@@ -538,21 +547,16 @@ impl Workspace {
                     .text_color(t.text_muted)
                     .child(text)
             };
-            let selected = if form.ssm {
-                2
-            } else if form.ssh {
-                1
-            } else {
-                0
-            };
-            let choices = ["None", "SSH", "AWS SSM"]
+            let choices = Transport::ALL
                 .into_iter()
                 .enumerate()
-                .filter(|(index, _)| *index != 2 || form.target().takes_ssm_tunnel())
-                .map(|(index, label)| {
-                    ui::segmented_choice(("tunnel-kind", index), label, selected == index, true, t)
+                .filter(|(_, transport)| transport.offered(form.target()))
+                .map(|(index, transport)| {
+                    let label = transport.label();
+                    let selected = form.transport == transport;
+                    ui::segmented_choice(("tunnel-kind", index), label, selected, true, t)
                         .debug_selector(move || {
-                            if index == 1 {
+                            if transport == Transport::Ssh {
                                 "ssh-tunnel".into()
                             } else {
                                 format!("tunnel-kind-{index}")
@@ -560,13 +564,14 @@ impl Workspace {
                         })
                         .on_click(cx.listener(move |workspace, _, _, cx| {
                             if let Some(form) = &mut workspace.form {
-                                form.ssh = index == 1;
-                                form.ssm = index == 2;
+                                form.transport = transport;
+                                form.error = None;
                                 form.test = None;
-                                form.needs_focus = Some(match index {
-                                    1 => form.ssh_host.clone(),
-                                    2 => form.ssm_target.clone(),
-                                    _ => {
+                                form.needs_focus = Some(match transport {
+                                    Transport::Ssh => form.ssh_host.clone(),
+                                    Transport::Ssm => form.ssm_target.clone(),
+                                    Transport::Proxy => form.proxy_host.clone(),
+                                    Transport::Direct => {
                                         if form.target().fields() == Fields::Server {
                                             form.password.clone()
                                         } else {
@@ -591,7 +596,7 @@ impl Workspace {
                     .child(help(hint))
                     .into_any_element(),
             );
-            if form.ssm {
+            if form.transport == Transport::Ssm {
                 if form.ssm_dependencies.is_none() && !form.ssm_checking {
                     let workspace = cx.entity().downgrade();
                     cx.defer(move |cx| {
@@ -679,7 +684,8 @@ impl Workspace {
                             Some(Status::Found(path)) => format!("Detected: {}", path.display()),
                             Some(Status::Missing) => "Not detected".to_owned(),
                             Some(Status::WrongExecutable(_)) => "Wrong executable".to_owned(),
-                            Some(Status::Unavailable(_)) => "Couldn’t run executable".to_owned(),
+                            // Unavailable, and any status a newer ssm-tunnel adds.
+                            Some(_) => "Couldn’t run executable".to_owned(),
                         };
                         let row = row.child(
                             div()
@@ -702,7 +708,7 @@ impl Workspace {
                     security.push(help("Paths are optional. Leave blank to use PATH. After installing, choose the executable here if the desktop app cannot find it.").pt(px(layout::SPACE_MD)).into_any_element());
                 }
             }
-            if form.ssh {
+            if form.transport == Transport::Ssh {
                 let reveal = !cx.reduce_motion();
                 let nested = |id: &'static str,
                               label: &'static str,
@@ -752,6 +758,82 @@ impl Workspace {
                     rows.into_iter()
                         .enumerate()
                         .map(|(index, row)| revealed(row, "ssh-reveal", index, reveal)),
+                );
+            }
+            if form.transport == Transport::Proxy {
+                let kinds = [
+                    (ProxyKind::Socks5, "SOCKS5"),
+                    (ProxyKind::HttpConnect, "HTTP"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (kind, label))| {
+                    ui::segmented_choice(
+                        ("proxy-kind", index),
+                        label,
+                        form.proxy_kind == kind,
+                        true,
+                        t,
+                    )
+                    .debug_selector(move || format!("proxy-kind-{index}"))
+                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                        if let Some(form) = &mut workspace.form {
+                            form.proxy_kind = kind;
+                            form.error = None;
+                            form.test = None;
+                            cx.notify();
+                        }
+                    }))
+                });
+                let nested = |id: &'static str,
+                              label: &'static str,
+                              input: &Entity<InputState>,
+                              control: Input| {
+                    nested_field_row(layout::SPACE_MD, id, label, input, control, t)
+                };
+                // Laid out as the field rows under it, since it has no input
+                // for `nested_field_row` to focus.
+                let kind_row = div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(layout::chrome(layout::FORM_ROW_HEIGHT)))
+                    .px(px(layout::SPACE_LG))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(layout::FORM_LABEL_WIDTH))
+                            .pl(px(layout::SPACE_MD))
+                            .text_color(t.text_muted)
+                            .child("Proxy type"),
+                    )
+                    .child(ui::segmented(t).children(kinds));
+                let rows = [
+                    kind_row,
+                    nested(
+                        "proxy-host",
+                        "Proxy host",
+                        &form.proxy_host,
+                        bare(&form.proxy_host),
+                    )
+                    .child(port_field(&form.proxy_port, t)),
+                    nested(
+                        "proxy-user",
+                        "Proxy user",
+                        &form.proxy_user,
+                        bare(&form.proxy_user),
+                    ),
+                    nested(
+                        "proxy-password",
+                        "Proxy password",
+                        &form.proxy_password,
+                        bare(&form.proxy_password).mask_toggle(),
+                    ),
+                ];
+                let reveal = !cx.reduce_motion();
+                security.extend(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(index, row)| revealed(row, "proxy-reveal", index, reveal)),
                 );
             }
         }
@@ -847,6 +929,7 @@ impl Workspace {
                         if let Some(form) = &mut workspace.form {
                             form.mode = mode;
                             // A pass without the Read-only hold did not test it.
+                            form.error = None;
                             form.test = None;
                             cx.notify();
                         }
@@ -1038,7 +1121,7 @@ impl Workspace {
                                     } else {
                                         t.text_muted
                                     })
-                                    .child(text),
+                                    .children(ui::lines(&text)),
                             )
                     })),
             )
@@ -1142,7 +1225,7 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        if !form.ssm || form.ssm_checking {
+        if form.transport != Transport::Ssm || form.ssm_checking {
             return;
         }
         form.ssm_checking = true;
@@ -1164,7 +1247,7 @@ impl Workspace {
                     if form.ssm_aws_cli != input {
                         return false;
                     }
-                    if !form.ssm
+                    if form.transport != Transport::Ssm
                         || form.ssm_aws_cli.read(cx).value().trim() != paths[0]
                         || form.ssm_plugin.read(cx).value().trim() != paths[1]
                     {
@@ -1225,7 +1308,8 @@ impl Workspace {
                 Some(ToolStatus::Found(_)) => "Found",
                 Some(ToolStatus::Missing) => "Missing",
                 Some(ToolStatus::WrongExecutable(_)) => "Wrong executable",
-                Some(ToolStatus::Unavailable(_)) => "Couldn’t run",
+                // Unavailable, and any status a newer ssm-tunnel adds.
+                Some(_) => "Couldn’t run",
                 None => "Checking…",
             };
             let mut row = div().flex().flex_col().gap(px(layout::SPACE_XS))
@@ -1322,6 +1406,7 @@ impl Workspace {
                     input.update(cx, |input, cx| input.set_value(path, window, cx));
                     form.needs_focus = Some(input);
                     // A pass was for the file that was there before.
+                    form.error = None;
                     form.test = None;
                     cx.notify();
                 }
@@ -1404,11 +1489,11 @@ impl Workspace {
         // itself. A field inside the dialog in front keeps it, but not one in
         // a dialog another has just gone up over, or come down off with the
         // focused button in it.
-        if self.palette.is_none() && (raised || !self.dialog_focus.contains_focused(window, cx)) {
+        if self.palette.is_none() && (raised || !self.dialogs_hold_keyboard(window, cx)) {
             self.dialog_focus.focus(window, cx);
         }
         Some(
-            div()
+            Self::dialog_steps(div(), cx)
                 .absolute()
                 .inset_0()
                 .track_focus(&self.dialog_focus)
@@ -1421,14 +1506,6 @@ impl Workspace {
                         true => workspace.confirm_dialog(&ConfirmDialog, window, cx),
                         false => cx.propagate(),
                     }
-                }))
-                .on_action(
-                    cx.listener(|workspace, _: &PreviousDialogButton, window, cx| {
-                        workspace.step_dialog_button(true, window, cx);
-                    }),
-                )
-                .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
-                    workspace.step_dialog_button(false, window, cx);
                 }))
                 .children(dialogs)
                 .into_any_element(),
@@ -1526,6 +1603,26 @@ impl Workspace {
         }
     }
 
+    /// Whether the keyboard is somewhere the dialogs' Tab order reaches: in
+    /// the dialogs, or in a cleanup notice shown above them.
+    fn dialogs_hold_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.dialog_focus.contains_focused(window, cx)
+            || self.cleanup_focus.contains_focused(window, cx)
+    }
+
+    /// `tab` and `shift-tab` through the dialogs, on anything in their Tab order.
+    pub(super) fn dialog_steps(element: Div, cx: &mut Context<Self>) -> Div {
+        element
+            .on_action(
+                cx.listener(|workspace, _: &PreviousDialogButton, window, cx| {
+                    workspace.step_dialog_button(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
+                workspace.step_dialog_button(false, window, cx)
+            }))
+    }
+
     fn step_dialog_button(&mut self, leftward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_in_front.get() == Some("role-form") {
             self.step_role_form(leftward, window, cx);
@@ -1565,7 +1662,7 @@ impl Workspace {
                 false => window.focus_next(cx),
             }
             let focused = window.focused(cx);
-            let landed = self.dialog_focus.contains_focused(window, cx)
+            let landed = self.dialogs_hold_keyboard(window, cx)
                 && !passed_over
                     .iter()
                     .any(|handle| handle.contains_focused(window, cx));
@@ -3516,6 +3613,7 @@ impl Workspace {
         let leaves = profile.session.explorer_leaves.clone();
         let highlights = profile.session.explorer_highlights.clone();
         let shortcuts = profile.session.explorer_shortcuts.clone();
+        let category_sizes = profile.session.explorer_category_sizes.clone();
         let menu_shortcuts = shortcuts.clone();
         let profile_id = profile.id.clone();
         let menu_leaves = leaves.clone();
@@ -3733,7 +3831,8 @@ impl Workspace {
                                 })
                                 .when_some(
                                     crate::sidebar::shown_size(
-                                        leaf.and_then(|leaf| leaf.size),
+                                        leaf.and_then(|leaf| leaf.size)
+                                            .or_else(|| category_sizes.get(id).copied()),
                                         show_sizes,
                                     ),
                                     |row, size| {
@@ -5063,10 +5162,10 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             if fields == Fields::Server && form.shows_client_certificate() {
                 shown.extend([&form.client_certificate, &form.client_key]);
             }
-            if form.ssh {
+            if form.transport == Transport::Ssh {
                 shown.push(&form.ssh_identity_file);
             }
-            if form.ssm && form.ssm_advanced {
+            if form.transport == Transport::Ssm && form.ssm_advanced {
                 shown.extend([&form.ssm_aws_cli, &form.ssm_plugin]);
             }
             shown
@@ -5142,10 +5241,10 @@ fn footer_status(
     test: Option<&ConnectionTest>,
 ) -> Option<(Status, String)> {
     if let Some((status, message)) = notice {
-        return Some((*status, one_line(message)));
+        return Some((*status, message.clone()));
     }
     match (error, test) {
-        (Some(error), _) => Some((Status::Failed, one_line(error))),
+        (Some(error), _) => Some((Status::Failed, error.clone())),
         (None, Some(ConnectionTest::Running(_, _))) => {
             Some((Status::Connecting, "Testing connection…".to_string()))
         }
@@ -5155,7 +5254,7 @@ fn footer_status(
                 .as_ref()
                 .map_or_else(|| "Connection succeeded.".to_string(), Reported::sentence),
         )),
-        (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, one_line(message))),
+        (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, message.clone())),
         (None, None) => None,
     }
 }
@@ -5201,6 +5300,18 @@ mod tests {
         assert_eq!(
             footer_status(None, None, Some(&failed)),
             Some((Status::Failed, "timed out".into()))
+        );
+    }
+
+    #[test]
+    fn a_tunnels_reason_keeps_its_own_line_in_the_footer() {
+        // The shape `proxy::Tunnel::explain` and `ssh::Tunnel::explain` build.
+        let message = "Connection reset by peer (os error 54)\n\
+                       The HTTP proxy 127.0.0.1:58888 refused the username and password (401).";
+        let failed = ConnectionTest::Failed(message.into());
+        assert_eq!(
+            footer_status(None, None, Some(&failed)),
+            Some((Status::Failed, message.into()))
         );
     }
 }

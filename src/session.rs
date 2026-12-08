@@ -97,7 +97,6 @@ pub(crate) struct Profile {
     pub(crate) confirmed_stale: bool,
     pub(crate) generation: u64,
     pub(crate) state: ProfileState,
-    pub(crate) cleanup_attempt: Option<crate::db::ConnectAttempt>,
     /// Whether the server is known to hold this connection as `mode` says
     /// (`Connection::set_read_only`): set when a connect lands, which fails
     /// rather than open unheld, and by the latest hold `set_mode` sent, once
@@ -1147,6 +1146,7 @@ impl Profile {
             // profile written by an older build still loads with its buffer.
             open_query: None,
             ssm: self.config.ssm().cloned(),
+            proxy: self.config.proxy().cloned(),
             open_rows: self.open_rows.iter().take(OPEN_ROWS_CAP).cloned().collect(),
             selected_rows: self
                 .selected_rows
@@ -1303,6 +1303,9 @@ pub(crate) struct Session {
     /// [`crate::explorer::ExplorerTree::highlights`] built them.
     pub(crate) explorer_highlights: Arc<HashMap<String, Vec<Range<usize>>>>,
     pub(crate) explorer_shortcuts: Arc<HashMap<String, Shortcut>>,
+    /// What each category row's objects add up to on disk, by tree item id,
+    /// as [`crate::explorer::ExplorerTree::category_sizes`] built them.
+    pub(crate) explorer_category_sizes: Arc<HashMap<String, u64>>,
     /// `cmd+enter` reaches the workspace only through the focused element's
     /// dispatch path, so an unfocused editor makes the primary keystroke dead.
     pub(crate) editor_needs_focus: bool,
@@ -1929,6 +1932,7 @@ impl Session {
             explorer_leaves: Arc::new(HashMap::new()),
             explorer_highlights: Arc::new(HashMap::new()),
             explorer_shortcuts: Arc::new(HashMap::new()),
+            explorer_category_sizes: Arc::new(HashMap::new()),
             editor_needs_focus: true,
             saved_queries,
             query_directory,

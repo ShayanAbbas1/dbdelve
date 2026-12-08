@@ -112,6 +112,7 @@ enum SettingId {
     RowLimit,
     DefaultSorting,
     DefaultEditMode,
+    ShowColumnTypes,
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
@@ -128,6 +129,7 @@ enum SettingId {
     SidebarDensity,
     SidebarShowHost,
     SidebarShowSizes,
+    SidebarShowCounts,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
@@ -197,6 +199,14 @@ fn setting_rows() -> Vec<SettingRow> {
              left or saved, with no dialog. Tabs already open keep theirs; \
              each can be switched from its status bar.",
             &["edit", "row", "draft", "classic", "save"],
+        ),
+        row(
+            SettingId::ShowColumnTypes,
+            SettingsTab::General,
+            "Results",
+            "Show column types",
+            "Column headers show each column's type beside its name.",
+            &["data type", "header", "grid", "label", "hide"],
         ),
         row(
             SettingId::QualifyCompletions,
@@ -293,6 +303,16 @@ fn setting_rows() -> Vec<SettingRow> {
              for the connection in front. Off, DBDelve does not read sizes at \
              all.",
             &["sidebar", "tree", "bytes", "disk", "statistics"],
+        ),
+        row(
+            SettingId::SidebarShowCounts,
+            SettingsTab::General,
+            "Sidebar",
+            "Show counts",
+            "Rows in the connections tree show how many items they hold, in \
+             parentheses after the name, as (3 of 10) where a filter hides \
+             some.",
+            &["sidebar", "tree", "number", "total", "filter"],
         ),
         row(
             SettingId::CheckForUpdates,
@@ -975,6 +995,12 @@ fn render_control(
                 }))
                 .into_any_element()
         }
+        SettingId::ShowColumnTypes => switch("show-column-types", settings.show_column_types, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_column_types;
+                workspace.set_show_column_types(show, cx);
+            }))
+            .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let alias = !workspace.settings.alias_completions;
@@ -1058,6 +1084,12 @@ fn render_control(
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let show = !workspace.settings.show_sizes;
                 workspace.set_show_sizes(show, cx);
+            }))
+            .into_any_element(),
+        SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_counts;
+                workspace.set_show_counts(show, cx);
             }))
             .into_any_element(),
         SettingId::MatchSystemAppearance => switch(
@@ -1331,6 +1363,14 @@ mod tests {
         assert!(found("density").contains(&SettingId::SidebarDensity));
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
+        assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+    }
+
+    #[test]
+    fn the_column_types_setting_is_found_by_its_words() {
+        for word in ["types", "data type", "header"] {
+            assert!(found(word).contains(&SettingId::ShowColumnTypes), "{word}");
+        }
     }
 
     #[test]
@@ -1406,7 +1446,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 23);
+        assert_eq!(found("!keyboard").len(), 25);
     }
 
     #[test]

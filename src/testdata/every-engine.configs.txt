@@ -16,6 +16,7 @@ legacy Postgres(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -59,6 +60,7 @@ pg Postgres(
                 },
             ),
             ssm: None,
+            proxy: None,
             schema: Some(
                 "billing",
             ),
@@ -87,6 +89,7 @@ alias Postgres(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -116,6 +119,7 @@ mysql MySql(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -141,6 +145,7 @@ maria MariaDb(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -203,6 +208,7 @@ mssql SqlServer(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: Some(
             "dbo",
         ),
@@ -229,6 +235,7 @@ mongo MongoDb(
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -260,6 +267,7 @@ redis Redis(
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -296,6 +304,39 @@ clk ClickHouse(
             },
         ),
         ssm: None,
+        proxy: None,
+        schema: None,
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
+    },
+)
+proxied MySql(
+    ServerConfig {
+        host: "db.internal",
+        port: Some(
+            3306,
+        ),
+        database: "app",
+        user: "app",
+        password: "",
+        password_command: None,
+        sslmode: Prefer,
+        root_certificate: None,
+        statement_timeout: 0,
+        ssh: None,
+        ssm: None,
+        proxy: Some(
+            Proxy {
+                kind: HttpConnect,
+                host: "proxy.example.test",
+                port: 3128,
+                user: "relay",
+                ..
+            },
+        ),
         schema: None,
         time_zone: None,
         properties: Properties {
