@@ -1232,7 +1232,7 @@ impl ConnectionForm {
         let (client_certificate, client_key) = if self.shows_client_certificate() {
             let path =
                 |input: &Entity<InputState>| Some(read(input)).filter(|path| !path.is_empty());
-            client_identity(
+            typed_client_identity(
                 path(&self.client_certificate),
                 path(&self.client_key),
                 service.is_some(),
@@ -1425,7 +1425,7 @@ pub(crate) fn consults_root_certificate(mode: SslMode, service: Option<&str>) ->
 /// The client certificate and key as typed: both or neither, except beside a
 /// service, which may supply the other half; the connector checks the pair
 /// the service leaves.
-fn client_identity(
+fn typed_client_identity(
     certificate: Option<String>,
     key: Option<String>,
     beside_a_service: bool,
@@ -2945,7 +2945,7 @@ mod tests {
     #[test]
     fn half_a_client_certificate_is_kept_only_beside_a_service_that_may_finish_it() {
         let half = |certificate: Option<&str>, key: Option<&str>, service| {
-            client_identity(certificate.map(Into::into), key.map(Into::into), service)
+            typed_client_identity(certificate.map(Into::into), key.map(Into::into), service)
         };
         assert!(half(Some("/c.pem"), None, false).is_err());
         assert!(half(None, Some("/k.pem"), false).is_err());
