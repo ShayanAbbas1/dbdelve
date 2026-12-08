@@ -288,9 +288,12 @@ fn main() {
                     }
                 });
             });
-            cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
-            cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
-            cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
+            // GPUI's Windows backend panics on hiding other apps.
+            if cfg!(target_os = "macos") {
+                cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
+                cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
+                cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
+            }
             cx.set_menus(app_menus(false));
 
             // The platform titlebar is kept only for its window buttons on macOS:
