@@ -484,6 +484,48 @@ mod tests {
     }
 
     #[test]
+    fn a_client_certificate_is_presented_only_with_its_own_key() {
+        const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIBVzCB/qADAgECAhQrT44QBy87Bbe1WR3cR2nJLEr2rTAKBggqhkjOPQQDAjAR
+MQ8wDQYDVQQDDAZjbGllbnQwIBcNMjYxMjA4MTAzNTU5WhgPMjEyNjExMTQxMDM1
+NTlaMBExDzANBgNVBAMMBmNsaWVudDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BDqINV/CFHEQrTNRLM2MW0Yk02pbVblUO9AzrRT/AV8bIAA6fOoMGnA8cDhgk5Ld
+hD7I5KMAIgKTJZHYOXyIGjejMjAwMB0GA1UdDgQWBBQ4jxY5jxvzfWtheImfSsoo
+46M+AzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQCaZDs8nsOx
+iXomBQV+oYFrKN70uu0PRbqHVWhkyOgKJAIgUfEHq4TqRSckQwwGE8bjWvhNu0iR
+BDphksAHuYhbqMw=
+-----END CERTIFICATE-----
+";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGoHPygQJihQ5VFbJ
+W7YzmS1j0f60UfOtiFy59RyPs5ehRANCAAQ6iDVfwhRxEK0zUSzNjFtGJNNqW1W5
+VDvQM60U/wFfGyAAOnzqDBpwPHA4YJOS3YQ+yOSjACICkyWR2Dl8iBo3
+-----END PRIVATE KEY-----
+";
+        const OTHER_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6SAlSTuyZLyl1wMQ
+ps1wQMi3YQe2tKdPjhoMHNIyrdChRANCAASGhwdJD+Sn4H3Q7wTtijWCSao7+KsM
+793yy9hxrvyDWMxwdGItWiX/X7emdq4LZrCr8NWFUGQgXVSMH1YJyDj/
+-----END PRIVATE KEY-----
+";
+        let file = |name: &str, contents: &str| {
+            let path =
+                std::env::temp_dir().join(format!("dbdelve-tls-{}-{name}.pem", std::process::id()));
+            std::fs::write(&path, contents).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let certificate = file("client", CERTIFICATE);
+        let presented = |key: &str| {
+            connector(SslMode::Require, None, Some(&certificate), Some(key)).map(|c| c.is_some())
+        };
+        assert_eq!(presented(&file("key", KEY)), Ok(true));
+        assert!(
+            presented(&file("other-key", OTHER_KEY))
+                .is_err_and(|error| error.contains("cannot be used"))
+        );
+    }
+
+    #[test]
     fn a_client_certificate_comes_with_its_key_and_never_goes_unsent() {
         let half = |certificate, key| connector(SslMode::Require, None, certificate, key).err();
         assert!(half(Some("/c.pem"), None).unwrap().contains("private key"));
