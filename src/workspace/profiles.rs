@@ -3941,6 +3941,7 @@ impl Workspace {
             profile.session.explorer_leaves = Arc::new(explorer.leaves);
             profile.session.explorer_highlights = Arc::new(explorer.highlights);
             profile.session.explorer_shortcuts = shortcuts.clone();
+            profile.session.explorer_category_sizes = Arc::new(explorer.category_sizes);
         }
         tree.update(cx, |tree, cx| {
             tree.set_items(items, cx);

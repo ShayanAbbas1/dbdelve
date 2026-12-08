@@ -121,6 +121,8 @@ pub(crate) struct ConnectionsSidebar {
     pub(crate) unsearched: usize,
     /// How many each count is of, where a filter left some out.
     pub(crate) totals: Arc<HashMap<String, usize>>,
+    /// What each category row's objects add up to on disk, by row id.
+    pub(crate) category_sizes: Arc<HashMap<String, u64>>,
     /// What the tree is narrowed by.
     pub(crate) filter: Entity<InputState>,
     /// The folds the tree had when the first key was typed, which come back
@@ -174,6 +176,7 @@ impl ConnectionsSidebar {
             counts: Arc::default(),
             unsearched: 0,
             totals: Arc::default(),
+            category_sizes: Arc::default(),
             filter,
             folds_before_filter: None,
             selection: Selection::default(),
@@ -375,6 +378,7 @@ impl Workspace {
         self.connections.counts = Arc::new(built.counts);
         self.connections.unsearched = built.unsearched;
         self.connections.totals = Arc::new(built.totals);
+        self.connections.category_sizes = Arc::new(built.category_sizes);
         // When the row the tree had is gone, one of the rows still selected
         // is where it goes, so the selection is not left with none of its own.
         let kept = self
@@ -939,6 +943,7 @@ impl Workspace {
         let shortcuts = self.connections.shortcuts.clone();
         let counts = self.connections.counts.clone();
         let totals = self.connections.totals.clone();
+        let category_sizes = self.connections.category_sizes.clone();
         // What each connection's rows are drawn in, by profile id: its logo
         // and the dialect its saved queries are written in.
         let targets: HashMap<String, (&'static str, Syntax, Levels)> = self
@@ -1256,7 +1261,11 @@ impl Workspace {
                             )
                         })
                         .when_some(
-                            shown_size(leaf.and_then(|leaf| leaf.size), show_sizes),
+                            shown_size(
+                                leaf.and_then(|leaf| leaf.size)
+                                    .or_else(|| category_sizes.get(id).copied()),
+                                show_sizes,
+                            ),
                             |row, size| {
                                 row.child(
                                     div()

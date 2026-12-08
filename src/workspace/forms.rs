@@ -3591,6 +3591,7 @@ impl Workspace {
         let leaves = profile.session.explorer_leaves.clone();
         let highlights = profile.session.explorer_highlights.clone();
         let shortcuts = profile.session.explorer_shortcuts.clone();
+        let category_sizes = profile.session.explorer_category_sizes.clone();
         let menu_shortcuts = shortcuts.clone();
         let profile_id = profile.id.clone();
         let menu_leaves = leaves.clone();
@@ -3808,7 +3809,8 @@ impl Workspace {
                                 })
                                 .when_some(
                                     crate::sidebar::shown_size(
-                                        leaf.and_then(|leaf| leaf.size),
+                                        leaf.and_then(|leaf| leaf.size)
+                                            .or_else(|| category_sizes.get(id).copied()),
                                         show_sizes,
                                     ),
                                     |row, size| {

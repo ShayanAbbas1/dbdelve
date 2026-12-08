@@ -123,7 +123,7 @@ its row exactly (its indent step is 12 px, Compact's, but not its height). Show 
 draws no size in either tree and means no read: `load_sizes` and the database
 sizes step return before sending `sizes()`, and turning it on again reads every
 connected profile and loaded database (`sidebar::shown_size` decides the slot;
-the agent's own catalog read is not part of it).
+the agent's own catalog read is not part of it). A relation category header (Tables, Partitioned Tables, Materialized Views) shows the total of its direct rows' known sizes; it follows the filter, is computed in the model (`total_size` in `explorer.rs`) and is hidden by the same `shown_size` gate.
 
 ## The Users and roles tab
 

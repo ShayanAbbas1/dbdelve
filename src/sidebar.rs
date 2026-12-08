@@ -331,6 +331,9 @@ pub(crate) fn schema_row_is_a_database(levels: Levels) -> bool {
 pub(crate) const LOADING: &str = "Loading…";
 
 /// How much of a connection is known.
+// Built for one rebuild and taken apart by it, and nearly always `Loaded`:
+// boxing would only add an allocation per listed connection.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Content {
     /// Never asked to load: it connects when first expanded.
     Unloaded,
@@ -811,6 +814,9 @@ pub(crate) struct SidebarTree {
     /// only when something was left out and no search text is typed. A row
     /// without one draws its bare count.
     pub(crate) totals: HashMap<String, usize>,
+    /// What each category row's objects add up to on disk, as
+    /// [`ExplorerTree::category_sizes`] has them, by row id.
+    pub(crate) category_sizes: HashMap<String, u64>,
     /// The connection and database rows built folded because nothing had
     /// loaded under them. Their closed state is the build's, not a fold anyone
     /// chose, so a stored open row is not overruled by it.
@@ -1049,6 +1055,7 @@ fn connection_item(
                 shortcuts,
                 left_out,
                 tables_left_out,
+                category_sizes,
             } = content;
             let mut rows = Rows {
                 profile: connection.id,
@@ -1056,6 +1063,7 @@ fn connection_item(
                 highlights,
                 shortcuts,
                 tables_left_out,
+                category_sizes,
                 folds,
                 filtering: search.filtering,
             };
@@ -1311,6 +1319,7 @@ fn others_items(
                     shortcuts,
                     left_out,
                     tables_left_out,
+                    category_sizes,
                 } = content;
                 let mut rows = Rows {
                     profile,
@@ -1318,6 +1327,7 @@ fn others_items(
                     highlights,
                     shortcuts,
                     tables_left_out,
+                    category_sizes,
                     folds,
                     filtering: search.filtering,
                 };
@@ -1453,6 +1463,7 @@ struct Rows<'a> {
     shortcuts: HashMap<String, Shortcut>,
     /// The relations a table list hid from each schema row, by unscoped row id.
     tables_left_out: HashMap<String, usize>,
+    category_sizes: HashMap<String, u64>,
     folds: &'a HashMap<String, bool>,
     /// There is text typed: every row with rows under it is open.
     filtering: bool,
@@ -1479,6 +1490,9 @@ fn scoped_item(
     );
     if let Some(ranges) = rows.highlights.remove(item.id.as_str()) {
         tree.highlights.insert(id.clone(), ranges);
+    }
+    if let Some(size) = rows.category_sizes.remove(item.id.as_str()) {
+        tree.category_sizes.insert(id.clone(), size);
     }
     let shortcut = rows.shortcuts.remove(item.id.as_str());
     // A folder of shortcuts counts its members even with none; an object and
@@ -2354,6 +2368,27 @@ mod tests {
         // A parent is one row, however many partitions it holds.
         let p = scoped_row("a", None, &explorer::relation_row("main", "p"));
         assert_eq!(count_of(&tree, &p), None);
+    }
+
+    #[test]
+    fn a_category_keeps_its_size_under_its_scoped_row_and_an_object_has_none() {
+        let sized = |name: &str, size| Relation {
+            size: Some(size),
+            ..relation(name, RelationKind::Table, None)
+        };
+        let tree = built(vec![listed(
+            "a",
+            "a",
+            Content::Loaded(content_of(vec![schema(
+                "main",
+                vec![sized("p", 2_048), sized("q", 1_024)],
+            )])),
+        )]);
+
+        assert_eq!(
+            tree.category_sizes,
+            HashMap::from([(scoped_row("a", None, "category-Tables-main"), 3_072)])
+        );
     }
 
     #[test]

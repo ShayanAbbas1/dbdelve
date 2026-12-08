@@ -2,7 +2,7 @@
 //! `profiles.toml`, typed into, run from the keyboard. GPUI's test platform
 //! has no screen, so these run headless in CI like any other test.
 
-use std::{borrow::Cow, cell::RefCell, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui::{
     App, AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext, Window,
@@ -15349,6 +15349,53 @@ fn with_sizes_off_no_size_read_starts(cx: &mut TestAppContext) {
             2,
             "one for the connection and one for the loaded database"
         );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_tables_category_carries_its_total_size_to_both_sidebars(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            // Off so a real size read cannot overwrite the injected sizes.
+            "sidebar_show_sizes = false",
+            "",
+            "CREATE TABLE t (id INTEGER); CREATE TABLE w (id INTEGER); CREATE VIEW v AS SELECT 1;",
+            "",
+        );
+        // DuckDB reports no sizes, so the catalog is given some as a size
+        // read would.
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().expect("the connection is in front");
+            let id = profile.id.clone();
+            let CatalogState::Loaded(catalog, _) = &mut profile.catalog else {
+                panic!("the catalog has loaded");
+            };
+            for relation in &mut catalog.schemas[0].relations {
+                relation.size = (relation.name != "v").then_some(1_536);
+            }
+            workspace.refresh_explorer(&id, cx);
+        });
+        settle(cx);
+
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().expect("the connection is in front");
+            let database = profile
+                .active_database()
+                .expect("the connection names its database");
+            assert_eq!(
+                *profile.session.explorer_category_sizes,
+                HashMap::from([("category-Tables-main".to_string(), 3_072)])
+            );
+            assert_eq!(
+                *workspace.connections.category_sizes,
+                HashMap::from([(
+                    scoped_row("e2e", Some(&database), "category-Tables-main"),
+                    3_072
+                )])
+            );
+        });
         quit(workspace, cx);
     });
 }
