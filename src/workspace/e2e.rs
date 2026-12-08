@@ -6509,6 +6509,35 @@ fn an_existing_cmd_m_binding_can_be_recaptured_in_settings(cx: &mut TestAppConte
     });
 }
 
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_saved_cmd_h_binding_runs_instead_of_hiding_the_app(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "[settings.custom_keybindings]\nrun_query = \"cmd-h\"",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        front_saved_sqlite(&workspace, cx);
+        // `main` registers the real handler. Without one, GPUI would fall
+        // through to the next binding for the chord and hide nothing.
+        let hidden = Rc::new(std::cell::Cell::new(false));
+        cx.update(|_, cx| {
+            let hidden = hidden.clone();
+            cx.on_action(move |_: &crate::actions::Hide, _| hidden.set(true));
+        });
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("cmd-h");
+        settle(cx);
+        assert!(!hidden.get());
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Complete { .. }));
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_selection_failing_part_way_says_what_it_already_committed(cx: &mut TestAppContext) {
     store::tests::with_home(|| {

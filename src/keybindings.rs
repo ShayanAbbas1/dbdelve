@@ -32,21 +32,21 @@ use crate::{
         DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious, DiagramFocusDown,
         DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits, Disconnect, EditCell,
         ExpandAllSchemas, ExplainQuery, FindInDiagram, FocusSidebar, FollowForeignKey, FormatQuery,
-        FuzzyOpen, GoToColumn, HideColumn, ImportConnections, ImportRows, ImportRowsFromClipboard,
-        Minimize, MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow,
-        NextDialogButton, NextEdit, NextPage, NextProfile, NextResult, NextTab,
+        FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, ImportConnections, ImportRows,
+        ImportRowsFromClipboard, Minimize, MoveTabLeft, MoveTabRight, NewConnection, NewProject,
+        NewQuery, NewRow, NextDialogButton, NextEdit, NextPage, NextProfile, NextResult, NextTab,
         OpenDiagramStructure, OpenDiagramTable, OpenLogsFolder, OpenSettings, OpenSidebarItem,
         OpenSqlFiles, PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope,
         PalettePrevious, PalettePreviousScope, PaletteRowActions, PaletteScopeLeft,
         PaletteScopeRight, PreviousDialogButton, PreviousEdit, PreviousPage, PreviousProfile,
         PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation, ResetConfirmations,
         ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything,
-        SelectDatabase, SelectTheme, SetDefault, SetEmpty, SetMode, SetNull, ShowAllColumns,
-        ShowEditor, ShowMessages, ShowReferences, SortActiveColumn, SubmitConnection,
-        SwitchConnection, TickDialogBox, ToggleAutoCommit, ToggleComment, ToggleNextJoin,
-        TogglePinColumn, ToggleResults, ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel,
-        ToggleSidebar, ToggleStructure, UsersListFirst, UsersListLast, UsersListNext,
-        UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
+        SelectDatabase, SelectTheme, SetDefault, SetEmpty, SetMode, SetNull, ShowAll,
+        ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
+        SubmitConnection, SwitchConnection, TickDialogBox, ToggleAutoCommit, ToggleComment,
+        ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleResultsFocus, ToggleRowEdit,
+        ToggleRowPanel, ToggleSidebar, ToggleStructure, UsersListFirst, UsersListLast,
+        UsersListNext, UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
     },
     db::ExplainMode,
     export::RowsAs,
@@ -251,8 +251,14 @@ registry! {
     ("open_sidebar_item", "Sidebar: Open Selected", Some("Explorer"), ["enter"], OpenSidebarItem),
     ("quit", "Quit dbdelve", None, ["secondary-q"], Quit),
     // AppKit only wires Window > Minimize through the application menu on
-    // macOS. Its default is omitted when a configured binding already owns it.
+    // macOS. Like every `@macos` default, it is omitted when a configured
+    // binding already owns its chord (`chords_for`).
     ("minimize", "Minimize Window", None, ["cmd-m"], @macos, Minimize),
+    // The application menu's Hide items, which AppKit gives every app but
+    // GPUI does not: without them `cmd-h` does nothing.
+    ("hide", "Hide DBDelve", None, ["cmd-h"], @macos, Hide),
+    ("hide_others", "Hide Others", None, ["alt-cmd-h"], @macos, HideOthers),
+    ("show_all", "Show All", None, [], @macos, ShowAll),
     // macOS's own stop chord. Unscoped, so it beats the input's `cmd-.` code
     // actions, which no editor here offers.
     ("cancel_query", "Cancel Query", None, ["secondary-."], CancelQuery),
@@ -381,14 +387,17 @@ fn same_chord(a: &str, b: &str) -> bool {
 }
 
 /// The chords currently in force for `spec`: its override if it has one,
-/// its shipped defaults otherwise.
+/// its shipped defaults otherwise, except that a macOS-only default is
+/// dropped while another action's override starts with it.
 pub(crate) fn chords_for<'a>(
     spec: &'a KeybindingSpec,
     overrides: &'a HashMap<String, String>,
 ) -> Vec<&'a str> {
     match overrides.get(spec.id) {
         Some(chord) if is_parseable(chord) => vec![chord.as_str()],
-        _ if spec.id == "minimize"
+        // These defaults copy AppKit's and arrived after users could bind the
+        // same chords, so a user's binding keeps the chord.
+        _ if spec.macos_only
             && available_registry().any(|other| {
                 other.id != spec.id
                     && overrides.get(other.id).is_some_and(|chord| {
@@ -522,57 +531,66 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn configured_cmd_m_override_keeps_its_chord_until_removed() {
-        let minimize = available_registry()
-            .find(|spec| spec.id == "minimize")
-            .unwrap();
-        for chord in ["cmd-m", "secondary-m"] {
-            let mut overrides = HashMap::from([("run_query".to_string(), chord.to_string())]);
-            let keymap = gpui::Keymap::new(build_bindings(&overrides));
-            let (bindings, _) =
-                keymap.bindings_for_input(&[Keystroke::parse("cmd-m").unwrap()], &[]);
-            assert!(bindings[0].action().partial_eq(&RunQuery));
-            assert!(chords_for(minimize, &overrides).is_empty());
-            assert_eq!(conflict("cmd-m", None, "run_query", &overrides), None);
-            assert_eq!(
-                conflict("cmd-m", None, "new_query", &overrides),
-                Some("Run Query")
-            );
+    fn configured_macos_default_override_keeps_its_chord_until_removed() {
+        let cases: [(&str, &str, &str, &dyn gpui::Action); 3] = [
+            ("minimize", "Minimize Window", "m", &Minimize),
+            ("hide", "Hide DBDelve", "h", &Hide),
+            ("hide_others", "Hide Others", "alt-h", &HideOthers),
+        ];
+        for (id, label, key, action) in cases {
+            let spec = available_registry().find(|spec| spec.id == id).unwrap();
+            let native = format!("cmd-{key}");
+            for chord in [native.clone(), format!("secondary-{key}")] {
+                let mut overrides = HashMap::from([("run_query".to_string(), chord.clone())]);
+                let keymap = gpui::Keymap::new(build_bindings(&overrides));
+                let (bindings, _) =
+                    keymap.bindings_for_input(&[Keystroke::parse(&native).unwrap()], &[]);
+                assert!(bindings[0].action().partial_eq(&RunQuery), "{chord}");
+                assert!(chords_for(spec, &overrides).is_empty(), "{chord}");
+                assert_eq!(conflict(&native, None, "run_query", &overrides), None);
+                assert_eq!(
+                    conflict(&native, None, "new_query", &overrides),
+                    Some("Run Query")
+                );
 
-            overrides.remove("run_query");
-            let keymap = gpui::Keymap::new(build_bindings(&overrides));
-            let (bindings, _) =
-                keymap.bindings_for_input(&[Keystroke::parse("cmd-m").unwrap()], &[]);
-            assert!(bindings[0].action().partial_eq(&Minimize));
-            assert_eq!(chords_for(minimize, &overrides), vec!["cmd-m"]);
-            assert_eq!(
-                conflict("secondary-m", None, "run_query", &overrides),
-                Some("Minimize Window")
-            );
+                overrides.remove("run_query");
+                let keymap = gpui::Keymap::new(build_bindings(&overrides));
+                let (bindings, _) =
+                    keymap.bindings_for_input(&[Keystroke::parse(&native).unwrap()], &[]);
+                assert!(bindings[0].action().partial_eq(action), "{chord}");
+                assert_eq!(chords_for(spec, &overrides), spec.defaults.to_vec());
+                assert_eq!(conflict(&chord, None, "run_query", &overrides), Some(label));
+            }
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn cmd_m_prefix_yields_only_to_valid_multistroke_overrides() {
-        let first = Keystroke::parse("cmd-m").unwrap();
-        for chord in ["cmd-m k", "secondary-m k"] {
-            let overrides = HashMap::from([("run_query".to_string(), chord.to_string())]);
-            let keymap = gpui::Keymap::new(build_bindings(&overrides));
-            let (bindings, pending) = keymap.bindings_for_input(std::slice::from_ref(&first), &[]);
-            assert!(pending);
-            assert!(bindings.is_empty());
-            let (bindings, pending) =
-                keymap.bindings_for_input(&[first.clone(), Keystroke::parse("k").unwrap()], &[]);
-            assert!(!pending);
-            assert!(bindings[0].action().partial_eq(&RunQuery));
-        }
+    fn macos_default_prefix_yields_only_to_valid_multistroke_overrides() {
+        let cases: [(&str, &dyn gpui::Action); 3] =
+            [("m", &Minimize), ("h", &Hide), ("alt-h", &HideOthers)];
+        for (key, action) in cases {
+            let first = Keystroke::parse(&format!("cmd-{key}")).unwrap();
+            for chord in [format!("cmd-{key} k"), format!("secondary-{key} k")] {
+                let overrides = HashMap::from([("run_query".to_string(), chord)]);
+                let keymap = gpui::Keymap::new(build_bindings(&overrides));
+                let (bindings, pending) =
+                    keymap.bindings_for_input(std::slice::from_ref(&first), &[]);
+                assert!(pending);
+                assert!(bindings.is_empty());
+                let (bindings, pending) = keymap
+                    .bindings_for_input(&[first.clone(), Keystroke::parse("k").unwrap()], &[]);
+                assert!(!pending);
+                assert!(bindings[0].action().partial_eq(&RunQuery));
+            }
 
-        let overrides = HashMap::from([("run_query".to_string(), "cmd-m bad-key".to_string())]);
-        let keymap = gpui::Keymap::new(build_bindings(&overrides));
-        let (bindings, pending) = keymap.bindings_for_input(&[first], &[]);
-        assert!(!pending);
-        assert!(bindings[0].action().partial_eq(&Minimize));
+            let overrides =
+                HashMap::from([("run_query".to_string(), format!("cmd-{key} bad-key"))]);
+            let keymap = gpui::Keymap::new(build_bindings(&overrides));
+            let (bindings, pending) = keymap.bindings_for_input(&[first], &[]);
+            assert!(!pending);
+            assert!(bindings[0].action().partial_eq(action));
+        }
     }
 
     #[test]

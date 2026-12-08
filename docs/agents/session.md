@@ -1490,11 +1490,12 @@ one waiting on a column ignores whatever is typed into it.
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
   a rebind takes effect on the next launch.
-  Minimize is macOS-only; its Cmd-M default yields to any valid override
-  starting with Cmd-M, including a multi-stroke chord.
+  Minimize, Hide and Hide Others are macOS-only (`@macos`); each such default
+  (Cmd-M, Cmd-H, Opt-Cmd-H) yields to any valid override starting with that
+  chord, including a multi-stroke one.
   Collision checks compare parsed keystrokes (`secondary-m` and `cmd-m` are
   equivalent there), and Settings reads the same effective chords as startup,
-  so a suppressed Minimize default is shown as unbound, not as a conflict.
+  so a suppressed macOS default is shown as unbound, not as a conflict.
   `secondary-s` is Save in the query editor (`Editor > Input`) and Apply Edits
   everywhere else. Apply Edits is scoped to the workspace's root
   (`Workspace`) rather than left global, because a global binding outranks

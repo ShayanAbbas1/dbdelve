@@ -67,18 +67,19 @@ use actions::{
     CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow,
     CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow, DiscardEdits, Disconnect,
     EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn,
-    HideColumn, ImportConnections, ImportRows, ImportRowsFromClipboard, LimitTarget,
-    MenuImportRowsFromClipboard, Minimize, MoveTabLeft, MoveTabRight, NewConnection, NewProject,
-    NewQuery, NewRow, NextEdit, NextPage, NextProfile, NextResult, NextTab, OpenLogsFolder,
-    OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit, PreviousPage, PreviousProfile,
-    PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation, RefuseEdit,
-    RemoveFilter, RequestWriteMode, ResetConfirmations, ResetEditorZoom, RollbackTransaction,
-    RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
-    SetDefaultRowLimit, SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode,
-    SetNull, SetQueryLimit, SetRowLimit, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences,
-    SortActiveColumn, SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit,
-    ToggleComment, ToggleFilterJoin, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
-    ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    Hide, HideColumn, HideOthers, ImportConnections, ImportRows, ImportRowsFromClipboard,
+    LimitTarget, MenuImportRowsFromClipboard, Minimize, MoveTabLeft, MoveTabRight, NewConnection,
+    NewProject, NewQuery, NewRow, NextEdit, NextPage, NextProfile, NextResult, NextTab,
+    OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit, PreviousPage,
+    PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation,
+    RefuseEdit, RemoveFilter, RequestWriteMode, ResetConfirmations, ResetEditorZoom,
+    RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase,
+    SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty, SetFilterColumn, SetFilterOperator,
+    SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit, ShowAll, ShowAllColumns,
+    ShowEditor, ShowMessages, ShowReferences, SortActiveColumn, SortColumn, SubmitConnection,
+    SwitchConnection, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin,
+    TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure,
+    ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -287,6 +288,12 @@ fn main() {
                     }
                 });
             });
+            // GPUI's Windows backend panics on hiding other apps.
+            if cfg!(target_os = "macos") {
+                cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
+                cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
+                cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
+            }
             cx.set_menus(app_menus(false));
 
             // The platform titlebar is kept only for its window buttons on macOS:
@@ -362,11 +369,28 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
         Menu {
             name: name.into(),
             disabled: false,
-            items: vec![
+            items: [
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action(format!("Quit {name}"), Quit),
-            ],
+            ]
+            .into_iter()
+            // AppKit's standard Hide group. GPUI builds the menu bar from
+            // scratch, so an app gets these only by listing them.
+            .chain(
+                cfg!(target_os = "macos")
+                    .then(|| {
+                        [
+                            MenuItem::action(format!("Hide {name}"), Hide),
+                            MenuItem::action("Hide Others", HideOthers),
+                            MenuItem::action("Show All", ShowAll),
+                            MenuItem::separator(),
+                        ]
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain([MenuItem::action(format!("Quit {name}"), Quit)])
+            .collect(),
         },
         Menu {
             name: "File".into(),
