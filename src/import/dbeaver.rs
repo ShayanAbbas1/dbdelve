@@ -11,7 +11,9 @@ use std::{
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use serde_json::Value;
 
-use super::{Imported, Report, Skipped, mongo, mongo_url, port, root_certificate};
+use super::{
+    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
+};
 use crate::{
     db::{
         ConnectionConfig, Engine, ServerConfig, SshTunnel, SslMode,
@@ -259,6 +261,7 @@ fn import(
                 // spells them, is unverified, so none are carried over.
                 notes.push("driver properties left off".into());
             }
+            let target = config.target();
             if let Some(server) = config.server_mut() {
                 let ssh_login =
                     credentials.and_then(|credentials| credentials.get("network/ssh_tunnel"));
@@ -284,9 +287,12 @@ fn import(
                          didn't come in"
                     ));
                 }
-                if let Some((sslmode, ca)) = ssl(configuration, microsoft, clickhouse, &mut notes) {
+                if let Some((sslmode, ca, [certificate, key])) =
+                    ssl(configuration, microsoft, clickhouse, &mut notes)
+                {
                     server.sslmode = sslmode;
                     server.root_certificate = root_certificate(sslmode, ca, &mut notes);
+                    client_certificate(target, server, certificate, key, &mut notes);
                 }
             }
             config
@@ -481,6 +487,8 @@ fn proxy(
     })
 }
 
+/// The mode, CA certificate, and client certificate and key.
+///
 /// The SSL tab first, then the driver properties, then what Microsoft's driver
 /// does unasked; `None` where nothing says, leaving a URL's own `sslmode`.
 /// Postgres's tab says `sslMode`; MySQL's says only whether to require TLS and
@@ -492,7 +500,7 @@ fn ssl(
     microsoft: bool,
     clickhouse: bool,
     notes: &mut Vec<String>,
-) -> Option<(SslMode, Option<String>)> {
+) -> Option<(SslMode, Option<String>, [Option<String>; 2])> {
     let handler = configuration["handlers"].as_object().and_then(|handlers| {
         handlers
             .iter()
@@ -515,9 +523,6 @@ fn ssl(
             .and_then(|(_, value)| text(Some(value)))
     };
 
-    if tab("ssl.client.cert").is_some() || tab("ssl.client.key").is_some() {
-        notes.push("client certificate left off: DBDelve doesn't send one".into());
-    }
     let read: &[&str] = if clickhouse {
         &["ssl", "sslmode", "sslrootcert"]
     } else if microsoft {
@@ -598,6 +603,7 @@ fn ssl(
     Some((
         sslmode,
         tab("ssl.ca.cert").or_else(|| driver("sslrootcert")),
+        [tab("ssl.client.cert"), tab("ssl.client.key")],
     ))
 }
 
@@ -1171,16 +1177,21 @@ mod tests {
                 vec!["CA certificate left off: SSL mode require doesn't check one".to_string()]
             )
         );
+        let client = imported(
+            with_handlers(json!({ "postgre_ssl": { "enabled": true, "properties": {
+                "sslMode": "verify-ca", "ssl.client.cert": "/c.pem", "ssl.client.key": "/k.pem"
+            } } })),
+            None,
+        )
+        .unwrap();
         assert_eq!(
-            ssl(
-                json!({ "sslMode": "verify-ca", "ssl.client.cert": "/c.pem", "ssl.client.key": "/k.pem" })
-            ),
             (
-                SslMode::VerifyCa,
-                None,
-                vec!["client certificate left off: DBDelve doesn't send one".to_string()]
-            )
+                server(&client).client_certificate.as_deref(),
+                server(&client).client_key.as_deref(),
+            ),
+            (Some("/c.pem"), Some("/k.pem"))
         );
+        assert!(client.notes.is_empty(), "{:?}", client.notes);
         assert_eq!(
             ssl(json!({ "ssl.verify.server": "true" })).0,
             SslMode::VerifyCa

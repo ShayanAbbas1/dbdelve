@@ -101,9 +101,9 @@ accept a library default appearance; map it to our theme tokens.
 
 A connection row in the complex sidebar reads, left to right, logo (in the
 connection's colour; an uncoloured connection's logo wears its engine's
-brand), name, host (`ConnectionConfig::endpoint()`, which gives way first: it
-takes only the width the name leaves and shortens with an ellipsis down to
-nothing before the name shortens), count and status dot, with a coloured
+brand), name, count, host (`ConnectionConfig::endpoint()`, which gives way first: it
+takes only the width the name and count leave and shortens with an ellipsis down to
+nothing before the name shortens), size and status dot, with a coloured
 connection's whole row filled with `ConnectionColor::fill()` under the
 selection and hover `ListItem` draws over it. The dot is the connection's own
 state (`ProfileState`). `a_tinted_sidebar_row_reads_in_every_theme` holds the
@@ -112,18 +112,18 @@ on some surfaces untinted, so the host and the count are held to what a tint
 takes from them instead. While the filter has text, a line under the tree
 counts the listed connections that have not loaded, which it could not search.
 
-The count slot reads `{shown} of {total}` only when the profile's filter left something out and the sidebar search box is empty; otherwise it is the bare shown count as before. The wider text costs the host its width first, never the name or the dot, and `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
+Every row of the connections tree that counts what it holds (connection, database, schema, category, folder, project group, the Pinned group, Users and roles and its groups) draws the count right after its name, in parentheses, faint and small, as a note on the name (`sidebar::count_label`): `(286)`, or `(3 of 10)` only when the profile's filter left something out and the sidebar search box is empty. The right-hand column is the sizes' alone (and the connection's dot), so a header's total lines up with its rows' sizes. The count comes before the host because it describes the name, and the host gives way first; the count never shortens, so on a narrow sidebar the name ellipsizes with its count still after it. The palette's Filter databases… and Filter tables… hints read the same count bare (`sidebar::count_text`), and only while the tree draws it. `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
 
-Settings > General > Sidebar carries three display settings, stored in
-`[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`, each
-absent when never set). Density (Compact, Standard, Comfortable: row height and
+Settings > General > Sidebar carries four display settings, stored in
+`[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`,
+`sidebar_show_counts`, each absent when never set, which reads as on). Density (Compact, Standard, Comfortable: row height and
 indent step 22/12, 26/14 and 30/16 px) is the connections tree's alone: the
 simple explorer keeps its own rows whatever it is, since no density reproduces
-its row exactly (its indent step is 12 px, Compact's, but not its height). Show host drops the host from connection rows. Show sizes off
+its row exactly (its indent step is 12 px, Compact's, but not its height). Show host drops the host from connection rows. Show counts off drops every count from the connections tree (the simple explorer draws none) and reads nothing less: the counts come from what the tree already holds. Show sizes off
 draws no size in either tree and means no read: `load_sizes` and the database
 sizes step return before sending `sizes()`, and turning it on again reads every
 connected profile and loaded database (`sidebar::shown_size` decides the slot;
-the agent's own catalog read is not part of it).
+the agent's own catalog read is not part of it). A relation category header (Tables, Partitioned Tables, Materialized Views) shows the total of its direct rows' known sizes; it follows the filter, is computed in the model (`total_size` in `explorer.rs`) and is hidden by the same `shown_size` gate.
 
 ## The Users and roles tab
 
@@ -197,6 +197,13 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   (`theme::user::current`), so a list opened before a write never installs the
   old colours. Nothing is saved. Names are interned (`theme::user::intern`),
   so rereads leak nothing new.
+- **Window frame radius**: a client-decorated window (GNOME under Wayland)
+  rounds at 10px on every edge not tiled against, and every surface whose
+  background reaches a window corner rounds the same corner: `Root`'s
+  surface, a colour-tinted titlebar, the status bar and notice line, a
+  full-height view with no status bar below it, and a full-window scrim (the
+  palette's and Show Grants'). GPUI clips children to a rectangle, not to the
+  radius, so a square child background paints over the frame's curve.
 
 ## Painting by hand: the ER diagram
 

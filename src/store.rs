@@ -57,6 +57,12 @@ pub struct StoredProfile {
     pub sslmode: Option<String>,
     #[serde(default)]
     pub root_certificate: Option<String>,
+    /// Paths, as `root_certificate` is: the key itself never leaves its file.
+    /// Absent for every engine without a client certificate.
+    #[serde(default)]
+    pub client_certificate: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<String>,
     /// The engine's slug in memory; SSM adds a non-string guard on disk.
     /// Absent predates a second engine and still means Postgres.
     #[serde(default, getter = "StoredProfile::persisted_engine")]
@@ -848,6 +854,10 @@ pub struct StoredSettings {
     /// at all. Absent reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_show_sizes: Option<bool>,
+    /// Whether the connections tree's rows show how many items they hold.
+    /// Absent reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_show_counts: Option<bool>,
     /// Whether the results grid's headers show each column's type. Absent
     /// reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3703,6 +3713,8 @@ user = "shayan"
                 user: "dbdelve".into(),
                 sslmode: Some("verify-full".into()),
                 root_certificate: None,
+                client_certificate: None,
+                client_key: None,
                 engine: Some("postgres".into()),
                 speaks: None,
                 connection: None,
@@ -3776,6 +3788,8 @@ user = "shayan"
             user: "dbdelve".into(),
             sslmode: Some("verify-full".into()),
             root_certificate: Some("/etc/ssl/rds.pem".into()),
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -3937,6 +3951,8 @@ open_objects = []
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -5071,6 +5087,8 @@ folder = "Hot"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -5171,6 +5189,8 @@ folder = "Hot"
             user: String::new(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("sqlite".into()),
             speaks: None,
             connection: None,
@@ -5257,6 +5277,8 @@ folder = "Hot"
             user: "TIM".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("snowflake".into()),
             speaks: None,
             connection: None,
@@ -5389,6 +5411,8 @@ open_objects = []
             user: String::new(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("sqlite".into()),
             speaks: None,
             connection: None,
@@ -5518,6 +5542,7 @@ open_objects = []
                 sidebar_density: Some("compact".into()),
                 sidebar_show_host: Some(false),
                 sidebar_show_sizes: Some(false),
+                sidebar_show_counts: Some(false),
                 grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
@@ -5552,6 +5577,8 @@ open_objects = []
                     user: "dbdelve".into(),
                     sslmode: Some("prefer".into()),
                     root_certificate: None,
+                    client_certificate: None,
+                    client_key: None,
                     engine: Some("postgres".into()),
                     speaks: None,
                     connection: None,
@@ -5605,6 +5632,8 @@ open_objects = []
                     user: String::new(),
                     sslmode: None,
                     root_certificate: None,
+                    client_certificate: None,
+                    client_key: None,
                     engine: Some("sqlite".into()),
                     speaks: None,
                     connection: None,
@@ -5766,14 +5795,15 @@ open_objects = []
     #[test]
     fn the_sidebar_display_settings_round_trip_and_an_old_file_reads_the_defaults() {
         let file = "[settings]\nsidebar_density = \"compact\"\nsidebar_show_host = false\n\
-                    sidebar_show_sizes = false\n";
+                    sidebar_show_sizes = false\nsidebar_show_counts = false\n";
         let list = decode_profiles(file, &[]).expect("the file loads");
         let settings = list.settings.as_ref().expect("settings");
         assert_eq!(settings.sidebar_density.as_deref(), Some("compact"));
         assert_eq!(settings.sidebar_show_host, Some(false));
         assert_eq!(settings.sidebar_show_sizes, Some(false));
+        assert_eq!(settings.sidebar_show_counts, Some(false));
         let text = encode_profiles(&list).expect("the file encodes");
-        assert_eq!(text.matches("sidebar_").count(), 3, "{text}");
+        assert_eq!(text.matches("sidebar_").count(), 4, "{text}");
         assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
 
         let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
@@ -5783,9 +5813,10 @@ open_objects = []
             (
                 &settings.sidebar_density,
                 settings.sidebar_show_host,
-                settings.sidebar_show_sizes
+                settings.sidebar_show_sizes,
+                settings.sidebar_show_counts
             ),
-            (&None, None, None)
+            (&None, None, None, None)
         );
         assert!(
             !encode_profiles(&old)
@@ -6507,6 +6538,8 @@ active = true
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -7152,6 +7185,8 @@ name = \"accounts\"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -7294,6 +7329,8 @@ name = \"accounts\"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,

@@ -2,7 +2,7 @@
 //! `profiles.toml`, typed into, run from the keyboard. GPUI's test platform
 //! has no screen, so these run headless in CI like any other test.
 
-use std::{borrow::Cow, cell::RefCell, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui::{
     App, AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext, Window,
@@ -2477,7 +2477,7 @@ fn a_filtered_duckdb_connection_lists_one_of_its_two_databases_and_never_reads_t
             let row = connection_row("e2e");
             assert_eq!(workspace.connections.counts.get(&row), Some(&1));
             assert_eq!(workspace.connections.totals.get(&row), Some(&2));
-            assert_eq!(crate::sidebar::count_label(1, Some(2)), "1 of 2");
+            assert_eq!(crate::sidebar::count_label(1, Some(2)), "(1 of 2)");
 
             let profile = workspace.profile().expect("the connection is in front");
             assert_eq!(profile.databases.names, ["e2e"]);
@@ -2574,7 +2574,7 @@ fn a_database_row_says_how_many_of_its_schemas_the_filter_shows(cx: &mut TestApp
                 assert_eq!(workspace.connections.totals.get(&database), Some(&2));
             });
         };
-        assert_eq!(crate::sidebar::count_label(1, Some(2)), "1 of 2");
+        assert_eq!(crate::sidebar::count_label(1, Some(2)), "(1 of 2)");
         check(&workspace, cx);
         workspace.update(cx, |workspace, cx| workspace.refresh_schema(cx));
         settle(cx);
@@ -4267,6 +4267,16 @@ fn the_filter_command_shows_the_count_the_tree_shows(cx: &mut TestAppContext) {
                 .map(|(_, hint)| hint)
         };
         assert_eq!(hint(cx).as_deref(), Some("1 of 2"));
+
+        workspace.update(cx, |workspace, cx| workspace.set_show_counts(false, cx));
+        settle(cx);
+        assert_eq!(
+            hint(cx).as_deref(),
+            Some(""),
+            "with Show counts off the tree draws none, so the hint reads none"
+        );
+        workspace.update(cx, |workspace, cx| workspace.set_show_counts(true, cx));
+        settle(cx);
 
         workspace.update(cx, |workspace, cx| {
             workspace
@@ -6505,6 +6515,35 @@ fn an_existing_cmd_m_binding_can_be_recaptured_in_settings(cx: &mut TestAppConte
             saved.get("show_messages").map(String::as_str),
             Some("cmd-m")
         );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_saved_cmd_h_binding_runs_instead_of_hiding_the_app(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "[settings.custom_keybindings]\nrun_query = \"cmd-h\"",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        front_saved_sqlite(&workspace, cx);
+        // `main` registers the real handler. Without one, GPUI would fall
+        // through to the next binding for the chord and hide nothing.
+        let hidden = Rc::new(std::cell::Cell::new(false));
+        cx.update(|_, cx| {
+            let hidden = hidden.clone();
+            cx.on_action(move |_: &crate::actions::Hide, _| hidden.set(true));
+        });
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("cmd-h");
+        settle(cx);
+        assert!(!hidden.get());
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Complete { .. }));
+        });
         quit(workspace, cx);
     });
 }
@@ -14497,6 +14536,58 @@ fn ssm_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_url_fills_the_client_certificate_only_where_its_engine_takes_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let fill = |cx: &mut VisualTestContext, url: &str| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let form = workspace.form.as_ref().unwrap();
+                    form.url
+                        .update(cx, |input, cx| input.set_value(url, window, cx));
+                    workspace.fill_from_url(window, cx);
+                })
+            });
+        };
+        let client = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let form = workspace.read(cx).form.as_ref().unwrap();
+                (
+                    form.client_certificate.read(cx).value().to_string(),
+                    form.client_key.read(cx).value().to_string(),
+                )
+            })
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_ref().unwrap();
+                form.client_certificate
+                    .update(cx, |input, cx| input.set_value("/typed.crt", window, cx));
+                form.client_key
+                    .update(cx, |input, cx| input.set_value("/typed.key", window, cx));
+            })
+        });
+
+        fill(cx, "mysql://ada@db.example.test/orders");
+        assert_eq!(client(cx), ("/typed.crt".into(), "/typed.key".into()));
+
+        fill(
+            cx,
+            "postgresql://ada@db.example.test/orders?sslmode=require&sslcert=/url.crt",
+        );
+        assert_eq!(client(cx), ("/url.crt".into(), String::new()));
+
+        fill(
+            cx,
+            "postgresql://ada@db.example.test/orders?sslmode=require&sslkey=/url.key",
+        );
+        assert_eq!(client(cx), (String::new(), "/url.key".into()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
@@ -14522,6 +14613,15 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
         assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::Socks5));
         cx.simulate_input("proxy.internal");
+        // The proxy kinds sit below the fold of the form's scroll area.
+        let fold = cx.debug_bounds("tunnel-kind-3").expect("option drawn");
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: fold.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-200.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
         select(cx, "proxy-kind-1");
         select(cx, "ssh-tunnel");
         assert_eq!(picked(cx), (Transport::Ssh, ProxyKind::HttpConnect));
@@ -15922,8 +16022,8 @@ fn a_connection_row_carries_its_logo_status_and_colour(cx: &mut TestAppContext) 
         settle(cx);
         assert_eq!(profile_state(&workspace, cx, "a"), "connected");
 
-        let [logo, name, host, count, status] =
-            ["logo", "name", "host", "count", "status"].map(|kind| {
+        let [logo, name, count, host, status] =
+            ["logo", "name", "count", "host", "status"].map(|kind| {
                 connection_part(cx, kind, "a")
                     .unwrap_or_else(|| panic!("the row of `a` draws its {kind}"))
             });
@@ -15931,10 +16031,10 @@ fn a_connection_row_carries_its_logo_status_and_colour(cx: &mut TestAppContext) 
             connection_part(cx, "fill", "a").is_some(),
             "red fills its row"
         );
-        let lefts = [logo, name, host, count, status].map(|bounds| bounds.left());
+        let lefts = [logo, name, count, host, status].map(|bounds| bounds.left());
         assert!(
             lefts.windows(2).all(|pair| pair[0] < pair[1]),
-            "logo, name, host, count, status, left to right: {lefts:?}"
+            "logo, name, count, host, status, left to right: {lefts:?}"
         );
         assert_eq!(connection_dot(cx, "a"), Some("connected"));
 
@@ -15994,12 +16094,98 @@ fn a_long_host_gives_way_before_the_connection_name(cx: &mut TestAppContext) {
             "the name keeps its text"
         );
         assert!(
-            name.right() <= host.left(),
-            "the host starts after the name"
+            name.right() <= count.left(),
+            "the count starts after the name"
         );
         assert!(
-            host.right() <= count.left(),
-            "the host ends before the count"
+            count.right() <= host.left(),
+            "the host starts after the count"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_long_name_shortens_and_keeps_its_count_in_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "view_mode = \"complex\"",
+            &duckdb_profile("a", &"Birds".repeat(30), &directory.join("b.duckdb"), ""),
+        );
+        settle(cx);
+        let name_before = connection_part(cx, "name", "a").expect("the name is drawn");
+        let count_before = connection_part(cx, "count", "a").expect("the count is drawn");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let narrowest = gpui::px(crate::theme::layout::SIDEBAR_MIN_WIDTH);
+            workspace.sidebar_width.set(narrowest);
+            workspace
+                .shell_split
+                .update(cx, |state, cx| state.resize_panel(0, narrowest, window, cx));
+        });
+        settle(cx);
+
+        let name = connection_part(cx, "name", "a").expect("the name is drawn");
+        let count = connection_part(cx, "count", "a").expect("the count is drawn");
+        let status = connection_part(cx, "status", "a").expect("the dot is drawn");
+        assert!(
+            name.size.width < name_before.size.width,
+            "the name gave up its room"
+        );
+        assert_eq!(
+            count.size.width, count_before.size.width,
+            "the count keeps its text"
+        );
+        assert!(
+            name.right() <= count.left() && count.right() <= status.left(),
+            "the count sits whole between the name and the dot"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hiding_the_counts_drops_them_from_the_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "view_mode = \"complex\"\nsidebar_show_counts = false",
+            &duckdb_profile("a", "Birds", &directory.join("birds.duckdb"), ""),
+        );
+        settle(cx);
+        assert_eq!(profile_state(&workspace, cx, "a"), "connected");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                !workspace.settings.show_counts,
+                "the stored setting is read"
+            );
+            assert!(
+                workspace
+                    .connections
+                    .counts
+                    .contains_key(&connection_row("a")),
+                "the row has a count to show"
+            );
+        });
+        assert!(connection_part(cx, "count", "a").is_none());
+        assert!(connection_part(cx, "name", "a").is_some(), "the name stays");
+
+        workspace.update(cx, |workspace, cx| workspace.set_show_counts(true, cx));
+        settle(cx);
+        assert!(connection_part(cx, "count", "a").is_some());
+        let saved = store::peek_profiles(&[]).expect("the file reads");
+        assert_eq!(
+            saved
+                .settings
+                .and_then(|settings| settings.sidebar_show_counts),
+            Some(true)
         );
         quit(workspace, cx);
     });
@@ -16160,6 +16346,53 @@ fn with_sizes_off_no_size_read_starts(cx: &mut TestAppContext) {
             2,
             "one for the connection and one for the loaded database"
         );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_tables_category_carries_its_total_size_to_both_sidebars(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            // Off so a real size read cannot overwrite the injected sizes.
+            "sidebar_show_sizes = false",
+            "",
+            "CREATE TABLE t (id INTEGER); CREATE TABLE w (id INTEGER); CREATE VIEW v AS SELECT 1;",
+            "",
+        );
+        // DuckDB reports no sizes, so the catalog is given some as a size
+        // read would.
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().expect("the connection is in front");
+            let id = profile.id.clone();
+            let CatalogState::Loaded(catalog, _) = &mut profile.catalog else {
+                panic!("the catalog has loaded");
+            };
+            for relation in &mut catalog.schemas[0].relations {
+                relation.size = (relation.name != "v").then_some(1_536);
+            }
+            workspace.refresh_explorer(&id, cx);
+        });
+        settle(cx);
+
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().expect("the connection is in front");
+            let database = profile
+                .active_database()
+                .expect("the connection names its database");
+            assert_eq!(
+                *profile.session.explorer_category_sizes,
+                HashMap::from([("category-Tables-main".to_string(), 3_072)])
+            );
+            assert_eq!(
+                *workspace.connections.category_sizes,
+                HashMap::from([(
+                    scoped_row("e2e", Some(&database), "category-Tables-main"),
+                    3_072
+                )])
+            );
+        });
         quit(workspace, cx);
     });
 }
@@ -29840,9 +30073,11 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
         }));
 
         type Field = fn(&ConnectionForm) -> &Entity<InputState>;
-        let fields: [(&str, Field); 4] = [
+        let fields: [(&str, Field); 6] = [
             ("password", |f| &f.password),
             ("root_certificate", |f| &f.root_certificate),
+            ("client_certificate", |f| &f.client_certificate),
+            ("client_key", |f| &f.client_key),
             ("statement_timeout", |f| &f.statement_timeout),
             ("ssh_host", |f| &f.ssh_host),
         ];
@@ -29869,6 +30104,60 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
                 );
             }
         }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn disable_hands_focus_back_from_the_client_certificate(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                assert!(form.shows_client_certificate());
+                form.set_sslmode(crate::db::SslMode::Disable);
+                assert!(!form.shows_client_certificate());
+                assert_eq!(form.needs_focus.as_ref(), Some(&form.password));
+            });
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Password is disabled while a command supplies it, so the keyboard goes to
+/// the command instead.
+#[gpui::test]
+fn disable_hands_focus_to_the_password_command_when_one_is_typed(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                form.password_command
+                    .update(cx, |input, cx| input.set_value("echo secret", window, cx));
+                form.client_key.focus_handle(cx).focus(window, cx);
+            })
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.set_sslmode(crate::db::SslMode::Disable);
+            cx.notify();
+        });
+        settle(cx);
+        let command = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .password_command
+                .clone()
+        });
+        assert!(cx.update(|window, cx| command.focus_handle(cx).is_focused(window)));
         quit(workspace, cx);
     });
 }
@@ -34373,7 +34662,7 @@ fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &m
         for record in [1, 2] {
             let mut tabs = 0;
             while !in_notice(cx) {
-                assert!(tabs < 40, "tab never reached the cleanup notice");
+                assert!(tabs < 60, "tab never reached the cleanup notice");
                 press(cx, "tab");
                 tabs += 1;
             }

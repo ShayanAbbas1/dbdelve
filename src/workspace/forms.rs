@@ -494,6 +494,28 @@ impl Workspace {
                     .into_any_element(),
                 );
             }
+            if form.shows_client_certificate() {
+                for (id, browse, label, input) in [
+                    (
+                        "client-certificate",
+                        "browse-client-certificate",
+                        "Client certificate",
+                        &form.client_certificate,
+                    ),
+                    (
+                        "client-key",
+                        "browse-client-key",
+                        "Client key",
+                        &form.client_key,
+                    ),
+                ] {
+                    security.push(
+                        field_row(id, label, input, mono_field(input), t)
+                            .child(browse_button(browse, input, t, cx))
+                            .into_any_element(),
+                    );
+                }
+            }
         }
         // A connection string's TLS is the driver's, in its own keys, so it
         // has the tunnel and no Encryption row.
@@ -3592,6 +3614,7 @@ impl Workspace {
         let leaves = profile.session.explorer_leaves.clone();
         let highlights = profile.session.explorer_highlights.clone();
         let shortcuts = profile.session.explorer_shortcuts.clone();
+        let category_sizes = profile.session.explorer_category_sizes.clone();
         let menu_shortcuts = shortcuts.clone();
         let profile_id = profile.id.clone();
         let menu_leaves = leaves.clone();
@@ -3809,7 +3832,8 @@ impl Workspace {
                                 })
                                 .when_some(
                                     crate::sidebar::shown_size(
-                                        leaf.and_then(|leaf| leaf.size),
+                                        leaf.and_then(|leaf| leaf.size)
+                                            .or_else(|| category_sizes.get(id).copied()),
                                         show_sizes,
                                     ),
                                     |row, size| {
@@ -5135,6 +5159,9 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             let mut shown = Vec::new();
             if fields == Fields::Server && form.shows_root_certificate(cx) {
                 shown.push(&form.root_certificate);
+            }
+            if fields == Fields::Server && form.shows_client_certificate() {
+                shown.extend([&form.client_certificate, &form.client_key]);
             }
             if form.transport == Transport::Ssh {
                 shown.push(&form.ssh_identity_file);

@@ -294,6 +294,10 @@ pub struct ExplorerTree {
     /// drawn, by row id: only the schemas it hid some of. A count draws
     /// `N of M` for these, M being N's relations plus these.
     pub tables_left_out: HashMap<String, usize>,
+    /// What each category row's objects add up to on disk, by row id: the
+    /// rows the filter kept, of those whose size is known. A category with
+    /// none known has no entry.
+    pub category_sizes: HashMap<String, u64>,
 }
 
 impl ExplorerTree {
@@ -305,6 +309,7 @@ impl ExplorerTree {
         self.shortcuts.extend(other.shortcuts);
         self.left_out += other.left_out;
         self.tables_left_out.extend(other.tables_left_out);
+        self.category_sizes.extend(other.category_sizes);
     }
 }
 
@@ -365,6 +370,7 @@ impl Builder {
 pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
     let mut builder = Builder::new(filter);
     let mut tables_left_out = HashMap::new();
+    let mut category_sizes = HashMap::new();
 
     let items = catalog
         .by_name()
@@ -406,7 +412,11 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
                     .collect::<Vec<_>>();
 
                 if !children.is_empty() {
-                    groups.push(category(label, &schema.name, children));
+                    let row = category(label, &schema.name, children);
+                    if let Some(size) = total_size(&builder.leaves, &row.children) {
+                        category_sizes.insert(row.id.to_string(), size);
+                    }
+                    groups.push(row);
                 }
             }
 
@@ -500,6 +510,7 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
         shortcuts: HashMap::new(),
         left_out: catalog.left_out,
         tables_left_out,
+        category_sizes,
     }
 }
 
@@ -593,6 +604,7 @@ pub fn files(
         shortcuts: HashMap::new(),
         left_out: 0,
         tables_left_out: HashMap::new(),
+        category_sizes: HashMap::new(),
     }
 }
 
@@ -1222,6 +1234,7 @@ pub fn shortcuts(
         shortcuts: build.rows,
         left_out: 0,
         tables_left_out: HashMap::new(),
+        category_sizes: HashMap::new(),
     }
 }
 
@@ -1401,6 +1414,15 @@ fn relation_item(
             .expanded(!matched)
             .children(children),
     )
+}
+
+/// The sizes of `rows` added up, of those whose size is known, or `None` when
+/// none is. Only the rows themselves: a partition is drawn under its parent,
+/// whose size already holds it.
+fn total_size(leaves: &HashMap<String, ExplorerLeaf>, rows: &[TreeItem]) -> Option<u64> {
+    rows.iter()
+        .filter_map(|row| leaves.get(row.id.as_str())?.size)
+        .reduce(u64::saturating_add)
 }
 
 fn category(label: &'static str, schema: &str, children: Vec<TreeItem>) -> TreeItem {
@@ -1931,6 +1953,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_category_adds_up_the_sizes_its_objects_know_and_says_nothing_without_one() {
+        let mut catalog = catalog();
+        let sized = |name: &str, size| Relation {
+            name: name.into(),
+            kind: RelationKind::Table,
+            partition_of: None,
+            size,
+            rows: None,
+        };
+        let public = &mut catalog.schemas[1].relations;
+        public[1].size = Some(1_000);
+        public.push(sized("ledger", Some(24)));
+        public.push(sized("audit", None));
+
+        // `analytics` knows none of its sizes, and views and routines have none.
+        let tables = "category-Tables-public".to_string();
+        assert_eq!(
+            tree(&catalog, "").category_sizes,
+            HashMap::from([(tables.clone(), 1_024)])
+        );
+        // Of the rows the filter kept, as the category's count is.
+        assert_eq!(
+            tree(&catalog, "ledger").category_sizes,
+            HashMap::from([(tables, 24)])
+        );
+        assert!(tree(&catalog, "audit").category_sizes.is_empty());
+    }
+
+    #[test]
+    fn a_partitioned_tables_size_is_counted_once_not_again_for_its_partitions() {
+        let mut catalog = partitioned_catalog();
+        // As Postgres reports them: a partitioned table holds the sum of its
+        // leaves, at every level.
+        for (relation, size) in catalog.schemas[0].relations.iter_mut().zip([
+            Some(300),
+            Some(100),
+            Some(200),
+            Some(200),
+            Some(50),
+        ]) {
+            relation.size = size;
+        }
+
+        assert_eq!(
+            tree(&catalog, "").category_sizes,
+            HashMap::from([
+                ("category-Tables-public".to_string(), 50),
+                ("category-Partitioned Tables-public".to_string(), 300),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_filter_matching_only_a_partition_totals_its_parents_full_size_once() {
+        let mut catalog = partitioned_catalog();
+        for (relation, size) in catalog.schemas[0].relations.iter_mut().zip([
+            Some(300),
+            Some(100),
+            Some(200),
+            Some(200),
+            Some(50),
+        ]) {
+            relation.size = size;
+        }
+
+        assert_eq!(
+            tree(&catalog, "2026_q1").category_sizes,
+            HashMap::from([("category-Partitioned Tables-public".to_string(), 300)])
+        );
     }
 
     #[test]

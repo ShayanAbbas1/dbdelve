@@ -58,7 +58,7 @@ use crate::{
     },
     sidebar::{
         ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, connection_row,
-        count_label, node_actions, scoped_row, selection_header,
+        count_text, node_actions, scoped_row, selection_header,
     },
     sql,
     store::{HistoryEntry, StoredProject},
@@ -2171,6 +2171,7 @@ impl Palette {
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = popup_theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
         let viewport = window.viewport_size();
         let top = layout::TITLEBAR_HEIGHT * 2.;
         let width = layout::PALETTE_WIDTH
@@ -2220,6 +2221,10 @@ impl Render for Palette {
             .inset_0()
             .occlude()
             .bg(t.scrim())
+            .rounded_tl(window_radii.top_left)
+            .rounded_tr(window_radii.top_right)
+            .rounded_bl(window_radii.bottom_left)
+            .rounded_br(window_radii.bottom_right)
             .backdrop_blur(px(layout::SCRIM_BLUR))
             .flex()
             .justify_center()
@@ -4684,14 +4689,15 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Offered where there are databases to choose between, and omitted rather
     // than disabled where there are none.
     if profile.offers_filter() {
-        // The count the tree draws, from what it already holds: simple mode
-        // has no count slot and shows none.
+        // Only the count the tree draws, which simple mode and Show counts
+        // off both leave out.
         let row = connection_row(&profile.id);
-        let counted = (workspace.view_mode() == ViewMode::Complex)
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
             .then(|| {
                 let shown = workspace.connections.counts.get(&row)?;
                 let total = workspace.connections.totals.get(&row)?;
-                Some(count_label(*shown, Some(*total)))
+                Some(count_text(*shown, Some(*total)))
             })
             .flatten();
         let item = command(
@@ -4717,11 +4723,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             under,
             &crate::explorer::schema_row(&scope.schema),
         );
-        let counted = (workspace.view_mode() == ViewMode::Complex)
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
             .then(|| {
                 let shown = workspace.connections.counts.get(&row)?;
                 let total = workspace.connections.totals.get(&row)?;
-                Some(count_label(*shown, Some(*total)))
+                Some(count_text(*shown, Some(*total)))
             })
             .flatten();
         let item = command(

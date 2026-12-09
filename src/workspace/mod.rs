@@ -137,6 +137,8 @@ pub(crate) struct Settings {
     pub(crate) show_host: bool,
     /// Whether either tree shows sizes, and whether any is read.
     pub(crate) show_sizes: bool,
+    /// Whether the connections tree's rows show how many items they hold.
+    pub(crate) show_counts: bool,
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
@@ -184,6 +186,7 @@ impl Default for Settings {
             density: Density::default(),
             show_host: true,
             show_sizes: true,
+            show_counts: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
         }
@@ -845,6 +848,8 @@ impl Workspace {
                     Density::from_slug(stored_settings.sidebar_density.as_deref());
                 workspace.settings.show_host = stored_settings.sidebar_show_host.unwrap_or(true);
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
+                workspace.settings.show_counts =
+                    stored_settings.sidebar_show_counts.unwrap_or(true);
                 workspace.settings.show_column_types =
                     stored_settings.grid_show_types.unwrap_or(true);
                 cx.set_global(result_grid::ShowColumnTypes(
@@ -1752,6 +1757,27 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
+        // The content's bottom-left is a window corner only while the sidebar
+        // is folded; otherwise the sidebar owns it and this plane ends against
+        // the sidebar, not the frame.
+        let edge_corners = gpui::Corners {
+            top_left: gpui::px(0.),
+            top_right: gpui::px(0.),
+            bottom_left: if self.sidebar_hidden {
+                window_radii.bottom_left
+            } else {
+                gpui::px(0.)
+            },
+            // Settings sits beside the content, so the content's right edge is
+            // internal while it is open; the window corner belongs to the
+            // surface behind the panel.
+            bottom_right: if self.settings_open {
+                gpui::px(0.)
+            } else {
+                window_radii.bottom_right
+            },
+        };
         let imports_rows = self.importable_object(cx).is_some();
         if imports_rows != self.menu_imports_rows {
             self.menu_imports_rows = imports_rows;
@@ -1905,7 +1931,14 @@ impl Render for Workspace {
         // Before the tab's own focus, and separately: the form is a surface of
         // its own, and a field it just unmounted took the window's only
         // dispatch path with it.
-        if let Some(input) = self.form.as_mut().and_then(|form| form.needs_focus.take()) {
+        if let Some(form) = &mut self.form
+            && let Some(mut input) = form.needs_focus.take()
+        {
+            // Password is disabled while a command supplies it, and a
+            // disabled field takes no typing.
+            if input == form.password && form.typed_password_command(cx).is_some() {
+                input = form.password_command.clone();
+            }
             input.focus_handle(cx).focus(window, cx);
         }
         // Asked for by name rather than read off what holds focus: that is
@@ -2419,6 +2452,22 @@ impl Render for Workspace {
             || structure_copies.is_some()
             || has_pending;
 
+        // The status bar owns the content's bottom edge when it is there; a
+        // notice line below the body does too. Only when nothing sits below
+        // the body do its corners meet the frame.
+        let content_corners = if bar_has_content || notice.is_some() {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+        // The notice takes the body's place as the bottom surface when the bar
+        // is absent; it rounds where the body would have.
+        let notice_corners = if bar_has_content {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+
         // On a line of its own above the bar, free to wrap, so no width cuts it
         // and the bar keeps its room for what a keystroke will do.
         let notice_line = notice.map(|notice| {
@@ -2433,6 +2482,8 @@ impl Render for Workspace {
                 .px(px(layout::SPACE_MD))
                 .py(px(layout::SPACE_XS))
                 .bg(t.data_glass())
+                .rounded_bl(notice_corners.bottom_left)
+                .rounded_br(notice_corners.bottom_right)
                 .text_color(t.text_muted)
                 .child(one_line(&notice))
         });
@@ -2451,6 +2502,8 @@ impl Render for Workspace {
                 .gap(px(layout::SPACE_SM))
                 .px(px(layout::SPACE_MD))
                 .bg(t.data_glass())
+                .rounded_bl(edge_corners.bottom_left)
+                .rounded_br(edge_corners.bottom_right)
                 .children(inline_status)
                 // What a keystroke will do to the database, kept whole outside
                 // the side that gives way, so the bar cuts the Sort menu first.
@@ -2716,6 +2769,7 @@ impl Render for Workspace {
                 &self.tab_strip,
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
+                content_corners,
                 window,
                 cx,
             )))
@@ -2990,7 +3044,7 @@ impl Render for Workspace {
                         [
                             ("show-ddl", self.render_show_ddl(cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),
-                            ("show-grants", self.render_show_grants(cx)),
+                            ("show-grants", self.render_show_grants(window, cx)),
                             ("role-form", self.render_role_form(cx)),
                             ("apply-review", self.render_apply_review(cx)),
                             ("import-rows", self.render_import_rows(window, cx)),
