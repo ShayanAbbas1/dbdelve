@@ -1871,9 +1871,9 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            // A result being replaced can unmount its JSON editor during a run.
+            // A run can replace the grid while a JSON pane control holds focus.
             let json_unmounted = profile.session.json_results().is_some_and(|json| {
-                json.editor.focus_handle(cx).is_focused(window)
+                json.focus.contains_focused(window, cx)
                     && !profile.session.can_show_json_results(cx)
             });
             if !profile.session.editor_needs_focus && !json_unmounted {

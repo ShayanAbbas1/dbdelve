@@ -11,8 +11,8 @@ use std::{cell::Cell, collections::HashMap};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
-    Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
+    Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
@@ -1586,11 +1586,18 @@ fn render_results(
         .flex_col()
         .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
         .children(switch)
-        .child(div().flex_1().min_h_0().child(content))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .when_some(json, |pane, json| pane.track_focus(&json.focus))
+                .child(content),
+        )
         .into_any_element()
 }
 
 pub(crate) struct JsonResults {
+    pub(crate) focus: FocusHandle,
     pub(crate) editor: Entity<EditorState>,
     revision: Cell<Option<(u64, u64)>>,
 }
@@ -1608,6 +1615,7 @@ impl JsonResults {
         });
         Self {
             editor,
+            focus: cx.focus_handle(),
             revision: Cell::new(None),
         }
     }

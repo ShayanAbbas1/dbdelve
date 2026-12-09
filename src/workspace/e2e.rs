@@ -6842,6 +6842,75 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        for copy_has_keyboard in [true, false] {
+            run_in_front(&workspace, cx, "select 'wren' as bird");
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("copy-json-results").is_some());
+            let (editor, results, json) = query_tab(&workspace, cx, |tab, _, _| {
+                (
+                    tab.editor.clone(),
+                    tab.shown().1.clone(),
+                    tab.json_results.as_ref().unwrap().editor.clone(),
+                )
+            });
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_value("select bird from absent_birds", window, cx)
+                });
+            });
+            settle(cx);
+
+            let before = if copy_has_keyboard {
+                let button = cx.update(|window, cx| {
+                    let pane = results.focus_handle(cx);
+                    pane.focus(window, cx);
+                    // The pane starts with Table, JSON, then Copy JSON.
+                    for _ in 0..3 {
+                        window.focus_next(cx);
+                    }
+                    assert!(pane.contains_focused(window, cx));
+                    assert!(!json.focus_handle(cx).is_focused(window));
+                    window.focused(cx).unwrap()
+                });
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                press(cx, "enter");
+                let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+                    serde_json::json!([{ "bird": "wren" }])
+                );
+                cx.update(|window, cx| button.focus(window, cx));
+                button
+            } else {
+                cx.simulate_keystrokes("secondary-k e");
+                settle(cx);
+                assert!(sidebar_has_keyboard(&workspace, cx));
+                cx.update(|window, cx| window.focused(cx).unwrap())
+            };
+            settle(cx);
+            assert!(cx.update(|window, _| before.is_focused(window)));
+            cx.simulate_keystrokes("secondary-enter");
+            settle(cx);
+            assert!(matches!(front_state(&workspace, cx), QueryState::Failed(_)));
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            if copy_has_keyboard {
+                assert!(editor_has_keyboard(&workspace, cx));
+                cx.simulate_keystrokes("secondary-k e");
+                settle(cx);
+                assert!(sidebar_has_keyboard(&workspace, cx));
+            } else {
+                assert!(cx.update(|window, _| before.is_focused(window)));
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn explain_keeps_json_available_on_data(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
