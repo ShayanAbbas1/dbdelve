@@ -6948,6 +6948,56 @@ fn explain_keeps_json_available_on_data(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn explain_keeps_the_row_limit_visible_on_json_data(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        let run = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(crate::actions::RunQuery);
+            settle(cx);
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("json-result-pane").is_some());
+        };
+        let explain = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(crate::actions::ExplainQuery {
+                mode: crate::db::ExplainMode::Plan,
+            });
+            settle(cx);
+        };
+        cx.simulate_input("select 'wren' as bird union all select 'tit' union all select 'kite'");
+        explain(cx);
+        click_selector(cx, "Data");
+        // Nothing fetched yet: no count to give.
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+
+        run(cx);
+        // A complete run's footer gives its own count.
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        explain(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2) });
+        run(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        explain(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(cx.debug_bounds("json-row-limit").is_some());
+        click_selector(cx, "copy-json-results");
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+            serde_json::json!([{ "bird": "wren" }, { "bird": "tit" }])
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
     use crate::{
         db::{Column, ExplainMode, QueryResult, Row},

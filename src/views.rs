@@ -1555,7 +1555,25 @@ fn render_results(
     });
     let (switch, content) = match (json, switch) {
         (Some(json), Some(switch)) => {
-            (None, render_json_results(results, json, switch, window, cx))
+            // Explain leaves Data in the grid but takes over its status line.
+            let result = grid.result();
+            let capped =
+                result.capped_from.is_some() || result.stopped == Some(db::Stopped::AtLimit);
+            let controls = switch.child(div().flex_1()).when(
+                matches!(query, QueryState::Explained { .. }) && capped,
+                |bar| {
+                    bar.child(
+                        div()
+                            .text_color(t.text_faint)
+                            .debug_selector(|| "json-row-limit".into())
+                            .child("Row limit reached"),
+                    )
+                },
+            );
+            (
+                None,
+                render_json_results(results, json, controls, window, cx),
+            )
         }
         (_, switch) => (
             switch,
@@ -1664,7 +1682,7 @@ fn render_json_results(
         .track_focus(&results.focus_handle(cx))
         .debug_selector(|| "json-result-pane".into())
         .child(
-            controls.child(div().flex_1()).child(
+            controls.child(
                 button(
                     "copy-json-results",
                     "Copy JSON",
