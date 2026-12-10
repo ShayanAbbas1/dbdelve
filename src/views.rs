@@ -7,13 +7,17 @@
 //! `render_main_content` is the only way in. Everything else is a part of the
 //! surface it assembles, which is why the rest of the module is private.
 
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
     Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
     SelectableText,
@@ -1617,7 +1621,51 @@ fn render_results(
 pub(crate) struct JsonResults {
     pub(crate) focus: FocusHandle,
     pub(crate) editor: Entity<EditorState>,
-    revision: Cell<Option<(u64, u64)>>,
+    /// The result the editor is being given, by its grid's fetched revision.
+    revision: Rc<Cell<Option<(u64, u64)>>>,
+    /// How many rows of how many the editor holds, once that result's
+    /// preview has been written into it; `None` while it is being written.
+    shown: Rc<Cell<Option<(usize, usize)>>>,
+    /// The preview being written. Replacing it drops the one a newer result
+    /// has made stale.
+    writing: RefCell<Option<Task<()>>>,
+}
+
+/// The Copy JSON being written, app-wide. A click on the result already being
+/// written joins it rather than writing the array again; a click on any other
+/// result replaces it, so only the latest click reaches the clipboard, and the
+/// write it replaced is dropped.
+#[derive(Default)]
+struct JsonCopy {
+    /// The grid and fetched revision being written, and which click asked.
+    asked: Option<(gpui::EntityId, (u64, u64))>,
+    clicks: u64,
+    writing: Option<Task<()>>,
+}
+
+impl gpui::Global for JsonCopy {}
+
+impl JsonCopy {
+    /// The click to start writing for, or `None` when that result is
+    /// already being written.
+    fn ask(&mut self, result: (gpui::EntityId, (u64, u64))) -> Option<u64> {
+        if self.asked == Some(result) {
+            return None;
+        }
+        self.clicks += 1;
+        self.asked = Some(result);
+        Some(self.clicks)
+    }
+
+    /// Whether `click`'s write is still the latest, which it stops being once
+    /// it has landed.
+    fn finish(&mut self, click: u64) -> bool {
+        let latest = self.clicks == click && self.asked.is_some();
+        if latest {
+            self.asked = None;
+        }
+        latest
+    }
 }
 
 impl JsonResults {
@@ -1627,14 +1675,18 @@ impl JsonResults {
                 .language("json")
                 .line_number(true)
                 .folding(false)
-                .soft_wrap(true);
+                // Wrapping lays out the whole document on the main thread
+                // whenever the width changes, not only the lines in view.
+                .soft_wrap(false);
             state.set_readonly(true, cx);
             state
         });
         Self {
             editor,
             focus: cx.focus_handle(),
-            revision: Cell::new(None),
+            revision: Rc::default(),
+            shown: Rc::default(),
+            writing: RefCell::default(),
         }
     }
 
@@ -1666,12 +1718,62 @@ fn render_json_results(
     let grid = results.read(cx).delegate();
     let revision = Some(grid.fetched_revision());
     if json.revision.get() != revision {
-        let formatted = grid.json_rows();
-        json.editor
-            .update(cx, |editor, cx| editor.set_value(formatted, window, cx));
+        // The editor stays mounted, emptied rather than left showing the rows
+        // it no longer stands for, so whatever in it holds focus keeps it.
         json.revision.set(revision);
+        json.shown.set(None);
+        let rows = grid.json_snapshot();
+        json.editor
+            .update(cx, |editor, cx| editor.set_value("", window, cx));
+        let preview = cx
+            .background_executor()
+            .spawn(async move { rows.preview(result_grid::JSON_PREVIEW_BYTES) });
+        let (editor, asked, shown) = (
+            json.editor.downgrade(),
+            json.revision.clone(),
+            json.shown.clone(),
+        );
+        let writing = cx.spawn_in(window, async move |workspace, cx| {
+            let preview = preview.await;
+            if asked.get() != revision {
+                return;
+            }
+            _ = workspace.update_in(cx, |_, window, cx| {
+                let Some(editor) = editor.upgrade() else {
+                    return;
+                };
+                editor.update(cx, |editor, cx| editor.set_value(preview.text, window, cx));
+                shown.set(Some((preview.shown, preview.total)));
+                cx.notify();
+            });
+        });
+        *json.writing.borrow_mut() = Some(writing);
     }
+    let status = match json.shown.get() {
+        None => Some(("json-formatting", "Formatting JSON…".to_string())),
+        Some((0, 1)) => Some((
+            "json-row-too-large",
+            "The row is too large to show here. Copy JSON copies it.".to_string(),
+        )),
+        Some((0, total)) if total > 0 => Some((
+            "json-row-too-large",
+            format!(
+                "The first row is too large to show here. Copy JSON copies all {} rows.",
+                group_thousands(total as u64)
+            ),
+        )),
+        Some((shown, total)) if shown < total => Some((
+            "json-preview-cut",
+            format!(
+                "Showing {} of {} rows. Copy JSON copies all of them.",
+                group_thousands(shown as u64),
+                group_thousands(total as u64)
+            ),
+        )),
+        Some(_) => None,
+    };
     let editor = json.editor.downgrade();
+    let copied = results.downgrade();
     div()
         .size_full()
         .min_h_0()
@@ -1693,15 +1795,53 @@ fn render_json_results(
                 .accessibility_label("Copy JSON")
                 .debug_selector(|| "copy-json-results".into())
                 .on_click(move |_, window, cx| {
+                    // The editor holds a preview, so the array is written
+                    // again from the grid, whole and off the main thread.
+                    let Some(results) = copied.upgrade() else {
+                        return;
+                    };
+                    let grid = results.read(cx).delegate();
+                    let asked = (results.entity_id(), grid.fetched_revision());
+                    let rows = grid.json_snapshot();
+                    if let Some(click) = cx.default_global::<JsonCopy>().ask(asked) {
+                        let all = cx.background_executor().spawn(async move { rows.all() });
+                        let clicked_in = window.window_handle();
+                        let was_active = window.is_window_active();
+                        let writing = cx.spawn(async move |cx| {
+                            let all = all.await;
+                            cx.update(|cx| {
+                                // Landing after the user has moved to another
+                                // window or app, it would overwrite whatever
+                                // they copied there since. Asked rather than
+                                // read off the clipboard, which can be anything
+                                // of any size.
+                                let active = clicked_in
+                                    .update(cx, |_, window, _| window.is_window_active())
+                                    .unwrap_or(false);
+                                let moved = (was_active && !active)
+                                    || cx.active_window().is_some_and(|front| front != clicked_in);
+                                if cx.global_mut::<JsonCopy>().finish(click) && !moved {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(all));
+                                }
+                            });
+                        });
+                        cx.global_mut::<JsonCopy>().writing = Some(writing);
+                    }
                     if let Some(editor) = editor.upgrade() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            editor.read(cx).text().to_string(),
-                        ));
                         editor.focus_handle(cx).focus(window, cx);
                     }
                 }),
             ),
         )
+        .children(status.map(|(selector, text)| {
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_SM))
+                .pb(px(layout::SPACE_XS))
+                .text_color(t.text_faint)
+                .debug_selector(move || selector.into())
+                .child(text)
+        }))
         .child(
             div()
                 .flex_1()
@@ -4423,6 +4563,22 @@ mod tests {
     use lsp_types::CompletionItem;
 
     use super::*;
+
+    #[test]
+    fn copy_json_clicks_on_one_result_share_a_write_and_the_latest_click_lands() {
+        let id = |n: u64| gpui::EntityId::from(n);
+        let mut copy = JsonCopy::default();
+        let first = copy.ask((id(1), (0, 0))).unwrap();
+        assert_eq!(copy.ask((id(1), (0, 0))), None);
+        // Another pane, then the first pane's newer revision, each replace it.
+        let other = copy.ask((id(2), (0, 0))).unwrap();
+        let newer = copy.ask((id(1), (0, 1))).unwrap();
+        assert!(!copy.finish(first) && !copy.finish(other));
+        assert!(copy.finish(newer));
+        // Landed, the same result can be asked for again.
+        assert!(!copy.finish(newer));
+        assert!(copy.ask((id(1), (0, 1))).is_some());
+    }
 
     #[test]
     fn the_button_over_staged_edits_names_what_it_does_in_each_mode() {

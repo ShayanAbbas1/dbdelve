@@ -6680,6 +6680,13 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
             assert_eq!(shown(cx), (Some(index), true));
             assert_eq!(documents(cx), serde_json::json!([{ "note": note }]));
             assert!(json_has_keyboard(cx));
+
+            click_selector(cx, "copy-json-results");
+            let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+                serde_json::json!([{ "note": note }])
+            );
         }
         assert_eq!(history_sql(&workspace, cx), history);
 
@@ -6717,11 +6724,10 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
             bounds.left() + gpui::px(60.),
             bounds.top() + line_height * 1.5,
         );
-        let edge = gpui::point(from.x, bounds.bottom() + gpui::px(80.));
+        let to = gpui::point(from.x, bounds.top() + line_height * 6.5);
         let left = gpui::MouseButton::Left;
         let none = gpui::Modifiers::default();
         cx.simulate_mouse_down(from, left, none);
-        cx.simulate_mouse_move(edge, left, none);
         let long_note = "雪".repeat(20_000);
         let selected = |cx: &mut VisualTestContext| {
             json.read_with(cx, |state, _| {
@@ -6729,15 +6735,9 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
             })
         };
         assert!(!selected(cx).contains("second"));
-        for _ in 0..128 {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(16));
-            settle(cx);
-            if selected(cx).contains("second") {
-                break;
-            }
-        }
-        cx.simulate_mouse_up(edge, left, none);
+        // The entire long value occupies a single visual line.
+        cx.simulate_mouse_move(to, left, none);
+        cx.simulate_mouse_up(to, left, none);
         settle(cx);
         let selection = selected(cx);
         assert!(selection.contains(&long_note));
@@ -6837,6 +6837,102 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
         click_selector(cx, "json-results");
         assert!(cx.debug_bounds("json-result-pane").is_some());
         assert_eq!(copied(cx), "[]");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "opens and copies two 8.8 MB results for timing"]
+fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: None });
+        for (rows, value_bytes) in [(1000, 8_800), (1, 8_800_000)] {
+            let sql = format!(
+                "with recursive result(id) as (values(1) union all \
+                 select id + 1 from result where id < {rows}) \
+                 select id, 'row-' || id || ':' || \
+                 replace(printf('%0{value_bytes}d', 0), '0', 'x') as note \
+                 from result order by id"
+            );
+            run_in_front(&workspace, cx, &sql);
+            cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+            settle(cx);
+
+            let status = if rows == 1 {
+                "json-row-too-large"
+            } else {
+                "json-preview-cut"
+            };
+            let start = Instant::now();
+            click_selector(cx, "json-results");
+            drive_until(cx, |cx| cx.debug_bounds(status).is_some());
+            let open = start.elapsed();
+
+            let wide = cx.debug_bounds("json-result-pane").unwrap();
+            let start = Instant::now();
+            cx.simulate_resize(gpui::size(gpui::px(950.), gpui::px(900.)));
+            settle(cx);
+            let resize = start.elapsed();
+            let narrow = cx.debug_bounds("json-result-pane").unwrap();
+            assert!(narrow.size.width < wide.size.width);
+            assert!(cx.debug_bounds(status).is_some());
+            let preview = query_tab(&workspace, cx, |tab, _, cx| {
+                tab.json_results
+                    .as_ref()
+                    .unwrap()
+                    .editor
+                    .read(cx)
+                    .text()
+                    .to_string()
+            });
+
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            let start = Instant::now();
+            click_selector(cx, "copy-json-results");
+            let mut copied = String::new();
+            drive_until(cx, |cx| {
+                copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                !copied.is_empty()
+            });
+            let copy = start.elapsed();
+            let documents: Vec<serde_json::Value> = serde_json::from_str(&copied).unwrap();
+            assert_eq!(documents.len(), rows);
+            assert!(preview.len() <= crate::result_grid::JSON_PREVIEW_BYTES);
+            if rows == 1 {
+                assert_eq!(preview, "[]");
+            } else {
+                let preview: Vec<serde_json::Value> = serde_json::from_str(&preview).unwrap();
+                assert!(!preview.is_empty() && preview.len() < documents.len());
+                assert!(documents.starts_with(&preview));
+            }
+            let payload = "x".repeat(value_bytes);
+            for (index, document) in documents.iter().enumerate() {
+                let id = index + 1;
+                assert_eq!(document.as_object().unwrap().len(), 2, "row {id}");
+                // SQLite reports no declared type for this recursive expression.
+                assert_eq!(document["id"], id.to_string());
+                let note = document["note"].as_str().unwrap();
+                assert!(
+                    note.strip_prefix(&format!("row-{id}:")) == Some(payload.as_str()),
+                    "row {id}: copied value differs ({} bytes)",
+                    note.len()
+                );
+            }
+            println!(
+                "JSON results: {rows} rows, {} copied bytes, open {open:?}, resize {resize:?}, copy {copy:?}",
+                copied.len()
+            );
+
+            click_selector(cx, "table-results");
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            click_selector(cx, "json-results");
+            drive_until(cx, |cx| cx.debug_bounds(status).is_some());
+            click_selector(cx, "table-results");
+        }
         quit(workspace, cx);
     });
 }

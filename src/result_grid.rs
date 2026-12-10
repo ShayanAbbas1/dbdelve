@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
@@ -410,7 +411,10 @@ pub struct ResultGrid {
     view: Vec<usize>,
     /// How many leading entries of `view` are pinned to the left edge.
     pinned: usize,
-    result: QueryResult,
+    /// Shared with the JSON view's background writers, which read it as it
+    /// was when they were asked; a change here copies it first while one of
+    /// them still holds it.
+    result: Arc<QueryResult>,
     /// Per column, read for every visible cell on every frame, and
     /// `db::is_numeric_type` lowercases the type name to answer.
     numeric: Vec<bool>,
@@ -776,7 +780,7 @@ impl ResultGrid {
             sort: Vec::new(),
             sortable: false,
             fetched: Vec::new(),
-            result,
+            result: Arc::new(result),
             numeric,
             active: None,
             laid_out_width: Pixels::ZERO,
@@ -975,7 +979,7 @@ impl ResultGrid {
     /// ([`db::unrendered`]).
     pub fn set_column_types(&mut self, columns: Vec<db::Column>) {
         self.numeric = numeric_columns(self.engine, &columns);
-        self.result.columns = columns;
+        Arc::make_mut(&mut self.result).columns = columns;
         self.replaced += 1;
         self.refit_from_the_top();
     }
@@ -987,7 +991,7 @@ impl ResultGrid {
     pub fn apply_rendered(&mut self, mut rendered: Vec<(usize, usize, String, String)>) {
         rendered.sort_by_key(|(row, ..)| *row);
         for cells in rendered.chunk_by(|a, b| a.0 == b.0) {
-            let Some(row) = self.result.rows.get_mut(cells[0].0) else {
+            let Some(row) = self.result.rows.get(cells[0].0) else {
                 continue;
             };
             let edits: Vec<_> = cells
@@ -996,7 +1000,7 @@ impl ResultGrid {
                 .map(|(_, column, _, now)| (*column, Some(now.as_str())))
                 .collect();
             if !edits.is_empty() {
-                row.replace(&edits);
+                Arc::make_mut(&mut self.result).rows[cells[0].0].replace(&edits);
                 self.replaced += 1;
             }
         }
@@ -1012,7 +1016,7 @@ impl ResultGrid {
     }
 
     pub fn append_rows(&mut self, rows: Vec<db::Row>) {
-        self.result.rows.extend(rows);
+        Arc::make_mut(&mut self.result).rows.extend(rows);
         self.ring_onto_picked_column();
         if self.fitted_rows < FITTED_ROWS {
             self.refit();
@@ -1021,7 +1025,7 @@ impl ResultGrid {
 
     /// The rows streamed in, for the finished result to be built around.
     pub fn take_rows(&mut self) -> Vec<db::Row> {
-        std::mem::take(&mut self.result.rows)
+        std::mem::take(&mut Arc::make_mut(&mut self.result).rows)
     }
 
     /// Whether an edit here has to be confirmed against stale rows first.
@@ -2237,11 +2241,7 @@ impl ResultGrid {
     /// Whether the row has no such field at all: a document store's absent
     /// field, which paints as nothing rather than as a NULL it does not hold.
     fn missing(&self, row_ix: usize, col_ix: usize) -> bool {
-        self.result
-            .cell_types
-            .get(row_ix)
-            .and_then(|types| types.get(col_ix))
-            == Some(&db::MISSING)
+        self.result.missing(row_ix, col_ix)
     }
 
     pub(crate) fn has_json_rows(&self) -> bool {
@@ -2249,17 +2249,18 @@ impl ResultGrid {
     }
 
     /// The fetched rows in the grid's current order, including hidden columns.
+    #[cfg(test)]
     pub(crate) fn json_rows(&self) -> String {
-        let keys = export::json_keys(&self.result.columns);
-        let rows = (0..self.fetched_rows()).map(|row| JsonRow {
-            grid: self,
-            keys: &keys,
-            row,
-        });
-        let mut json = Vec::new();
-        serde::Serializer::collect_seq(&mut serde_json::Serializer::pretty(&mut json), rows)
-            .expect("writing to memory never fails");
-        String::from_utf8(json).expect("JSON is UTF-8")
+        self.json_snapshot().all()
+    }
+
+    /// The fetched rows the JSON view writes, shared rather than copied so
+    /// the writing can happen off the main thread at no cost to the frame.
+    pub(crate) fn json_snapshot(&self) -> JsonRows {
+        JsonRows {
+            engine: self.engine,
+            result: Arc::clone(&self.result),
+        }
     }
 
     /// Every column of one row, named, typed where the type is known, and
@@ -2431,10 +2432,11 @@ impl ResultGrid {
             moved_to[from] = to;
         }
         self.fetched = order.iter().map(|&row| self.fetched_at(row)).collect();
-        reorder(&mut self.result.rows, &order);
+        let result = Arc::make_mut(&mut self.result);
+        reorder(&mut result.rows, &order);
         // All or none, as a snapshot restores them.
-        if self.result.cell_types.len() == order.len() {
-            reorder(&mut self.result.cell_types, &order);
+        if result.cell_types.len() == order.len() {
+            reorder(&mut result.cell_types, &order);
         }
         // Only a fetched row moves: an added row is past `moved_to`, and
         // stays where it was added.
@@ -2467,25 +2469,142 @@ impl ResultGrid {
     }
 }
 
+/// A grid's fetched rows as the JSON view writes them, as they were when it
+/// was asked: rendered text and type tags, nothing that needs the grid or the
+/// main thread.
+pub(crate) struct JsonRows {
+    engine: db::Engine,
+    result: Arc<QueryResult>,
+}
+
+/// The leading whole rows of a result as a JSON array, and how many of how
+/// many that is.
+pub(crate) struct JsonPreview {
+    pub(crate) text: String,
+    pub(crate) shown: usize,
+    pub(crate) total: usize,
+}
+
+/// ponytail: the JSON view's editor lays out and highlights everything it
+/// holds on the main thread, so it is given at most this much of a result, in
+/// whole rows. Copy JSON writes all of it. Raise this if reading past it in
+/// the editor is ever worth a frame.
+pub(crate) const JSON_PREVIEW_BYTES: usize = 1 << 20;
+
+impl JsonRows {
+    /// Every row held, as one pretty-printed array.
+    pub(crate) fn all(&self) -> String {
+        let keys = export::json_keys(&self.result.columns);
+        let rows = (0..self.result.rows.len()).map(|row| JsonRow {
+            rows: self,
+            keys: &keys,
+            row,
+        });
+        let mut json = Vec::new();
+        serde::Serializer::collect_seq(&mut serde_json::Serializer::pretty(&mut json), rows)
+            .expect("writing to memory never fails");
+        String::from_utf8(json).expect("JSON is UTF-8")
+    }
+
+    /// The leading rows that fit in `budget` bytes once written, each whole
+    /// and spelled as in [`JsonRows::all`], and the array closed after them.
+    /// `[]` when not even the first row fits.
+    ///
+    /// However many rows the result holds, this reads at most a fifth of
+    /// `budget` of them: even a row of nothing but absent fields is written
+    /// as the five bytes `\n  {}`.
+    pub(crate) fn preview(&self, budget: usize) -> JsonPreview {
+        let keys = export::json_keys(&self.result.columns);
+        let mut text = String::from("[");
+        let mut shown = 0;
+        for (row, held) in self.result.rows.iter().enumerate() {
+            let comma = usize::from(shown > 0);
+            // Room left for this row once its comma and the closing `\n]` are
+            // counted.
+            let Some(room) = budget.checked_sub(text.len() + comma + 2) else {
+                break;
+            };
+            // Written out, a value takes the bytes of its text or more, so a
+            // row whose text alone is over is refused before it is written. At
+            // worst a document spaced more loosely than it prints shows one
+            // row fewer than would have fit.
+            if held.text_len() > room {
+                break;
+            }
+            // Written as a one-row array, its row is indented as it is inside
+            // the whole one; the brackets either side are the three extra bytes.
+            let mut one = Bounded {
+                bytes: Vec::new(),
+                limit: room + 3,
+            };
+            let written = serde::Serializer::collect_seq(
+                &mut serde_json::Serializer::pretty(&mut one),
+                [JsonRow {
+                    rows: self,
+                    keys: &keys,
+                    row,
+                }],
+            );
+            if written.is_err() {
+                break;
+            }
+            if comma == 1 {
+                text.push(',');
+            }
+            let one = std::str::from_utf8(&one.bytes).expect("JSON is UTF-8");
+            text.push_str(&one[1..one.len() - 2]);
+            shown += 1;
+        }
+        text.push_str(if shown > 0 { "\n]" } else { "]" });
+        JsonPreview {
+            text,
+            shown,
+            total: self.result.rows.len(),
+        }
+    }
+}
+
+/// Memory that refuses to grow past `limit`, so a row too large to preview
+/// stops being written as soon as it is known not to fit.
+struct Bounded {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() + bytes.len() > self.limit {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct JsonRow<'a> {
-    grid: &'a ResultGrid,
+    rows: &'a JsonRows,
     keys: &'a [String],
     row: usize,
 }
 
 impl serde::Serialize for JsonRow<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rows = self.rows;
         let fields = self
             .keys
             .iter()
-            .zip(self.grid.result.rows[self.row].iter())
+            .zip(rows.result.rows[self.row].iter())
             .enumerate()
-            .filter(|(col, _)| !self.grid.missing(self.row, *col))
+            .filter(|(col, _)| !rows.result.missing(self.row, *col))
             .map(|(col, (key, value))| {
-                let data_type = self.grid.cell_type(self.row, col);
+                let data_type = rows.result.cell_type(self.row, col);
                 (
                     key,
-                    value.map(|text| self.grid.engine.json_cell(text, data_type)),
+                    value.map(|text| rows.engine.json_cell(text, data_type)),
                 )
             });
         serializer.collect_map(fields)
@@ -3015,15 +3134,7 @@ impl ResultGrid {
     /// The cell's own type where the result types each cell (a MongoDB
     /// field holds whatever each document put there), else its column's.
     fn cell_type(&self, row: usize, col: usize) -> Option<&str> {
-        match self
-            .result
-            .cell_types
-            .get(row)
-            .and_then(|types| types.get(col))
-        {
-            Some(tag) => Some(tag),
-            None => self.column_type(col),
-        }
+        self.result.cell_type(row, col)
     }
 
     fn is_numeric_column(&self, col: usize) -> bool {
@@ -3579,7 +3690,7 @@ impl ResultGrid {
             .map(|(col, text)| (*col, text.as_deref()))
             .collect();
         if !edits.is_empty()
-            && let Some(held) = self.result.rows.get_mut(row)
+            && let Some(held) = Arc::make_mut(&mut self.result).rows.get_mut(row)
         {
             held.replace(&edits);
             self.replaced += 1;
@@ -3695,17 +3806,20 @@ impl ResultGrid {
         fetched: db::Row,
         types: Vec<&'static str>,
     ) -> bool {
-        let rows = self.result.rows.len();
-        let Some(held) = self.result.rows.get_mut(row) else {
-            return false;
-        };
-        if held.len() != fetched.len() {
+        if self
+            .result
+            .rows
+            .get(row)
+            .is_none_or(|held| held.len() != fetched.len())
+        {
             return false;
         }
-        *held = fetched;
+        let result = Arc::make_mut(&mut self.result);
+        let rows = result.rows.len();
+        result.rows[row] = fetched;
         if !types.is_empty() {
-            self.result.cell_types.resize_with(rows, Vec::new);
-            self.result.cell_types[row] = types;
+            result.cell_types.resize_with(rows, Vec::new);
+            result.cell_types[row] = types;
         }
         self.replaced += 1;
         self.forget_failure(row);
@@ -5965,6 +6079,99 @@ mod tests {
     }
 
     #[test]
+    fn a_json_preview_is_the_leading_whole_rows_of_the_full_array() {
+        let grid = typed_column(
+            Some("text"),
+            &[Some("first"), Some("second"), Some("third")],
+        );
+        let all = grid.json_rows();
+        let rows = grid.json_snapshot();
+        assert_eq!(rows.preview(all.len()).text, all);
+        let preview = rows.preview(all.len() - 1);
+        assert_eq!((preview.shown, preview.total), (2, 3));
+        assert!(preview.text.len() < all.len());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&preview.text).unwrap(),
+            serde_json::json!([{"a": "first"}, {"a": "second"}])
+        );
+        assert!(all.starts_with(preview.text.trim_end_matches("\n]")));
+
+        // A first row whose text alone is over the budget is not written.
+        let large = rows.preview(4);
+        assert_eq!(
+            (large.text.as_str(), large.shown, large.total),
+            ("[]", 0, 3)
+        );
+    }
+
+    #[test]
+    fn a_json_snapshot_keeps_the_rows_it_was_taken_with() {
+        let mut grid = typed_column(Some("text"), &[Some("b"), Some("a")]);
+        let before = grid.json_snapshot();
+        grid.sort_in_memory(vec![(0, true)]);
+        assert!(grid.replace_row(0, db::Row::new([Some("edited")]).unwrap()));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&before.all()).unwrap(),
+            serde_json::json!([{"a": "b"}, {"a": "a"}])
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([{"a": "edited"}, {"a": "b"}])
+        );
+    }
+
+    #[test]
+    fn a_json_preview_counts_escapes_and_indentation_against_its_budget() {
+        // Eight bytes of text that escape to forty-eight.
+        let controls = "\u{1}".repeat(8);
+        let grid = typed_column(Some("text"), &[Some(controls.as_str())]);
+        let budget = 30;
+        assert!(controls.len() <= budget && grid.json_rows().len() > budget);
+        let preview = grid.json_snapshot().preview(budget);
+        assert_eq!((preview.text.as_str(), preview.shown), ("[]", 0));
+
+        // A document whose nesting each pretty-printed level indents further.
+        let nested = format!("{}1{}", "[".repeat(16), "]".repeat(16));
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![column("a")],
+                rows: rows(vec![vec![Some(nested.clone())], vec![Some("[]".into())]]),
+                cell_types: vec![vec!["array"], vec!["array"]],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let all = grid.json_rows();
+        let first_row = all.find("},").unwrap() + 1;
+        let cut = grid.json_snapshot().preview(first_row + 1);
+        assert_eq!((cut.text.as_str(), cut.shown), ("[]", 0));
+        for budget in [first_row + 2, first_row + 3, all.len() - 1] {
+            let preview = grid.json_snapshot().preview(budget);
+            assert!(preview.text.len() <= budget, "{budget}");
+            assert_eq!(preview.shown, 1, "{budget}");
+            serde_json::from_str::<serde_json::Value>(&preview.text).unwrap();
+        }
+        let short = grid.json_snapshot().preview(nested.len() + 4);
+        assert_eq!((short.text.as_str(), short.shown), ("[]", 0));
+
+        // Rows of absent fields alone still spend the budget.
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![column("a")],
+                rows: rows(vec![vec![None]; 1_000]),
+                cell_types: vec![vec![db::MISSING]; 1_000],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let empty = grid.json_snapshot().preview(53);
+        assert_eq!((empty.shown, empty.total), (8, 1_000));
+        assert!(empty.text.len() <= 53);
+    }
+
+    #[test]
     fn rows_held_for_their_types_stream_in_as_the_finished_result_shows_them() {
         let point = "0101000000000000000000F03F000000000000F03F";
         let feed = db::Feed::default();
@@ -6708,7 +6915,11 @@ mod tests {
     #[test]
     fn pending_edits_are_walked_in_reading_order_and_wrap() {
         let mut grid = editable_grid();
-        grid.result.edit.as_mut().unwrap().columns[2] = Some("total".into());
+        Arc::make_mut(&mut grid.result)
+            .edit
+            .as_mut()
+            .unwrap()
+            .columns[2] = Some("total".into());
         assert_eq!(grid.pending_beside(false), None);
 
         assert!(grid.set_pending(1, 1, value("later")));
@@ -8029,8 +8240,11 @@ mod tests {
             Some("This row is named by a binary value, so its binary values cannot be edited.")
         );
         let mut every = bytes_grid(db::Engine::Postgres, "bytea", &[r"\x6869"], vec![0]);
-        every.result.edit.as_mut().unwrap().row_match =
-            db::RowMatch::EveryColumn { fixed: Vec::new() };
+        Arc::make_mut(&mut every.result)
+            .edit
+            .as_mut()
+            .unwrap()
+            .row_match = db::RowMatch::EveryColumn { fixed: Vec::new() };
         assert!(!every.editable(0, 1));
 
         // Where nothing writes bytes back, they stay as they are.
@@ -9480,7 +9694,7 @@ mod tests {
     #[test]
     fn a_column_picked_again_before_rows_arrive_copies_them() {
         let mut grid = people_grid();
-        let rows = std::mem::take(&mut grid.result.rows);
+        let rows = grid.take_rows();
         grid.click_column(2, false, true);
         grid.click_column(2, false, true);
         grid.click_column(2, false, true);
@@ -9601,7 +9815,7 @@ mod tests {
         assert_eq!(grid.copied_row_count(), 9_999);
         assert!(!grid.cell_picked(5_000, 0) && grid.cell_picked(5_001, 0));
 
-        let mut fresh = ResultGrid::new(grid.result.clone(), Mode::ReadWrite);
+        let mut fresh = ResultGrid::new(grid.result().clone(), Mode::ReadWrite);
         assert!(fresh.select(grid.selection()));
         assert_eq!(fresh.cell_picks, grid.cell_picks);
         assert_eq!(fresh.covered(), grid.covered());
@@ -10628,7 +10842,11 @@ mod tests {
             Some("a = 1, b IS NULL, c = 3, \u{2026}"),
             "at most three terms, then an ellipsis"
         );
-        keyless.result.edit.as_mut().unwrap().keys = vec![1];
+        Arc::make_mut(&mut keyless.result)
+            .edit
+            .as_mut()
+            .unwrap()
+            .keys = vec![1];
         assert_eq!(keyless.row_label(0).as_deref(), Some("b IS NULL"));
     }
 

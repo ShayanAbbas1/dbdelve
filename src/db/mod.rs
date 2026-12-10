@@ -4270,6 +4270,17 @@ pub fn render(cells: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String, 
 }
 
 impl QueryResult {
+    pub(crate) fn missing(&self, row: usize, col: usize) -> bool {
+        self.cell_types.get(row).and_then(|types| types.get(col)) == Some(&MISSING)
+    }
+
+    pub(crate) fn cell_type(&self, row: usize, col: usize) -> Option<&str> {
+        match self.cell_types.get(row).and_then(|types| types.get(col)) {
+            Some(tag) => Some(tag),
+            None => self.columns.get(col)?.data_type.as_deref(),
+        }
+    }
+
     /// An empty document result has no fields from which to infer columns.
     pub(crate) fn has_grid(&self) -> bool {
         !self.columns.is_empty() || !self.rows.is_empty() || self.empty_document_rows
