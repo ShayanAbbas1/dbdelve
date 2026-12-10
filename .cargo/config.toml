@@ -5,6 +5,10 @@
 # dies at launch (#368). Microsoft's escape hatch keeps the old constructor,
 # which every 14.x runtime handles. Needed for as long as the installer
 # relies on whatever runtime the machine already has.
+#
+# The hyphenated spelling, because `cc` joins it with the underscored one,
+# `TARGET_CXXFLAGS` and `CXXFLAGS`: a builder's own flags in any of those add
+# to the define instead of displacing it, as an `[env]` entry would.
 [env]
-CXXFLAGS_x86_64_pc_windows_msvc = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
-CXXFLAGS_aarch64_pc_windows_msvc = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
+"CXXFLAGS_x86_64-pc-windows-msvc" = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
+"CXXFLAGS_aarch64-pc-windows-msvc" = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
