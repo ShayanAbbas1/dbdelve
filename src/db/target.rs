@@ -114,6 +114,14 @@ impl Target {
         self.driver == Driver::BuiltIn && self.engine.takes_service()
     }
 
+    /// Whether a profile can present a client certificate in its TLS
+    /// handshake: only where `tls::connector` builds the rustls config.
+    /// ClickHouse hands ureq its roots alone, and every other engine's TLS is
+    /// its driver's.
+    pub fn takes_client_certificate(self) -> bool {
+        self.driver == Driver::BuiltIn && self.engine == Engine::Postgres
+    }
+
     /// Whether a profile can have a command print its password at each login.
     /// Every server login DBDelve performs itself, except MongoDB's: its driver
     /// redials with the credentials it parsed at connect, so a token would go

@@ -1272,6 +1272,8 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         password_command: None,
         sslmode,
         root_certificate,
+        client_certificate: None,
+        client_key: None,
         // A URL has nowhere to say it; the form is where it is set.
         statement_timeout: 0,
         // Same reason: a URL has nowhere to say it either.
@@ -1351,6 +1353,12 @@ pub struct ServerConfig {
     /// libpq's `sslrootcert`. Replaces the platform's trust store rather than
     /// adding to it, and only consulted by the two verifying modes.
     pub root_certificate: Option<String>,
+    /// libpq's `sslcert` and `sslkey`: the PEM files of the certificate a
+    /// client presents and its unencrypted private key, both or neither. Only
+    /// where [`Target::takes_client_certificate`]; every other engine leaves
+    /// both None.
+    pub client_certificate: Option<String>,
+    pub client_key: Option<String>,
     /// How long a statement may run, in seconds, or 0 for no limit.
     ///
     /// A number here and nothing else: how it is expressed is a question each
@@ -5562,12 +5570,11 @@ pub(super) mod at_once {
 /// The lock cannot reach a spawn inside a dependency, so it narrows the race
 /// rather than closing it: the defence is that a plugin's death is read from
 /// its exit, not from its stdout closing (`external::host`).
+///
+/// The lock itself is `ssm_tunnel::spawn`'s, so the SSM watchdog's spawns and
+/// DBDelve's take turns under one lock rather than racing under two.
 pub(crate) fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-    static SPAWNING: Mutex<()> = Mutex::new(());
-    let _alone = SPAWNING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    command.spawn()
+    ssm_tunnel::spawn(command)
 }
 
 #[cfg(test)]

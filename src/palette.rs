@@ -58,7 +58,7 @@ use crate::{
     },
     sidebar::{
         ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, connection_row,
-        count_label, node_actions, scoped_row, selection_header,
+        count_text, node_actions, scoped_row, selection_header,
     },
     sql,
     store::{HistoryEntry, StoredProject},
@@ -394,6 +394,7 @@ pub enum Command {
     SwitchConnection,
     /// Close the connection in front and go to the welcome surface.
     Disconnect,
+    ShowSsmCleanup,
     /// Put the palette back up over what can be done to this connection.
     ConnectionActions(usize),
     /// Fold or unfold a project's connections in the Connections scope. The
@@ -1550,6 +1551,17 @@ impl Palette {
         self.items.iter().map(|item| item.label.as_str()).collect()
     }
 
+    #[cfg(test)]
+    pub fn matched_labels(&self) -> Vec<&str> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Item(index) => Some(self.items[*index].label.as_str()),
+                Row::Header(_) => None,
+            })
+            .collect()
+    }
+
     /// Each row's label with the detail drawn beside it.
     #[cfg(test)]
     pub fn labels_with_details(&self) -> Vec<(&str, Option<&str>)> {
@@ -2161,6 +2173,7 @@ impl Palette {
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = popup_theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
         let viewport = window.viewport_size();
         let top = layout::TITLEBAR_HEIGHT * 2.;
         let width = layout::PALETTE_WIDTH
@@ -2210,6 +2223,10 @@ impl Render for Palette {
             .inset_0()
             .occlude()
             .bg(t.scrim())
+            .rounded_tl(window_radii.top_left)
+            .rounded_tr(window_radii.top_right)
+            .rounded_bl(window_radii.bottom_left)
+            .rounded_br(window_radii.bottom_right)
             .backdrop_blur(px(layout::SCRIM_BLUR))
             .flex()
             .justify_center()
@@ -3602,6 +3619,14 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
             CONNECTION,
         ));
     }
+    if workspace.pending_cleanup_count() > 0 {
+        items.push(command(
+            "Show pending AWS session cleanup",
+            icon::REFRESH,
+            Command::ShowSsmCleanup,
+            CONNECTION,
+        ));
+    }
     items.extend(import_connection_items(overrides));
     items
 }
@@ -4664,14 +4689,15 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Offered where there are databases to choose between, and omitted rather
     // than disabled where there are none.
     if profile.offers_filter() {
-        // The count the tree draws, from what it already holds: simple mode
-        // has no count slot and shows none.
+        // Only the count the tree draws, which simple mode and Show counts
+        // off both leave out.
         let row = connection_row(&profile.id);
-        let counted = (workspace.view_mode() == ViewMode::Complex)
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
             .then(|| {
                 let shown = workspace.connections.counts.get(&row)?;
                 let total = workspace.connections.totals.get(&row)?;
-                Some(count_label(*shown, Some(*total)))
+                Some(count_text(*shown, Some(*total)))
             })
             .flatten();
         let item = command(
@@ -4697,11 +4723,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             under,
             &crate::explorer::schema_row(&scope.schema),
         );
-        let counted = (workspace.view_mode() == ViewMode::Complex)
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
             .then(|| {
                 let shown = workspace.connections.counts.get(&row)?;
                 let total = workspace.connections.totals.get(&row)?;
-                Some(count_label(*shown, Some(*total)))
+                Some(count_text(*shown, Some(*total)))
             })
             .flatten();
         let item = command(
@@ -4860,6 +4887,7 @@ fn beside_import(command: &Command) -> bool {
             | Command::SelectTheme
             | Command::PickFont(_)
             | Command::OpenSettings
+            | Command::ShowSsmCleanup
             | Command::ToggleSidebar
             | Command::CollapseAllSchemas
             | Command::ExpandAllSchemas

@@ -64,6 +64,10 @@ pub(crate) struct ConnectionForm {
     /// Only reachable while the mode consults one, so the field cannot sit
     /// there filled in and doing nothing.
     pub(crate) root_certificate: Entity<InputState>,
+    /// Shown while the target takes one and the mode encrypts, for the same
+    /// reason. Both or neither.
+    pub(crate) client_certificate: Entity<InputState>,
+    pub(crate) client_key: Entity<InputState>,
     /// The fields of a transport not picked are kept but not read, the way
     /// another engine's fields are, so picking it again finds them as they
     /// were typed.
@@ -279,8 +283,11 @@ impl ConnectionForm {
             return;
         }
         // Stepping down from a verifying mode unmounts the certificate field,
-        // which may be the one holding focus.
-        if self.sslmode.checks_certificate() && !mode.checks_certificate() {
+        // and Disable the client certificate's, either of which may be the one
+        // holding focus.
+        if (self.sslmode.checks_certificate() && !mode.checks_certificate())
+            || (mode == SslMode::Disable && self.shows_client_certificate())
+        {
             self.needs_focus = Some(self.password.clone());
         }
         self.sslmode = mode;
@@ -410,6 +417,21 @@ impl ConnectionForm {
                     server.and_then(|server| server.root_certificate.as_deref()),
                 ))
         });
+        let mut path_input = |placeholder: &'static str, path: Option<&str>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value(path))
+            })
+        };
+        let client_certificate = path_input(
+            "None",
+            server.and_then(|server| server.client_certificate.as_deref()),
+        );
+        let client_key = path_input(
+            "None",
+            server.and_then(|server| server.client_key.as_deref()),
+        );
         let ssh = config.and_then(ConnectionConfig::ssh);
         let [ssh_host, ssh_port, ssh_user, ssh_identity_file, ssh_run_as] = ssh_fields(ssh);
         let mut input = |placeholder: &'static str, value: String| {
@@ -557,6 +579,8 @@ impl ConnectionForm {
             &password_command,
             &password_expires,
             &root_certificate,
+            &client_certificate,
+            &client_key,
             &ssm_target,
             &ssm_profile,
             &ssm_region,
@@ -629,6 +653,8 @@ impl ConnectionForm {
             password_expires,
             sslmode: server.map(|server| server.sslmode).unwrap_or_default(),
             root_certificate,
+            client_certificate,
+            client_key,
             transport: config.map(Transport::of).unwrap_or_default(),
             ssm_target,
             ssm_profile,
@@ -1038,8 +1064,15 @@ impl ConnectionForm {
             placeholders(self.target())
         };
         let passphrase = password_placeholder(false, self.editing.is_some());
+        let client = if beside_a_service {
+            FROM_THE_SERVICE
+        } else {
+            "None"
+        };
         for (input, placeholder) in [
             (&self.root_certificate, SharedString::from(root_certificate)),
+            (&self.client_certificate, client.into()),
+            (&self.client_key, client.into()),
             (&self.password, password.into()),
             (&self.ssh_passphrase, passphrase.into()),
             (&self.proxy_password, passphrase.into()),
@@ -1074,6 +1107,11 @@ impl ConnectionForm {
     /// Whether the root certificate field means anything for what is typed.
     pub(crate) fn shows_root_certificate(&self, cx: &App) -> bool {
         consults_root_certificate(self.sslmode, self.typed_service(cx).as_deref())
+    }
+
+    /// Whether the client certificate fields mean anything for what is typed.
+    pub(crate) fn shows_client_certificate(&self) -> bool {
+        self.target().takes_client_certificate() && self.sslmode != SslMode::Disable
     }
 
     /// What Encryption means for what is typed.
@@ -1198,6 +1236,17 @@ impl ConnectionForm {
         let root_certificate = consults_root_certificate(self.sslmode, service.as_deref())
             .then(|| read(&self.root_certificate))
             .filter(|path| !path.is_empty());
+        let (client_certificate, client_key) = if self.shows_client_certificate() {
+            let path =
+                |input: &Entity<InputState>| Some(read(input)).filter(|path| !path.is_empty());
+            typed_client_identity(
+                path(&self.client_certificate),
+                path(&self.client_key),
+                service.is_some(),
+            )?
+        } else {
+            (None, None)
+        };
 
         let (password, password_command) = login(
             self.password.read(cx).unmask_value().to_string(),
@@ -1213,6 +1262,8 @@ impl ConnectionForm {
             password_command,
             sslmode: self.sslmode,
             root_certificate,
+            client_certificate,
+            client_key,
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
@@ -1376,6 +1427,25 @@ fn encryption_explanation(mode: SslMode, service: Option<&str>) -> &'static str 
 /// `disable` is stated, so no service replaces it.
 pub(crate) fn consults_root_certificate(mode: SslMode, service: Option<&str>) -> bool {
     mode.checks_certificate() || (service.is_some() && mode != SslMode::Disable)
+}
+
+/// The client certificate and key as typed: both or neither, except beside a
+/// service, which may supply the other half; the connector checks the pair
+/// the service leaves.
+fn typed_client_identity(
+    certificate: Option<String>,
+    key: Option<String>,
+    beside_a_service: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    match (certificate, key) {
+        (Some(_), None) if !beside_a_service => {
+            Err("Client key is required with a certificate.".into())
+        }
+        (None, Some(_)) if !beside_a_service => {
+            Err("Client certificate is required with a key.".into())
+        }
+        pair => Ok(pair),
+    }
 }
 
 /// The fields `summary` reads, as typed and trimmed.
@@ -2501,6 +2571,8 @@ mod tests {
             password_command: None,
             sslmode: SslMode::default(),
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 0,
             ssm: None,
             proxy: None,
@@ -2874,6 +2946,23 @@ mod tests {
         assert_eq!(
             summary(Target::built_in(Engine::Postgres), false, &typed).as_deref(),
             Some("db.internal:6432")
+        );
+    }
+
+    #[test]
+    fn half_a_client_certificate_is_kept_only_beside_a_service_that_may_finish_it() {
+        let half = |certificate: Option<&str>, key: Option<&str>, service| {
+            typed_client_identity(certificate.map(Into::into), key.map(Into::into), service)
+        };
+        assert!(half(Some("/c.pem"), None, false).is_err());
+        assert!(half(None, Some("/k.pem"), false).is_err());
+        assert_eq!(
+            half(Some("/c.pem"), None, true),
+            Ok((Some("/c.pem".into()), None))
+        );
+        assert_eq!(
+            half(None, Some("/k.pem"), true),
+            Ok((None, Some("/k.pem".into())))
         );
     }
 

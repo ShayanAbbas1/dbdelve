@@ -291,6 +291,7 @@ impl Workspace {
             sidebar_density: Some(self.settings.density.slug().into()),
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
+            sidebar_show_counts: Some(self.settings.show_counts),
             grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),
@@ -498,7 +499,6 @@ impl Workspace {
             confirmed_stale: stored.confirmed.iter().any(|slug| slug == STALE_ROWS),
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
             holds: Arc::default(),
             in_transaction: false,
@@ -598,7 +598,6 @@ impl Workspace {
             confirmed_stale: false,
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
             holds: Arc::default(),
             in_transaction: false,
@@ -760,21 +759,36 @@ impl Workspace {
             | ConnectionConfig::SqlServer(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
-            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => vec![
-                (&form.name, name.clone()),
-                (&form.host, server.host.clone()),
-                (
-                    &form.port,
-                    server.port.map(|port| port.to_string()).unwrap_or_default(),
-                ),
-                (&form.database, server.database.clone()),
-                (&form.user, server.user.clone()),
-                (&form.password, server.password.clone()),
-                (
-                    &form.root_certificate,
-                    server.root_certificate.clone().unwrap_or_default(),
-                ),
-            ],
+            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
+                let mut fields = vec![
+                    (&form.name, name.clone()),
+                    (&form.host, server.host.clone()),
+                    (
+                        &form.port,
+                        server.port.map(|port| port.to_string()).unwrap_or_default(),
+                    ),
+                    (&form.database, server.database.clone()),
+                    (&form.user, server.user.clone()),
+                    (&form.password, server.password.clone()),
+                    (
+                        &form.root_certificate,
+                        server.root_certificate.clone().unwrap_or_default(),
+                    ),
+                ];
+                if config.target().takes_client_certificate() {
+                    fields.extend([
+                        (
+                            &form.client_certificate,
+                            server.client_certificate.clone().unwrap_or_default(),
+                        ),
+                        (
+                            &form.client_key,
+                            server.client_key.clone().unwrap_or_default(),
+                        ),
+                    ]);
+                }
+                fields
+            }
             // `from_url` refuses the scheme, so no URL arrives as one.
             ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
         };
@@ -1192,6 +1206,25 @@ impl Workspace {
         }
     }
 
+    pub(super) fn observe_ssm_cleanup(
+        &mut self,
+        attempt: &crate::db::ConnectAttempt,
+        cx: &mut Context<Self>,
+    ) {
+        // Holds only the report's slot, never the attempt: setup that fails
+        // before a Tunnel exists resolves it to None once the attempt goes.
+        let result = attempt.observe_cleanup();
+        let cleanup = self.cleanup.clone();
+        // Delivery and retry ownership survive the originating window and form.
+        // The report carries the original selection a retry needs.
+        cx.spawn(async move |_, _| {
+            if let Some(result) = result.await {
+                cleanup.add(result);
+            }
+        })
+        .detach();
+    }
+
     /// The one writer of a profile's [`Behaviour`], which is not part of its
     /// connection: changing it re-reads over the session already open and
     /// never reconnects, so no tab closes. A profile with no session only
@@ -1294,6 +1327,7 @@ impl Workspace {
         let attempt = crate::db::ConnectAttempt::default();
         config.set_connect_attempt(attempt.clone());
         let guard = attempt.guard();
+        let cleanup = config.ssm().is_some().then(|| attempt.clone());
         let engine = config.target().label();
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
@@ -1361,6 +1395,9 @@ impl Workspace {
             });
         });
         form.test = Some(ConnectionTest::Running(task, guard));
+        if let Some(attempt) = cleanup {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         cx.notify();
     }
 
@@ -1881,23 +1918,11 @@ impl Workspace {
     ///
     /// An SSM session the connection held is cleaned up as it closes, and a
     /// cleanup the service did not confirm is said once it answers.
-    pub(super) fn close_sessions(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn close_sessions(&mut self, index: usize) -> bool {
         self.next_generation += 1;
         let generation = self.next_generation;
         let Some(profile) = self.profiles.get_mut(index) else {
             return false;
-        };
-        let cleanup = if matches!(
-            profile.state,
-            ProfileState::Connecting { .. } | ProfileState::Connected(_)
-        ) {
-            profile
-                .cleanup_attempt
-                .take()
-                .map(|attempt| attempt.observe_cleanup())
-        } else {
-            profile.cleanup_attempt = None;
-            None
         };
         let rolled_back = profile.in_transaction && profile.connection().is_some();
         tracing::info!(
@@ -1924,21 +1949,6 @@ impl Workspace {
         profile.session_changed = false;
         profile.session.clear_prompts();
         mark_objects_stale(profile);
-        if let Some(cleanup) = cleanup {
-            cx.spawn(async move |workspace, cx| {
-                if let Ok(result) = cleanup.await
-                    && !result.accepted
-                {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.cleanup_notices.push(result);
-                            cx.notify();
-                        })
-                        .ok();
-                }
-            })
-            .detach();
-        }
         rolled_back
     }
 
@@ -2007,7 +2017,7 @@ impl Workspace {
         let Some(index) = self.active else {
             return;
         };
-        let rolled_back = self.close_sessions(index, cx);
+        let rolled_back = self.close_sessions(index);
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
@@ -2536,7 +2546,6 @@ impl Workspace {
         profile.keep_alive_task = None;
         profile.idle_task = None;
         let attempt = crate::db::ConnectAttempt::default();
-        profile.cleanup_attempt = profile.config.ssm().map(|_| attempt.clone());
         profile.state = ProfileState::Connecting {
             _attempt: attempt.guard(),
         };
@@ -2577,6 +2586,9 @@ impl Workspace {
         let script = profile.behaviour.startup_script.clone();
         let ran_script = script.clone();
         let engine_of = config.engine();
+        if config.ssm().is_some() {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         // The sidebar draws the tree whenever there are saved queries, so the
         // old catalog's rows have to leave it with the catalog.
         self.refresh_explorer(&id, cx);
@@ -2666,7 +2678,7 @@ impl Workspace {
                 let connection = run_startup(connection, engine_of, mode, &confirmed, &script)
                     .map_err(|message| failed("startup script", message))?;
                 connection.warm();
-                attempt.finish().map_err(|error| error.message)?;
+                attempt.finish().map_err(|error| error.to_string())?;
                 let elapsed = started.elapsed();
                 tracing::info!(connection = number, engine, ?elapsed, "connected");
                 Ok(connection)
@@ -3945,6 +3957,7 @@ impl Workspace {
             profile.session.explorer_leaves = Arc::new(explorer.leaves);
             profile.session.explorer_highlights = Arc::new(explorer.highlights);
             profile.session.explorer_shortcuts = shortcuts.clone();
+            profile.session.explorer_category_sizes = Arc::new(explorer.category_sizes);
         }
         tree.update(cx, |tree, cx| {
             tree.set_items(items, cx);
@@ -4319,6 +4332,10 @@ fn stored_config(
         | Engine::MongoDb
         | Engine::Redis => {
             let (time_zone, properties, _) = stored_session_settings(stored, engine);
+            let client = |path: &Option<String>| {
+                path.clone()
+                    .filter(|_| Target::built_in(engine).takes_client_certificate())
+            };
             let server = ServerConfig {
                 host: stored.host.clone(),
                 port: stored.port,
@@ -4329,6 +4346,8 @@ fn stored_config(
                 password_command: stored_password_command(stored, engine),
                 sslmode,
                 root_certificate: stored.root_certificate.clone(),
+                client_certificate: client(&stored.client_certificate),
+                client_key: client(&stored.client_key),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
@@ -4614,6 +4633,35 @@ region = 'ap-northeast-1'
         stored.ssh = None;
         stored.engine = Some("sqlite".into());
         assert!(restored_config(&stored, SslMode::VerifyFull, &[]).is_err());
+    }
+
+    #[test]
+    fn a_client_certificate_is_restored_only_where_the_target_sends_one() {
+        let text = r#"[[profiles]]
+id = 'cert'
+name = 'Certified'
+host = 'db.internal'
+port = 5432
+database = 'app'
+user = 'reader'
+client_certificate = '/c.pem'
+client_key = '/k.pem'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let client = |stored: &store::StoredProfile| {
+            let (config, _) = restored_config(stored, SslMode::Require, &[]).unwrap();
+            let server = config.server().unwrap().clone();
+            (server.client_certificate, server.client_key)
+        };
+        assert_eq!(
+            client(&stored),
+            (Some("/c.pem".into()), Some("/k.pem".into()))
+        );
+        stored.engine = Some("mysql".into());
+        assert_eq!(client(&stored), (None, None));
     }
 
     #[test]

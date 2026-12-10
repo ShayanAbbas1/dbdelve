@@ -261,7 +261,10 @@ fn sequences_sql(engine: Engine, names: Option<&[String]>) -> String {
 }
 
 // The four structure queries name one relation, so they carry `{schema}` and
-// `{relation}` placeholders substituted by `structure_sql`.
+// `{relation}` placeholders substituted by `structure_sql`. `{generated}` is
+// filled by `structure_columns_sql`: `GENERATION_EXPRESSION` arrived in MySQL
+// 5.7.6 and MariaDB 10.2.5, and naming it on an older server fails the whole
+// tab.
 const STRUCTURE_COLUMNS_SQL: &str = "
 SELECT COLUMN_NAME AS column_name,
        COLUMN_TYPE AS data_type,
@@ -271,8 +274,7 @@ SELECT COLUMN_NAME AS column_name,
        -- provide one.
        CASE
            WHEN EXTRA LIKE '%auto_increment%' THEN 'AUTO_INCREMENT'
-           WHEN COALESCE(GENERATION_EXPRESSION, '') <> ''
-               THEN CONCAT('GENERATED ALWAYS AS (', GENERATION_EXPRESSION, ')')
+           {generated}
            ELSE COALESCE(COLUMN_DEFAULT, '')
        END AS column_default
 FROM information_schema.COLUMNS
@@ -304,19 +306,20 @@ WHERE TABLE_SCHEMA = {schema}
 ORDER BY INDEX_NAME, SEQ_IN_INDEX
 ";
 
-// Asks the table the index query reads, not the catalog's description of it:
-// servers that emulate `information_schema` disagree on how they report
+// Each asks the table a structure query reads, not the catalog's description
+// of it: servers that emulate `information_schema` disagree on how they report
 // either. An empty result still describes its columns.
 const STATISTICS_COLUMNS_SQL: &str = "SELECT * FROM information_schema.STATISTICS LIMIT 0";
+const COLUMNS_COLUMNS_SQL: &str = "SELECT * FROM information_schema.COLUMNS LIMIT 0";
 
 /// `None` when the probe failed, which says nothing about the column.
-fn expression_probe(described: Result<QueryResult, DbError>) -> Option<bool> {
+fn column_probe(described: Result<QueryResult, DbError>, name: &str) -> Option<bool> {
     let described = described.ok()?;
     Some(
         described
             .columns
             .iter()
-            .any(|column| column.name.eq_ignore_ascii_case("EXPRESSION")),
+            .any(|column| column.name.eq_ignore_ascii_case(name)),
     )
 }
 
@@ -332,6 +335,19 @@ fn cached_probe(cell: &OnceLock<bool>, probe: impl FnOnce() -> Option<bool>) -> 
         let _ = cell.set(known);
     }
     probed.unwrap_or(false)
+}
+
+/// A server without the column has no generated columns to describe.
+fn structure_columns_sql(has_generation: bool) -> String {
+    STRUCTURE_COLUMNS_SQL.replace(
+        "{generated}",
+        if has_generation {
+            "WHEN COALESCE(GENERATION_EXPRESSION, '') <> ''
+               THEN CONCAT('GENERATED ALWAYS AS (', GENERATION_EXPRESSION, ')')"
+        } else {
+            ""
+        },
+    )
 }
 
 fn structure_indexes_sql(has_expression: bool) -> String {
@@ -898,6 +914,9 @@ pub struct Connection {
     /// asked once per session: Structure would otherwise pay a round trip for
     /// it on every open.
     statistics_expression: Arc<OnceLock<bool>>,
+    /// Whether `information_schema.COLUMNS` has a `GENERATION_EXPRESSION`
+    /// column, asked once per session as the one above is.
+    columns_generation: Arc<OnceLock<bool>>,
     /// The statements the profile's gated startup script came to, replayed by
     /// [`Self::alongside`] and [`Self::on_database`] on every session opened
     /// for the user. Empty until [`Self::with_startup`] sets it.
@@ -950,6 +969,7 @@ impl Connection {
                 side: Arc::default(),
                 graph: GraphCancel::default(),
                 statistics_expression: Arc::default(),
+                columns_generation: Arc::default(),
                 startup: Arc::default(),
                 held: Arc::default(),
             })
@@ -1024,6 +1044,7 @@ impl Connection {
             connection: Arc::new(Mutex::new(connection)),
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
+            columns_generation: Arc::default(),
             ..self.clone()
         })
     }
@@ -1053,6 +1074,7 @@ impl Connection {
             // statement of a diagram read on the first.
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
+            columns_generation: Arc::default(),
             ..self.clone()
         })
     }
@@ -1761,6 +1783,7 @@ impl Connection {
             side: Arc::default(),
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
+            columns_generation: Arc::default(),
             // Reads of DBDelve's own, never a statement of the user's.
             startup: Arc::default(),
             held: self.held.clone(),
@@ -1778,13 +1801,25 @@ impl Connection {
 
     fn statistics_has_expression(&self) -> bool {
         cached_probe(&self.statistics_expression, || {
-            expression_probe(self.internal_query(STATISTICS_COLUMNS_SQL))
+            column_probe(self.internal_query(STATISTICS_COLUMNS_SQL), "EXPRESSION")
+        })
+    }
+
+    fn columns_have_generation(&self) -> bool {
+        cached_probe(&self.columns_generation, || {
+            column_probe(
+                self.internal_query(COLUMNS_COLUMNS_SQL),
+                "GENERATION_EXPRESSION",
+            )
         })
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        let columns =
-            self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
+        let columns = self.internal_query(&structure_sql(
+            &structure_columns_sql(self.columns_have_generation()),
+            schema,
+            relation,
+        ))?;
         let indexes = self.internal_query(&structure_sql(
             &structure_indexes_sql(self.statistics_has_expression()),
             schema,
@@ -2786,6 +2821,51 @@ mod tests {
 
         let sizes = connection.sizes_of(std::slice::from_ref(&own)).unwrap();
         assert_eq!(sizes.keys().collect::<Vec<_>>(), [&own]);
+    }
+
+    /// `information_schema.COLUMNS` has no `GENERATION_EXPRESSION` before
+    /// 5.7.6, and naming it failed the whole Structure tab.
+    #[test]
+    #[ignore = "requires a MySQL before 5.7.6 configured through dbdelve_MYSQL56_URL"]
+    fn live_a_server_before_5_7_opens_structure() {
+        let Ok(url) = std::env::var("dbdelve_MYSQL56_URL") else {
+            eprintln!("skipped: dbdelve_MYSQL56_URL is not set");
+            return;
+        };
+        let config = config_from_url(&url).expect("dbdelve_MYSQL56_URL should parse");
+        let own = config.database.clone();
+        let connection = Connection::open(
+            &ServerConfig {
+                sslmode: SslMode::Disable,
+                ..config
+            },
+            Engine::MySql,
+        )
+        .expect("connection should open");
+        connection
+            .internal_query(
+                "CREATE TABLE IF NOT EXISTS structure_before_57 \
+                 (id INT PRIMARY KEY AUTO_INCREMENT, label VARCHAR(8) DEFAULT 'x')",
+            )
+            .unwrap();
+
+        let structure = connection.structure(&own, "structure_before_57");
+        connection
+            .internal_query("DROP TABLE structure_before_57")
+            .unwrap();
+        let defaults: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.default))
+            .collect();
+        assert_eq!(
+            defaults,
+            [
+                ("id".into(), Some("AUTO_INCREMENT".into())),
+                ("label".into(), Some("x".into())),
+            ]
+        );
     }
 
     #[test]
@@ -4178,6 +4258,15 @@ ORDER BY 1, 2
         assert!(!with.contains("/*!") && !without.contains("/*!"));
     }
 
+    #[test]
+    fn column_sql_reads_the_generation_expression_only_when_the_server_has_it() {
+        let with = structure_columns_sql(true);
+        let without = structure_columns_sql(false);
+        assert!(with.contains("GENERATION_EXPRESSION"));
+        assert!(!without.contains("GENERATION_EXPRESSION"));
+        assert!(!with.contains("{generated}") && !without.contains("{generated}"));
+    }
+
     fn described(names: &[&str]) -> Result<QueryResult, DbError> {
         Ok(QueryResult {
             columns: names
@@ -4192,23 +4281,26 @@ ORDER BY 1, 2
     }
 
     #[test]
-    fn expression_probe_finds_the_column_in_any_case() {
+    fn column_probe_finds_the_column_in_any_case() {
         for name in ["EXPRESSION", "expression", "Expression"] {
             assert_eq!(
-                expression_probe(described(&["TABLE_NAME", name])),
+                column_probe(described(&["TABLE_NAME", name]), "EXPRESSION"),
                 Some(true)
             );
         }
         assert_eq!(
-            expression_probe(described(&["TABLE_NAME", "COLUMN_NAME"])),
+            column_probe(described(&["TABLE_NAME", "COLUMN_NAME"]), "EXPRESSION"),
             Some(false)
         );
-        assert_eq!(expression_probe(described(&[])), Some(false));
+        assert_eq!(column_probe(described(&[]), "EXPRESSION"), Some(false));
     }
 
     #[test]
     fn a_failed_probe_is_unknown() {
-        assert_eq!(expression_probe(Err(plain_error("down".into()))), None);
+        assert_eq!(
+            column_probe(Err(plain_error("down".into())), "EXPRESSION"),
+            None
+        );
     }
 
     #[test]
