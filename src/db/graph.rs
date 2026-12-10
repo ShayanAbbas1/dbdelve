@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use gpui::SharedString;
 
-use super::{DbError, Engine, QueryResult, plain_error, required_cell, unexpected_catalog_value};
+use super::{DbError, Engine, QueryResult, nullable_cell, required_cell, unexpected_catalog_value};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchemaGraph {
@@ -123,13 +123,7 @@ pub(super) fn assemble_schema_graph(
         });
         // NULL is a table with no columns; empty text is a column named so,
         // which SQLite and Turso allow.
-        let at = (columns.columns.iter())
-            .position(|column| column.name == "column_name")
-            .ok_or_else(|| plain_error("Catalog query omitted column column_name.".into()))?;
-        if at >= row.len() {
-            return Err(plain_error("Catalog query returned no column_name.".into()));
-        }
-        let Some(column_name) = row.get(at) else {
+        let Some(column_name) = nullable_cell(columns, row, "column_name")? else {
             continue;
         };
         let data_type = required_cell(columns, row, "data_type")?;

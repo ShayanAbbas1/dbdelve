@@ -357,9 +357,16 @@ pub(super) struct Schema<F> {
 
 impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     fn argument(&self, schema: &str) -> String {
+        match self.pragma_functions_take_a_schema() {
+            true => format!(", {}", self.engine.quote_literal(schema)),
+            false => String::new(),
+        }
+    }
+
+    fn pragma_functions_take_a_schema(&self) -> bool {
         match self.engine {
-            Engine::Sqlite => format!(", {}", self.engine.quote_literal(schema)),
-            Engine::Turso => String::new(),
+            Engine::Sqlite => true,
+            Engine::Turso => false,
             Engine::Postgres
             | Engine::MySql
             | Engine::MariaDb
@@ -520,9 +527,9 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         let mut read: [QueryResult; 3] = Default::default();
         for schema in schemas {
-            let rows = match self.argument(schema).is_empty() {
-                true => self.graph_rows_by_table(schema)?,
-                false => self.graph_rows(schema)?,
+            let rows = match self.pragma_functions_take_a_schema() {
+                true => self.graph_rows(schema)?,
+                false => self.graph_rows_by_table(schema)?,
             };
             for (all, more) in read.iter_mut().zip(rows) {
                 all.columns = more.columns;
@@ -669,11 +676,11 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     }
 
     /// [`Self::graph_rows`] where the pragma functions take no schema
-    /// ([`Self::argument`]): those resolve a name as an unqualified one does,
-    /// `temp` first, so a table that a `temp` table or view shares a name with
-    /// would be read as that one. The statement form does take the schema but
-    /// cannot be joined, so each table is read on its own, into the rows the
-    /// joined statements give.
+    /// ([`Self::pragma_functions_take_a_schema`]): those resolve a name as an
+    /// unqualified one does, `temp` first, so a table that a `temp` table or
+    /// view shares a name with would be read as that one. The statement form
+    /// does take the schema but cannot be joined, so each table is read on
+    /// its own, into the rows the joined statements give.
     fn graph_rows_by_table(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
         let master = self.engine.quote_identifier(schema);
         let pragma = |name: &str, argument: &str| {

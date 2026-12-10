@@ -5202,14 +5202,28 @@ pub(super) fn required_cell<'a>(
     row: &'a Row,
     column_name: &str,
 ) -> Result<&'a str, DbError> {
+    nullable_cell(result, row, column_name)?
+        .ok_or_else(|| plain_error(format!("Catalog query returned no {column_name}.")))
+}
+
+/// [`required_cell`] where a NULL is an answer, `None`, and only a column the
+/// query did not select or a row too short to hold it is an error.
+pub(super) fn nullable_cell<'a>(
+    result: &'a QueryResult,
+    row: &'a Row,
+    column_name: &str,
+) -> Result<Option<&'a str>, DbError> {
     let index = result
         .columns
         .iter()
         .position(|column| column.name == column_name)
         .ok_or_else(|| plain_error(format!("Catalog query omitted column {column_name}.")))?;
-
-    row.get(index)
-        .ok_or_else(|| plain_error(format!("Catalog query returned no {column_name}.")))
+    if index >= row.len() {
+        return Err(plain_error(format!(
+            "Catalog query returned no {column_name}."
+        )));
+    }
+    Ok(row.get(index))
 }
 
 /// A catalog column an engine may have nothing to say about. A missing column
