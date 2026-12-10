@@ -6842,7 +6842,7 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-#[ignore = "opens and copies two 8.8 MB results for timing"]
+#[ignore = "copies wide values and up to a million rows through the results pane"]
 fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
     use std::time::Instant;
 
@@ -6850,7 +6850,13 @@ fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
         let (workspace, cx) = launch_on_sqlite(cx);
         cx.executor().allow_parking();
         cx.dispatch_action(crate::actions::SetQueryLimit { rows: None });
-        for (rows, value_bytes) in [(1000, 8_800), (1, 8_800_000)] {
+        for (rows, value_bytes) in [
+            (1, 8_800_000),
+            (1_000, 8_800),
+            (10_000, 128),
+            (100_000, 16),
+            (1_000_000, 16),
+        ] {
             let sql = format!(
                 "with recursive result(id) as (values(1) union all \
                  select id + 1 from result where id < {rows}) \
@@ -6899,19 +6905,24 @@ fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
                 !copied.is_empty()
             });
             let copy = start.elapsed();
-            let documents: Vec<serde_json::Value> = serde_json::from_str(&copied).unwrap();
-            assert_eq!(documents.len(), rows);
             assert!(preview.len() <= crate::result_grid::JSON_PREVIEW_BYTES);
-            if rows == 1 {
-                assert_eq!(preview, "[]");
-            } else {
-                let preview: Vec<serde_json::Value> = serde_json::from_str(&preview).unwrap();
-                assert!(!preview.is_empty() && preview.len() < documents.len());
-                assert!(documents.starts_with(&preview));
-            }
+            let preview: Vec<serde_json::Value> = serde_json::from_str(&preview).unwrap();
+            assert_eq!(preview.is_empty(), rows == 1);
+            assert!(preview.len() < rows);
+            // Verify every row without keeping a second million-document result in the test.
+            let mut remaining = copied.strip_prefix('[').unwrap();
             let payload = "x".repeat(value_bytes);
-            for (index, document) in documents.iter().enumerate() {
-                let id = index + 1;
+            for id in 1..=rows {
+                let mut stream =
+                    serde_json::Deserializer::from_str(remaining).into_iter::<serde_json::Value>();
+                let document = stream.next().unwrap().unwrap();
+                remaining = remaining[stream.byte_offset()..].trim_start();
+                if id < rows {
+                    remaining = remaining.strip_prefix(',').unwrap();
+                }
+                if let Some(shown) = preview.get(id - 1) {
+                    assert_eq!(&document, shown);
+                }
                 assert_eq!(document.as_object().unwrap().len(), 2, "row {id}");
                 // SQLite reports no declared type for this recursive expression.
                 assert_eq!(document["id"], id.to_string());
@@ -6922,6 +6933,7 @@ fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
                     note.len()
                 );
             }
+            assert_eq!(remaining.trim_end(), "]");
             println!(
                 "JSON results: {rows} rows, {} copied bytes, open {open:?}, resize {resize:?}, copy {copy:?}",
                 copied.len()
