@@ -515,9 +515,11 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         assemble_references(&result)
     }
 
-    /// Three statements over `sqlite_master` joined to the pragma functions,
-    /// each one call however many tables there are. Both engines take the
-    /// join; Turso refuses the schema argument, which `argument` leaves off.
+    /// On SQLite, three statements over `sqlite_master` joined to the pragma
+    /// functions, each one call however many tables there are. Turso reads
+    /// each table through schema-qualified `PRAGMA` statements instead
+    /// ([`Self::graph_rows_by_table`]), since its pragma functions take no
+    /// schema and resolve a name `temp` first.
     ///
     /// A key's columns are matched to the tables' own spelling of them, since
     /// SQLite folds case in names and the graph does not.
