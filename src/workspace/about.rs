@@ -1,9 +1,6 @@
 //! Help > About: which build this is, a way to ask whether it is the newest,
 //! and its release notes.
 
-use gpui_component::spinner::Spinner;
-use gpui_component::{IconName, Sizable};
-
 use super::*;
 use crate::actions::{About, CheckForUpdates};
 use crate::channel::{self, Channel};
@@ -94,24 +91,10 @@ impl Workspace {
                 .into_any_element()
         };
         let answer = match (&about.answer, &self.update) {
-            _ if checking => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .child(
-                        Spinner::new()
-                            .icon(IconName::LoaderCircle)
-                            .color(t.text_muted.into())
-                            .small(),
-                    )
-                    .child(
-                        div()
-                            .text_color(t.text_muted)
-                            .child("Checking for updates\u{2026}"),
-                    )
-                    .into_any_element(),
-            ),
+            _ if checking => Some(said(
+                Status::Connecting,
+                "Checking for updates\u{2026}".into(),
+            )),
             (Some((status, message)), _) => Some(said(*status, message.clone())),
             (None, Some(update)) => Some(said(Status::Idle, update_label(update))),
             (None, None) => None,
