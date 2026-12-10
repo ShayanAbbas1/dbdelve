@@ -35,7 +35,7 @@ use super::{
     ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
-    optional_cell, plain_error, required_cell, schema_literals,
+    optional_cell, plain_error, required_cell,
 };
 
 /// Without this the driver waits out the OS SYN retry budget, so a host that
@@ -427,7 +427,7 @@ const CONSTRAINT_COLUMNS_SQL: &str = "COALESCE((
       AND key_column.TABLE_NAME = table_constraint.TABLE_NAME
 ), '')";
 
-// The ER diagram's three reads, each over whole databases. A table with no
+// The ER diagram's three reads, each over a whole database. A table with no
 // columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
 SELECT base_table.TABLE_SCHEMA AS table_schema,
@@ -439,7 +439,7 @@ FROM information_schema.TABLES AS base_table
 LEFT JOIN information_schema.COLUMNS AS column_entry
     ON column_entry.TABLE_SCHEMA = base_table.TABLE_SCHEMA
     AND column_entry.TABLE_NAME = base_table.TABLE_NAME
-WHERE base_table.TABLE_SCHEMA IN ({schemas})
+WHERE base_table.TABLE_SCHEMA = {schema}
   AND base_table.TABLE_TYPE IN {stored}
 ORDER BY base_table.TABLE_SCHEMA, base_table.TABLE_NAME, column_entry.ORDINAL_POSITION
 ";
@@ -454,7 +454,7 @@ SELECT statistic.TABLE_SCHEMA AS table_schema,
        statistic.COLUMN_NAME AS column_name,
        CASE WHEN statistic.INDEX_NAME = 'PRIMARY' THEN 'primary' ELSE 'unique' END AS key_kind
 FROM information_schema.STATISTICS AS statistic
-WHERE statistic.TABLE_SCHEMA IN ({schemas})
+WHERE statistic.TABLE_SCHEMA = {schema}
   AND statistic.NON_UNIQUE = 0
   AND NOT EXISTS (
       SELECT 1
@@ -476,7 +476,7 @@ SELECT TABLE_SCHEMA AS table_schema,
        REFERENCED_TABLE_NAME AS referenced_table,
        REFERENCED_COLUMN_NAME AS referenced_column
 FROM information_schema.KEY_COLUMN_USAGE
-WHERE TABLE_SCHEMA IN ({schemas})
+WHERE TABLE_SCHEMA = {schema}
   AND REFERENCED_TABLE_NAME IS NOT NULL
 ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
 ";
@@ -1810,19 +1810,32 @@ impl Connection {
     /// A Cancel stops it before any of its statements as well as during one:
     /// a `KILL QUERY` that reaches the session while it is idle between them
     /// stops nothing, and would let the rest run.
+    ///
+    /// The three are read once per schema and their rows put together:
+    /// MariaDB's `information_schema` opens one database's tables only for
+    /// `TABLE_SCHEMA = 'name'`, and every database on the server for an `IN`
+    /// of two.
     pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
-            let query = |template| {
-                let held = Fetch {
-                    held: Some(held),
-                    ..Fetch::default()
-                };
-                self.run(&graph_sql(template, schemas), false, held, false)
-            };
-            let columns = query(GRAPH_COLUMNS_SQL)?;
-            let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
-            let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
+            let mut read: [QueryResult; 3] = Default::default();
+            for schema in schemas {
+                let templates = [
+                    GRAPH_COLUMNS_SQL,
+                    GRAPH_UNIQUE_KEYS_SQL,
+                    GRAPH_FOREIGN_KEYS_SQL,
+                ];
+                for (all, template) in read.iter_mut().zip(templates) {
+                    let held = Fetch {
+                        held: Some(held),
+                        ..Fetch::default()
+                    };
+                    let more = self.run(&graph_sql(template, schema), false, held, false)?;
+                    all.columns = more.columns;
+                    all.rows.extend(more.rows);
+                }
+            }
+            let [columns, unique_keys, foreign_keys] = &read;
+            assemble_schema_graph(schemas, columns, unique_keys, foreign_keys)
         })
     }
 
@@ -2063,11 +2076,11 @@ fn resolve_edit_target(
     })
 }
 
-fn graph_sql(template: &str, schemas: &[String]) -> String {
-    // The quoted names go in last: a database may be called `{stored}`.
+fn graph_sql(template: &str, schema: &str) -> String {
+    // The quoted name goes in last: a database may be called `{stored}`.
     template
         .replace("{stored}", STORED_TABLES)
-        .replace("{schemas}", &schema_literals(Engine::MySql, schemas))
+        .replace("{schema}", &Engine::MySql.quote_literal(schema))
 }
 
 /// One column of a table as [`EDIT_COLUMNS_SQL`] describes it.
@@ -4698,7 +4711,7 @@ ORDER BY 1, 2
 
     #[test]
     fn a_schema_named_like_a_placeholder_keeps_its_name_in_the_graph_sql() {
-        let sql = graph_sql(GRAPH_COLUMNS_SQL, &["tenant{stored}".into()]);
+        let sql = graph_sql(GRAPH_COLUMNS_SQL, "tenant{stored}");
         assert!(sql.contains("'tenant{stored}'"), "{sql}");
         assert!(
             sql.contains("IN ('BASE TABLE', 'SYSTEM VERSIONED')"),
