@@ -1002,8 +1002,9 @@ impl Workspace {
         })
         .detach();
 
-        // Finish writes synchronously: the process is going, and nothing
-        // would wait for background work to finish. The profiles only when a
+        // Finish the buffers and profiles synchronously: the process is going,
+        // and nothing would wait for background work to finish (the keychain's
+        // queue alone is waited for, by `main`). The profiles only when a
         // write is pending: written unasked, they would put this session's
         // copy over one another instance saved since.
         // Closing the one window quits, so it asks as Quit does.
@@ -1018,12 +1019,7 @@ impl Workspace {
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
             }
-            // Keychain changes still queued get GPUI's quit timeout to finish
-            // in; one behind a prompt nobody answers is lost.
-            let settled = store::keychain_settled();
-            async move {
-                let _ = settled.await;
-            }
+            async {}
         })
         .detach();
         // Another editor may have written the front tab's file while the
@@ -1125,13 +1121,13 @@ impl Workspace {
         }
     }
 
-    /// A note about profile `id` that may come long after it was asked for.
-    /// On a form only when the form edits that profile: on another it would
-    /// read as that one's error.
-    pub(crate) fn note_later(&mut self, id: &str, message: String, cx: &mut Context<Self>) {
+    /// A note that may come long after it was asked for, about profile `id`
+    /// or about none. On a form only when the form edits that profile: on
+    /// another it would read as that one's error.
+    pub(crate) fn note_later(&mut self, id: Option<&str>, message: String, cx: &mut Context<Self>) {
         if self.profile().is_none()
             && let Some(form) = &self.form
-            && form.editing.as_deref() != Some(id)
+            && (id.is_none() || form.editing.as_deref() != id)
         {
             self.welcome_notice = Some(message);
             cx.notify();

@@ -2447,14 +2447,20 @@ impl Workspace {
             );
             if let Some(password) = password {
                 let profile = &mut self.profiles[index];
-                saves.push(store::set_password(&profile.id, &password));
+                saves.push((
+                    profile.name.clone(),
+                    store::set_password(&profile.id, &password),
+                ));
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
                 }
             }
             if let Some(password) = proxy_password {
                 let profile = &mut self.profiles[index];
-                saves.push(store::set_proxy_password(&profile.id, &password));
+                saves.push((
+                    profile.name.clone(),
+                    store::set_proxy_password(&profile.id, &password),
+                ));
                 if let Some(proxy) = profile.config.proxy_mut() {
                     proxy.password = Some(password);
                 }
@@ -2482,16 +2488,17 @@ impl Workspace {
         // before it and be written over.
         self.importing = true;
         cx.spawn(async move |workspace, cx| {
-            for save in saves {
-                if let Err(message) = save.await
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
+            for (name, save) in saves {
+                if let Err(message) = save.await {
+                    let message = format!("{name}: {message}");
+                    if !added.notes.contains(&message) {
+                        added.notes.push(message);
+                    }
                 }
             }
             _ = workspace.update(cx, |workspace, cx| {
                 workspace.importing = false;
-                workspace.note(added.summary(source), cx);
+                workspace.note_later(None, added.summary(source), cx);
             });
         })
         .detach();
@@ -2499,7 +2506,8 @@ impl Workspace {
 
     /// Notes each of profile `id`'s `saves` that fails, once the keychain has
     /// answered, which a prompt can put off for minutes: by then another
-    /// connection may be in front, so the note names this one.
+    /// connection may be in front, so the note names this one, as it is
+    /// named now, since by then it may be gone.
     fn note_keychain_failures(
         &mut self,
         id: &str,
@@ -2510,17 +2518,17 @@ impl Workspace {
             return;
         }
         let id = id.to_string();
+        let name = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
         cx.spawn(async move |workspace, cx| {
             for save in saves {
                 if let Err(message) = save.await {
                     _ = workspace.update(cx, |workspace, cx| {
-                        let name = workspace
-                            .profiles
-                            .iter()
-                            .find(|profile| profile.id == id)
-                            .map_or(id.as_str(), |profile| profile.name.as_str());
-                        let message = format!("{name}: {message}");
-                        workspace.note_later(&id, message, cx);
+                        workspace.note_later(Some(&id), format!("{name}: {message}"), cx);
                     });
                 }
             }

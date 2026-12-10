@@ -102,11 +102,6 @@ impl Worker {
         &self,
         job: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        // On the worker's own thread it would wait on itself for good.
-        debug_assert!(
-            !matches!(std::thread::current().name(), Some("main" | THREAD)),
-            "a keychain read waited on the UI thread or on the worker"
-        );
         self.queue(job).block()
     }
 
@@ -133,6 +128,11 @@ impl<T> Pending<T> {
     /// The result, blocking until the job has run. Not inside a Tokio
     /// runtime, which refuses to block.
     pub(crate) fn block(self) -> Result<T, String> {
+        // On the worker's own thread it would wait on itself for good.
+        debug_assert!(
+            !matches!(std::thread::current().name(), Some("main" | THREAD)),
+            "a keychain job waited on the UI thread or on the worker"
+        );
         self.0
             .blocking_recv()
             .unwrap_or_else(|_| Err(STOPPED.into()))
