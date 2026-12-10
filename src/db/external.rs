@@ -2691,6 +2691,18 @@ mod tests {
         assert!(connection.schema_graph(&["main".into()]).is_ok());
     }
 
+    /// No schemas is an empty graph, asked of nothing, so a Cancel waiting
+    /// for the read is still there for it.
+    #[test]
+    fn a_graph_of_no_schemas_sends_nothing_and_keeps_a_pending_cancel() {
+        let connection = open_with(&[]).unwrap();
+        let profile = crate::db::Connection::External(connection.clone());
+        connection.cancel(&CancelToken::default()).unwrap();
+        assert_eq!(profile.schema_graph(&[]).unwrap(), SchemaGraph::default());
+        let error = profile.schema_graph(&["main".into()]).unwrap_err();
+        assert_eq!(error.message, "Cancelled before it was sent.");
+    }
+
     /// The window between a diagram's connection opening and its read going
     /// out: a Cancel there is kept, and the read never sent, so it cannot run
     /// on with no deadline behind it.

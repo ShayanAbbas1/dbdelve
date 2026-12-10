@@ -2803,6 +2803,11 @@ impl Connection {
                 distinct.push(schema.clone());
             }
         }
+        // Most engines would send `IN ()`, a syntax error, and a plugin would
+        // spend a pending Cancel on a read that sends nothing.
+        if distinct.is_empty() {
+            return Ok(SchemaGraph::default());
+        }
         let schemas = distinct.as_slice();
         match self {
             Self::Postgres(connection) => connection.schema_graph(schemas),
