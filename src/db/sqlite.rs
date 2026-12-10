@@ -697,6 +697,9 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             tables.push((name, columns));
             definitions.push(optional_cell(&names, row, "table_sql"));
         }
+        let by_name: HashMap<String, &(String, QueryResult)> = (tables.iter())
+            .map(|table| (table.0.to_ascii_lowercase(), table))
+            .collect();
         let cell = |result: &QueryResult, row: &Row, name: &str| {
             optional_cell(result, row, name).map(str::to_string)
         };
@@ -800,8 +803,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             };
             let declared = definition.map(super::turso::foreign_keys);
             for (id, key) in declared.iter().flatten().enumerate() {
-                let referenced =
-                    (tables.iter()).find(|(name, _)| name.eq_ignore_ascii_case(&key.parent_table));
+                let referenced = by_name.get(&key.parent_table.to_ascii_lowercase()).copied();
                 let mut paired = Vec::with_capacity(key.child_columns.len());
                 for (seq, from) in key.child_columns.iter().enumerate() {
                     let referenced_column = match (referenced, key.parent_columns.is_empty()) {
