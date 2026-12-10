@@ -3941,11 +3941,6 @@ mod tests {
     #[test]
     fn a_schema_graph_of_two_schemas_asks_each_its_own_keys() {
         let mock = Mock::start();
-        mock.on_statement(
-            "",
-            "INFORMATION_SCHEMA.TABLES AS tables",
-            [Response::fixture(200, "graph_columns_SALES.json")],
-        );
         for (schema, primary, unique, imported) in [
             ("SALES", "show_primary", "show_unique", "show_imported"),
             ("EMPTY", "show_unique", "show_unique", "show_unique"),
@@ -3963,9 +3958,21 @@ mod tests {
                 );
             }
         }
+        // Routed by the whole list, and each only once the read before it is
+        // done, so a read that leaves a schema out of its list finds no
+        // recording.
+        let columns_of = |list: &str| {
+            mock.on_statement(
+                "",
+                &format!("WHERE tables.TABLE_SCHEMA IN ({list})"),
+                [Response::fixture(200, "graph_columns_SALES.json")],
+            );
+        };
         let connection = connected(&mock);
-        let alone = connection.schema_graph(&["SALES".into()]).unwrap();
+        columns_of("'SALES', 'EMPTY'");
         let both = (connection.schema_graph(&["SALES".into(), "EMPTY".into()])).unwrap();
+        columns_of("'SALES'");
+        let alone = connection.schema_graph(&["SALES".into()]).unwrap();
         assert_eq!(both.schemas, ["SALES", "EMPTY"]);
         assert_eq!((both.tables, both.keys), (alone.tables, alone.keys));
     }
