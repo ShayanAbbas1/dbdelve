@@ -30174,6 +30174,11 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
                 workspace.profile().unwrap().session.notice.clone()
             })
         };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(10));
+            settle(cx);
+        };
         let footer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, _| {
                 workspace
@@ -30185,34 +30190,90 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
                     .map(|(_, notice)| notice.clone())
             })
         };
-        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        let check = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+            wait(cx);
+            posted
+        };
+        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, posted| {
             workspace.update(cx, |workspace, cx| {
-                workspace.answer_check(Some((Status::Connected, "Up to date.".into())), cx)
+                workspace.answer_check(
+                    Some((Status::Connected, "Up to date.".into())),
+                    Some(posted),
+                    cx,
+                )
             });
             settle(cx);
         };
-        let wait = |cx: &mut VisualTestContext| {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_secs(10));
-            settle(cx);
-        };
 
-        workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
-        wait(cx);
+        let posted = check(&workspace, cx);
         assert_eq!(status_bar(&workspace, cx).as_deref(), Some(CHECKING));
-        answer(&workspace, cx);
+        answer(&workspace, cx, posted);
         assert_eq!(status_bar(&workspace, cx).as_deref(), Some("Up to date."));
         wait(cx);
         assert_eq!(status_bar(&workspace, cx), None);
 
         run_command(&workspace, cx, Command::NewConnection);
-        workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
-        wait(cx);
+        let posted = check(&workspace, cx);
         assert_eq!(footer(&workspace, cx).as_deref(), Some(CHECKING));
-        answer(&workspace, cx);
+        answer(&workspace, cx, posted);
         assert_eq!(footer(&workspace, cx).as_deref(), Some("Up to date."));
         wait(cx);
         assert_eq!(footer(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// A check started on one connection and answered on another takes its
+/// "Checking" line down where it went up, and leaves a notice that has
+/// replaced it alone.
+#[gpui::test]
+fn the_checking_line_comes_down_on_the_connection_that_asked(cx: &mut TestAppContext) {
+    use super::commands::CHECKING;
+    use crate::ui::Status;
+    store::tests::with_home(|| {
+        let (workspace, cx) = zoo_and_a(cx, "");
+        let notice_of = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: &str| {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profiles.iter().find(|profile| profile.id == id);
+                profile.unwrap().session.notice.clone()
+            })
+        };
+        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, posted| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.answer_check(
+                    Some((Status::Connected, "Up to date.".into())),
+                    Some(posted),
+                    cx,
+                )
+            });
+            settle(cx);
+        };
+
+        let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+        assert_eq!(notice_of(&workspace, cx, "b").as_deref(), Some(CHECKING));
+        activate_by_id(&workspace, cx, "a");
+        answer(&workspace, cx, posted);
+        assert_eq!(notice_of(&workspace, cx, "b"), None);
+        assert_eq!(
+            notice_of(&workspace, cx, "a").as_deref(),
+            Some("Up to date.")
+        );
+
+        let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.note("Something else.".into(), cx)
+        });
+        activate_by_id(&workspace, cx, "b");
+        answer(&workspace, cx, posted);
+        assert_eq!(
+            notice_of(&workspace, cx, "a").as_deref(),
+            Some("Something else.")
+        );
+        assert_eq!(
+            notice_of(&workspace, cx, "b").as_deref(),
+            Some("Up to date.")
+        );
         quit(workspace, cx);
     });
 }

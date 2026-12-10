@@ -14,6 +14,15 @@ use crate::ui::Status;
 
 pub(super) const CHECKING: &str = "Checking for updates\u{2026}";
 
+/// Where a check's "Checking" line went up: a connection's status bar, by
+/// its id, the connection form opened at that instant, or the welcome
+/// surface.
+pub(super) enum Posted {
+    Profile(String),
+    Form(std::time::Instant),
+    Welcome,
+}
+
 /// A found update as the status bar says it, in the pill's words for the
 /// state it is in.
 fn found_note(update: &update::Update) -> String {
@@ -82,6 +91,14 @@ impl Workspace {
         if self.manual_check.is_some() {
             return;
         }
+        let posted = match &mut self.about {
+            Some(about) => {
+                about.answer = None;
+                cx.notify();
+                None
+            }
+            None => Some(self.post_checking(cx)),
+        };
         self.manual_check = Some(cx.spawn(async move |workspace, cx| {
             let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
             _ = workspace.update(cx, |workspace, cx| {
@@ -102,28 +119,24 @@ impl Workspace {
                             .to_string(),
                     )),
                 };
-                workspace.answer_check(answer, cx);
+                workspace.answer_check(answer, posted, cx);
             });
         }));
-        match &mut self.about {
-            Some(about) => {
-                about.answer = None;
-                cx.notify();
-            }
-            None => self.post_checking(cx),
-        }
     }
 
     /// The "Checking" line, with no timer on it: a check can take longer than
     /// a confirmation's few seconds, and while it runs another is refused, so
     /// the line stays until the answer takes it down.
-    pub(super) fn post_checking(&mut self, cx: &mut Context<Self>) {
-        match &mut self.form {
-            Some(form) => {
-                form.notice = Some((Status::Idle, CHECKING.into()));
-                cx.notify();
-            }
-            None => self.note(CHECKING.into(), cx),
+    pub(super) fn post_checking(&mut self, cx: &mut Context<Self>) -> Posted {
+        if let Some(form) = &mut self.form {
+            form.notice = Some((Status::Idle, CHECKING.into()));
+            cx.notify();
+            return Posted::Form(form.opened);
+        }
+        self.note(CHECKING.into(), cx);
+        match self.profile() {
+            Some(profile) => Posted::Profile(profile.id.clone()),
+            None => Posted::Welcome,
         }
     }
 
@@ -133,9 +146,12 @@ impl Workspace {
     pub(super) fn answer_check(
         &mut self,
         answer: Option<(Status, String)>,
+        posted: Option<Posted>,
         cx: &mut Context<Self>,
     ) {
-        self.take_down_checking();
+        if let Some(posted) = posted {
+            self.take_down_checking(posted);
+        }
         if let Some(about) = &mut self.about {
             about.answer = answer;
             cx.notify();
@@ -147,25 +163,34 @@ impl Workspace {
         }
     }
 
-    /// The "Checking" line, wherever it went up: no timer takes it down, and
-    /// an answer that goes to the About dialog would leave it there.
-    fn take_down_checking(&mut self) {
-        let checking = |notice: &Option<String>| notice.as_deref() == Some(CHECKING);
-        if let Some(profile) = self.profile_mut()
-            && checking(&profile.session.notice)
-        {
-            profile.session.notice = None;
-        }
-        if checking(&self.welcome_notice) {
-            self.welcome_notice = None;
-        }
-        if let Some(form) = &mut self.form
-            && form
-                .notice
-                .as_ref()
-                .is_some_and(|(_, notice)| notice == CHECKING)
-        {
-            form.notice = None;
+    /// The "Checking" line, where it went up rather than what is in front
+    /// now: no timer takes it down, and an answer that goes to the About
+    /// dialog or another connection would leave it there.
+    fn take_down_checking(&mut self, posted: Posted) {
+        let checking = |notice: Option<&str>| notice == Some(CHECKING);
+        match posted {
+            // By id alone: a reconnect moves the generation but keeps the
+            // status bar's notice.
+            Posted::Profile(id) => {
+                if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id)
+                    && checking(profile.session.notice.as_deref())
+                {
+                    profile.session.notice = None;
+                }
+            }
+            Posted::Form(opened) => {
+                if let Some(form) = &mut self.form
+                    && form.opened == opened
+                    && checking(form.notice.as_ref().map(|(_, notice)| notice.as_str()))
+                {
+                    form.notice = None;
+                }
+            }
+            Posted::Welcome => {
+                if checking(self.welcome_notice.as_deref()) {
+                    self.welcome_notice = None;
+                }
+            }
         }
     }
 
