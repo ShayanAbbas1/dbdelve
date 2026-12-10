@@ -17,7 +17,7 @@
 //! `mql` reads it into a method and literals, and each method is run as the
 //! server command mongosh would send for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,7 +27,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::TryStreamExt;
 use mongodb::bson::oid::ObjectId;
-use mongodb::bson::{Binary, Bson, DateTime, Document, Regex, Timestamp, Uuid, doc};
+use mongodb::bson::{
+    Binary, Bson, DateTime, Document, RawDocument, RawDocumentBuf, Regex, Timestamp, Uuid, doc,
+};
 use mongodb::error::{Error, ErrorKind};
 use mongodb::event::{EventHandler, sdam::SdamEvent};
 use mongodb::options::{ClientOptions, ConnectionString, HostInfo, ServerAddress, Tls, TlsOptions};
@@ -1088,11 +1090,11 @@ impl Connection {
                     return explained(run, &database, sent, verbosity);
                 }
                 let counted = read_cursor(run, &database, sent, Fetch::default())?.documents;
-                let n = counted
-                    .first()
-                    .and_then(|counted| counted.get("n"))
-                    .cloned()
-                    .unwrap_or(Bson::Int32(0));
+                let n = match counted.first() {
+                    Some(counted) => decoded(counted)?.remove("n"),
+                    None => None,
+                }
+                .unwrap_or(Bson::Int32(0));
                 documents(vec![doc! { "count": n }])
             }
             Method::EstimatedDocumentCount => {
@@ -2108,7 +2110,9 @@ fn read_cursor(
         if let Some(comment) = comment {
             action = action.comment(comment);
         }
-        let mut cursor = action.await?;
+        // Kept as the server's bytes: a decoded document is several times
+        // larger, and is only made one at a time as it becomes a row.
+        let mut cursor = action.await?.with_type::<RawDocumentBuf>();
         let mut stream = cursor.stream(session);
         let mut fetched = Fetched::default();
         while let Some(document) = stream.try_next().await? {
@@ -2151,7 +2155,7 @@ fn sized_to(sent: &mut Document, limit: usize) {
 /// What [`read_cursor`] kept of a cursor's documents.
 #[derive(Default)]
 struct Fetched {
-    documents: Vec<Document>,
+    documents: Vec<RawDocumentBuf>,
     /// Every document the cursor returned, kept or not.
     returned: usize,
     /// When the kept documents reached the limit.
@@ -2166,7 +2170,8 @@ impl Fetched {
     /// the last kept one, for [`Connection::query`] to take off its clock.
     fn rows(self) -> Result<QueryResult, DbError> {
         let past = self.returned > self.documents.len();
-        let mut result = document_rows(self.documents)?;
+        let mut result = raw_documents(self.documents)?;
+        result.empty_document_rows = result.columns.is_empty();
         result.rows_affected = Some(self.returned as u64);
         result.capped_from = (past && !self.stopped).then_some(self.returned);
         result.stopped = self.stopped.then_some(Stopped::AtLimit);
@@ -2274,10 +2279,12 @@ fn collection_names(run: Run, database: &Database) -> Result<QueryResult, DbErro
         Fetch::default(),
     )?
     .documents;
-    let mut names: Vec<&str> = listed
-        .iter()
-        .filter_map(|listed| listed.get_str("name").ok())
-        .collect();
+    let mut names = Vec::with_capacity(listed.len());
+    for raw in listed {
+        if let Some(Bson::String(name)) = decoded(&raw)?.remove("name") {
+            names.push(name);
+        }
+    }
     names.sort_unstable();
     document_rows(
         names
@@ -2754,29 +2761,73 @@ fn document_rows(rows: Vec<Document>) -> Result<QueryResult, DbError> {
 /// first and the rest in the order first seen; a document without the field
 /// leaves its cell [`MISSING`], which is not the null a document can hold.
 fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
-    let mut names: Vec<&str> = Vec::new();
-    let mut positions = HashMap::new();
-    for document in &documents {
-        for name in document.keys() {
-            positions.entry(name.as_str()).or_insert_with(|| {
-                names.push(name);
-                names.len() - 1
-            });
+    let names = field_names(
+        documents
+            .iter()
+            .flat_map(Document::keys)
+            .map(|name| Ok(name.as_str())),
+    )?;
+    packed(&names, documents.into_iter().map(Ok))
+}
+
+/// A cursor's documents as rows, as [`documents`] makes them, each decoded
+/// only as it is packed and its bytes freed once it is.
+fn raw_documents(documents: Vec<RawDocumentBuf>) -> Result<QueryResult, DbError> {
+    let names = field_names(
+        documents
+            .iter()
+            .flat_map(|document| document.iter_elements())
+            .map(|field| {
+                field
+                    .map(|element| element.key())
+                    .map_err(|error| plain_error(error.to_string()))
+            }),
+    )?;
+    packed(
+        &names,
+        documents.into_iter().map(|document| decoded(&document)),
+    )
+}
+
+fn decoded(document: &RawDocument) -> Result<Document, DbError> {
+    Document::try_from(document).map_err(|error| plain_error(error.to_string()))
+}
+
+/// Every top-level field name once, `_id` first and the rest in the order
+/// first seen.
+fn field_names<'a>(
+    fields: impl Iterator<Item = Result<&'a str, DbError>>,
+) -> Result<Vec<String>, DbError> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for name in fields {
+        let name = name?;
+        if seen.insert(name) {
+            names.push(name.to_string());
         }
     }
-    names.sort_by_key(|name| *name != "_id");
-    for (at, name) in names.iter().enumerate() {
-        positions.insert(name, at);
-    }
+    names.sort_by_key(|name| name != "_id");
+    Ok(names)
+}
 
+fn packed(
+    names: &[String],
+    documents: impl ExactSizeIterator<Item = Result<Document, DbError>>,
+) -> Result<QueryResult, DbError> {
+    let positions: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| (name.as_str(), at))
+        .collect();
     let mut rows = Vec::with_capacity(documents.len());
     let mut cell_types = Vec::with_capacity(documents.len());
     let mut bytes = 0;
     let mut ambiguous = false;
-    for document in &documents {
+    for document in documents {
+        let document = document?;
         let mut row = vec![None; names.len()];
         let mut types = vec![MISSING; names.len()];
-        for (name, value) in document {
+        for (name, value) in &document {
             let at = positions[name.as_str()];
             row[at] = cell(value);
             types[at] = type_alias(value);
@@ -2791,7 +2842,7 @@ fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
         .iter()
         .enumerate()
         .map(|(at, name)| Column {
-            name: name.to_string(),
+            name: name.clone(),
             data_type: Some(shared_type(cell_types.iter().map(|types| types[at])).into()),
         })
         .collect();
@@ -3830,6 +3881,32 @@ mod tests {
                 .as_deref(),
             Some("null")
         );
+    }
+
+    #[test]
+    fn a_cursors_raw_documents_become_the_rows_their_decoded_ones_do() {
+        let sparse = vec![
+            doc! { "name": "Ada", "email": null },
+            doc! { "seats": 3, "name": "Grace" },
+            doc! { "late": { "$numberLong": "7" }, "_id": 3 },
+        ];
+        let raw = sparse
+            .iter()
+            .map(|document| RawDocumentBuf::from_document(document).unwrap())
+            .collect();
+        let result = raw_documents(raw).unwrap();
+        let names = result
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["_id", "name", "email", "seats", "late"]);
+        assert_eq!(
+            result.cell_types[0],
+            [MISSING, "string", "null", MISSING, MISSING]
+        );
+        assert!(result.read_only_reason.is_some());
+        assert_eq!(result, documents(sparse).unwrap());
     }
 
     #[test]
