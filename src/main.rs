@@ -360,6 +360,14 @@ fn main() {
                 }
             })
             .detach();
+            // On the app rather than the workspace, which closing the window
+            // has already released by the time that quits. Keychain changes
+            // still queued get GPUI's quit timeout to finish in; one behind a
+            // prompt nobody answers is lost.
+            cx.on_app_quit(|_| async {
+                let _ = store::keychain_settled().await;
+            })
+            .detach();
 
             cx.activate(true);
         });

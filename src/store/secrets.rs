@@ -14,10 +14,14 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::pin::Pin;
+use std::sync::{LazyLock, Mutex, MutexGuard, mpsc};
+use std::task::{Context, Poll};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use super::{data_root, passphrase_service, proxy_password_service};
 
@@ -34,8 +38,8 @@ pub(crate) trait Keychain {
 }
 
 /// Keychain Services, Secret Service or Credential Manager. On macOS a read
-/// can raise a prompt, for an item another build saved: run it off the UI
-/// thread.
+/// can raise a prompt, for an item another build saved, and a change reads
+/// before it writes: reach it only through [`WORKER`], never on the UI thread.
 pub(crate) struct SystemKeychain;
 
 impl Keychain for SystemKeychain {
@@ -58,6 +62,99 @@ impl Keychain for SystemKeychain {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(described(&error)),
         }
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Every read, write and delete of this build's secrets, run one at a time on
+/// a thread of its own, in the order they were asked for. A change returns
+/// to its caller before it runs, so the UI thread never waits on the keychain
+/// or on a prompt another read raised; a read asked for after it queues
+/// behind it, so it still finds what the change wrote.
+pub(crate) struct Worker {
+    jobs: mpsc::Sender<Job>,
+}
+
+pub(crate) static WORKER: LazyLock<Worker> = LazyLock::new(Worker::start);
+
+const STOPPED: &str = "The keychain stopped answering.";
+
+impl Worker {
+    pub(crate) fn start() -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        // One that doesn't start drops `queue`, which fails every job sent.
+        let _ = std::thread::Builder::new()
+            .name(THREAD.into())
+            .spawn(move || {
+                for job in queue {
+                    // A job that panics fails its own caller by dropping the
+                    // reply; the ones queued behind it still run.
+                    let _ = panic::catch_unwind(AssertUnwindSafe(job));
+                }
+            });
+        Self { jobs }
+    }
+
+    /// `job`'s result, once every job queued before it has run. Blocks for as
+    /// long as those and a prompt take: never call it on the UI thread.
+    pub(crate) fn wait<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        self.queue(job).block()
+    }
+
+    /// `job` queued behind every job before it, returning at once.
+    pub(crate) fn queue<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Pending<T> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.jobs.send(Box::new(move || {
+            let _ = reply.send(job());
+        }));
+        Pending(answer)
+    }
+}
+
+const THREAD: &str = "keychain";
+
+/// A job [`Worker::queue`]d, resolving to its result once it has run.
+#[must_use = "a failed job is only reported through this"]
+pub struct Pending<T>(oneshot::Receiver<Result<T, String>>);
+
+impl<T> Pending<T> {
+    /// The result, blocking until the job has run. Not inside a Tokio
+    /// runtime, which refuses to block.
+    pub(crate) fn block(self) -> Result<T, String> {
+        // On the worker's own thread it would wait on itself for good.
+        debug_assert!(
+            !matches!(std::thread::current().name(), Some("main" | THREAD)),
+            "a keychain job waited on the UI thread or on the worker"
+        );
+        self.0
+            .blocking_recv()
+            .unwrap_or_else(|_| Err(STOPPED.into()))
+    }
+
+    #[cfg(test)]
+    fn try_take(&mut self) -> Option<Result<T, String>> {
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(Err(STOPPED.into())),
+        }
+    }
+}
+
+impl<T> Future for Pending<T> {
+    type Output = Result<T, String>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|result| result.unwrap_or_else(|_| Err(STOPPED.into())))
     }
 }
 
@@ -368,7 +465,9 @@ impl Vaults {
         profile_id: &str,
     ) -> Result<Option<String>, String> {
         // Held across the keychain calls, so reads waiting on the first one's
-        // prompt don't each raise their own.
+        // prompt don't each raise their own. The keychain worker already runs
+        // the app's reads one at a time; this is for a caller that reaches
+        // `Vaults` directly, as the tests and the stable import's copy do.
         let mut loaded = self.cache();
         if let Some(secret) = loaded
             .get(variant)
@@ -1029,6 +1128,93 @@ mod tests {
         }
         assert_eq!(vault_of(&keychain).get("c", Secret::Password), Some("pw-c"));
         assert_eq!(keychain.get("dbdelve", "b").as_deref(), Some("pw-b"));
+    }
+
+    #[test]
+    fn a_change_asked_for_while_a_read_waits_on_the_keychain_returns_at_once() {
+        let variant = "dbdelve-worker-busy";
+        let keychain = Arc::new(FakeKeychain::default());
+        let vaults = Arc::new(Vaults::scratch());
+        let worker = Worker::start();
+        // The read waits in the keychain, as on a prompt, until let go.
+        let (reading, read_started) = mpsc::channel();
+        let (let_go, released) = mpsc::channel::<()>();
+        keychain.on_read(
+            &vault_service(variant),
+            VAULT_ACCOUNT,
+            Box::new(move || {
+                reading.send(()).unwrap();
+                let _ = released.recv();
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let (keychain, vaults) = (Arc::clone(&keychain), Arc::clone(&vaults));
+                worker.wait(move || vaults.read(&*keychain, variant, Secret::Password, "a"))
+            });
+            read_started.recv().unwrap();
+
+            let mut write = {
+                let (keychain, vaults) = (Arc::clone(&keychain), Arc::clone(&vaults));
+                worker
+                    .queue(move || vaults.write(&*keychain, variant, Secret::Password, "a", "pw-a"))
+            };
+            assert_eq!(write.try_take(), None, "back before the read let go");
+
+            let_go.send(()).unwrap();
+            assert_eq!(read.join().unwrap(), Ok(None), "the read came first");
+            assert_eq!(write.block(), Ok(()));
+        });
+        assert_eq!(
+            Vault::load(&*keychain, variant)
+                .unwrap()
+                .get("a", Secret::Password),
+            Some("pw-a")
+        );
+    }
+
+    #[test]
+    fn a_read_asked_for_after_a_change_finds_what_it_wrote() {
+        let variant = "dbdelve-worker-order";
+        let keychain = Arc::new(FakeKeychain::default());
+        let vaults = Arc::new(Vaults::scratch());
+        let worker = Worker::start();
+        // The change waits in the keychain, on its reload of the vault, until
+        // let go.
+        let (reloading, reload_started) = mpsc::channel();
+        let (let_go, released) = mpsc::channel::<()>();
+        keychain.on_read(
+            &vault_service(variant),
+            VAULT_ACCOUNT,
+            Box::new(move || {
+                reloading.send(()).unwrap();
+                let _ = released.recv();
+            }),
+        );
+        let write = {
+            let (keychain, vaults) = (Arc::clone(&keychain), Arc::clone(&vaults));
+            worker.queue(move || vaults.write(&*keychain, variant, Secret::Password, "a", "pw-a"))
+        };
+        reload_started.recv().unwrap();
+
+        std::thread::scope(|scope| {
+            // Straight from the keychain rather than through `vaults`, whose
+            // own lock would hold the read behind the change without the
+            // worker.
+            let read = scope.spawn(|| {
+                let keychain = Arc::clone(&keychain);
+                worker.wait(move || {
+                    let vault = Vault::load(&*keychain, variant)?;
+                    Ok(vault.get("a", Secret::Password).map(str::to_string))
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!read.is_finished(), "the read waits behind the change");
+            let_go.send(()).unwrap();
+            assert_eq!(read.join().unwrap().unwrap().as_deref(), Some("pw-a"));
+        });
+        assert_eq!(write.block(), Ok(()));
     }
 
     #[test]
