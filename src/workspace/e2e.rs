@@ -30138,6 +30138,51 @@ fn about_goes_up_over_every_surface_and_closes_on_its_own(cx: &mut TestAppContex
     });
 }
 
+/// The copy beside the version is in About's Tab order, first in reading
+/// order, and `enter` there copies the name with the version.
+#[gpui::test]
+fn about_copies_its_version_from_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.dialog_choice.get()),
+            3
+        );
+        assert!(
+            cx.debug_bounds("about-3").is_some(),
+            "the copy wears the ring"
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(
+            copied,
+            format!(
+                "{} {}",
+                crate::channel::Channel::current().display_name(),
+                crate::channel::VERSION
+            )
+        );
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("tab tab tab tab");
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.dialog_choice.get()),
+            3,
+            "Tab comes round to it again"
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// The quit question goes up over About, and `escape` backs out of it first.
 #[gpui::test]
 fn escape_backs_out_of_a_question_over_about_before_about(cx: &mut TestAppContext) {

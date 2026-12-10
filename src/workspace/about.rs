@@ -41,7 +41,8 @@ impl Workspace {
         true
     }
 
-    /// The dialog's button `choice`, counted from the right.
+    /// The dialog's button `choice`, counted from the right; the copy beside
+    /// the version, above them, is the last.
     pub(crate) fn answer_about(
         &mut self,
         choice: usize,
@@ -51,7 +52,8 @@ impl Workspace {
         match choice {
             0 => _ = self.close_about(cx),
             1 => self.check_now(&CheckForUpdates, window, cx),
-            _ => cx.open_url(&release_notes()),
+            2 => cx.open_url(&release_notes()),
+            _ => self.copy_version(cx),
         }
     }
 
@@ -172,27 +174,28 @@ impl Workspace {
                                     .child(format!("Version {}", channel::VERSION)),
                             )
                             .child(
-                                icon_button(
-                                    "about-copy-version",
-                                    if about.copied {
-                                        icon::CHECK
+                                self.choice(
+                                    "about",
+                                    3,
+                                    icon_button(
+                                        "about-copy-version",
+                                        if about.copied {
+                                            icon::CHECK
+                                        } else {
+                                            icon::COPY
+                                        },
+                                        Tone::Quiet,
+                                        Control::Inline,
+                                        t,
+                                    )
+                                    .tooltip(if about.copied {
+                                        "Copied"
                                     } else {
-                                        icon::COPY
-                                    },
-                                    Tone::Quiet,
-                                    Control::Inline,
+                                        "Copy version"
+                                    })
+                                    .on_click(answered(3)),
                                     t,
-                                )
-                                .tooltip(if about.copied {
-                                    "Copied"
-                                } else {
-                                    "Copy version"
-                                })
-                                .on_click(cx.listener(
-                                    |workspace, _, _, cx| {
-                                        workspace.copy_version(cx);
-                                    },
-                                )),
+                                ),
                             ),
                     )
                     .child(

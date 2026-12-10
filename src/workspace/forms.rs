@@ -1561,7 +1561,8 @@ impl Workspace {
                 if all { 3 } else { 2 }
             }
             Some("stable-import") => self.stable_import_buttons(),
-            Some("unsaved" | "about") => 3,
+            Some("unsaved") => 3,
+            Some("about") => 4,
             // Forms with fields and a list of their own, which Tab moves the
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
