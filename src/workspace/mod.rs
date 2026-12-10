@@ -3120,6 +3120,26 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
     executor.spawn(blocking::unblock(work))
 }
 
+/// A keychain change's result, for the UI thread to await. GPUI's test
+/// scheduler fails a test woken from another thread, as the keychain worker's
+/// reply would wake it, so under that scheduler the reply is polled for.
+pub(crate) fn keychain_reply(
+    executor: &gpui::BackgroundExecutor,
+    mut pending: store::Pending,
+) -> gpui::Task<Result<(), String>> {
+    if executor.is_test() {
+        return executor.spawn(std::future::poll_fn(move |cx| match pending.try_take() {
+            Some(result) => std::task::Poll::Ready(result),
+            None => {
+                cx.waker().wake_by_ref();
+                std::thread::yield_now();
+                std::task::Poll::Pending
+            }
+        }));
+    }
+    executor.spawn(pending)
+}
+
 /// A Cancel, on a thread of its own started at once rather than on
 /// [`spawn_blocking`]'s pool, which the statements it cancels may be filling.
 /// Where the OS will not start a thread, it runs on the reserve one

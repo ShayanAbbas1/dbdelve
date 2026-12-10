@@ -15,7 +15,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::{IconName, Sizable};
 
 use super::*;
-use crate::store::secrets::{SystemKeychain, VAULTS};
+use crate::store::secrets::{SystemKeychain, VAULTS, WORKER};
 use crate::store::stable_import::{self, SecretsClaim, Services, Staged};
 
 /// Where an import is, as its dialog shows it.
@@ -358,17 +358,26 @@ impl Workspace {
 /// across for: every one, when the services can't even be named, which
 /// leaves them to try again at the next launch.
 fn copy_saved_passwords(secrets: SecretsClaim) -> Vec<String> {
-    match Services::stable().and_then(|stable| Ok((stable, Services::this_build()?))) {
-        Ok((stable, here)) => {
-            stable_import::copy_pending_secrets(secrets, &stable, &here, &SystemKeychain, &VAULTS)
-        }
-        Err(error) => {
-            tracing::warn!("saved passwords could not be imported: {error}");
-            secrets
-                .connections
-                .iter()
-                .map(|connection| connection.name().to_string())
-                .collect()
-        }
-    }
+    let names: Vec<String> = secrets
+        .connections
+        .iter()
+        .map(|connection| connection.name().to_string())
+        .collect();
+    // On the keychain worker, so a read asked for meanwhile waits for what
+    // this copies.
+    let copied = WORKER.wait(move || {
+        let stable = Services::stable()?;
+        let here = Services::this_build()?;
+        Ok(stable_import::copy_pending_secrets(
+            secrets,
+            &stable,
+            &here,
+            &SystemKeychain,
+            &VAULTS,
+        ))
+    });
+    copied.unwrap_or_else(|error| {
+        tracing::warn!("saved passwords could not be imported: {error}");
+        names
+    })
 }

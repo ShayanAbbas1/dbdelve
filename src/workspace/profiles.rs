@@ -632,21 +632,12 @@ impl Workspace {
             recent_generation: 0,
             session,
         });
-        if let Some(password) = password
-            && let Err(message) = store::set_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(&id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        if let Some(password) = proxy_password
-            && let Err(message) = store::set_proxy_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
+        let saves = [
+            password.map(|password| store::set_password(&id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(&id, &password)),
+        ];
+        self.note_keychain_failures(saves.into_iter().flatten().collect(), cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         self.profiles.len() - 1
@@ -1446,21 +1437,14 @@ impl Workspace {
 
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
-        if let Some(password) = password
-            && let Err(message) = store::set_password(id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        if let Some(password) = proxy_password
-            && let Err(message) = store::set_proxy_password(id, &password)
-        {
-            self.note(message, cx);
-        }
+        let mut saves: Vec<_> = [
+            password.map(|password| store::set_password(id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(id, &password)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         // After the write: a delete cannot be undone, and a profiles.toml that
         // failed to save, or was skipped as unreadable, still names the proxy
         // user the password was for.
@@ -1468,10 +1452,10 @@ impl Workspace {
             && !self.store_unreadable
             && orphaned_proxy_password
             && !held_by_unavailable(id, &self.unavailable)
-            && let Err(message) = store::delete_proxy_password(id)
         {
-            self.note(message, cx);
+            saves.push(store::delete_proxy_password(id));
         }
+        self.note_keychain_failures(saves, cx);
         // The name is the row's label.
         self.rebuild_connections(cx);
 
@@ -2377,8 +2361,7 @@ impl Workspace {
                 // Nothing new to place, so nothing to ask: the summary says
                 // what was skipped and why.
                 if fresh == 0 {
-                    let summary = workspace.add_imported(source, report, None, window, cx);
-                    return workspace.note(summary, cx);
+                    return workspace.add_imported(source, report, None, window, cx);
                 }
                 // The question takes the reading line's place, as a summary
                 // would.
@@ -2401,12 +2384,11 @@ impl Workspace {
         let Some(pending) = self.pending_import.take() else {
             return;
         };
-        let summary =
-            self.add_imported(pending.source, pending.report, pending.project, window, cx);
-        self.note(summary, cx);
+        self.add_imported(pending.source, pending.report, pending.project, window, cx);
     }
 
-    /// Returns the summary line.
+    /// Notes the summary line once the keychain has answered for every
+    /// password, so it can name one that never reached it.
     fn add_imported(
         &mut self,
         source: Source,
@@ -2414,7 +2396,7 @@ impl Workspace {
         project: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> String {
+    ) {
         let had_none = self.profiles.is_empty();
         let mut ids = Vec::new();
         let mut added = import::Report {
@@ -2422,6 +2404,7 @@ impl Workspace {
             notes: report.notes,
             ..import::Report::default()
         };
+        let mut saves = Vec::new();
         for mut imported in report.imported {
             if import::already_have(
                 self.profiles.iter().map(|profile| &profile.config),
@@ -2464,22 +2447,14 @@ impl Workspace {
             );
             if let Some(password) = password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push(store::set_password(&profile.id, &password));
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
                 }
             }
             if let Some(password) = proxy_password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_proxy_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push(store::set_proxy_password(&profile.id, &password));
                 if let Some(proxy) = profile.config.proxy_mut() {
                     proxy.password = Some(password);
                 }
@@ -2503,7 +2478,42 @@ impl Workspace {
         if had_none && !added.imported.is_empty() {
             self.activate(0, cx);
         }
-        added.summary(source)
+        let saves: Vec<_> = saves
+            .into_iter()
+            .map(|save| keychain_reply(cx.background_executor(), save))
+            .collect();
+        cx.spawn(async move |workspace, cx| {
+            for save in saves {
+                if let Err(message) = save.await
+                    && !added.notes.contains(&message)
+                {
+                    added.notes.push(message);
+                }
+            }
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.note(added.summary(source), cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Notes each of `saves` that fails, once the keychain has answered.
+    fn note_keychain_failures(&mut self, saves: Vec<store::Pending>, cx: &mut Context<Self>) {
+        if saves.is_empty() {
+            return;
+        }
+        let saves: Vec<_> = saves
+            .into_iter()
+            .map(|save| keychain_reply(cx.background_executor(), save))
+            .collect();
+        cx.spawn(async move |workspace, cx| {
+            for save in saves {
+                if let Err(message) = save.await {
+                    _ = workspace.update(cx, |workspace, cx| workspace.note(message, cx));
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn connect_active(&mut self, cx: &mut Context<Self>) {

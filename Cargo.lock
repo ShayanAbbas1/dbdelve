@@ -2126,6 +2126,7 @@ dependencies = [
  "duckdb",
  "encoding_rs",
  "flate2",
+ "futures-channel",
  "futures-util",
  "geozero",
  "gpui-base",

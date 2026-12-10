@@ -11,6 +11,7 @@ use crate::db::{
     DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind, Row, SshTunnel,
     Stopped, odbc_string,
 };
+pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
@@ -1504,11 +1505,16 @@ pub fn profile_id(name: &str, existing: &[String]) -> String {
 /// prompt, a locked keychain and a secret that is not text are failures: a
 /// blank password is valid, so none of them can be inferred from the connect
 /// attempt that would follow.
+///
+/// Waits for every change to the keychain asked for before it, and for a
+/// prompt: never call it on the UI thread.
 pub fn password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::Password, profile_id)
 }
 
-pub fn set_password(profile_id: &str, password: &str) -> Result<(), String> {
+/// Queued behind every keychain read and change asked for before it,
+/// returning at once.
+pub fn set_password(profile_id: &str, password: &str) -> Pending {
     set_secret(Secret::Password, profile_id, password)
 }
 
@@ -1518,7 +1524,7 @@ pub fn ssh_passphrase(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::SshPassphrase, profile_id)
 }
 
-pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Result<(), String> {
+pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
@@ -1528,41 +1534,61 @@ pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::ProxyPassword, profile_id)
 }
 
-pub fn set_proxy_password(profile_id: &str, password: &str) -> Result<(), String> {
+pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending {
     set_secret(Secret::ProxyPassword, profile_id, password)
 }
 
 /// A profile that no longer has a proxy login keeps no proxy password: on the
 /// macOS vault one left behind holds the vault at a version older builds
-/// cannot read.
-pub fn delete_proxy_password(profile_id: &str) -> Result<(), String> {
-    let variant = variant_name()?;
-    let failed = |error: String| format!("Could not delete the proxy password: {error}");
-    if secrets::ONE_ITEM {
-        return secrets::VAULTS
-            .delete(&SystemKeychain, &variant, Secret::ProxyPassword, profile_id)
-            .map_err(failed);
-    }
-    match keychain_entry(Secret::ProxyPassword, &variant, profile_id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(failed(error.to_string())),
-    }
+/// cannot read. Queued as [`set_password`] is.
+pub fn delete_proxy_password(profile_id: &str) -> Pending {
+    let profile_id = profile_id.to_string();
+    queued(move || {
+        let variant = variant_name()?;
+        let failed = |error: String| format!("Could not delete the proxy password: {error}");
+        if secrets::ONE_ITEM {
+            return secrets::VAULTS
+                .delete(
+                    &SystemKeychain,
+                    &variant,
+                    Secret::ProxyPassword,
+                    &profile_id,
+                )
+                .map_err(failed);
+        }
+        match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(failed(error.to_string())),
+        }
+    })
 }
 
-/// Every one of a profile's secrets.
+/// Every one of a profile's secrets, queued as [`set_password`] is.
 pub fn delete_secrets(profile_id: &str) {
-    let Ok(variant) = variant_name() else {
-        return;
-    };
-    if secrets::ONE_ITEM {
-        secrets::VAULTS.forget(&SystemKeychain, &variant, profile_id);
-        return;
-    }
-    for kind in Secret::ALL {
-        if let Ok(entry) = keychain_entry(kind, &variant, profile_id) {
-            let _ = entry.delete_credential();
+    let profile_id = profile_id.to_string();
+    drop(queued(move || {
+        let variant = variant_name()?;
+        if secrets::ONE_ITEM {
+            secrets::VAULTS.forget(&SystemKeychain, &variant, &profile_id);
+            return Ok(());
         }
-    }
+        for kind in Secret::ALL {
+            if let Ok(entry) = keychain_entry(kind, &variant, &profile_id) {
+                let _ = entry.delete_credential();
+            }
+        }
+        Ok(())
+    }));
+}
+
+/// A change on the keychain worker.
+fn queued(change: impl FnOnce() -> Result<(), String> + Send + 'static) -> Pending {
+    let pending = secrets::WORKER.queue(change);
+    // The change finds its lock file under HOME, which a test sets to its own
+    // only until it returns, so a test waits for it, behind it in the queue.
+    #[cfg(test)]
+    let _ = secrets::WORKER.wait(|| Ok(()));
+    pending
 }
 
 /// A service apart from the passwords', so no profile id, however
@@ -1579,6 +1605,11 @@ fn proxy_password_service(variant: &str) -> String {
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
+    let profile_id = profile_id.to_string();
+    secrets::WORKER.wait(move || read_secret(kind, &profile_id))
+}
+
+fn read_secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     let what = kind.what();
     let variant = variant_name()?;
     if secrets::ONE_ITEM {
@@ -1598,7 +1629,12 @@ fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
+fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Pending {
+    let (profile_id, secret) = (profile_id.to_string(), secret.to_string());
+    queued(move || save_secret(kind, &profile_id, &secret))
+}
+
+fn save_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
     let variant = variant_name()?;
     let saved = if secrets::ONE_ITEM {
         secrets::VAULTS.write(&SystemKeychain, &variant, kind, profile_id, secret)
