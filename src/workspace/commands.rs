@@ -12,7 +12,7 @@ use crate::channel::{self, Channel};
 use crate::keybindings;
 use crate::ui::Status;
 
-const CHECKING: &str = "Checking for updates\u{2026}";
+pub(super) const CHECKING: &str = "Checking for updates\u{2026}";
 
 /// A found update as the status bar says it, in the pill's words for the
 /// state it is in.
@@ -110,14 +110,31 @@ impl Workspace {
                 about.answer = None;
                 cx.notify();
             }
-            None => self.help_notice(Status::Idle, CHECKING.into(), cx),
+            None => self.post_checking(cx),
+        }
+    }
+
+    /// The "Checking" line, with no timer on it: a check can take longer than
+    /// a confirmation's few seconds, and while it runs another is refused, so
+    /// the line stays until the answer takes it down.
+    pub(super) fn post_checking(&mut self, cx: &mut Context<Self>) {
+        match &mut self.form {
+            Some(form) => {
+                form.notice = Some((Status::Idle, CHECKING.into()));
+                cx.notify();
+            }
+            None => self.note(CHECKING.into(), cx),
         }
     }
 
     /// Where a check's answer goes: the About dialog, when it is the one that
     /// asked or is up by the time the answer is in, else the status bar. None
     /// is a found update, which the dialog reads off `update` as it changes.
-    fn answer_check(&mut self, answer: Option<(Status, String)>, cx: &mut Context<Self>) {
+    pub(super) fn answer_check(
+        &mut self,
+        answer: Option<(Status, String)>,
+        cx: &mut Context<Self>,
+    ) {
         self.take_down_checking();
         if let Some(about) = &mut self.about {
             about.answer = answer;
@@ -130,9 +147,8 @@ impl Workspace {
         }
     }
 
-    /// The "Checking" line, wherever it went up: on the welcome surface no
-    /// timer takes it down, and an answer that goes to the About dialog
-    /// would leave it there.
+    /// The "Checking" line, wherever it went up: no timer takes it down, and
+    /// an answer that goes to the About dialog would leave it there.
     fn take_down_checking(&mut self) {
         let checking = |notice: &Option<String>| notice.as_deref() == Some(CHECKING);
         if let Some(profile) = self.profile_mut()

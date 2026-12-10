@@ -30160,6 +30160,63 @@ fn escape_backs_out_of_a_question_over_about_before_about(cx: &mut TestAppContex
     });
 }
 
+/// A check for updates can outlast a confirmation's few seconds, so its
+/// "Checking" line stays up, in the status bar and in the form's footer, until
+/// the answer replaces it; the answer goes by itself.
+#[gpui::test]
+fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
+    use super::commands::CHECKING;
+    use crate::ui::Status;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        let status_bar = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.notice.clone()
+            })
+        };
+        let footer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .form
+                    .as_ref()
+                    .unwrap()
+                    .notice
+                    .as_ref()
+                    .map(|(_, notice)| notice.clone())
+            })
+        };
+        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.answer_check(Some((Status::Connected, "Up to date.".into())), cx)
+            });
+            settle(cx);
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(10));
+            settle(cx);
+        };
+
+        workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+        wait(cx);
+        assert_eq!(status_bar(&workspace, cx).as_deref(), Some(CHECKING));
+        answer(&workspace, cx);
+        assert_eq!(status_bar(&workspace, cx).as_deref(), Some("Up to date."));
+        wait(cx);
+        assert_eq!(status_bar(&workspace, cx), None);
+
+        run_command(&workspace, cx, Command::NewConnection);
+        workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+        wait(cx);
+        assert_eq!(footer(&workspace, cx).as_deref(), Some(CHECKING));
+        answer(&workspace, cx);
+        assert_eq!(footer(&workspace, cx).as_deref(), Some("Up to date."));
+        wait(cx);
+        assert_eq!(footer(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
 /// `main`'s app-level Quit, which quits unasked: whatever surface lets the
 /// action through to it quits over an open transaction. Whether it was
 /// reached.
