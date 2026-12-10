@@ -275,7 +275,7 @@ registry! {
     ("open_logs_folder", "Open Logs Folder", None, [], OpenLogsFolder),
     ("copy_diagnostics", "Copy Diagnostics", None, [], CopyDiagnostics),
     ("check_for_updates", "Check for Updates", None, [], CheckForUpdates),
-    ("about", "About DBDelve", None, [], About),
+    ("about", "About", None, [], About),
     ("next_result", "Next Result", None, [], NextResult),
     ("previous_result", "Previous Result", None, [], PreviousResult),
     ("show_messages", "Toggle Messages", None, [], ShowMessages),

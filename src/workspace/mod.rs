@@ -1373,12 +1373,16 @@ impl Workspace {
     /// A newer release a check found, for the titlebar's pill.
     pub(crate) fn offer_update(&mut self, found: update::Update, cx: &mut Context<Self>) {
         // A check that comes back while an update is being installed must not
-        // take its progress away.
-        let running = self
-            .update
-            .as_ref()
-            .is_some_and(|update| matches!(update.state, update::State::Running(_)));
-        if running {
+        // take its progress away, and one after another DBDelve has replaced
+        // this install must not trade the restart into it for an install that
+        // can only fail the same way.
+        let settled = self.update.as_ref().is_some_and(|update| {
+            matches!(
+                update.state,
+                update::State::Running(_) | update::State::Superseded(_)
+            )
+        });
+        if settled {
             return;
         }
         self.update = Some(found);
@@ -1489,92 +1493,65 @@ impl Workspace {
         let version = update.release.version.clone();
         let channel = Channel::current();
         let name = channel.display_name();
-        // A nightly's version is mostly a date stamp, too long for the
-        // titlebar beside the name, which already says nightly.
-        let available = match channel {
-            Channel::Stable => format!("{name} {version} available"),
-            Channel::Nightly => "New nightly available".to_string(),
-        };
+        let label = update_label(update);
         let url = update.release.url.clone();
-        let (label, menu): (String, Rc<dyn Fn(PopupMenu) -> PopupMenu>) = match &update.state {
-            update::State::Link => (
-                available,
-                Rc::new(move |menu| {
-                    menu.label("Update it with your package manager,")
-                        .label("or download it from GitHub.")
-                        .separator()
-                        .link(format!("Download {version}"), url.clone())
-                }),
-            ),
+        let menu: Rc<dyn Fn(PopupMenu) -> PopupMenu> = match &update.state {
+            update::State::Link => Rc::new(move |menu| {
+                menu.label("Update it with your package manager,")
+                    .label("or download it from GitHub.")
+                    .separator()
+                    .link(format!("Download {version}"), url.clone())
+            }),
             update::State::Ready(_) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.item(PopupMenuItem::new("Update and restart").on_click(
-                            move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            },
-                        ))
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.item(
+                        PopupMenuItem::new("Update and restart").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }),
+                    )
+                    .separator()
+                    .link("Release notes", url.clone())
+                })
+            }
+            update::State::Running(_) => {
+                let status = installing_note(&version);
+                Rc::new(move |menu| {
+                    menu.label(status.clone())
                         .separator()
                         .link("Release notes", url.clone())
-                    }),
-                )
-            }
-            update::State::Running(progress) => {
-                let status = match channel {
-                    Channel::Stable => {
-                        format!("{name} {version} opens once it is installed.")
-                    }
-                    Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
-                };
-                (
-                    progress.label(),
-                    Rc::new(move |menu| {
-                        menu.label(status.clone())
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                })
             }
             &update::State::Failed(reason, _) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.label(reason)
-                            .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            }))
-                            .separator()
-                            .link(format!("Download {version}"), url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.label(reason)
+                        .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }))
+                        .separator()
+                        .link(format!("Download {version}"), url.clone())
+                })
             }
             update::State::Superseded(installed) => {
                 let installed = installed.clone();
                 let workspace = cx.weak_entity();
-                (
-                    "Restart to update".into(),
-                    Rc::new(move |menu| {
-                        let installed = installed.clone();
-                        let workspace = workspace.clone();
-                        menu.label(format!("{name} was updated since it started."))
-                            .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
-                                move |_, _, cx| {
-                                    let leaving = Leaving::Restart(Some(installed.clone()));
-                                    _ = workspace
-                                        .update(cx, |workspace, cx| workspace.leave(leaving, cx));
-                                },
-                            ))
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let installed = installed.clone();
+                    let workspace = workspace.clone();
+                    menu.label(format!("{name} was updated since it started."))
+                        .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
+                            move |_, _, cx| {
+                                let leaving = Leaving::Restart(Some(installed.clone()));
+                                _ = workspace
+                                    .update(cx, |workspace, cx| workspace.leave(leaving, cx));
+                            },
+                        ))
+                        .separator()
+                        .link("Release notes", url.clone())
+                })
             }
         };
         // On a wrapper: `dropdown_menu` wraps the button, so a margin on the
@@ -3196,6 +3173,35 @@ pub(crate) const FONT_SIZE_STEP: f32 = 1.0;
 /// without end, and a call dropped before a thread takes it never runs. A
 /// Cancel goes through [`spawn_cancel`] instead, since a full pool would queue
 /// it behind the very statements it is there to stop.
+/// What the titlebar's pill says of `update`, and the About dialog under the
+/// version.
+pub(crate) fn update_label(update: &update::Update) -> String {
+    let channel = Channel::current();
+    let name = channel.display_name();
+    // A nightly's version is mostly a date stamp, too long for the titlebar
+    // beside the name, which already says nightly.
+    let available = || match channel {
+        Channel::Stable => format!("{name} {} available", update.release.version),
+        Channel::Nightly => "New nightly available".to_string(),
+    };
+    match &update.state {
+        update::State::Running(progress) => progress.label(),
+        update::State::Superseded(_) => "Restart to update".into(),
+        update::State::Link | update::State::Ready(_) | update::State::Failed(..) => available(),
+    }
+}
+
+/// What the pill's menu says while the update to `version` installs.
+pub(crate) fn installing_note(version: &str) -> String {
+    match Channel::current() {
+        Channel::Stable => format!(
+            "{} {version} opens once it is installed.",
+            Channel::current().display_name()
+        ),
+        Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
+    }
+}
+
 pub(crate) fn spawn_blocking<T: Send + 'static>(
     executor: &gpui::BackgroundExecutor,
     work: impl FnOnce() -> T + Send + 'static,

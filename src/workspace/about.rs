@@ -4,13 +4,10 @@
 use gpui_component::spinner::Spinner;
 use gpui_component::{IconName, Sizable};
 
-use super::commands::available;
 use super::*;
 use crate::actions::{About, CheckForUpdates};
 use crate::channel::{self, Channel};
 use crate::ui::{Status, icon_label_button};
-
-const REPOSITORY: &str = "https://github.com/ShayanAbbas1/dbdelve";
 
 #[derive(Default)]
 pub(crate) struct AboutDialog {
@@ -23,8 +20,12 @@ pub(crate) struct AboutDialog {
 /// This build's release page; a nightly's, the list it is on.
 fn release_notes() -> String {
     match Channel::current() {
-        Channel::Stable => format!("{REPOSITORY}/releases/tag/v{}", channel::VERSION),
-        Channel::Nightly => format!("{REPOSITORY}/releases"),
+        Channel::Stable => format!(
+            "https://github.com/{}/releases/tag/v{}",
+            update::REPOSITORY,
+            channel::VERSION
+        ),
+        Channel::Nightly => format!("https://github.com/{}/releases", update::REPOSITORY),
     }
 }
 
@@ -112,7 +113,7 @@ impl Workspace {
                     .into_any_element(),
             ),
             (Some((status, message)), _) => Some(said(*status, message.clone())),
-            (None, Some(update)) => Some(said(Status::Idle, available(&update.release.version))),
+            (None, Some(update)) => Some(said(Status::Idle, update_label(update))),
             (None, None) => None,
         };
         let answered = |choice: usize| {

@@ -30138,6 +30138,28 @@ fn about_goes_up_over_every_surface_and_closes_on_its_own(cx: &mut TestAppContex
     });
 }
 
+/// The quit question goes up over About, and `escape` backs out of it first.
+#[gpui::test]
+fn escape_backs_out_of_a_question_over_about_before_about(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        manual_with_open_transaction(&workspace, cx, "INSERT INTO t VALUES (1)");
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        let asked = workspace.update(cx, |workspace, cx| workspace.may_quit(cx));
+        assert!(!asked, "the close asks");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("quit"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
 /// `main`'s app-level Quit, which quits unasked: whatever surface lets the
 /// action through to it quits over an open transaction. Whether it was
 /// reached.

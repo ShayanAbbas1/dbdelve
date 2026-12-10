@@ -12,14 +12,14 @@ use crate::channel::{self, Channel};
 use crate::keybindings;
 use crate::ui::Status;
 
-/// A found release, named as the titlebar's pill names it: a nightly's
-/// version is mostly a date stamp.
-pub(super) fn available(version: &str) -> String {
-    let channel = Channel::current();
-    let name = channel.display_name();
-    match channel {
-        Channel::Stable => format!("{name} {version} is available."),
-        Channel::Nightly => format!("A new {name} is available."),
+const CHECKING: &str = "Checking for updates\u{2026}";
+
+/// A found update as the status bar says it, in the pill's words for the
+/// state it is in.
+fn found_note(update: &update::Update) -> String {
+    match update.state {
+        update::State::Running(_) => installing_note(&update.release.version),
+        _ => format!("{}.", update_label(update)),
     }
 }
 
@@ -87,23 +87,22 @@ impl Workspace {
             _ = workspace.update(cx, |workspace, cx| {
                 workspace.manual_check = None;
                 let name = Channel::current().display_name();
-                let (status, message) = match check {
+                let answer = match check {
                     update::Check::Newer(found) => {
-                        let message = available(&found.release.version);
                         workspace.offer_update(found, cx);
-                        (Status::Idle, message)
+                        None
                     }
-                    update::Check::UpToDate => (
+                    update::Check::UpToDate => Some((
                         Status::Connected,
                         format!("{name} {} is up to date.", channel::VERSION),
-                    ),
-                    update::Check::Failed => (
+                    )),
+                    update::Check::Failed => Some((
                         Status::Failed,
                         "Could not check for updates. Check your connection and try again."
                             .to_string(),
-                    ),
+                    )),
                 };
-                workspace.answer_check(status, message, cx);
+                workspace.answer_check(answer, cx);
             });
         }));
         match &mut self.about {
@@ -111,19 +110,46 @@ impl Workspace {
                 about.answer = None;
                 cx.notify();
             }
-            None => self.help_notice(Status::Idle, "Checking for updates\u{2026}".into(), cx),
+            None => self.help_notice(Status::Idle, CHECKING.into(), cx),
         }
     }
 
     /// Where a check's answer goes: the About dialog, when it is the one that
-    /// asked or is up by the time the answer is in, else the status bar.
-    fn answer_check(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
-        match &mut self.about {
-            Some(about) => {
-                about.answer = Some((status, message));
-                cx.notify();
-            }
-            None => self.help_notice(status, message, cx),
+    /// asked or is up by the time the answer is in, else the status bar. None
+    /// is a found update, which the dialog reads off `update` as it changes.
+    fn answer_check(&mut self, answer: Option<(Status, String)>, cx: &mut Context<Self>) {
+        self.take_down_checking();
+        if let Some(about) = &mut self.about {
+            about.answer = answer;
+            cx.notify();
+            return;
+        }
+        let answer = answer.or_else(|| Some((Status::Idle, found_note(self.update.as_ref()?))));
+        if let Some((status, message)) = answer {
+            self.help_notice(status, message, cx);
+        }
+    }
+
+    /// The "Checking" line, wherever it went up: on the welcome surface no
+    /// timer takes it down, and an answer that goes to the About dialog
+    /// would leave it there.
+    fn take_down_checking(&mut self) {
+        let checking = |notice: &Option<String>| notice.as_deref() == Some(CHECKING);
+        if let Some(profile) = self.profile_mut()
+            && checking(&profile.session.notice)
+        {
+            profile.session.notice = None;
+        }
+        if checking(&self.welcome_notice) {
+            self.welcome_notice = None;
+        }
+        if let Some(form) = &mut self.form
+            && form
+                .notice
+                .as_ref()
+                .is_some_and(|(_, notice)| notice == CHECKING)
+        {
+            form.notice = None;
         }
     }
 

@@ -3661,7 +3661,7 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     .collect()
 }
 
-/// The theme and font lists, Settings, and the Help menu's two.
+/// The theme and font lists, Settings, and the Help menu's commands.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     let mut items = vec![with_chord(
         command(
@@ -3747,7 +3747,7 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
                 HELP,
             )
             .also(
-                ["help", "update", "upgrade", "release", "version", "new"]
+                ["help", "update", "upgrade", "release", "version"]
                     .map(String::from)
                     .to_vec(),
             ),
