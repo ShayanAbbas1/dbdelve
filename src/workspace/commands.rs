@@ -5,10 +5,23 @@
 
 use super::*;
 use crate::actions::{
-    CopyDiagnostics, FocusSidebar, OpenLogsFolder, ToggleResults, ToggleResultsFocus,
+    About, CheckForUpdates, CopyDiagnostics, FocusSidebar, OpenLogsFolder, ToggleResults,
+    ToggleResultsFocus,
 };
+use crate::channel::{self, Channel};
 use crate::keybindings;
 use crate::ui::Status;
+
+/// A found release, named as the titlebar's pill names it: a nightly's
+/// version is mostly a date stamp.
+pub(super) fn available(version: &str) -> String {
+    let channel = Channel::current();
+    let name = channel.display_name();
+    match channel {
+        Channel::Stable => format!("{name} {version} is available."),
+        Channel::Nightly => format!("A new {name} is available."),
+    }
+}
 
 impl Workspace {
     /// Help > Open Logs Folder: the diagnostic log and `panic.log`, in the
@@ -55,6 +68,63 @@ impl Workspace {
             "Diagnostics copied. Remove anything sensitive before posting.".into(),
             cx,
         );
+    }
+
+    /// Help > Check for Updates: the launch check's question, asked now and
+    /// answered whatever it finds, the Check for updates setting aside. A
+    /// second ask while one is out is the same question, so it waits on that.
+    pub(crate) fn check_now(
+        &mut self,
+        _: &CheckForUpdates,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.manual_check.is_some() {
+            return;
+        }
+        self.manual_check = Some(cx.spawn(async move |workspace, cx| {
+            let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.manual_check = None;
+                let name = Channel::current().display_name();
+                let (status, message) = match check {
+                    update::Check::Newer(found) => {
+                        let message = available(&found.release.version);
+                        workspace.offer_update(found, cx);
+                        (Status::Idle, message)
+                    }
+                    update::Check::UpToDate => (
+                        Status::Connected,
+                        format!("{name} {} is up to date.", channel::VERSION),
+                    ),
+                    update::Check::Failed => (
+                        Status::Failed,
+                        "Could not check for updates. Check your connection and try again."
+                            .to_string(),
+                    ),
+                };
+                workspace.answer_check(status, message, cx);
+            });
+        }));
+        match &mut self.about {
+            Some(about) => {
+                about.answer = None;
+                cx.notify();
+            }
+            None => self.help_notice(Status::Idle, "Checking for updates\u{2026}".into(), cx),
+        }
+    }
+
+    /// Where a check's answer goes: the About dialog, when it is the one that
+    /// asked or is up by the time the answer is in, else the status bar.
+    fn answer_check(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
+        match &mut self.about {
+            Some(about) => {
+                about.answer = Some((status, message));
+                cx.notify();
+            }
+            None => self.help_notice(status, message, cx),
+        }
     }
 
     /// The Help commands answer from the connection form too, which hides the
@@ -885,6 +955,8 @@ impl Workspace {
             }
             Command::OpenLogsFolder => self.open_logs_folder(&OpenLogsFolder, window, cx),
             Command::CopyDiagnostics => self.copy_diagnostics(&CopyDiagnostics, window, cx),
+            Command::CheckForUpdates => self.check_now(&CheckForUpdates, window, cx),
+            Command::About => self.show_about(&About, window, cx),
             Command::HideColumn => self.hide_column(&HideColumn, window, cx),
             Command::TogglePinColumn => self.toggle_pin_column(&TogglePinColumn, window, cx),
             Command::ShowAllColumns => self.show_all_columns(&ShowAllColumns, window, cx),

@@ -4,6 +4,7 @@
 //! grouped by concern in the sibling modules, which are parts of this same
 //! inherent impl rather than types of their own.
 
+mod about;
 mod cleanup;
 mod commands;
 mod diagrams;
@@ -526,6 +527,9 @@ pub(crate) struct Workspace {
     pub(crate) update: Option<update::Update>,
     /// The launch check and the ones after it; dropped, they stop.
     update_checks: Option<gpui::Task<()>>,
+    /// A Check for Updates still out.
+    pub(crate) manual_check: Option<gpui::Task<()>>,
+    pub(crate) about: Option<about::AboutDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
     /// The [`theme::user::revision`] this window last wore.
@@ -736,6 +740,8 @@ impl Workspace {
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
+            manual_check: None,
+            about: None,
             theme_reloads: None,
             themes_revision: 0,
             profiles_unsaved: false,
@@ -1350,20 +1356,10 @@ impl Workspace {
     fn check_for_updates(cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             loop {
-                let found = spawn_blocking(cx.background_executor(), update::newer_release).await;
+                let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
                 let open = workspace.update(cx, |workspace, cx| {
-                    // A check that comes back while an update is being
-                    // installed must not take its progress away.
-                    let running = workspace
-                        .update
-                        .as_ref()
-                        .is_some_and(|update| matches!(update.state, update::State::Running(_)));
-                    if let Some(found) = found.filter(|_| !running) {
-                        workspace.update = Some(found);
-                        cx.notify();
-                        if update::installs_unattended() {
-                            workspace.install_update(cx);
-                        }
+                    if let update::Check::Newer(found) = check {
+                        workspace.offer_update(found, cx);
                     }
                 });
                 if open.is_err() {
@@ -1372,6 +1368,24 @@ impl Workspace {
                 cx.background_executor().timer(update::RECHECK).await;
             }
         })
+    }
+
+    /// A newer release a check found, for the titlebar's pill.
+    pub(crate) fn offer_update(&mut self, found: update::Update, cx: &mut Context<Self>) {
+        // A check that comes back while an update is being installed must not
+        // take its progress away.
+        let running = self
+            .update
+            .as_ref()
+            .is_some_and(|update| matches!(update.state, update::State::Running(_)));
+        if running {
+            return;
+        }
+        self.update = Some(found);
+        cx.notify();
+        if update::installs_unattended() {
+            self.install_update(cx);
+        }
     }
 
     /// Every [`THEME_RECHECK`], so a theme file another app or the user writes
@@ -2040,6 +2054,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::previous_profile))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 // Every surface, or Quit reaches the app's own and quits
                 // unasked over an open transaction.
                 .on_action(cx.listener(Self::quit))
@@ -2055,6 +2071,7 @@ impl Render for Workspace {
                 )
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2084,6 +2101,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::open_settings))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 .on_action(cx.listener(Self::fuzzy_open))
                 .on_action(cx.listener(Self::command_palette))
                 .on_action(cx.listener(Self::search_everything))
@@ -2106,6 +2125,7 @@ impl Render for Workspace {
                 .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2903,6 +2923,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_logs_folder))
             .on_action(cx.listener(Self::copy_diagnostics))
+            .on_action(cx.listener(Self::check_now))
+            .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
             // Unregistered under the import dialog, which stops only the
             // mouse: these act on the tab it covers, out of sight, and their
@@ -3068,6 +3090,7 @@ impl Render for Workspace {
                             ("forget-file", self.render_forget_file(cx)),
                             ("schema-export", self.render_schema_export(cx)),
                             ("end-transaction", self.render_end_transaction(cx)),
+                            ("about", self.render_about(cx)),
                             ("import-choice", self.render_import_choice(cx)),
                             // Below the quit question, which its Restart can raise:
                             // the question has to be the dialog in front then.

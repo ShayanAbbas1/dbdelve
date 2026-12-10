@@ -142,11 +142,21 @@ pub(crate) struct Asset {
     pub(crate) signature_url: String,
 }
 
+/// What asking for the latest release found.
+pub(crate) enum Check {
+    Newer(Update),
+    UpToDate,
+    /// Offline, an unreadable feed, or a feed with no release of this
+    /// channel. The detail is in the log.
+    Failed,
+}
+
 /// The latest release of this build's channel, if it is newer than this
 /// build, and whether this install can put it in place itself. Blocking, so
-/// it belongs on the background executor. Any failure is `None`: being
-/// offline is not something to tell anyone about.
-pub(crate) fn newer_release() -> Option<Update> {
+/// it belongs on the background executor. The check at launch says nothing
+/// of a failure, since being offline is not something to tell anyone about;
+/// only the one asked for from the Help menu reports it.
+pub(crate) fn newer_release() -> Check {
     let channel = Channel::current();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -166,23 +176,33 @@ pub(crate) fn newer_release() -> Option<Update> {
             .and_then(|mut response| response.body_mut().read_json::<Vec<Latest>>())
             .map(|releases| newest(channel, releases)),
     };
+    checked(channel, &feed, latest, CURRENT)
+}
+
+/// What the feed's answer means for a build at `current`.
+fn checked(
+    channel: Channel,
+    feed: &str,
+    latest: Result<Option<Latest>, impl std::fmt::Display>,
+    current: &str,
+) -> Check {
     let latest = match latest {
         Ok(Some(latest)) => latest,
         Ok(None) => {
             tracing::info!(feed, "the feed lists no release of this channel");
-            return None;
+            return Check::Failed;
         }
         Err(error) => {
             tracing::info!(feed, "update check failed: {error}");
-            return None;
+            return Check::Failed;
         }
     };
     let version = tag_version(&latest.tag_name).to_string();
-    if !is_newer_in(channel, &version, CURRENT) {
-        return None;
+    if !is_newer_in(channel, &version, current) {
+        return Check::UpToDate;
     }
-    tracing::info!(version, current = CURRENT, "a newer release is out");
-    Some(Update {
+    tracing::info!(version, current, "a newer release is out");
+    Check::Newer(Update {
         state: installer(channel, &version, &latest.assets)
             .map_or(State::Link, |installer| State::Ready(Arc::new(installer))),
         release: Release {
@@ -389,7 +409,7 @@ fn is_newer_in(channel: Channel, candidate: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asset, Latest, Progress, Version, asset, is_newer_in, newest};
+    use super::{Asset, Check, Latest, Progress, Version, asset, checked, is_newer_in, newest};
     use crate::channel::Channel;
 
     #[test]
@@ -533,6 +553,39 @@ mod tests {
              "browser_download_url": "https://example.test/DBDelve-0.8.0.dmg"}
         ]
     }"#;
+
+    #[test]
+    fn a_check_tells_a_newer_release_from_up_to_date_and_from_failing() {
+        let found = |current| {
+            let latest = serde_json::from_str::<Latest>(LATEST).unwrap();
+            checked(
+                Channel::Stable,
+                "feed",
+                Ok::<_, &str>(Some(latest)),
+                current,
+            )
+        };
+        assert!(
+            matches!(found("0.7.9"), Check::Newer(update) if update.release.version == "0.8.0")
+        );
+        assert!(matches!(found("0.8.0"), Check::UpToDate));
+        // A local build ahead of the feed is not offered one backwards.
+        assert!(matches!(found("0.8.1"), Check::UpToDate));
+        // Nothing of this channel listed says nothing about this build.
+        assert!(matches!(
+            checked(Channel::Nightly, "feed", Ok::<_, &str>(None), "0.8.0"),
+            Check::Failed
+        ));
+        assert!(matches!(
+            checked(
+                Channel::Stable,
+                "feed",
+                Err::<Option<Latest>, _>("offline"),
+                "0.8.0"
+            ),
+            Check::Failed
+        ));
+    }
 
     #[test]
     fn picks_the_named_asset_and_its_signature() {

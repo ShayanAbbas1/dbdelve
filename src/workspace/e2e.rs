@@ -30112,6 +30112,32 @@ fn quit_asks_first_over_the_connection_form(cx: &mut TestAppContext) {
     });
 }
 
+/// About goes up over the connection form as over a tab: Escape takes it down
+/// and leaves the form, and `enter` presses its Close.
+#[gpui::test]
+fn about_goes_up_over_every_surface_and_closes_on_its_own(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        run_command(&workspace, cx, Command::NewConnection);
+        settle(cx);
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.form.is_some()));
+        quit(workspace, cx);
+    });
+}
+
 /// `main`'s app-level Quit, which quits unasked: whatever surface lets the
 /// action through to it quits over an open transaction. Whether it was
 /// reached.

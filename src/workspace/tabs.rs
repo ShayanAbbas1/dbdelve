@@ -1034,6 +1034,10 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Drawn over every surface, the form included.
+        if self.close_about(cx) {
+            return;
+        }
         if self.project_name.is_some() {
             self.drop_project_name();
             cx.notify();

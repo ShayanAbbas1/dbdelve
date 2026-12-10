@@ -487,6 +487,8 @@ pub enum Command {
     ResetConfirmations,
     OpenLogsFolder,
     CopyDiagnostics,
+    CheckForUpdates,
+    About,
     /// The cell menu's column verbs, on the active cell's column.
     HideColumn,
     TogglePinColumn,
@@ -3737,6 +3739,32 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
             "open_logs_folder",
             overrides,
         ),
+        with_chord(
+            command(
+                "Check for updates",
+                icon::REFRESH,
+                Command::CheckForUpdates,
+                HELP,
+            )
+            .also(
+                ["help", "update", "upgrade", "release", "version", "new"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            "check_for_updates",
+            overrides,
+        ),
+        with_chord(
+            command(
+                &format!("About {}", Channel::current().display_name()),
+                icon::INFO,
+                Command::About,
+                HELP,
+            )
+            .also(["help", "version", "info"].map(String::from).to_vec()),
+            "about",
+            overrides,
+        ),
     ]
 }
 
@@ -4896,6 +4924,8 @@ fn beside_import(command: &Command) -> bool {
             | Command::ResetConfirmations
             | Command::OpenLogsFolder
             | Command::CopyDiagnostics
+            | Command::CheckForUpdates
+            | Command::About
             | Command::DownloadUpdate(_)
             | Command::InstallUpdate
             | Command::RestartIntoUpdate(_)
@@ -4991,6 +5021,16 @@ mod tests {
             assert!(found.contains(&"Copy diagnostics".to_string()), "{query}");
             assert!(found.contains(&"Open logs folder".to_string()), "{query}");
         }
+        let about = format!(
+            "About {}",
+            crate::channel::Channel::current().display_name()
+        );
+        for query in ["update", "version"] {
+            let found = arranged(&items, None, query, &[]);
+            assert!(found.contains(&"Check for updates".to_string()), "{query}");
+        }
+        assert!(arranged(&items, None, "version", &[]).contains(&about));
+        assert!(arranged(&items, None, "about", &[]).contains(&about));
     }
 
     fn arranged(

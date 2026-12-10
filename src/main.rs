@@ -63,23 +63,23 @@ use gpui_component::{
 };
 
 use actions::{
-    AddFilter, ApplyEdits, CancelQuery, ClearFilter, CloseAllTabs, CloseTab, CollapseAllSchemas,
-    CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow,
-    CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow, DiscardEdits, Disconnect,
-    EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn,
-    Hide, HideColumn, HideOthers, ImportConnections, ImportRows, ImportRowsFromClipboard,
-    LimitTarget, MenuImportRowsFromClipboard, Minimize, MoveTabLeft, MoveTabRight, NewConnection,
-    NewProject, NewQuery, NewRow, NextEdit, NextPage, NextProfile, NextResult, NextTab,
-    OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit, PreviousPage,
-    PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation,
-    RefuseEdit, RemoveFilter, RequestWriteMode, ResetConfirmations, ResetEditorZoom,
-    RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase,
-    SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty, SetFilterColumn, SetFilterOperator,
-    SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit, ShowAll, ShowAllColumns,
-    ShowEditor, ShowMessages, ShowReferences, SortActiveColumn, SortColumn, SubmitConnection,
-    SwitchConnection, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin,
-    TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure,
-    ZoomEditorIn, ZoomEditorOut,
+    About, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter, CloseAllTabs,
+    CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics,
+    CopyPlan, CopyResults, CopyRow, CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow,
+    DiscardEdits, Disconnect, EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey,
+    FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, ImportConnections,
+    ImportRows, ImportRowsFromClipboard, LimitTarget, MenuImportRowsFromClipboard, Minimize,
+    MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextEdit, NextPage,
+    NextProfile, NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles,
+    PreviousEdit, PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit,
+    RefreshConnection, RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode,
+    ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs,
+    SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty,
+    SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
+    ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
+    SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
+    ToggleFilterJoin, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
+    ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -377,32 +377,43 @@ fn main() {
 /// in front, so `Workspace` sets the bar again whenever that flips.
 pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
     let name = channel::Channel::current().display_name();
+    let about = || MenuItem::action(format!("About {name}"), About);
+    // A Mac app's About and update check lead its own menu; elsewhere they
+    // close the Help menu.
+    let (app_about, help_about) = if cfg!(target_os = "macos") {
+        let check = MenuItem::action("Check for Updates…", CheckForUpdates);
+        (vec![about(), check, MenuItem::separator()], Vec::new())
+    } else {
+        let check = MenuItem::action("Check for Updates", CheckForUpdates);
+        (Vec::new(), vec![MenuItem::separator(), check, about()])
+    };
     vec![
         Menu {
             name: name.into(),
             disabled: false,
-            items: [
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::separator(),
-            ]
-            .into_iter()
-            // AppKit's standard Hide group. GPUI builds the menu bar from
-            // scratch, so an app gets these only by listing them.
-            .chain(
-                cfg!(target_os = "macos")
-                    .then(|| {
-                        [
-                            MenuItem::action(format!("Hide {name}"), Hide),
-                            MenuItem::action("Hide Others", HideOthers),
-                            MenuItem::action("Show All", ShowAll),
-                            MenuItem::separator(),
-                        ]
-                    })
-                    .into_iter()
-                    .flatten(),
-            )
-            .chain([MenuItem::action(format!("Quit {name}"), Quit)])
-            .collect(),
+            items: app_about
+                .into_iter()
+                .chain([
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::separator(),
+                ])
+                // AppKit's standard Hide group. GPUI builds the menu bar from
+                // scratch, so an app gets these only by listing them.
+                .chain(
+                    cfg!(target_os = "macos")
+                        .then(|| {
+                            [
+                                MenuItem::action(format!("Hide {name}"), Hide),
+                                MenuItem::action("Hide Others", HideOthers),
+                                MenuItem::action("Show All", ShowAll),
+                                MenuItem::separator(),
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
+                .chain([MenuItem::action(format!("Quit {name}"), Quit)])
+                .collect(),
         },
         Menu {
             name: "File".into(),
@@ -485,10 +496,13 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
     .chain([Menu {
         name: "Help".into(),
         disabled: false,
-        items: vec![
+        items: [
             MenuItem::action("Copy Diagnostics", CopyDiagnostics),
             MenuItem::action("Open Logs Folder", OpenLogsFolder),
-        ],
+        ]
+        .into_iter()
+        .chain(help_about)
+        .collect(),
     }])
     .collect()
 }
@@ -497,7 +511,48 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{MenuImportRowsFromClipboard, connection_config_from, keybindings};
+    use super::{
+        MenuImportRowsFromClipboard, app_menus, channel, connection_config_from, keybindings,
+    };
+
+    fn item_names(menu: &gpui::Menu) -> Vec<String> {
+        menu.items
+            .iter()
+            .map(|item| match item {
+                gpui::MenuItem::Action { name, .. } => name.to_string(),
+                _ => "-".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn about_and_the_update_check_sit_where_the_platform_puts_them() {
+        let name = channel::Channel::current().display_name();
+        let about = format!("About {name}");
+        let menus = app_menus(false);
+        let app = item_names(&menus[0]);
+        let help = item_names(menus.last().unwrap());
+        assert_eq!(menus.last().unwrap().name, "Help");
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                app[..4],
+                [about.as_str(), "Check for Updates…", "-", "Settings…"]
+            );
+            assert_eq!(help, ["Copy Diagnostics", "Open Logs Folder"]);
+        } else {
+            assert_eq!(app[0], "Settings…");
+            assert_eq!(
+                help,
+                [
+                    "Copy Diagnostics",
+                    "Open Logs Folder",
+                    "-",
+                    "Check for Updates",
+                    about.as_str()
+                ]
+            );
+        }
+    }
 
     #[test]
     fn the_menus_paste_import_has_no_key_equivalent() {
