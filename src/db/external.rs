@@ -2684,9 +2684,16 @@ mod tests {
     #[test]
     fn a_cancel_as_one_schema_is_answered_stops_the_rest_of_the_read() {
         let connection = open_with(&[]).unwrap();
-        *connection.graph.lock().unwrap() = GraphRead::Sent(u64::MAX);
-        connection.cancel(&CancelToken::default()).unwrap();
-        let error = (connection.schema_graph(&["main".into(), "other".into()])).unwrap_err();
+        let canceller = connection.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            while !matches!(*canceller.graph.lock().unwrap(), GraphRead::Sent(_)) {
+                assert!(started.elapsed() < CANCEL_DEADLINE, "never sent");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            canceller.cancel(&CancelToken::default()).unwrap();
+        });
+        let error = (connection.schema_graph(&["late".into(), "main".into()])).unwrap_err();
         assert_eq!(error.message, "Cancelled before it was sent.");
         assert!(connection.schema_graph(&["main".into()]).is_ok());
     }
