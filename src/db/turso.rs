@@ -478,6 +478,34 @@ mod tests {
         );
     }
 
+    /// Turso's parser folds a key's names to lower case, and the graph
+    /// matches names exactly, so each column is read back as its table
+    /// declares it. Turso stores the table's own name folded already.
+    #[test]
+    fn a_key_written_in_another_case_resolves_to_the_declared_names() {
+        let graph = memory(
+            "CREATE TABLE Owner (ID INTEGER PRIMARY KEY, Code TEXT UNIQUE);
+             CREATE TABLE owned (
+                 Owner_ID INT,
+                 c TEXT REFERENCES OWNER (CODE),
+                 FOREIGN KEY (Owner_ID) REFERENCES owner (id)
+             );",
+        )
+        .schema_graph(&["main".into()])
+        .expect("the graph should read");
+        let names: Vec<_> = (graph.tables.iter()).map(|t| t.name.as_ref()).collect();
+        assert_eq!(names, ["owned", "owner"]);
+        let mut keys: Vec<_> = (graph.keys.iter())
+            .map(|key| (key.table, key.columns.clone(), key.referenced.clone()))
+            .collect();
+        keys.sort_by(|a, b| a.1.cmp(&b.1));
+        let owner = |column| crate::db::KeyTarget::Table {
+            table: 1,
+            columns: vec![column],
+        };
+        assert_eq!(keys, [(0, vec![0], owner(0)), (0, vec![1], owner(1))]);
+    }
+
     /// Turso's pragma gives an empty `to` both for a key naming a column
     /// called so and for one naming none; the definition tells them apart.
     #[test]
