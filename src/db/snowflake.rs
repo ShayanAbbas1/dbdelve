@@ -2525,12 +2525,23 @@ mod tests {
         // that is already there fails the test here, before anything that
         // could drop it.
         connection
-            .query(
-                "CREATE SCHEMA DBDELVE_TEST_ARCHIVE; \
-                 CREATE TABLE DBDELVE_TEST_ARCHIVE.CLOSED_ORDERS (ORDER_ID NUMBER(38,0) NOT NULL \
-                     REFERENCES DBDELVE_TEST.ORDERS (ID))",
-            )
+            .query("CREATE SCHEMA DBDELVE_TEST_ARCHIVE")
             .expect("the archive schema is created where none was");
+        // Created by this run, so dropped however it ends: one left behind
+        // would fail every later run at the `CREATE` above.
+        struct Archive<'a>(&'a Connection);
+        impl Drop for Archive<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.query("DROP SCHEMA IF EXISTS DBDELVE_TEST_ARCHIVE");
+            }
+        }
+        let _archive = Archive(&connection);
+        connection
+            .query(
+                "CREATE TABLE DBDELVE_TEST_ARCHIVE.CLOSED_ORDERS (ORDER_ID NUMBER(38,0) NOT NULL \
+                 REFERENCES DBDELVE_TEST.ORDERS (ID))",
+            )
+            .expect("the archive table is created");
 
         let catalog = connection.catalog().expect("the catalog loads");
         let schema = catalog

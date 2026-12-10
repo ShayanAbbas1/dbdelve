@@ -39,7 +39,8 @@ absolute path) and `_DATABASE`, plus `_WAREHOUSE`, `_ROLE` and `_HOST` when set,
 run with `cargo test snowflake -- --ignored`. The catalog test replaces and
 drops a `DBDELVE_TEST` schema, and creates and drops a `DBDELVE_TEST_ARCHIVE`
 schema beside it with plain `CREATE SCHEMA`, so an archive already in the
-database fails the test rather than being replaced. A recording that no
+database fails the test rather than being replaced; one it made, it drops
+however the run ends. A recording that no
 longer matches what the server says is re-recorded from a live account, with
 handles and request ids replaced by placeholders.
 
