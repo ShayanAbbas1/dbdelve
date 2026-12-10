@@ -1095,6 +1095,8 @@ impl ResultGrid {
                 .collect(),
             active: self.active,
             last_query: None,
+            queued_slot: None,
+            batch_save: None,
             limit: None,
             filter: String::new(),
             // A snapshot that is written back unchanged keeps its own age: it
@@ -7609,6 +7611,8 @@ mod tests {
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 1_700_000_000,

@@ -7382,11 +7382,392 @@ fn a_command_without_rows_does_not_restore_the_preceding_read(cx: &mut TestAppCo
             tab.query = QueryState::Idle;
             workspace.hydrate_tab(Tab::Query(id), window, cx);
         });
-        query_tab(&workspace, cx, |tab, _, _| {
+        query_tab(&workspace, cx, |tab, _, cx| {
             assert!(tab.plan_shown().is_some());
             assert_eq!(tab.query.messages(), ["Command completed"]);
             assert!(tab.last_query.is_none());
-            assert!(tab.snapshot_refresh(Engine::Sqlite).is_none());
+            assert!(tab.snapshot_refresh(Engine::Sqlite, cx).is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn restored_transaction_messages_cannot_end_the_current_transaction(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "begin");
+        run_in_front(
+            &workspace,
+            cx,
+            "update birds set name = 'uncommitted' where id = 1",
+        );
+        assert!(in_transaction(&workspace, cx));
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::queued_grid_key(id, 0);
+        let before = history_sql(&workspace, cx);
+        for statement in ["COMMIT", "ROLLBACK"] {
+            // PostgreSQL can leave only a warning for these commands.
+            let mut snapshot = crate::result_grid::ResultGrid::empty().stored();
+            snapshot.last_query = Some(statement.into());
+            snapshot.messages = vec!["there is no transaction in progress".into()];
+            store::write_grid("e2e", &key, &snapshot).unwrap();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let session = &mut workspace.profile_mut().unwrap().session;
+                let tab = session.query_tab_mut(id).unwrap();
+                tab.query = QueryState::Idle;
+                tab.hydrated = false;
+                tab.queued_results = 1;
+                workspace.hydrate_tab(Tab::Query(id), window, cx);
+                let tab = workspace.profile().unwrap().session.query_tab(id).unwrap();
+                assert_eq!(tab.shown().0.messages(), snapshot.messages.as_slice());
+                assert!(tab.snapshot_refresh(Engine::Sqlite, cx).is_none());
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+            });
+            settle(cx);
+            assert_eq!(history_sql(&workspace, cx), before);
+            assert!(in_transaction(&workspace, cx), "{statement}");
+        }
+        run_in_front(&workspace, cx, "rollback");
+        assert!(!in_transaction(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_abandoned_batch_entry_does_not_restore_an_older_result(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 1; select 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::queued_grid_key(id, 1);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let stored = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(
+            stored.last_query.as_deref().map(str::trim),
+            Some("select 2")
+        );
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("select 3; select absent from birds");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(
+                tab.queue.as_ref().unwrap().done[1].state,
+                QueryState::Failed(_)
+            ));
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert!(store::read_grid("e2e", &key).is_none());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 2;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, _| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 1);
+            assert!(queue.done[0].sql.starts_with("select 3"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn refreshing_a_restored_final_chip_updates_data_beside_the_plan(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        let earlier = "select * from birds where id = 1";
+        let final_read = "select * from birds where id = 2";
+        cx.simulate_input(&format!("{earlier}; {final_read}"));
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let tab = Tab::Query(id);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace
+                .profile()
+                .unwrap()
+                .session
+                .query_tab(id)
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| editor.set_value(final_read, window, cx));
+        });
+        cx.dispatch_action(crate::actions::ExplainQuery {
+            mode: crate::db::ExplainMode::Plan,
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some())
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let key = store::query_grid_key(id);
+        let mut stored = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(stored.queued_slot, Some(1));
+        let batch_save = stored.batch_save;
+        assert!(batch_save.is_some());
+        let queued_key = store::queued_grid_key(id, 1);
+        let mut queued = store::read_grid("e2e", &queued_key).unwrap();
+        assert_eq!(queued.batch_save, batch_save);
+        for slot in [None, Some(1)] {
+            stored.queued_slot = slot;
+            stored.batch_save = slot.and(batch_save);
+            queued.batch_save = stored.batch_save;
+            store::write_grid("e2e", &key, &stored).unwrap();
+            store::write_grid("e2e", &queued_key, &queued).unwrap();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let query = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                query.query = QueryState::Idle;
+                query.hydrated = false;
+                query.queued_results = 2;
+                query.plan = None;
+                workspace.hydrate_tab(tab, window, cx);
+                workspace.show_queued_result(tab, 1, cx);
+                workspace.show_plan(false, cx);
+            });
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let queue = tab.queue.as_ref().unwrap();
+                assert_ne!(queue.done[0].grid, tab.results);
+                assert_eq!(queue.done[1].grid, tab.results);
+                assert_eq!(
+                    tab.snapshot_refresh(Engine::Sqlite, cx),
+                    Some((None, final_read))
+                );
+            });
+        }
+        let before = history_sql(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            let query = profile.session.query_tab_mut(id).unwrap();
+            let previous = std::mem::replace(
+                &mut query.query,
+                QueryState::Running {
+                    started: std::time::Instant::now(),
+                    cancelling: None,
+                    cancel: CancelToken::default(),
+                },
+            );
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let profile = workspace.profile_mut().unwrap();
+            assert_eq!(
+                profile.session.notice.as_deref(),
+                Some("The statement was not run: this tab is already running.")
+            );
+            let query = profile.session.query_tab_mut(id).unwrap();
+            query.query = previous;
+
+            let earlier = query.queue.as_ref().unwrap().done[0].grid.clone();
+            earlier.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                grid.confirm_stale();
+                assert!(grid.set_pending(
+                    0,
+                    1,
+                    crate::result_grid::NewValue::Value("robin".into())
+                ));
+            });
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            assert_eq!(
+                workspace.profile().unwrap().session.notice.as_deref(),
+                Some("The statement was not run: this tab has unapplied edits.")
+            );
+            earlier.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                assert!(grid.has_pending());
+                grid.discard_pending();
+            });
+        });
+        assert_eq!(history_sql(&workspace, cx), before);
+        behind_the_grid("update birds set name = 'finch' where id = 2");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| workspace.show_plan(true, cx));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some())
+        });
+        workspace.update(cx, |workspace, cx| workspace.show_plan(false, cx));
+        query_tab(&workspace, cx, |tab, _, cx| {
+            assert_eq!(tab.switcher_selected(), Some(1));
+            assert_eq!(tab.shown().1.read(cx).delegate().cell(0, 1), Some("finch"));
+            let earlier = &tab.queue.as_ref().unwrap().done[0].grid;
+            assert!(earlier.read(cx).delegate().captured().is_some());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_older_primary_snapshot_does_not_share_a_new_batch_chip(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 1; select * from birds where id = 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::query_grid_key(id);
+        let queued_key = store::queued_grid_key(id, 1);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let primary = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(primary.queued_slot, Some(1));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            // The replacement batch already landed two results. Its third
+            // statement is in the primary slot, so the old file stays.
+            tab.results = crate::result_grid::new_grid(window, cx);
+            tab.query = QueryState::Running {
+                started: std::time::Instant::now(),
+                cancelling: None,
+                cancel: CancelToken::default(),
+            };
+            tab.queue.as_mut().unwrap().awaiting = true;
+            workspace.persist_buffer(cx).unwrap();
+        });
+        assert_eq!(store::read_grid("e2e", &key).unwrap(), primary);
+        let replaced = store::read_grid("e2e", &queued_key).unwrap();
+        assert_eq!(replaced.last_query, primary.last_query);
+        assert_eq!(replaced.rows, primary.rows);
+        assert_ne!(replaced.batch_save, primary.batch_save);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 2;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            let chip = &tab.queue.as_ref().unwrap().done[1].grid;
+            assert_ne!(*chip, tab.results);
+            assert_eq!(chip.read(cx).delegate().cell(0, 1), Some("tit"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_failed_refresh_keeps_the_saved_result_for_its_chip(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from birds where id = 1; select * from birds where id = 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let primary_key = store::query_grid_key(id);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let first_key = store::queued_grid_key(id, 0);
+        let second_key = store::queued_grid_key(id, 1);
+        let mut first = store::read_grid("e2e", &first_key).unwrap();
+        let mut second = store::read_grid("e2e", &second_key).unwrap();
+        let mut primary = store::read_grid("e2e", &primary_key).unwrap();
+        // A message-free command at the start leaves no snapshot of its own.
+        first.captured = 1_700_000_000;
+        second.captured = first.captured;
+        primary.captured = second.captured;
+        primary.queued_slot = Some(2);
+        store::write_grid("e2e", &store::queued_grid_key(id, 2), &second).unwrap();
+        store::write_grid("e2e", &second_key, &first).unwrap();
+        store::remove_grid("e2e", &first_key).unwrap();
+        store::write_grid("e2e", &primary_key, &primary).unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 3;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+
+        let assert_saved = || {
+            let saved_primary = store::read_grid("e2e", &primary_key).unwrap();
+            assert_eq!(saved_primary.queued_slot, Some(1));
+            assert_eq!(saved_primary.last_query, primary.last_query);
+            assert_eq!(saved_primary.captured, primary.captured);
+            assert_eq!(saved_primary.rows, primary.rows);
+            for (key, original) in [(&first_key, &first), (&second_key, &second)] {
+                let saved = store::read_grid("e2e", key).unwrap();
+                assert_eq!(saved.last_query, original.last_query);
+                assert_eq!(saved.captured, original.captured);
+                assert_eq!(saved.rows, original.rows);
+                assert_eq!(saved.batch_save, saved_primary.batch_save);
+            }
+        };
+
+        behind_the_grid("drop table birds");
+        for (index, name) in [(0, "wren"), (1, "tit")] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.show_queued_result(Tab::Query(id), index, cx);
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+                let tab = workspace.profile().unwrap().session.query_tab(id).unwrap();
+                assert!(matches!(tab.shown().0, QueryState::Running { .. }));
+                workspace.persist_buffer(cx).unwrap();
+            });
+            assert_saved();
+            settle(cx);
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let (state, grid) = tab.shown();
+                assert!(matches!(state, QueryState::Failed(_)));
+                assert_eq!(grid.read(cx).delegate().cell(0, 1), Some(name));
+            });
+            workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+            assert_saved();
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = tab.stored(true).queued_results;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 2);
+            assert_ne!(queue.done[0].grid, tab.results);
+            assert_eq!(queue.done[1].grid, tab.results);
+            for (finished, (name, original)) in
+                queue.done.iter().zip([("wren", &first), ("tit", &second)])
+            {
+                let grid = finished.grid.read(cx).delegate();
+                assert_eq!(grid.cell(0, 1), Some(name));
+                assert_eq!(grid.captured(), Some(original.captured));
+                assert_eq!(Some(&finished.sql), original.last_query.as_ref());
+            }
         });
         quit(workspace, cx);
     });

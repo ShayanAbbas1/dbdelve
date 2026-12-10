@@ -1338,25 +1338,32 @@ impl Workspace {
             return;
         };
         let tab = Tab::Query(query.id);
-        let Some((index, sql)) = query.snapshot_refresh(profile.config.engine()) else {
+        if profile.session.running(tab) {
+            self.note(
+                "The statement was not run: this tab is already running.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.has_unapplied_edits(tab, cx) {
+            self.note(
+                "The statement was not run: this tab has unapplied edits.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some((index, sql)) = query.snapshot_refresh(profile.config.engine(), cx) else {
             self.note("There is no read to run again for this result.".into(), cx);
             return;
         };
-        if profile.session.running(tab) || self.has_unapplied_edits(tab, cx) {
-            return;
-        }
-        let sql = sql.to_string();
-        match index {
-            Some(index) => self.execute_and_then(
-                sql,
-                tab,
-                Some(Refresh::Return { index: Some(index) }),
-                false,
-                None,
-                cx,
-            ),
-            None => self.execute_sql(sql, tab, cx),
-        }
+        self.execute_and_then(
+            sql.to_string(),
+            tab,
+            Some(Refresh::Return { index }),
+            true,
+            None,
+            cx,
+        );
     }
 
     /// The status bar's Refresh on restored rows: the same prompt, so the

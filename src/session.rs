@@ -27,6 +27,7 @@ use gpui_component::{
     table::TableState,
     tree::{TreeEvent, TreeState},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::{
     Workspace, completion,
@@ -4178,7 +4179,14 @@ impl QueryTab {
 
     /// The statement behind the restored rows in front, and the queue slot
     /// to lend for its re-read if those rows are in a separate grid.
-    pub(crate) fn snapshot_refresh(&self, engine: Engine) -> Option<(Option<usize>, &str)> {
+    pub(crate) fn snapshot_refresh(
+        &self,
+        engine: Engine,
+        cx: &App,
+    ) -> Option<(Option<usize>, &str)> {
+        if !self.shown().1.read(cx).delegate().has_json_rows() {
+            return None;
+        }
         let earlier = self.queue.as_ref().and_then(|queue| {
             let finished = queue.done.get(queue.showing)?;
             (finished.grid != self.results).then_some((queue, finished))
@@ -4190,10 +4198,7 @@ impl QueryTab {
             Some(_) => return None,
             None => (None, self.last_query.as_deref()?),
         };
-        (!sql.is_empty()
-            && sql::rerunnable(engine, sql)
-            && sql::typed_explain(engine, sql).is_none())
-        .then_some((index, sql))
+        sql::snapshot_read(engine, sql).then_some((index, sql))
     }
 
     /// Read one stored buffer back off disk.
@@ -5239,9 +5244,9 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
 /// Snapshot every tab's grid, so reopening a profile shows the rows it was
 /// showing rather than an empty grid waiting on a re-run.
 ///
-/// Only a `Complete` tab or one with a landed Explain is written. Failures are
-/// dropped rather than reported, unlike the buffers this runs beside -- a cache
-/// that did not land costs a re-run, not somebody's unsaved work.
+/// Write completed results, landed Explains and rows retained during refresh.
+/// Cache write failures are dropped rather than reported, unlike the buffers
+/// this runs beside -- a cache that did not land costs a re-run.
 ///
 /// A queue's results are written one per key beside the tab's own, each
 /// carrying its statement as `last_query`, which is what a restored chip is
@@ -5249,30 +5254,59 @@ pub(crate) fn write_buffer(profile: &Profile, cx: &App) -> Result<(), String> {
 /// finished is a result whether or not the one after it is still running.
 pub(crate) fn write_grids(profile: &Profile, cx: &App) {
     for tab in &profile.session.queries {
+        // An earlier chip can borrow the slot while the primary result stays put.
+        let (results, query) = tab
+            .lent
+            .as_ref()
+            .map_or((&tab.results, &tab.query), |(results, query)| {
+                (results, query)
+            });
+        let mut primary_messages = query.messages();
+        let batch_save = tab.queue.as_ref().and_then(|_| {
+            let mut id = [0; 16];
+            SystemRandom::new().fill(&mut id).ok()?;
+            Some(id)
+        });
         for (index, finished) in tab
             .queue
             .iter()
             .flat_map(|queue| queue.done.iter().enumerate())
         {
-            // A statement still running at once with others has rows in its
-            // grid that are not yet its result.
-            if !matches!(finished.state, QueryState::Complete { .. }) {
-                continue;
-            }
             let grid = finished.grid.read(cx).delegate();
-            let messages = tab.state_of(finished).messages();
+            let primary = finished.grid == *results;
+            let state = if primary {
+                query
+            } else {
+                tab.state_of(finished)
+            };
             let key = store::queued_grid_key(tab.id, index);
-            if !grid.has_json_rows() && messages.is_empty() {
+            let complete = matches!(
+                state,
+                QueryState::Complete { .. } | QueryState::Explained { .. }
+            );
+            let messages = if complete { state } else { &finished.state }.messages();
+            // A restored chip can have moved when hydration skipped empty slots.
+            let retained = grid.captured().is_some() && grid.has_json_rows();
+            if !retained && (!complete || !grid.has_json_rows() && messages.is_empty()) {
                 if grid.captured().is_none() {
                     let _ = store::remove_grid(&profile.id, &key);
                 }
                 continue;
             }
+            if primary {
+                primary_messages = messages;
+            }
+            let sql = tab
+                .last_query
+                .as_ref()
+                .filter(|_| primary)
+                .unwrap_or(&finished.sql);
             let _ = store::write_grid(
                 &profile.id,
                 &key,
                 &store::StoredGrid {
-                    last_query: Some(finished.sql.clone()),
+                    last_query: Some(sql.clone()),
+                    batch_save,
                     messages: messages.to_vec(),
                     ..grid.stored()
                 },
@@ -5280,14 +5314,20 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
         }
         // An `EXPLAIN` from the command leaves the grid as the last real run
         // did, and is written for the plan beside it.
-        let explained = matches!(tab.query, QueryState::Explained { .. });
-        if !explained && !matches!(tab.query, QueryState::Complete { .. }) {
+        let grid = results.read(cx).delegate();
+        let key = store::query_grid_key(tab.id);
+        let explained = matches!(query, QueryState::Explained { .. });
+        let retained = tab.queue.is_some() && grid.captured().is_some() && grid.has_json_rows();
+        if !retained && !explained && !matches!(query, QueryState::Complete { .. }) {
+            if matches!(query, QueryState::Failed(_))
+                && tab.queue.is_some()
+                && grid.captured().is_none()
+            {
+                let _ = store::remove_grid(&profile.id, &key);
+            }
             continue;
         }
-        let grid = tab.results.read(cx).delegate();
-        let messages = tab.query.messages();
-        let key = store::query_grid_key(tab.id);
-        if !grid.has_json_rows() && !explained && messages.is_empty() {
+        if !grid.has_json_rows() && !explained && primary_messages.is_empty() {
             // A fresh command supersedes the old cache even without data to save.
             if grid.captured().is_none() {
                 let _ = store::remove_grid(&profile.id, &key);
@@ -5299,12 +5339,14 @@ pub(crate) fn write_grids(profile: &Profile, cx: &App) {
             &key,
             &store::StoredGrid {
                 last_query: tab.last_query.clone(),
+                queued_slot: tab.queue.as_ref().map(|queue| queue.slot_index(results)),
+                batch_save,
                 client_sort: tab.sorting.stored(),
                 plan: tab
                     .plan
                     .as_ref()
                     .map(|explained| explained.stored(tab.showing_plan)),
-                messages: messages.to_vec(),
+                messages: primary_messages.to_vec(),
                 ..grid.stored()
             },
         );

@@ -715,6 +715,14 @@ pub struct StoredGrid {
     pub active: Option<(usize, usize)>,
     #[serde(default)]
     pub last_query: Option<String>,
+    /// The batch chip that shared this grid, or the batch length for a
+    /// separate primary slot. Absent on standalone grids and older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_slot: Option<usize>,
+    /// One save of a batch may replace its chips while leaving the primary
+    /// snapshot on disk. Only files from the same save can share a grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_save: Option<[u8; 16]>,
     /// A relation tab's row limit, `0` for none: absent already means a
     /// snapshot from before it was kept, which takes the Settings default.
     #[serde(default)]
@@ -2022,6 +2030,8 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
             parsed: grid.parsed.clone(),
             active: grid.active,
             last_query: grid.last_query.clone(),
+            queued_slot: grid.queued_slot,
+            batch_save: grid.batch_save,
             limit: grid.limit,
             filter: grid.filter.clone(),
             captured: grid.captured,
@@ -6667,6 +6677,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 0,
@@ -6722,6 +6734,8 @@ active = true
                 parsed: Vec::new(),
                 active: Some((0, 1)),
                 last_query: Some("select * from accounts".into()),
+                queued_slot: None,
+                batch_save: None,
                 limit: Some(1_000),
                 filter: String::new(),
                 captured: 1_700_000_000,
@@ -6767,6 +6781,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 0,
@@ -6823,6 +6839,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: Some(1_000),
                 filter: r#""state" = 'ok'"#.into(),
                 captured: 1_700_000_000,

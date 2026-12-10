@@ -2355,6 +2355,7 @@ impl Workspace {
             Some(Refresh::Return { index }) => index,
             _ => None,
         };
+        let refreshing_snapshot = keep_rows && matches!(refresh, Some(Refresh::Return { .. }));
         // One tab's statement that opens or ends the transaction on the
         // profile's own session waits for another's to land: each runs in a
         // job of its own, racing for the session, so the server may run them
@@ -2383,7 +2384,7 @@ impl Workspace {
         }
 
         if !routed.is_available() {
-            if snapshot_index.is_some() {
+            if refreshing_snapshot {
                 profile.session.tab_notice = Some((tab, "The connection is not open.".into()));
             } else if kept {
                 profile
@@ -3554,6 +3555,19 @@ impl Workspace {
                                     });
                                 }
                                 (true, false, None, Vec::new(), notice, landed)
+                            }
+                            Ok(result)
+                                if refreshing_snapshot
+                                    && results.read(cx).delegate().has_pending() =>
+                            {
+                                if let Some(previous) = restored {
+                                    *state = previous;
+                                }
+                                let notice =
+                                    "The refreshed rows were not shown: this result has unapplied edits.";
+                                let landed =
+                                    recorded.as_ref().map(|entry| entry.succeeded(&result));
+                                (true, false, None, Vec::new(), Some(notice.into()), landed)
                             }
                             Ok(mut result) => {
                                 // Rows that streamed in were scrolled through as

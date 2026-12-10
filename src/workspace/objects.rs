@@ -2321,14 +2321,14 @@ impl Workspace {
             }
         };
 
-        // Before the tab's own snapshot, and not behind it: a queue whose last
-        // statement returned no data or messages wrote no `q-{id}` for its
-        // results to hang off.
+        let snapshot = store::read_grid(&profile_id, &key);
+        // A queue whose last statement returned no data or messages may have
+        // no primary snapshot, but its earlier results still come back.
         if let Tab::Query(id) = tab {
-            self.restore_queue(id, queued_results, window, cx);
+            self.restore_queue(id, queued_results, snapshot.as_ref(), window, cx);
         }
 
-        let Some(snapshot) = store::read_grid(&profile_id, &key) else {
+        let Some(snapshot) = snapshot else {
             return;
         };
         let Some((results, mode, row_washes, deletes)) = self.profile().and_then(|profile| {
@@ -2374,8 +2374,6 @@ impl Workspace {
                     if let Some((plan, showing)) = Explained::restored(&snapshot) {
                         query_tab.plan = Some(plan);
                         query_tab.showing_plan = showing;
-                        // A restored queue's results are copies, none of them
-                        // the slot the plan was asked of.
                         if showing {
                             query_tab.show_slot();
                         }
@@ -2445,15 +2443,18 @@ impl Workspace {
         &mut self,
         id: u64,
         count: usize,
+        primary: Option<&store::StoredGrid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((profile_id, mode)) = self
-            .profile()
-            .map(|profile| (profile.id.clone(), profile.mode))
-        else {
+        let Some(profile) = self.profile() else {
             return;
         };
+        let Some(tab) = profile.session.query_tab(id) else {
+            return;
+        };
+        let (profile_id, mode) = (profile.id.clone(), profile.mode);
+        let slot = tab.results.clone();
         let target = self.target();
         let mut done = Vec::new();
         for index in 0..count {
@@ -2464,8 +2465,42 @@ impl Workspace {
             let Some(snapshot) = store::read_grid(&profile_id, &key) else {
                 continue;
             };
-            let grid = crate::result_grid::new_grid(window, cx);
-            show_snapshot(&grid, &snapshot, mode, target, cx);
+            let grid = if primary.is_some_and(|primary| {
+                let same_slot = match primary.queued_slot {
+                    Some(slot) => {
+                        index == slot
+                            && primary.batch_save.is_some()
+                            && snapshot.batch_save == primary.batch_save
+                            && primary
+                                .last_query
+                                .as_ref()
+                                .is_none_or(|sql| snapshot.last_query.as_ref() == Some(sql))
+                    }
+                    // Old files only identify the final chip by its source,
+                    // age and data. A newly saved chip cannot be its match.
+                    None => {
+                        index + 1 == count
+                            && snapshot.batch_save.is_none()
+                            && primary.last_query.is_some()
+                            && snapshot.last_query == primary.last_query
+                            && snapshot.captured.abs_diff(primary.captured) <= 1
+                    }
+                };
+                same_slot
+                    && snapshot.columns == primary.columns
+                    && snapshot.data_types == primary.data_types
+                    && snapshot.total_rows == primary.total_rows
+                    && snapshot.stopped == primary.stopped
+                    && snapshot.empty_document_rows == primary.empty_document_rows
+                    && snapshot.rows == primary.rows
+                    && snapshot.cell_types == primary.cell_types
+            }) {
+                slot.clone()
+            } else {
+                let grid = crate::result_grid::new_grid(window, cx);
+                show_snapshot(&grid, &snapshot, mode, target, cx);
+                grid
+            };
             done.push(Finished {
                 // ponytail: a restored result has no buffer offset to point
                 // at, and `start` only feeds the line number in the failure

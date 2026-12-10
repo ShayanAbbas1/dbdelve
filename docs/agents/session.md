@@ -1243,13 +1243,20 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   a restored grid asks first, because its rows may be stale. A queue's results
   are snapshotted too, one key each (`store::queued_grid_key`), each carrying
   its own statement as the snapshot's `last_query` -- which is what a restored
-  chip is labelled from, so there is no second metadata file. How many there
+  chip is labelled from. Refresh requires a grid result and a single plain
+  read, and keeps the saved rows if that read fails. An unfinished entry
+  removes the old snapshot at its position unless its grid still holds
+  restored rows. How many there
   are is `StoredQueryTab::queued_results`, without which a tab that ran five
   statements and later two would restore three results it no longer has:
   the later run overwrites the first two files and leaves the rest. The count
   is also what keeps the startup prune off them. `hydrate_tab` rebuilds the
   strip, which is why it takes a `&mut Window`: a grid per result cannot be
-  built without one. A query tab's plan rides in its own snapshot
+  built without one. The final result's chip and the tab's primary slot share
+  their grid, so a refresh there is also visible after switching Plan to Data.
+  A save while another batch is running can leave the old primary snapshot
+  in place. A shared grid requires the same saved batch and result.
+  A query tab's plan rides in its own snapshot
   (`StoredGrid::plan`) as the rows it was parsed from, never the parsed tree,
   and is parsed again on restore: a typed `EXPLAIN`'s are the snapshot's own
   rows, the Explain command's are kept beside the grid's, which still hold the
