@@ -3162,17 +3162,6 @@ pub(crate) const EDITOR_FONT_SIZE_MAX: f32 = 24.0;
 
 pub(crate) const FONT_SIZE_STEP: f32 = 1.0;
 
-/// Blocking work -- anything that talks to a connection, the network, the
-/// disk or the Keychain -- on `blocking`'s pool, for the background executor
-/// to await. It never runs on the executor's own threads: there are only as
-/// many as cores, and one statement draining on a session with the rest queued
-/// behind it on the same session's lock would hold every one of them, stalling
-/// everything else spawned there.
-///
-/// The pool is capped, so calls parked on a busy session cannot start threads
-/// without end, and a call dropped before a thread takes it never runs. A
-/// Cancel goes through [`spawn_cancel`] instead, since a full pool would queue
-/// it behind the very statements it is there to stop.
 /// What the titlebar's pill says of `update`, and the About dialog under the
 /// version.
 pub(crate) fn update_label(update: &update::Update) -> String {
@@ -3202,6 +3191,17 @@ pub(crate) fn installing_note(version: &str) -> String {
     }
 }
 
+/// Blocking work -- anything that talks to a connection, the network, the
+/// disk or the Keychain -- on `blocking`'s pool, for the background executor
+/// to await. It never runs on the executor's own threads: there are only as
+/// many as cores, and one statement draining on a session with the rest queued
+/// behind it on the same session's lock would hold every one of them, stalling
+/// everything else spawned there.
+///
+/// The pool is capped, so calls parked on a busy session cannot start threads
+/// without end, and a call dropped before a thread takes it never runs. A
+/// Cancel goes through [`spawn_cancel`] instead, since a full pool would queue
+/// it behind the very statements it is there to stop.
 pub(crate) fn spawn_blocking<T: Send + 'static>(
     executor: &gpui::BackgroundExecutor,
     work: impl FnOnce() -> T + Send + 'static,
