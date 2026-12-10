@@ -11,6 +11,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use gpui::{
@@ -1639,7 +1643,7 @@ pub(crate) struct JsonResults {
 struct JsonCopy {
     /// The grid and fetched revision being written, and which click asked.
     asked: Option<(gpui::EntityId, (u64, u64))>,
-    clicks: u64,
+    clicks: Arc<AtomicU64>,
     writing: Option<Task<()>>,
 }
 
@@ -1652,15 +1656,14 @@ impl JsonCopy {
         if self.asked == Some(result) {
             return None;
         }
-        self.clicks += 1;
         self.asked = Some(result);
-        Some(self.clicks)
+        Some(self.clicks.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
     /// Whether `click`'s write is still the latest, which it stops being once
     /// it has landed.
     fn finish(&mut self, click: u64) -> bool {
-        let latest = self.clicks == click && self.asked.is_some();
+        let latest = self.clicks.load(Ordering::Relaxed) == click && self.asked.is_some();
         if latest {
             self.asked = None;
         }
@@ -1804,11 +1807,14 @@ fn render_json_results(
                     let asked = (results.entity_id(), grid.fetched_revision());
                     let rows = grid.json_snapshot();
                     if let Some(click) = cx.default_global::<JsonCopy>().ask(asked) {
-                        let all = cx.background_executor().spawn(async move { rows.all() });
+                        let clicks = Arc::clone(&cx.global::<JsonCopy>().clicks);
+                        let all = cx.background_executor().spawn(async move {
+                            rows.all_while(|| clicks.load(Ordering::Relaxed) == click)
+                        });
                         let clicked_in = window.window_handle();
                         let was_active = window.is_window_active();
                         let writing = cx.spawn(async move |cx| {
-                            let all = all.await;
+                            let Some(all) = all.await else { return };
                             cx.update(|cx| {
                                 // Landing after the user has moved to another
                                 // window or app, it would overwrite whatever

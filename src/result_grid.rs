@@ -2253,7 +2253,7 @@ impl ResultGrid {
     /// The fetched rows in the grid's current order, including hidden columns.
     #[cfg(test)]
     pub(crate) fn json_rows(&self) -> String {
-        self.json_snapshot().all()
+        self.json_snapshot().all_while(|| true).unwrap()
     }
 
     /// The fetched rows the JSON view writes, shared rather than copied so
@@ -2495,21 +2495,34 @@ pub(crate) const JSON_PREVIEW_BYTES: usize = 1 << 20;
 
 impl JsonRows {
     /// Every row held, as one pretty-printed array.
-    pub(crate) fn all(&self) -> String {
+    pub(crate) fn all_while(&self, current: impl Fn() -> bool) -> Option<String> {
+        use serde::{Serializer, ser::SerializeSeq};
+
         let keys = export::json_keys(&self.result.columns);
-        let rows = (0..self.result.rows.len()).map(|row| JsonRow {
-            rows: self,
-            keys: &keys,
-            row,
-        });
         let mut json = Vec::new();
-        serde::Serializer::collect_seq(&mut serde_json::Serializer::pretty(&mut json), rows)
-            .expect("writing to memory never fails");
-        String::from_utf8(json).expect("JSON is UTF-8")
+        let mut serializer = serde_json::Serializer::pretty(&mut json);
+        let mut array = serializer
+            .serialize_seq(Some(self.result.rows.len()))
+            .unwrap();
+        for row in 0..self.result.rows.len() {
+            // A superseded copy can release its buffer and grid before the whole result is written.
+            if row.is_multiple_of(256) && !current() {
+                return None;
+            }
+            array
+                .serialize_element(&JsonRow {
+                    rows: self,
+                    keys: &keys,
+                    row,
+                })
+                .expect("writing to memory never fails");
+        }
+        array.end().expect("writing to memory never fails");
+        Some(String::from_utf8(json).expect("JSON is UTF-8"))
     }
 
     /// The leading rows that fit in `budget` bytes once written, each whole
-    /// and spelled as in [`JsonRows::all`], and the array closed after them.
+    /// and spelled as in [`JsonRows::all_while`], and the array closed after them.
     /// `[]` when not even the first row fits.
     ///
     /// However many rows the result holds, this reads at most a fifth of
@@ -6107,13 +6120,25 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_copy_stops_between_batches() {
+        let grid = typed_column(Some("text"), &[Some("a"); 1024]);
+        let checks = std::cell::Cell::new(0);
+        let copy = grid.json_snapshot().all_while(|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        });
+        assert!(copy.is_none());
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
     fn a_json_snapshot_keeps_the_rows_it_was_taken_with() {
         let mut grid = typed_column(Some("text"), &[Some("b"), Some("a")]);
         let before = grid.json_snapshot();
         grid.sort_in_memory(vec![(0, true)]);
         assert!(grid.replace_row(0, db::Row::new([Some("edited")]).unwrap()));
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&before.all()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&before.all_while(|| true).unwrap()).unwrap(),
             serde_json::json!([{"a": "b"}, {"a": "a"}])
         );
         assert_eq!(
