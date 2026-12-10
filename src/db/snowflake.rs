@@ -17,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1311,43 +1311,51 @@ impl Connection {
 }
 
 /// `run` over `0..count` on at most `limit` threads, each answer in its place
-/// and the first error by position winning. An answer is kept as it comes,
-/// so a run that panics loses only its own.
+/// and the first error by position winning. Once one fails no thread starts
+/// another, since its answer could only be thrown away. An answer is kept as
+/// it comes, so a run that panics loses only its own.
 fn at_most<T: Send>(
     limit: usize,
     count: usize,
     run: impl Fn(usize) -> Result<T, DbError> + Sync,
 ) -> Result<Vec<T>, DbError> {
     let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
     let answers: Mutex<Vec<Option<Result<T, DbError>>>> =
         Mutex::new((0..count).map(|_| None).collect());
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..count.min(limit))
             .map(|_| {
                 scope.spawn(|| {
-                    loop {
+                    while !failed.load(Ordering::Relaxed) {
                         let at = next.fetch_add(1, Ordering::Relaxed);
                         if at >= count {
                             return;
                         }
                         let answer = run(at);
+                        if answer.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
                         answers.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(answer);
                     }
                 })
             })
             .collect();
         for worker in workers {
-            // A run that panicked left its place empty, which says so below.
             let _ = worker.join();
         }
     });
-    (answers.into_inner().unwrap_or_else(PoisonError::into_inner))
-        .into_iter()
-        .map(|answer| {
-            answer
-                .unwrap_or_else(|| Err(plain_error("A catalog query did not finish.".to_string())))
-        })
-        .collect()
+    let answers = answers.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut done = Vec::with_capacity(count);
+    // A place left empty was skipped after an error, which is the answer
+    // wherever it stands, or its run panicked.
+    for answer in answers.into_iter().flatten() {
+        done.push(answer?);
+    }
+    if done.len() < count {
+        return Err(plain_error("A catalog query did not finish.".to_string()));
+    }
+    Ok(done)
 }
 
 /// The most statements [`Connection::all_at_once`] keeps in flight.
@@ -3901,6 +3909,31 @@ mod tests {
         .map(|_: Vec<()>| ())
         .unwrap_err();
         assert_eq!(error.message, "the first statement's own error");
+    }
+
+    /// Once a statement fails no other starts, and its own error is the
+    /// answer, never the empty place of one that did not finish before it.
+    #[test]
+    fn an_error_stops_the_statements_after_it_and_is_the_answer() {
+        let ran = Mutex::new(Vec::new());
+        let error = at_most(1, 4, |at| {
+            ran.lock().unwrap().push(at);
+            match at {
+                1 => Err(plain_error("the second statement's own error".into())),
+                _ => Ok(()),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.message, "the second statement's own error");
+        assert_eq!(*ran.lock().unwrap(), [0, 1]);
+
+        let error = at_most(2, 2, |at| match at {
+            0 => panic!("the first statement panics"),
+            _ => Err(plain_error("the second statement's own error".into())),
+        })
+        .map(|_: Vec<()>| ())
+        .unwrap_err();
+        assert_eq!(error.message, "the second statement's own error");
     }
 
     /// Each schema has its own three `SHOW`s: a second, empty one asked for
