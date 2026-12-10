@@ -233,9 +233,6 @@ tokio = { version = "=1.53.1", default-features = false, features = [
 tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
 # `try_next` over tiberius's result stream. Already linked through tiberius.
 futures-util = { version = "=0.3.34", default-features = false }
-# The reply a keychain write sends back to the UI thread that queued it.
-# Already linked through futures-util's dependents; pinned to that version.
-futures-channel = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 # Where tiberius puts the server's `PRINT` and informational messages: it
 # decodes them, leaves them out of the result stream and logs them, so
 # mssql.rs subscribes for the length of a submission. Pinned to the version

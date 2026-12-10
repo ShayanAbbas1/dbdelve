@@ -637,7 +637,7 @@ impl Workspace {
             passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
             proxy_password.map(|password| store::set_proxy_password(&id, &password)),
         ];
-        self.note_keychain_failures(saves.into_iter().flatten().collect(), cx);
+        self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         self.profiles.len() - 1
@@ -1455,7 +1455,7 @@ impl Workspace {
         {
             saves.push(store::delete_proxy_password(id));
         }
-        self.note_keychain_failures(saves, cx);
+        self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
         self.rebuild_connections(cx);
 
@@ -2478,10 +2478,9 @@ impl Workspace {
         if had_none && !added.imported.is_empty() {
             self.activate(0, cx);
         }
-        let saves: Vec<_> = saves
-            .into_iter()
-            .map(|save| keychain_reply(cx.background_executor(), save))
-            .collect();
+        // Until the summary is up, so another import's notes can't come
+        // before it and be written over.
+        self.importing = true;
         cx.spawn(async move |workspace, cx| {
             for save in saves {
                 if let Err(message) = save.await
@@ -2491,25 +2490,38 @@ impl Workspace {
                 }
             }
             _ = workspace.update(cx, |workspace, cx| {
-                workspace.note(added.summary(source), cx)
+                workspace.importing = false;
+                workspace.note(added.summary(source), cx);
             });
         })
         .detach();
     }
 
-    /// Notes each of `saves` that fails, once the keychain has answered.
-    fn note_keychain_failures(&mut self, saves: Vec<store::Pending>, cx: &mut Context<Self>) {
+    /// Notes each of profile `id`'s `saves` that fails, once the keychain has
+    /// answered, which a prompt can put off for minutes: by then another
+    /// connection may be in front, so the note names this one.
+    fn note_keychain_failures(
+        &mut self,
+        id: &str,
+        saves: Vec<store::Pending<()>>,
+        cx: &mut Context<Self>,
+    ) {
         if saves.is_empty() {
             return;
         }
-        let saves: Vec<_> = saves
-            .into_iter()
-            .map(|save| keychain_reply(cx.background_executor(), save))
-            .collect();
+        let id = id.to_string();
         cx.spawn(async move |workspace, cx| {
             for save in saves {
                 if let Err(message) = save.await {
-                    _ = workspace.update(cx, |workspace, cx| workspace.note(message, cx));
+                    _ = workspace.update(cx, |workspace, cx| {
+                        let name = workspace
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .map_or(id.as_str(), |profile| profile.name.as_str());
+                        let message = format!("{name}: {message}");
+                        workspace.note_later(&id, message, cx);
+                    });
                 }
             }
         })

@@ -1018,7 +1018,12 @@ impl Workspace {
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
             }
-            async {}
+            // Keychain changes still queued get GPUI's quit timeout to finish
+            // in; one behind a prompt nobody answers is lost.
+            let settled = store::keychain_settled();
+            async move {
+                let _ = settled.await;
+            }
         })
         .detach();
         // Another editor may have written the front tab's file while the
@@ -1118,6 +1123,21 @@ impl Workspace {
             Some(profile) => profile.session.editor_needs_focus = true,
             None => self.welcome_needs_focus = true,
         }
+    }
+
+    /// A note about profile `id` that may come long after it was asked for.
+    /// On a form only when the form edits that profile: on another it would
+    /// read as that one's error.
+    pub(crate) fn note_later(&mut self, id: &str, message: String, cx: &mut Context<Self>) {
+        if self.profile().is_none()
+            && let Some(form) = &self.form
+            && form.editing.as_deref() != Some(id)
+        {
+            self.welcome_notice = Some(message);
+            cx.notify();
+            return;
+        }
+        self.note(message, cx);
     }
 
     pub(crate) fn note(&mut self, message: String, cx: &mut Context<Self>) {
@@ -3118,26 +3138,6 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
         return executor.spawn(async move { work() });
     }
     executor.spawn(blocking::unblock(work))
-}
-
-/// A keychain change's result, for the UI thread to await. GPUI's test
-/// scheduler fails a test woken from another thread, as the keychain worker's
-/// reply would wake it, so under that scheduler the reply is polled for.
-pub(crate) fn keychain_reply(
-    executor: &gpui::BackgroundExecutor,
-    mut pending: store::Pending,
-) -> gpui::Task<Result<(), String>> {
-    if executor.is_test() {
-        return executor.spawn(std::future::poll_fn(move |cx| match pending.try_take() {
-            Some(result) => std::task::Poll::Ready(result),
-            None => {
-                cx.waker().wake_by_ref();
-                std::thread::yield_now();
-                std::task::Poll::Pending
-            }
-        }));
-    }
-    executor.spawn(pending)
 }
 
 /// A Cancel, on a thread of its own started at once rather than on

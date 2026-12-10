@@ -1514,7 +1514,7 @@ pub fn password(profile_id: &str) -> Result<Option<String>, String> {
 
 /// Queued behind every keychain read and change asked for before it,
 /// returning at once.
-pub fn set_password(profile_id: &str, password: &str) -> Pending {
+pub fn set_password(profile_id: &str, password: &str) -> Pending<()> {
     set_secret(Secret::Password, profile_id, password)
 }
 
@@ -1524,7 +1524,7 @@ pub fn ssh_passphrase(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::SshPassphrase, profile_id)
 }
 
-pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending {
+pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
@@ -1534,14 +1534,14 @@ pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::ProxyPassword, profile_id)
 }
 
-pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending {
+pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending<()> {
     set_secret(Secret::ProxyPassword, profile_id, password)
 }
 
 /// A profile that no longer has a proxy login keeps no proxy password: on the
 /// macOS vault one left behind holds the vault at a version older builds
 /// cannot read. Queued as [`set_password`] is.
-pub fn delete_proxy_password(profile_id: &str) -> Pending {
+pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
     let profile_id = profile_id.to_string();
     queued(move || {
         let variant = variant_name()?;
@@ -1581,13 +1581,24 @@ pub fn delete_secrets(profile_id: &str) {
     }));
 }
 
-/// A change on the keychain worker.
-fn queued(change: impl FnOnce() -> Result<(), String> + Send + 'static) -> Pending {
-    let pending = secrets::WORKER.queue(change);
-    // The change finds its lock file under HOME, which a test sets to its own
-    // only until it returns, so a test waits for it, behind it in the queue.
+/// Resolves once every keychain change asked for before it has run.
+pub fn keychain_settled() -> Pending<()> {
+    queued(|| Ok(()))
+}
+
+/// `job` on the keychain worker, behind every read and change before it.
+pub(crate) fn queued<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Pending<T> {
+    let pending = secrets::WORKER.queue(job);
+    // A job finds its lock file under HOME, which a test sets to its own only
+    // until it returns, so a test waits for the job, behind it in the queue.
+    // That also has the reply there before GPUI's test scheduler polls for
+    // it, as a wake from the worker's thread would fail the test. The cost:
+    // no test sees a change still running once its caller goes on, which
+    // only the worker's own tests in `secrets` show.
     #[cfg(test)]
-    let _ = secrets::WORKER.wait(|| Ok(()));
+    let _ = secrets::WORKER.queue(|| Ok(())).block();
     pending
 }
 
@@ -1629,7 +1640,7 @@ fn read_secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String>
     }
 }
 
-fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Pending {
+fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Pending<()> {
     let (profile_id, secret) = (profile_id.to_string(), secret.to_string());
     queued(move || save_secret(kind, &profile_id, &secret))
 }
