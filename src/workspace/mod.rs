@@ -934,15 +934,18 @@ impl Workspace {
         }
 
         // After the environment, since a file is what this launch was asked to
-        // open, and before the connect below, which then connects it.
+        // open, and before the connect below, which then connects it. Read
+        // here rather than off the window's thread, since nothing is on
+        // screen yet for a stalled mount to hold.
+        let opened = launch::resolve(opened, workspace.saved_files());
         let (front, refused) = workspace.take_database_files(opened, window, cx);
         if let Some(index) = front {
             workspace.active = Some(index);
+            // It replaces the environment's profile, and its form too.
+            workspace.form = None;
             workspace.remember_profiles(cx);
         }
-        if let Some(message) = refused {
-            workspace.note(message, cx);
-        }
+        workspace.note_refused(refused, cx);
 
         // A connection nothing connects at launch gets no other rebuild, and
         // the tree would sit empty over profiles that are all there.

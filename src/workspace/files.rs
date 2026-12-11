@@ -20,6 +20,7 @@ use gpui::{ExternalPaths, PathPromptOptions, PromptButton, PromptLevel};
 
 use super::*;
 
+use super::launch;
 use crate::actions::{OpenSqlFiles, SaveQueryAs};
 use crate::connection_form::starting_mode;
 use crate::db::DUCKDB_IN_MEMORY;
@@ -32,7 +33,7 @@ impl Workspace {
         self.pick_files(Self::open_data_files, window, cx);
     }
 
-    /// The native file picker, then [`Workspace::open_sql_files`]. The picker
+    /// The native file picker, then [`Workspace::open_sorted`]. The picker
     /// cannot filter by extension, so anything but a `.sql` file is refused
     /// after it is picked.
     pub(crate) fn pick_sql_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -40,7 +41,9 @@ impl Workspace {
             return;
         }
         self.pick_files(
-            |workspace, paths, window, cx| workspace.open_sql_files(paths, Vec::new(), window, cx),
+            |workspace, paths, window, cx| {
+                workspace.open_sorted(Vec::new(), paths, Vec::new(), window, cx)
+            },
             window,
             cx,
         );
@@ -95,37 +98,46 @@ impl Workspace {
     ) {
         let (databases, files): (Vec<_>, Vec<_>) = paths
             .into_iter()
-            .partition(|path| super::launch::named_as_database(path));
-        // First, so the files below open in a tab of the database brought
-        // to the front rather than behind it.
-        if !databases.is_empty() {
-            self.open_database_files(databases, window, cx);
-        }
+            .partition(|path| launch::named_as_database(path));
         let (sql, data) = files.into_iter().partition(|path| is_sql_file(path));
-        self.open_sql_files(sql, data, window, cx);
+        self.open_sorted(databases, sql, data, window, cx);
     }
 
-    /// `sql` read on the background executor, since a file on a stalled
-    /// mount or a link to a pipe would hold the window for as long as it
-    /// waits. Then each opens in a file tab, and only after them `data`,
-    /// since opening a data file brings the DuckDB profile to the front.
-    fn open_sql_files(
+    /// `databases` and `sql` read on the background executor, since a file
+    /// on a stalled mount or a link to a pipe would hold the window for as
+    /// long as it waits. Then each database connects, the last in front, so
+    /// each SQL file opens in a file tab on it rather than behind it, and only
+    /// after them `data`, since opening a data file brings the DuckDB profile
+    /// to the front. What was refused is said once all have opened.
+    pub(super) fn open_sorted(
         &mut self,
+        databases: Vec<PathBuf>,
         sql: Vec<PathBuf>,
         data: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let front = self.profile().map(|profile| profile.id.clone());
+        let saved = self.saved_files();
         let read = spawn_blocking(cx.background_executor(), move || {
-            sql.iter()
+            let sql = sql
+                .iter()
                 .map(|path| (sql_file::canonical(path), read_sql_file(path)))
-                .collect()
+                .collect::<Vec<_>>();
+            (launch::resolve(databases, saved), sql)
         });
         cx.spawn_in(window, async move |workspace, cx| {
-            let read: Vec<_> = read.await;
+            let (databases, read) = read.await;
             _ = workspace.update_in(cx, |workspace, window, cx| {
-                let mut refused = workspace.open_sql_tabs(front, read, window, cx);
+                let (database, mut refused) = workspace.take_database_files(databases, window, cx);
+                let front = match database {
+                    Some(index) => {
+                        workspace.activate(index, cx);
+                        workspace.profile().map(|profile| profile.id.clone())
+                    }
+                    None => front,
+                };
+                refused.extend(workspace.open_sql_tabs(front, read, window, cx));
                 if !data.is_empty() {
                     refused.extend(workspace.open_data_tabs(data, window, cx));
                 }
@@ -968,7 +980,7 @@ impl Workspace {
         }
     }
 
-    fn note_refused(&mut self, refused: Vec<String>, cx: &mut Context<Self>) {
+    pub(super) fn note_refused(&mut self, refused: Vec<String>, cx: &mut Context<Self>) {
         if !refused.is_empty() {
             self.note(refused.join(" "), cx);
         }

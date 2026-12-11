@@ -358,7 +358,7 @@ fn main() {
             })
             .expect("failed to open window");
         if let Some(workspace) = opened_in {
-            opener.ready(cx.to_async(), window.into(), workspace);
+            opener.ready(window.into(), workspace, cx);
         }
 
         // dbdelve has one window and no way to open a second: with it closed the

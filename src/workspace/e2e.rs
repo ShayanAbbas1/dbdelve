@@ -18681,28 +18681,58 @@ fn user_sql_file(name: &str, text: &str) -> std::path::PathBuf {
     path
 }
 
-/// `path` opened as a dropped file is, waited on until its tab is in front:
-/// the file is read on the blocking pool, which the test scheduler does not
-/// own.
+/// `path` opened as a dropped file is, waited on until its tab is in front.
 fn open_sql_file(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
     path: &std::path::Path,
 ) {
-    cx.executor().allow_parking();
+    drop_files(workspace, cx, vec![path.to_path_buf()]);
+    wait_for(workspace, cx, path, front_query_file);
+}
+
+fn drop_files(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    paths: Vec<std::path::PathBuf>,
+) {
     cx.update(|window, cx| {
-        workspace.update(cx, |workspace, cx| {
-            workspace.open_files(vec![path.to_path_buf()], window, cx)
-        });
+        workspace.update(cx, |workspace, cx| workspace.open_files(paths, window, cx));
     });
+}
+
+/// Waits for what `front` reads to be `path`: a dropped file is read on the
+/// blocking pool, which the test scheduler does not own.
+fn wait_for(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    path: &std::path::Path,
+    front: impl Fn(&Workspace) -> Option<std::path::PathBuf>,
+) {
+    cx.executor().allow_parking();
     for _ in 0..500 {
         settle(cx);
-        if front_file(workspace, cx).as_deref() == Some(path) {
+        if workspace
+            .read_with(cx, |workspace, _| front(workspace))
+            .as_deref()
+            == Some(path)
+        {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("{} never opened", path.display());
+    panic!("{} never came to the front", path.display());
+}
+
+/// The file bound to the tab in front.
+fn front_query_file(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    let tab = workspace.profile()?.session.active_query_tab()?;
+    Some(tab.file.as_ref()?.path.clone())
+}
+
+/// The file of the profile in front.
+fn front_database(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    Some(workspace.profile()?.config.file()?.into())
 }
 
 fn front_file(
@@ -18727,12 +18757,8 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
             .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
             .expect("the database must be creatable");
         let drop_on = |cx: &mut VisualTestContext, path: &std::path::Path| {
-            cx.update(|window, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.open_files(vec![path.to_path_buf()], window, cx)
-                });
-            });
-            settle(cx);
+            drop_files(&workspace, cx, vec![path.to_path_buf()]);
+            wait_for(&workspace, cx, path, front_database);
         };
         let front = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, _| {
@@ -18770,6 +18796,44 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
             ),
             "dropping either file again brings its profile back rather than making one"
         );
+
+        let archive = shop.with_file_name("archive.db");
+        std::fs::create_dir(&archive).expect("the directory must be creatable");
+        let query = user_sql_file("query.sql", "SELECT 1;");
+        drop_files(&workspace, cx, vec![archive, query.clone()]);
+        wait_for(&workspace, cx, &query, front_query_file);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .and_then(|profile| profile.session.notice.clone())
+            }),
+            Some("archive.db is not a database file DBDelve can open.".to_string()),
+            "a database refused stays said after the SQL file dropped with it opens"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// macOS sends what a launch from Finder opens before the app has finished
+/// launching, so it waits for the window, and is handed over from inside
+/// `Application::run`'s closure, which holds the app.
+#[gpui::test]
+fn a_database_file_sent_before_the_window_opens_once_it_is_ready(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let opener = super::Opener::default();
+        opener.open(vec![shop.clone()]);
+        let window = cx.update(|window, _| window.window_handle());
+        let weak = workspace.downgrade();
+        // The app borrowed and no window updating, as in `run`'s closure.
+        cx.cx.update(|cx| opener.ready(window, weak, cx));
+        wait_for(&workspace, cx, &shop, front_database);
         quit(workspace, cx);
     });
 }
