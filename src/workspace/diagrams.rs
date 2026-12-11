@@ -365,7 +365,7 @@ impl Workspace {
             let Some(own) = reading.publish(session) else {
                 return Ok(None);
             };
-            let graph = without_hidden(own.schema_graph(&schema)?, |name| {
+            let graph = without_hidden(own.schema_graph(std::slice::from_ref(&schema))?, |name| {
                 listed.shows_relation(&schema, name)
             });
             let keys_only =
@@ -890,6 +890,7 @@ mod tests {
             unique: primary,
         };
         let table = |name: &str, columns: Vec<GraphColumn>| GraphTable {
+            schema: "public".into(),
             name: name.to_string().into(),
             columns,
         };
@@ -904,7 +905,7 @@ mod tests {
             columns: vec![0],
         };
         let graph = SchemaGraph {
-            schema: "public".into(),
+            schemas: vec!["public".into()],
             tables: vec![
                 table(
                     "a",

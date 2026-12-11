@@ -37,7 +37,9 @@
 //!
 //! `graph` answers the dev seed's `accounts`, `orders` and `order_items`, with
 //! a key into `elsewhere`, for any schema but `fail`, which answers as that
-//! statement does, and `sleep`, which waits up to 60 s for a `cancel`.
+//! statement does, `sleep`, which waits up to 60 s for a `cancel`, and `late`,
+//! which waits as long for one and then answers anyway, as a driver that had
+//! finished before the `cancel` reached it.
 //!
 //! `write` runs its statements as one fake transaction: each changes one row,
 //! but one holding `'missing'` changes none, which fails the lot with nothing
@@ -608,6 +610,10 @@ impl Echo {
                 "fail" => self.error(id, ErrorKind::Server, "no such schema".into(), None, false),
                 "sleep" if self.control.cancelled_within(Duration::from_secs(60)) => {
                     self.cancelled(id);
+                }
+                "late" => {
+                    self.control.cancelled_within(Duration::from_secs(60));
+                    self.reply(id, Response::Graph(graph()));
                 }
                 _ => self.reply(id, Response::Graph(graph())),
             },

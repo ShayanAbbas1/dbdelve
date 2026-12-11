@@ -471,7 +471,7 @@ fn live_db2_a_schema_graph_reads_the_seeds_keys_back() {
     assert!(connection.draws_diagrams(target()));
 
     let graph = connection
-        .schema_graph("DBDELVE_GRAPH")
+        .schema_graph(&["DBDELVE_GRAPH".into()])
         .expect("the graph should read");
     let names: Vec<_> = graph
         .tables
@@ -485,7 +485,11 @@ fn live_db2_a_schema_graph_reads_the_seeds_keys_back() {
         "DECIMAL(14,2)"
     );
     let archive = connection
-        .schema_graph("DBDELVE_GRAPH_ARCHIVE")
+        .schema_graph(&["DBDELVE_GRAPH_ARCHIVE".into()])
         .expect("the graph should read");
     seed::assert_archive_points_at_accounts(&archive, "DBDELVE_GRAPH");
+    let both = connection
+        .schema_graph(&["DBDELVE_GRAPH".into(), "DBDELVE_GRAPH_ARCHIVE".into()])
+        .expect("the graph should read");
+    seed::assert_archive_resolves_to_accounts(&both, "DBDELVE_GRAPH", "DBDELVE_GRAPH_ARCHIVE");
 }

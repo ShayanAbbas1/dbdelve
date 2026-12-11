@@ -38,7 +38,8 @@ use super::{
     GraphCancel, Index, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
     ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
     assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
-    assemble_structure, create_table, plain_error, required_cell, split_foreign_keys, terminated,
+    assemble_structure, create_table, plain_error, required_cell, schema_literals,
+    split_foreign_keys, terminated,
 };
 
 const DATABASES_SQL: &str = "
@@ -413,10 +414,11 @@ WHERE fc.parent_object_id = {object}
 ORDER BY f.name, fc.constraint_column_id
 ";
 
-// The ER diagram's three reads, each over a whole schema. A table with no
+// The ER diagram's three reads, each over whole schemas. A table with no
 // columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     p.name AS column_name,
     {type} AS data_type,
@@ -424,8 +426,8 @@ SELECT
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 LEFT JOIN sys.columns AS p ON p.object_id = t.object_id
-WHERE s.name = {schema} AND t.is_ms_shipped = 0
-ORDER BY t.name, p.column_id
+WHERE s.name IN ({schemas}) AND t.is_ms_shipped = 0
+ORDER BY s.name, t.name, p.column_id
 ";
 
 // From the indexes rather than `sys.key_constraints`, because a unique index
@@ -433,6 +435,7 @@ ORDER BY t.name, p.column_id
 // does not.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     i.name AS constraint_name,
     c.name AS column_name,
@@ -443,19 +446,20 @@ JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 JOIN sys.index_columns AS ic
     ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
 JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-WHERE s.name = {schema}
+WHERE s.name IN ({schemas})
     AND t.is_ms_shipped = 0
     AND i.is_unique = 1
     AND i.has_filter = 0
     AND i.is_disabled = 0
     AND i.is_hypothetical = 0
-ORDER BY t.name, i.name, ic.key_ordinal
+ORDER BY s.name, t.name, i.name, ic.key_ordinal
 ";
 
 // The referenced table is joined rather than named by `OBJECT_NAME`, which is
 // NULL for an object the login cannot see.
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     f.name AS constraint_name,
     source_column.name AS column_name,
@@ -474,8 +478,8 @@ JOIN sys.schemas AS referenced_schema ON referenced_schema.schema_id = reference
 JOIN sys.columns AS referenced_column
     ON referenced_column.object_id = fc.referenced_object_id
     AND referenced_column.column_id = fc.referenced_column_id
-WHERE s.name = {schema} AND t.is_ms_shipped = 0
-ORDER BY t.name, f.name, fc.constraint_column_id
+WHERE s.name IN ({schemas}) AND t.is_ms_shipped = 0
+ORDER BY s.name, t.name, f.name, fc.constraint_column_id
 ";
 
 // The same catalog read from the referenced side: who points at this relation.
@@ -1784,13 +1788,13 @@ impl Connection {
     /// there the reset takes no session of the user's with it, while on the
     /// profile's connection it is a catalog load like any other. There it
     /// stops it between its statements too, where nothing is running to stop.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
             let query = |template: &str| {
                 self.run(
                     &template
                         .replace("{type}", &type_sql(false))
-                        .replace("{schema}", &Engine::SqlServer.quote_literal(schema)),
+                        .replace("{schemas}", &schema_literals(Engine::SqlServer, schemas)),
                     Origin::Internal,
                     Fetch {
                         held: Some(held),
@@ -1802,7 +1806,7 @@ impl Connection {
             let columns = query(GRAPH_COLUMNS_SQL)?;
             let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
     }
 
@@ -4626,7 +4630,9 @@ mod tests {
     fn live_a_schema_graph_reads_the_seeds_keys_back() {
         use crate::db::graph::seed;
 
-        let graph = live().schema_graph("dbo").expect("the graph should read");
+        let graph = live()
+            .schema_graph(&["dbo".into()])
+            .expect("the graph should read");
 
         assert!(
             graph
@@ -4642,9 +4648,13 @@ mod tests {
         );
 
         let archive = live()
-            .schema_graph("archive")
+            .schema_graph(&["archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "dbo");
+        let both = live()
+            .schema_graph(&["dbo".into(), "archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "dbo", "archive");
     }
 
     #[test]
@@ -7046,7 +7056,7 @@ mod tests {
             )
             .unwrap();
         let reader = side.clone();
-        let read = std::thread::spawn(move || reader.schema_graph("dbo"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["dbo".into()]));
         while side.session.try_lock().is_ok() && !read.is_finished() {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -7070,15 +7080,18 @@ mod tests {
         side.query("SELECT 1", Fetch::default()).unwrap();
         side.cancel().unwrap();
         let error = side
-            .schema_graph("dbo")
+            .schema_graph(&["dbo".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
-        assert!(side.schema_graph("dbo").is_ok(), "kept for one read");
+        assert!(
+            side.schema_graph(&["dbo".into()]).is_ok(),
+            "kept for one read"
+        );
 
         let profile = live();
         profile.cancel().unwrap();
         assert!(
-            profile.schema_graph("dbo").is_ok(),
+            profile.schema_graph(&["dbo".into()]).is_ok(),
             "on the profile's connection it is a catalog load Cancel leaves alone"
         );
     }
@@ -7101,7 +7114,7 @@ mod tests {
             startup: Arc::default(),
         };
         let reader = side.clone();
-        let read = std::thread::spawn(move || reader.schema_graph("dbo"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["dbo".into()]));
         let (socket, _) = listener.accept().unwrap();
         side.cancel().unwrap();
         drop((socket, listener));

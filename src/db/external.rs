@@ -39,9 +39,9 @@ use super::odbc_string::{self, Refusal};
 use super::plugin::Plugin;
 use super::tunnel::Tunnel;
 use super::{
-    CancelToken, Cancelling, Catalog, Column, ColumnDefinition, DbError, Engine, Fetch, ForeignKey,
-    Index, IndexKind, NamedDefinition, QueryResult, Reference, Relation, RelationKind, Row, Schema,
-    SchemaGraph, SshTunnel, Stopped, Structure, assemble_schema_graph,
+    CancelToken, Cancelling, Catalog, ColumnDefinition, DbError, Engine, Fetch, ForeignKey, Index,
+    IndexKind, NamedDefinition, QueryResult, Reference, Relation, RelationKind, Schema,
+    SchemaGraph, SshTunnel, Stopped, Structure, assemble_schema_graph, named,
 };
 use crate::sql;
 use host::{Host, Routed, failure};
@@ -136,8 +136,9 @@ enum GraphRead {
     #[default]
     Idle,
     Sent(u64),
-    /// A Cancel came with nothing sent: the read that follows is refused
-    /// unsent, as a run's query asked to stop before it went out is.
+    /// A Cancel came: the request that follows, of this read or of the next
+    /// one if nothing was sent, is refused unsent, as a run's query asked to
+    /// stop before it went out is.
     Cancelled,
 }
 
@@ -359,9 +360,9 @@ impl Connection {
         self.offers(GRAPH)
     }
 
-    /// One schema's tables and keys, in one `graph` request the plugin
-    /// answers with as many driver calls as it needs. Refused unsent when the
-    /// plugin did not offer `graph`.
+    /// The tables and keys of `schemas`, in one `graph` request per schema,
+    /// one after another, that the plugin answers with as many driver calls
+    /// as it needs. Refused unsent when the plugin did not offer `graph`.
     ///
     /// Read as a query is, not as a catalog request: no deadline, since a
     /// driver that reads keys a table at a time takes as long as the schema
@@ -369,8 +370,8 @@ impl Connection {
     /// own deadline behind it. The read is no run's, and runs alone on a
     /// connection of its own ([`Self::apart`]), so a Cancel here is for it,
     /// even one that comes before the request goes out, which refuses it
-    /// unsent.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    /// unsent: between two schemas' requests, that refuses the next one.
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         if !self.draws_diagrams() {
             return Err(failure(format!(
                 "This version of the {} plugin cannot draw diagrams, so nothing was sent.",
@@ -378,6 +379,21 @@ impl Connection {
             )));
         }
         let _session = self.host.session();
+        let read = schemas
+            .iter()
+            .map(|schema| self.graph_request(schema))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|wires| graph_from(schemas, &wires));
+        // A Cancel during the read, its assembly included, was for all of it,
+        // and is spent once it ends.
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*graph, GraphRead::Cancelled) {
+            *graph = GraphRead::Idle;
+        }
+        read
+    }
+
+    fn graph_request(&self, schema: &str) -> Result<WireGraph, DbError> {
         let request = Request::Graph {
             schema: schema.to_owned(),
         };
@@ -392,10 +408,14 @@ impl Connection {
             sent
         };
         let answer = answers.recv();
-        *self.graph.lock().unwrap_or_else(PoisonError::into_inner) = GraphRead::Idle;
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*graph, GraphRead::Sent(_)) {
+            *graph = GraphRead::Idle;
+        }
+        drop(graph);
         drop(in_flight);
         match answer {
-            Ok(Routed::Control(Response::Graph(wire))) => graph_from(schema, wire),
+            Ok(Routed::Control(Response::Graph(wire))) => Ok(wire),
             Ok(Routed::Control(Response::Error {
                 kind,
                 message,
@@ -560,11 +580,13 @@ impl Connection {
         for id in run.handles.iter().filter_map(|handle| handle.parse().ok()) {
             self.host.cancel(id);
         }
+        // Marked whatever it reached: one that lands as a request is answered
+        // reaches nothing, and the read's next request must not go out.
         let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
-        match *graph {
-            GraphRead::Sent(id) => self.host.cancel(id),
-            GraphRead::Idle | GraphRead::Cancelled => *graph = GraphRead::Cancelled,
+        if let GraphRead::Sent(id) = *graph {
+            self.host.cancel(id);
         }
+        *graph = GraphRead::Cancelled;
         Ok(())
     }
 
@@ -791,73 +813,97 @@ impl Connection {
     }
 }
 
-/// The plugin's graph through the same assembly every built-in's catalog rows
-/// go through, in the shapes [`assemble_schema_graph`] names.
-fn graph_from(schema: &str, wire: WireGraph) -> Result<SchemaGraph, DbError> {
+/// The plugin's graphs, one per schema of `schemas` in order, through the same
+/// assembly every built-in's catalog rows go through, in the shapes
+/// [`assemble_schema_graph`] names.
+fn graph_from(schemas: &[String], wires: &[WireGraph]) -> Result<SchemaGraph, DbError> {
     let mut columns = Vec::new();
-    for table in &wire.tables {
-        let name = Some(table.name.as_str());
-        if table.columns.is_empty() {
-            columns.push(vec![name, None, None, None]);
-        }
-        for column in &table.columns {
-            let nullable = match column.nullable {
-                true => "yes",
-                false => "no",
-            };
-            columns.push(vec![
-                name,
-                Some(column.name.as_str()),
-                Some(column.data_type.as_str()),
-                Some(nullable),
-            ]);
-        }
-    }
+    let mut unique_keys = Vec::new();
+    let mut foreign_keys = Vec::new();
     // Grouped by position, not name: a driver may name a constraint and an
     // index alike (Db2 names a primary key after another column's unique
     // index), and only the flags a key sets are kept.
-    let positions: Vec<String> = (0..wire.unique_keys.len())
-        .map(|at| at.to_string())
-        .collect();
-    let unique_keys = wire
-        .unique_keys
-        .iter()
-        .zip(&positions)
-        .flat_map(|(key, at)| {
+    let most = wires.iter().map(|wire| wire.unique_keys.len()).max();
+    let positions: Vec<String> = (0..most.unwrap_or(0)).map(|at| at.to_string()).collect();
+    for (schema, wire) in schemas.iter().zip(wires) {
+        let schema = Some(schema.as_str());
+        for table in &wire.tables {
+            let name = Some(table.name.as_str());
+            if table.columns.is_empty() {
+                columns.push(vec![schema, name, None, None, None]);
+            }
+            for column in &table.columns {
+                let nullable = match column.nullable {
+                    true => "yes",
+                    false => "no",
+                };
+                columns.push(vec![
+                    schema,
+                    name,
+                    Some(column.name.as_str()),
+                    Some(column.data_type.as_str()),
+                    Some(nullable),
+                ]);
+            }
+        }
+        for (key, at) in wire.unique_keys.iter().zip(&positions) {
             let kind = match key.primary {
                 true => "primary",
                 false => "unique",
             };
-            key.columns
-                .iter()
-                .map(move |column| [&key.table, at, column, kind].map(Some).to_vec())
-        });
-    let foreign_keys = wire.foreign_keys.iter().flat_map(|key| {
-        let pairs = key.columns.iter().zip(&key.referenced_columns);
-        pairs.map(|(column, referenced)| {
-            let row = [
-                &key.table,
-                &key.name,
-                column,
-                &key.referenced_schema,
-                &key.referenced_table,
-                referenced,
-            ];
-            row.map(|cell| Some(cell.as_str())).to_vec()
-        })
-    });
+            for column in &key.columns {
+                unique_keys.push(vec![
+                    schema,
+                    Some(key.table.as_str()),
+                    Some(at.as_str()),
+                    Some(column.as_str()),
+                    Some(kind),
+                ]);
+            }
+        }
+        for key in &wire.foreign_keys {
+            for (column, referenced) in key.columns.iter().zip(&key.referenced_columns) {
+                let row = [
+                    &key.table,
+                    &key.name,
+                    column,
+                    &key.referenced_schema,
+                    &key.referenced_table,
+                    referenced,
+                ];
+                foreign_keys.push(
+                    std::iter::once(schema)
+                        .chain(row.map(|cell| Some(cell.as_str())))
+                        .collect(),
+                );
+            }
+        }
+    }
     assemble_schema_graph(
-        schema,
+        schemas,
         &named(
-            &["table_name", "column_name", "data_type", "nullable"],
+            &[
+                "table_schema",
+                "table_name",
+                "column_name",
+                "data_type",
+                "nullable",
+            ],
             columns,
         )?,
         &named(
-            &["table_name", "constraint_name", "column_name", "key_kind"],
+            &[
+                "table_schema",
+                "table_name",
+                "constraint_name",
+                "column_name",
+                "key_kind",
+            ],
             unique_keys,
         )?,
         &named(
             &[
+                "table_schema",
                 "table_name",
                 "constraint_name",
                 "column_name",
@@ -868,23 +914,6 @@ fn graph_from(schema: &str, wire: WireGraph) -> Result<SchemaGraph, DbError> {
             foreign_keys,
         )?,
     )
-}
-
-fn named<'a>(
-    names: &[&str],
-    rows: impl IntoIterator<Item = Vec<Option<&'a str>>>,
-) -> Result<QueryResult, DbError> {
-    Ok(QueryResult {
-        columns: names
-            .iter()
-            .map(|name| Column {
-                name: (*name).to_owned(),
-                ..Column::default()
-            })
-            .collect(),
-        rows: rows.into_iter().map(Row::new).collect::<Result<_, _>>()?,
-        ..QueryResult::default()
-    })
 }
 
 /// The string the plugin is to dial: the user's own without a tunnel, and with
@@ -2517,7 +2546,7 @@ mod tests {
     fn a_graph_reads_through_the_shared_assembly() {
         let connection = open_with(&[]).unwrap();
         assert!(connection.draws_diagrams());
-        let graph = connection.schema_graph("main").unwrap();
+        let graph = connection.schema_graph(&["main".into()]).unwrap();
         crate::db::graph::seed::assert_keys_read_back(&graph);
         let names: Vec<_> = graph
             .tables
@@ -2535,7 +2564,38 @@ mod tests {
             }
         );
         assert_eq!(
-            connection.schema_graph("fail").unwrap_err().message,
+            connection
+                .schema_graph(&["fail".into()])
+                .unwrap_err()
+                .message,
+            "no such schema"
+        );
+    }
+
+    /// Each schema is its own request, and the echo plugin answers every one
+    /// with the same tables, whose keys name `main`: read together, each
+    /// schema keeps its own tables, and `other`'s keys resolve across into
+    /// `main`'s. A request that fails fails the read.
+    #[test]
+    fn a_graph_of_two_schemas_asks_for_each_and_keeps_them_apart() {
+        let connection = open_with(&[]).unwrap();
+        let one = connection.schema_graph(&["main".into()]).unwrap();
+        let two = (connection.schema_graph(&["main".into(), "other".into()])).unwrap();
+        let (at, keys) = (one.tables.len(), one.keys.len());
+        let schemas: Vec<_> = two.tables.iter().map(|t| t.schema.as_ref()).collect();
+        assert_eq!(schemas, [["main"; 4], ["other"; 4]].concat());
+        assert_eq!(two.keys[..keys], one.keys[..]);
+        let moved: Vec<_> = (one.keys.iter().cloned())
+            .map(|mut key| {
+                key.table += at as u32;
+                key
+            })
+            .collect();
+        assert_eq!(two.keys[keys..], moved[..]);
+        assert_eq!(
+            (connection.schema_graph(&["main".into(), "fail".into()]))
+                .unwrap_err()
+                .message,
             "no such schema"
         );
     }
@@ -2566,7 +2626,7 @@ mod tests {
             unique_keys: vec![key("id", true), key("external_id", false)],
             foreign_keys: Vec::new(),
         };
-        let graph = graph_from("S", wire).unwrap();
+        let graph = graph_from(&["S".into()], &[wire]).unwrap();
         let [id, external_id] = &graph.tables[0].columns[..] else {
             panic!("two columns");
         };
@@ -2585,7 +2645,7 @@ mod tests {
             driver: crate::db::Driver::Plugin(echo::plugin()),
         };
         assert!(!profile.draws_diagrams(target));
-        let error = plain.schema_graph("main").unwrap_err();
+        let error = plain.schema_graph(&["main".into()]).unwrap_err();
         assert_eq!(
             error.message,
             "This version of the Echo plugin cannot draw diagrams, so nothing was sent."
@@ -2614,7 +2674,7 @@ mod tests {
             }
             canceller.cancel(&CancelToken::default()).unwrap();
         });
-        let error = connection.schema_graph("sleep").unwrap_err();
+        let error = connection.schema_graph(&["sleep".into()]).unwrap_err();
         assert_eq!(error.message, CANCELLED);
         assert!(
             started.elapsed() < CANCEL_DEADLINE,
@@ -2622,7 +2682,39 @@ mod tests {
             started.elapsed()
         );
         assert!(!connection.is_lost());
-        assert!(connection.schema_graph("main").is_ok());
+        assert!(connection.schema_graph(&["main".into()]).is_ok());
+    }
+
+    /// A Cancel that lands as one schema's request is answered reaches no
+    /// running request, so it stops the read's next one; the read after it
+    /// starts clean.
+    #[test]
+    fn a_cancel_as_one_schema_is_answered_stops_the_rest_of_the_read() {
+        let connection = open_with(&[]).unwrap();
+        let canceller = connection.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            while !matches!(*canceller.graph.lock().unwrap(), GraphRead::Sent(_)) {
+                assert!(started.elapsed() < CANCEL_DEADLINE, "never sent");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            canceller.cancel(&CancelToken::default()).unwrap();
+        });
+        let error = (connection.schema_graph(&["late".into(), "main".into()])).unwrap_err();
+        assert_eq!(error.message, "Cancelled before it was sent.");
+        assert!(connection.schema_graph(&["main".into()]).is_ok());
+    }
+
+    /// No schemas is an empty graph, asked of nothing, so a Cancel waiting
+    /// for the read is still there for it.
+    #[test]
+    fn a_graph_of_no_schemas_sends_nothing_and_keeps_a_pending_cancel() {
+        let connection = open_with(&[]).unwrap();
+        let profile = crate::db::Connection::External(connection.clone());
+        connection.cancel(&CancelToken::default()).unwrap();
+        assert_eq!(profile.schema_graph(&[]).unwrap(), SchemaGraph::default());
+        let error = profile.schema_graph(&["main".into()]).unwrap_err();
+        assert_eq!(error.message, "Cancelled before it was sent.");
     }
 
     /// The window between a diagram's connection opening and its read going
@@ -2633,11 +2725,14 @@ mod tests {
         let connection = open_with(&[]).unwrap();
         connection.cancel(&CancelToken::default()).unwrap();
         let started = Instant::now();
-        let error = connection.schema_graph("sleep").unwrap_err();
+        let error = connection.schema_graph(&["sleep".into()]).unwrap_err();
         assert_eq!(error.message, "Cancelled before it was sent.");
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(!connection.is_lost());
-        assert!(connection.schema_graph("main").is_ok(), "kept for one read");
+        assert!(
+            connection.schema_graph(&["main".into()]).is_ok(),
+            "kept for one read"
+        );
     }
 
     #[test]

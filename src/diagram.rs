@@ -32,9 +32,10 @@ pub(crate) mod tests {
     /// `(child, parent)` pair, from a column of its own to the parent's `id`.
     pub(crate) fn graph(tables: usize, keys: &[(u32, u32)]) -> SchemaGraph {
         let mut graph = SchemaGraph {
-            schema: "public".into(),
+            schemas: vec!["public".into()],
             tables: (0..tables)
                 .map(|table| GraphTable {
+                    schema: "public".into(),
                     name: format!("t{table}").into(),
                     columns: vec![column("id", true)],
                 })

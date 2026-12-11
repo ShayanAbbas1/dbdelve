@@ -36,10 +36,13 @@ paths. A test build alone accepts an `http://` host, which is how a
 connection reaches it; everywhere else the API is HTTPS. Its live tests are
 `#[ignore]`d and read `DBDELVE_SNOWFLAKE_ACCOUNT`, `_USER`, `_PRIVATE_KEY` (an
 absolute path) and `_DATABASE`, plus `_WAREHOUSE`, `_ROLE` and `_HOST` when set,
-run with `cargo test snowflake -- --ignored`. The catalog test creates and
-drops a `DBDELVE_TEST` schema. A recording that no longer matches what the
-server says is re-recorded from a live account, with handles and request ids
-replaced by placeholders.
+run with `cargo test snowflake -- --ignored`. The catalog test replaces and
+drops a `DBDELVE_TEST` schema, and creates and drops a `DBDELVE_TEST_ARCHIVE`
+schema beside it with plain `CREATE SCHEMA`, so an archive already in the
+database fails the test rather than being replaced; one it made, it drops
+however the run ends. A recording that no
+longer matches what the server says is re-recorded from a live account, with
+handles and request ids replaced by placeholders.
 
 SQLite has no server to connect to. Build the file once, then give the form its
 absolute path:
