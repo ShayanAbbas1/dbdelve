@@ -30112,6 +30112,217 @@ fn quit_asks_first_over_the_connection_form(cx: &mut TestAppContext) {
     });
 }
 
+/// About goes up over the connection form as over a tab: Escape takes it down
+/// and leaves the form, and `enter` presses its Close.
+#[gpui::test]
+fn about_goes_up_over_every_surface_and_closes_on_its_own(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        run_command(&workspace, cx, Command::NewConnection);
+        settle(cx);
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.form.is_some()));
+        quit(workspace, cx);
+    });
+}
+
+/// The copy beside the version is in About's Tab order, first in reading
+/// order, and `enter` there copies the name with the version.
+#[gpui::test]
+fn about_copies_its_version_from_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.dialog_choice.get()),
+            3
+        );
+        assert!(
+            cx.debug_bounds("about-3").is_some(),
+            "the copy wears the ring"
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(
+            copied,
+            format!(
+                "{} {}",
+                crate::channel::Channel::current().display_name(),
+                crate::channel::VERSION
+            )
+        );
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("tab tab tab tab");
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.dialog_choice.get()),
+            3,
+            "Tab comes round to it again"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// The quit question goes up over About, and `escape` backs out of it first.
+#[gpui::test]
+fn escape_backs_out_of_a_question_over_about_before_about(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        manual_with_open_transaction(&workspace, cx, "INSERT INTO t VALUES (1)");
+        run_command(&workspace, cx, Command::About);
+        settle(cx);
+        let asked = workspace.update(cx, |workspace, cx| workspace.may_quit(cx));
+        assert!(!asked, "the close asks");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("quit"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("about"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// A check for updates can outlast a confirmation's few seconds, so its
+/// "Checking" line stays up, in the status bar and in the form's footer, until
+/// the answer replaces it; the answer goes by itself.
+#[gpui::test]
+fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
+    use super::commands::CHECKING;
+    use crate::ui::Status;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        let status_bar = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.notice.clone()
+            })
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(10));
+            settle(cx);
+        };
+        let footer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .form
+                    .as_ref()
+                    .unwrap()
+                    .notice
+                    .as_ref()
+                    .map(|(_, notice)| notice.clone())
+            })
+        };
+        let check = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+            wait(cx);
+            posted
+        };
+        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, posted| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.answer_check(
+                    Some((Status::Connected, "Up to date.".into())),
+                    Some(posted),
+                    cx,
+                )
+            });
+            settle(cx);
+        };
+
+        let posted = check(&workspace, cx);
+        assert_eq!(status_bar(&workspace, cx).as_deref(), Some(CHECKING));
+        answer(&workspace, cx, posted);
+        assert_eq!(status_bar(&workspace, cx).as_deref(), Some("Up to date."));
+        wait(cx);
+        assert_eq!(status_bar(&workspace, cx), None);
+
+        run_command(&workspace, cx, Command::NewConnection);
+        let posted = check(&workspace, cx);
+        assert_eq!(footer(&workspace, cx).as_deref(), Some(CHECKING));
+        answer(&workspace, cx, posted);
+        assert_eq!(footer(&workspace, cx).as_deref(), Some("Up to date."));
+        wait(cx);
+        assert_eq!(footer(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// A check started on one connection and answered on another takes its
+/// "Checking" line down where it went up, and leaves a notice that has
+/// replaced it alone.
+#[gpui::test]
+fn the_checking_line_comes_down_on_the_connection_that_asked(cx: &mut TestAppContext) {
+    use super::commands::CHECKING;
+    use crate::ui::Status;
+    store::tests::with_home(|| {
+        let (workspace, cx) = zoo_and_a(cx, "");
+        let notice_of = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: &str| {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profiles.iter().find(|profile| profile.id == id);
+                profile.unwrap().session.notice.clone()
+            })
+        };
+        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, posted| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.answer_check(
+                    Some((Status::Connected, "Up to date.".into())),
+                    Some(posted),
+                    cx,
+                )
+            });
+            settle(cx);
+        };
+
+        let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+        assert_eq!(notice_of(&workspace, cx, "b").as_deref(), Some(CHECKING));
+        activate_by_id(&workspace, cx, "a");
+        answer(&workspace, cx, posted);
+        assert_eq!(notice_of(&workspace, cx, "b"), None);
+        assert_eq!(
+            notice_of(&workspace, cx, "a").as_deref(),
+            Some("Up to date.")
+        );
+
+        let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.note("Something else.".into(), cx)
+        });
+        activate_by_id(&workspace, cx, "b");
+        answer(&workspace, cx, posted);
+        assert_eq!(
+            notice_of(&workspace, cx, "a").as_deref(),
+            Some("Something else.")
+        );
+        assert_eq!(
+            notice_of(&workspace, cx, "b").as_deref(),
+            Some("Up to date.")
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// `main`'s app-level Quit, which quits unasked: whatever surface lets the
 /// action through to it quits over an open transaction. Whether it was
 /// reached.

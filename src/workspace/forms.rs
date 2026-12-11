@@ -1562,6 +1562,7 @@ impl Workspace {
             }
             Some("stable-import") => self.stable_import_buttons(),
             Some("unsaved") => 3,
+            Some("about") => 4,
             // Forms with fields and a list of their own, which Tab moves the
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
@@ -1718,6 +1719,7 @@ impl Workspace {
                 cx.notify();
             }
             ("stable-import", choice) => self.answer_stable_import(choice, cx),
+            ("about", choice) => self.answer_about(choice, window, cx),
             ("stale-edit", 3) if editing => self.toggle_stale_dont_ask(cx),
             ("stale-edit", 0) if editing => self.edit_stale_anyway(window, cx),
             ("stale-edit", 0) => self.refresh_stale(window, cx),
