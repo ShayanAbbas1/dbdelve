@@ -1902,6 +1902,16 @@ impl ConnectionConfig {
         matches!(self, Self::DuckDb { path, .. } if duckdb::is_in_memory(path))
     }
 
+    /// The database file the profile opens, as written: none for a server, or
+    /// for DuckDB in memory.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::Sqlite { path, .. } | Self::Turso { path, .. } => Some(path),
+            Self::DuckDb { path, .. } if path != DUCKDB_IN_MEMORY => Some(path),
+            _ => None,
+        }
+    }
+
     /// What was being talked to, for an error or a title to name.
     pub fn endpoint(&self) -> String {
         match self {

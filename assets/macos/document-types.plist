@@ -1,0 +1,62 @@
+	<!-- The database files DBDelve opens, spliced into Info.plist by
+	     dev/bundle.sh and nix/package.nix. Alternate rank lists DBDelve under
+	     Open With without taking a double-click from whatever opens them now.
+	     Neither format has a type macOS declares, so both are imported here,
+	     with Engine::from_extension's extensions. -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>Database</string>
+			<key>CFBundleTypeRole</key><string>Editor</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.sqlite.sqlite3</string>
+				<string>org.duckdb.database</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>org.sqlite.sqlite3</string>
+			<key>UTTypeDescription</key><string>SQLite database</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.database</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>db</string>
+					<string>sqlite</string>
+					<string>sqlite3</string>
+					<string>db3</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/vnd.sqlite3</string>
+					<string>application/x-sqlite3</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>org.duckdb.database</string>
+			<key>UTTypeDescription</key><string>DuckDB database</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.database</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>duckdb</string>
+					<string>ddb</string>
+				</array>
+			</dict>
+		</dict>
+	</array>

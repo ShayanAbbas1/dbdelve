@@ -237,140 +237,154 @@ fn main() {
     // Manifests only, ahead of the profiles that name them: no plugin process
     // starts until one of its connections opens.
     let plugins = db::plugin::discover();
-    gpui_platform::application()
-        .with_assets(Icons)
-        .run(|cx: &mut App| {
-            cx.text_system()
-                .add_fonts(
-                    guic_gpui_assets::BUNDLED_FONTS
-                        .iter()
-                        .map(|font| Cow::Borrowed(*font))
-                        .collect(),
-                )
-                .expect("bundled fonts must be loadable");
-            gpui_component::init(cx);
-            // The defaults stand in until `Workspace::new` has read the file; the
-            // theme is applied through them, and `apply_to_components` reads the
-            // global rather than naming a family itself.
-            cx.set_global(Fonts::default());
-            theme::user::reload();
-            let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
-            theme.apply_to_components(cx);
-            cx.set_global(theme);
-            prompt::install(cx);
-            // The keymap is built from `keybindings::REGISTRY` plus whatever
-            // overrides are on disk, so a chord shown here is a default rather
-            // than gospel -- see `src/keybindings.rs` for the full list and
-            // `Settings > Keybindings` for where a user changes one. Read once,
-            // here, rather than reused from `Workspace::new`'s own read of the
-            // same file: nothing here can wait for a window and an entity to
-            // exist first.
-            let overrides = store::peek_profiles(&plugins)
-                .and_then(|list| list.settings)
-                .and_then(|settings| settings.custom_keybindings)
-                .unwrap_or_default();
-            cx.bind_keys(keybindings::build_bindings(&overrides));
+    let opened = workspace::paths_from_args(std::env::args_os());
+    // Registered before `run`, since macOS sends the files a launch from
+    // Finder opens as soon as the app has finished launching. Linux and
+    // Windows pass them on the command line instead, and never call this.
+    let opener = workspace::Opener::default();
+    let application = gpui_platform::application().with_assets(Icons);
+    application.on_open_urls({
+        let opener = opener.clone();
+        move |urls| opener.open(workspace::paths_from_urls(urls))
+    });
+    application.run(move |cx: &mut App| {
+        cx.text_system()
+            .add_fonts(
+                guic_gpui_assets::BUNDLED_FONTS
+                    .iter()
+                    .map(|font| Cow::Borrowed(*font))
+                    .collect(),
+            )
+            .expect("bundled fonts must be loadable");
+        gpui_component::init(cx);
+        // The defaults stand in until `Workspace::new` has read the file; the
+        // theme is applied through them, and `apply_to_components` reads the
+        // global rather than naming a family itself.
+        cx.set_global(Fonts::default());
+        theme::user::reload();
+        let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
+        theme.apply_to_components(cx);
+        cx.set_global(theme);
+        prompt::install(cx);
+        // The keymap is built from `keybindings::REGISTRY` plus whatever
+        // overrides are on disk, so a chord shown here is a default rather
+        // than gospel -- see `src/keybindings.rs` for the full list and
+        // `Settings > Keybindings` for where a user changes one. Read once,
+        // here, rather than reused from `Workspace::new`'s own read of the
+        // same file: nothing here can wait for a window and an entity to
+        // exist first.
+        let overrides = store::peek_profiles(&plugins)
+            .and_then(|list| list.settings)
+            .and_then(|settings| settings.custom_keybindings)
+            .unwrap_or_default();
+        cx.bind_keys(keybindings::build_bindings(&overrides));
 
-            // An application menu is what actually makes `cmd+q` quit: the menu bar
-            // owns the keystroke at the AppKit level, so it fires whatever has
-            // focus, including a native text field that swallows the rest. Set
-            // after the bindings, because the shortcut the item displays is read
-            // back out of the keymap.
-            //
-            // The rest of the bar is there for the same reason in reverse: every
-            // item names an action dbdelve already dispatches, so the menu is a way
-            // to discover the keystroke rather than a second path to the work. No
-            // Edit menu -- dbdelve does not own cut, copy and paste, the focused
-            // field does, and a menu claiming them would take them from it.
-            workspace::answer_quit_from_app(cx);
-            cx.on_action(|_: &Minimize, cx: &mut App| {
-                cx.defer(|cx| {
-                    if let Some(window) = cx.active_window() {
-                        window
-                            .update(cx, |_, window, _| window.minimize_window())
-                            .ok();
-                    }
-                });
+        // An application menu is what actually makes `cmd+q` quit: the menu bar
+        // owns the keystroke at the AppKit level, so it fires whatever has
+        // focus, including a native text field that swallows the rest. Set
+        // after the bindings, because the shortcut the item displays is read
+        // back out of the keymap.
+        //
+        // The rest of the bar is there for the same reason in reverse: every
+        // item names an action dbdelve already dispatches, so the menu is a way
+        // to discover the keystroke rather than a second path to the work. No
+        // Edit menu -- dbdelve does not own cut, copy and paste, the focused
+        // field does, and a menu claiming them would take them from it.
+        workspace::answer_quit_from_app(cx);
+        cx.on_action(|_: &Minimize, cx: &mut App| {
+            cx.defer(|cx| {
+                if let Some(window) = cx.active_window() {
+                    window
+                        .update(cx, |_, window, _| window.minimize_window())
+                        .ok();
+                }
             });
-            // GPUI's Windows backend panics on hiding other apps.
-            if cfg!(target_os = "macos") {
-                cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
-                cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
-                cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
-            }
-            cx.set_menus(app_menus(false));
+        });
+        // GPUI's Windows backend panics on hiding other apps.
+        if cfg!(target_os = "macos") {
+            cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
+            cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
+            cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
+        }
+        cx.set_menus(app_menus(false));
 
-            // The platform titlebar is kept only for its window buttons on macOS:
-            // a system bar in its own grey above dbdelve's chrome is the seam
-            // every native app avoids. dbdelve paints that strip itself, and the
-            // buttons sit over it. Windows draws no buttons into it, so
-            // `ui::titlebar` draws them there. GPUI's Windows backend has no
-            // usable system caption to fall back on either.
-            //
-            // ponytail: there is nothing to sit over on Linux -- no compositor
-            // draws window buttons into a transparent titlebar -- so the window
-            // asks for the real one and wears the seam. Mutter refuses it, and
-            // `ui::titlebar` then draws the buttons itself; asking for
-            // `WindowDecorations::Client` everywhere would drop the seam on KDE
-            // and Sway too, at the cost of their native bar.
-            let options = WindowOptions {
-                window_background: theme.window_background(),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(channel::Channel::current().display_name().into()),
-                    appears_transparent: ui::CLIENT_TITLEBAR,
-                    traffic_light_position: cfg!(target_os = "macos").then(|| {
-                        point(
-                            px(layout::SPACE_MD),
-                            px((layout::TITLEBAR_HEIGHT - TRAFFIC_LIGHT_DIAMETER) / 2.),
-                        )
-                    }),
+        // The platform titlebar is kept only for its window buttons on macOS:
+        // a system bar in its own grey above dbdelve's chrome is the seam
+        // every native app avoids. dbdelve paints that strip itself, and the
+        // buttons sit over it. Windows draws no buttons into it, so
+        // `ui::titlebar` draws them there. GPUI's Windows backend has no
+        // usable system caption to fall back on either.
+        //
+        // ponytail: there is nothing to sit over on Linux -- no compositor
+        // draws window buttons into a transparent titlebar -- so the window
+        // asks for the real one and wears the seam. Mutter refuses it, and
+        // `ui::titlebar` then draws the buttons itself; asking for
+        // `WindowDecorations::Client` everywhere would drop the seam on KDE
+        // and Sway too, at the cost of their native bar.
+        let options = WindowOptions {
+            window_background: theme.window_background(),
+            titlebar: Some(TitlebarOptions {
+                title: Some(channel::Channel::current().display_name().into()),
+                appears_transparent: ui::CLIENT_TITLEBAR,
+                traffic_light_position: cfg!(target_os = "macos").then(|| {
+                    point(
+                        px(layout::SPACE_MD),
+                        px((layout::TITLEBAR_HEIGHT - TRAFFIC_LIGHT_DIAMETER) / 2.),
+                    )
                 }),
-                window_decorations: Some(WindowDecorations::Server),
-                // Wayland matches a window to its desktop entry by app id and
-                // by nothing else, so without this the app runs with a blank
-                // icon however well the .desktop file is installed. It has to
-                // equal the entry's basename.
-                app_id: Some(
-                    std::env::var("DBDELVE_APP_ID")
-                        .ok()
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or_else(|| channel::Channel::current().slug().into()),
-                ),
-                ..Default::default()
-            };
+            }),
+            window_decorations: Some(WindowDecorations::Server),
+            // Wayland matches a window to its desktop entry by app id and
+            // by nothing else, so without this the app runs with a blank
+            // icon however well the .desktop file is installed. It has to
+            // equal the entry's basename.
+            app_id: Some(
+                std::env::var("DBDELVE_APP_ID")
+                    .ok()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| channel::Channel::current().slug().into()),
+            ),
+            ..Default::default()
+        };
 
-            // Root must be the window's first layer or dialog and notification
-            // layers panic when they look for it.
-            cx.open_window(options, |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(plugins, window, cx));
+        // Root must be the window's first layer or dialog and notification
+        // layers panic when they look for it.
+        let mut opened_in = None;
+        let window = cx
+            .open_window(options, |window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(plugins, opened, window, cx));
+                opened_in = Some(workspace.downgrade());
                 cx.new(|cx| Root::new(workspace, window, cx))
             })
             .expect("failed to open window");
+        if let Some(workspace) = opened_in {
+            opener.ready(cx.to_async(), window.into(), workspace);
+        }
 
-            // dbdelve has one window and no way to open a second: with it closed the
-            // Dock icon is inert and the menu offers only Quit, which is an
-            // application nobody can get back into. Quitting is the way back --
-            // clicking the dead icon then launches dbdelve again, restoring the
-            // profiles and the buffers `Workspace::on_release` has just written.
-            // Reopening a window here would have to rebuild that same state anyway,
-            // and would keep a process alive that is holding nothing.
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-            // On the app rather than the workspace, which closing the window
-            // has already released by the time that quits. Keychain changes
-            // still queued get GPUI's quit timeout to finish in; one behind a
-            // prompt nobody answers is lost.
-            cx.on_app_quit(|_| async {
-                let _ = store::keychain_settled().await;
-            })
-            .detach();
+        // dbdelve has one window and no way to open a second: with it closed the
+        // Dock icon is inert and the menu offers only Quit, which is an
+        // application nobody can get back into. Quitting is the way back --
+        // clicking the dead icon then launches dbdelve again, restoring the
+        // profiles and the buffers `Workspace::on_release` has just written.
+        // Reopening a window here would have to rebuild that same state anyway,
+        // and would keep a process alive that is holding nothing.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        // On the app rather than the workspace, which closing the window
+        // has already released by the time that quits. Keychain changes
+        // still queued get GPUI's quit timeout to finish in; one behind a
+        // prompt nobody answers is lost.
+        cx.on_app_quit(|_| async {
+            let _ = store::keychain_settled().await;
+        })
+        .detach();
 
-            cx.activate(true);
-        });
+        cx.activate(true);
+    });
 }
 
 /// The menu bar. Import Rows is listed only while a table that takes rows is

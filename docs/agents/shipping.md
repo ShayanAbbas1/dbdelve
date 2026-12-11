@@ -319,6 +319,26 @@ entry's basename without `.desktop`, so Wayland associates the window with
 the entry and its icon. For `dbdelve_dbdelve.desktop`, set
 `DBDELVE_APP_ID=dbdelve_dbdelve`. Unset or empty keeps the default `dbdelve`.
 
+## Database files from the desktop
+
+Each platform offers DBDelve for the files `Engine::from_extension` knows, and
+none takes the double-click from whatever already has it:
+
+- **Linux**: `assets/linux/dbdelve.desktop` declares SQLite's MIME types and
+  `Exec=dbdelve %F`, so one launch gets every selected file; `%f` would start a
+  process per file. DuckDB is not declared, since it has no registered MIME
+  type, though a `.duckdb` path on the command line opens. A unit test checks
+  the `%F`, and `dev/linux-channel.sh` checks Nightly's copy keeps it.
+- **Windows**: the installer writes a ProgID per channel and lists it in each
+  extension's `OpenWithProgids` under `HKA`, the user's classes or the
+  machine's as the install mode picked. The extension's default is never
+  written.
+- **macOS**: `assets/macos/document-types.plist`, spliced into the Info.plist by
+  both `dev/bundle.sh` and `nix/package.nix`, imports a type for each format
+  and lists DBDelve at `Alternate` rank.
+
+Dev and Nightly builds that are installed this way are offered too.
+
 ## Releasing
 
 A release is cut from the Actions tab: run `.github/workflows/release.yml` with

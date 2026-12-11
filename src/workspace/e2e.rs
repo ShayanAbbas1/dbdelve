@@ -63,7 +63,7 @@ fn launch_with<'a>(
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, window, cx));
+        let entity = cx.new(|cx| Workspace::new(plugins, Vec::new(), window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -11733,7 +11733,7 @@ fn disconnect_leads_home_and_a_relaunch_stays_there(cx: &mut TestAppContext) {
         drop(workspace);
         let mut relaunched = None;
         let (_, cx) = cx.cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+            let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
             relaunched = Some(entity.clone());
             Root::new(entity, window, cx)
         });
@@ -13143,7 +13143,7 @@ fn a_diagram_card_resizes_from_its_corner_and_a_double_click_there_gives_its_siz
 fn relaunch(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -16116,7 +16116,7 @@ fn close_window(workspace: Entity<Workspace>, cx: &mut VisualTestContext) {
 fn launch_again(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -33904,7 +33904,8 @@ fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppC
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         let attempt = crate::db::ConnectAttempt::default();
-        let other = cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), window, cx)));
+        let other =
+            cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx)));
         let weak = other.downgrade();
         other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
         drop(other);
