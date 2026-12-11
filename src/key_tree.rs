@@ -14,11 +14,15 @@ pub(crate) const EMPTY_SEGMENT_LABEL: &str = "(empty)";
 
 /// The text a segment shows. A segment spelled exactly like the empty
 /// indicator is quoted, so a real `(empty)` folder is not read as the
-/// placeholder -- the underlying key and its navigation are untouched.
+/// placeholder; a label that already starts with a quote is quoted again, so
+/// that escaping never maps two distinct segments to one label. The
+/// underlying key and its navigation are untouched.
 pub(crate) fn segment_label(segment: &str) -> String {
     match segment {
         "" => EMPTY_SEGMENT_LABEL.to_string(),
-        EMPTY_SEGMENT_LABEL => format!("\"{segment}\""),
+        _ if segment == EMPTY_SEGMENT_LABEL || segment.starts_with('"') => {
+            format!("\"{segment}\"")
+        }
         _ => segment.to_string(),
     }
 }
@@ -27,6 +31,11 @@ pub(crate) fn segment_label(segment: &str) -> String {
 /// remaining segments as one leaf, so it stays reachable and the recursive
 /// finalize/flatten never walk an arbitrarily deep path.
 const MAX_FOLDER_DEPTH: usize = 32;
+
+/// How many bytes of a key are grouped into folders. Past it the remaining
+/// segments stay one leaf, so a long key never holds a copy of itself at every
+/// folder level.
+const MAX_GROUPED_BYTES: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KeyNode {
@@ -116,24 +125,26 @@ impl KeyTree {
         let mut folders: HashMap<(usize, &str), usize> = HashMap::new();
 
         for (row_index, key, type_name) in keys {
-            let segments: Vec<&str> = key.split(delimiter).collect();
-            let folders_in_path = segments.len().saturating_sub(1);
-            let split_at = folders_in_path.min(MAX_FOLDER_DEPTH);
-            // The leaf is the rest of the key from the last folder, which a key
-            // deeper than the cap keeps whole rather than losing its tail.
-            let leaf = match segments.get(split_at) {
-                Some(seg) => {
-                    let start = seg.as_ptr() as usize - key.as_ptr() as usize;
-                    &key[start..]
-                }
-                None => "",
-            };
+            // One more than the cap, so a key with a great many delimiters
+            // never allocates a segment per delimiter: the last item is the
+            // untouched remainder, kept whole as the leaf.
+            let segments: Vec<&str> = key.splitn(MAX_FOLDER_DEPTH + 1, delimiter).collect();
             let mut parent = 0usize;
-            for &seg in &segments[..split_at] {
+            // Where the leaf starts, as a segment index: the last chunk unless
+            // the grouped prefix grows past its byte cap first.
+            let mut leaf_at = segments.len() - 1;
+            for (at, &seg) in segments[..segments.len() - 1].iter().enumerate() {
                 // Offsets into `key` rather than a running byte count: a
                 // leading or repeated delimiter must not put the prefix cut
                 // inside a multibyte character.
                 let end = seg.as_ptr() as usize - key.as_ptr() as usize + seg.len();
+                if end > MAX_GROUPED_BYTES {
+                    // Deeper grouping would hold an ever longer copy of the key
+                    // per folder: the rest stays one leaf under what was
+                    // grouped so far.
+                    leaf_at = at;
+                    break;
+                }
                 let folder_idx = if let Some(&existing) = folders.get(&(parent, seg)) {
                     existing
                 } else {
@@ -153,6 +164,13 @@ impl KeyTree {
                 };
                 parent = folder_idx;
             }
+            let leaf = match segments.get(leaf_at) {
+                Some(seg) => {
+                    let start = seg.as_ptr() as usize - key.as_ptr() as usize;
+                    &key[start..]
+                }
+                None => "",
+            };
             let idx = nodes.len();
             nodes.push(KeyNode::Key {
                 segment: leaf.to_string(),
@@ -545,6 +563,87 @@ mod tests {
     }
 
     #[test]
+    fn escaping_the_empty_marker_never_collides_with_a_real_label() {
+        // A label that already spells the quoted form quotes again, so the
+        // marker, the literal and the escaped literal stay three labels.
+        assert_eq!(segment_label("\"(empty)\""), "\"\"(empty)\"\"");
+        let labels: Vec<String> = ["", "(empty)", "\"(empty)\"", "\"\"", "\"", "é"]
+            .iter()
+            .map(|segment| segment_label(segment))
+            .collect();
+        let mut distinct = labels.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), labels.len());
+        // ...and the real key is what the folder toggles, never the label.
+        assert_eq!(labels[5], "é");
+    }
+
+    #[test]
+    fn a_long_key_groups_only_within_the_byte_cap() {
+        // Eight 64-byte segments pass the cap; the ninth and the rest stay one
+        // leaf, which keeps naming its row.
+        let key: String = (0..20)
+            .map(|i| format!("{i:064}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let tree = build_from(&[key.as_str()], ":");
+
+        let mut expanded = HashSet::new();
+        for node in &tree.nodes {
+            if let KeyNode::Folder { prefix, .. } = node {
+                assert!(prefix.len() <= MAX_GROUPED_BYTES, "{prefix:?}");
+                expanded.insert(prefix.clone());
+            }
+        }
+        let leaves: Vec<(usize, &str)> = tree
+            .flatten(&expanded)
+            .iter()
+            .filter_map(|row| match tree.node(row.node_index)? {
+                KeyNode::Key {
+                    segment, row_index, ..
+                } => Some((*row_index, segment.as_str())),
+                KeyNode::Folder { .. } => None,
+            })
+            .collect();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].0, 0);
+        // The ungrouped tail keeps its delimiters rather than being lost.
+        assert!(leaves[0].1.contains(':'));
+    }
+
+    #[test]
+    fn many_delimiters_stay_within_the_depth_cap() {
+        let key = vec!["a"; 5_000].join(":");
+        let tree = build_from(&[key.as_str()], ":");
+        let folders = tree
+            .nodes
+            .iter()
+            .filter(|node| matches!(node, KeyNode::Folder { prefix, .. } if !prefix.is_empty()))
+            .count();
+        assert!(folders <= MAX_FOLDER_DEPTH);
+
+        let mut expanded = HashSet::new();
+        for node in &tree.nodes {
+            if let KeyNode::Folder { prefix, .. } = node {
+                expanded.insert(prefix.clone());
+            }
+        }
+        let leaf = tree
+            .flatten(&expanded)
+            .into_iter()
+            .find_map(|row| match tree.node(row.node_index)? {
+                KeyNode::Key {
+                    segment, row_index, ..
+                } => Some((*row_index, segment.as_str())),
+                KeyNode::Folder { .. } => None,
+            })
+            .expect("the deep key stays reachable");
+        assert_eq!(leaf.0, 0);
+        assert!(leaf.1.contains(':'));
+    }
+
+    #[test]
     fn multibyte_segments_and_empty_leading_segments_keep_char_boundaries() {
         // A leading empty segment makes a naive byte count cut inside `é`.
         let tree = build_from(&[":é:x", "é:x"], ":");
@@ -825,5 +924,76 @@ mod tests {
             })
             .collect();
         assert_eq!(folders, vec!["app", "cache", "db"]);
+    }
+
+    /// The expansion a filter that folds a chain leaves behind, on the states
+    /// the review named: `app` open with `db` either closed or open.
+    fn folded_chain_expansion(db_open: bool) -> Vec<(String, Option<usize>)> {
+        let mut state = KeyTreeState::new(DEFAULT_DELIMITER.to_string());
+        state.enabled = true;
+        state.sync(1, || {
+            vec![
+                (0, "app:db:one", Some("string")),
+                (1, "app:cache:x", Some("string")),
+            ]
+        });
+        state.toggle_folder("app");
+        if db_open {
+            state.toggle_folder("app:db");
+        }
+        // A `MATCH app:db:*` leaves one key, folding `app` and `db` into one
+        // node whose logical prefix is `app:db`.
+        state.sync(2, || vec![(0, "app:db:one", Some("string"))]);
+        labels(&state)
+    }
+
+    #[test]
+    fn a_filter_does_not_open_a_folder_the_user_had_closed() {
+        // `app` was open and `db` closed: the folded node is a row of its own,
+        // not an excuse to show `db`'s contents.
+        assert_eq!(
+            folded_chain_expansion(false),
+            vec![("app:db".to_string(), Some(1))]
+        );
+    }
+
+    #[test]
+    fn a_filter_restores_the_expansion_of_a_folder_the_user_had_open() {
+        assert_eq!(
+            folded_chain_expansion(true),
+            vec![("app:db".to_string(), Some(1)), ("one".to_string(), None),]
+        );
+    }
+
+    #[test]
+    fn clearing_the_filter_brings_the_logical_folders_back_expanded() {
+        let mut state = KeyTreeState::new(DEFAULT_DELIMITER.to_string());
+        state.enabled = true;
+        state.sync(1, || {
+            vec![
+                (0, "app:db:one", Some("string")),
+                (1, "app:cache:x", Some("string")),
+            ]
+        });
+        state.toggle_folder("app");
+        state.toggle_folder("app:db");
+        state.sync(2, || vec![(0, "app:db:one", Some("string"))]);
+        // `app` and `app:db` survived the fold, so the clear brings back the
+        // folders the user had opened and no other.
+        state.sync(3, || {
+            vec![
+                (0, "app:db:one", Some("string")),
+                (1, "app:cache:x", Some("string")),
+            ]
+        });
+        assert_eq!(
+            labels(&state),
+            vec![
+                ("app".to_string(), Some(2)),
+                ("cache".to_string(), Some(1)),
+                ("db".to_string(), Some(1)),
+                ("one".to_string(), None),
+            ]
+        );
     }
 }
