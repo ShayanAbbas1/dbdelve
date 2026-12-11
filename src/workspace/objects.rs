@@ -1899,8 +1899,8 @@ impl Workspace {
     pub(crate) fn select_key_tree_row(
         &mut self,
         tab_id: u64,
-        node_index: usize,
-        row_index: Option<usize>,
+        rows_id: u64,
+        row_index: usize,
         cx: &mut Context<Self>,
     ) {
         let Some(profile) = self.profile_mut() else {
@@ -1914,23 +1914,25 @@ impl Workspace {
         else {
             return;
         };
-        if let ObjectBody::Relation {
-            key_tree, results, ..
-        } = &mut tab.body
-        {
-            key_tree.selected_node = Some(node_index);
-            if let Some(row) = row_index {
-                results.update(cx, |table, cx| {
-                    table.set_selected_row(row, cx);
-                });
-            }
-            cx.notify();
+        let ObjectBody::Relation { results, .. } = &mut tab.body else {
+            return;
+        };
+        // The tree the click came from may be a result the grid has since
+        // replaced, and the same index then names another row.
+        let current = results.read(cx).delegate();
+        if current.rows_id() != rows_id || row_index >= current.fetched_rows() {
+            return;
         }
+        results.update(cx, |table, cx| {
+            table.set_selected_row(row_index, cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn open_key_tree_row(
         &mut self,
         tab_id: u64,
+        rows_id: u64,
         row_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1955,6 +1957,11 @@ impl Workspace {
         let binding = profile.binding_of(profile.session.active);
         let opened = {
             let grid = results.read(cx).delegate();
+            // Replaced since the click: the index is not the row that was
+            // drawn.
+            if grid.rows_id() != rows_id {
+                return;
+            }
             explorer::open_row_sql(engine, rows, |column| {
                 grid.cell(row_index, grid.column_named(column)?)
             })

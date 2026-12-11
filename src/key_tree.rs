@@ -5,8 +5,28 @@
 //! `uniform_list` rendering.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) const DEFAULT_DELIMITER: &str = ":";
+
+/// What an empty segment shows, since it has no text of its own.
+pub(crate) const EMPTY_SEGMENT_LABEL: &str = "(empty)";
+
+/// The text a segment shows. A segment spelled exactly like the empty
+/// indicator is quoted, so a real `(empty)` folder is not read as the
+/// placeholder -- the underlying key and its navigation are untouched.
+pub(crate) fn segment_label(segment: &str) -> String {
+    match segment {
+        "" => EMPTY_SEGMENT_LABEL.to_string(),
+        EMPTY_SEGMENT_LABEL => format!("\"{segment}\""),
+        _ => segment.to_string(),
+    }
+}
+
+/// How many folder levels a key is grouped into. A deeper key keeps its
+/// remaining segments as one leaf, so it stays reachable and the recursive
+/// finalize/flatten never walk an arbitrarily deep path.
+const MAX_FOLDER_DEPTH: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KeyNode {
@@ -80,46 +100,50 @@ impl KeyTree {
         let mut folders: HashMap<(usize, &str), usize> = HashMap::new();
 
         for (row_index, key) in keys {
+            let segments: Vec<&str> = key.split(delimiter).collect();
+            let folders_in_path = segments.len().saturating_sub(1);
+            let split_at = folders_in_path.min(MAX_FOLDER_DEPTH);
+            // The leaf is the rest of the key from the last folder, which a key
+            // deeper than the cap keeps whole rather than losing its tail.
+            let leaf = match segments.get(split_at) {
+                Some(seg) => {
+                    let start = seg.as_ptr() as usize - key.as_ptr() as usize;
+                    &key[start..]
+                }
+                None => "",
+            };
             let mut parent = 0usize;
-            let mut prefix_len = 0usize;
-            let mut segments = key.split(delimiter).peekable();
-
-            while let Some(seg) = segments.next() {
-                let is_last = segments.peek().is_none();
-                if is_last {
+            for &seg in &segments[..split_at] {
+                // Offsets into `key` rather than a running byte count: a
+                // leading or repeated delimiter must not put the prefix cut
+                // inside a multibyte character.
+                let end = seg.as_ptr() as usize - key.as_ptr() as usize + seg.len();
+                let folder_idx = if let Some(&existing) = folders.get(&(parent, seg)) {
+                    existing
+                } else {
                     let idx = nodes.len();
-                    nodes.push(KeyNode::Key {
+                    let prefix = key[..end].to_string();
+                    nodes.push(KeyNode::Folder {
+                        prefix,
                         segment: seg.to_string(),
-                        row_index,
+                        key_count: 0,
+                        children: Vec::new(),
                     });
                     if let KeyNode::Folder { children, .. } = &mut nodes[parent] {
                         children.push(idx);
                     }
-                } else {
-                    if prefix_len > 0 {
-                        prefix_len += delimiter.len();
-                    }
-                    prefix_len += seg.len();
-
-                    let folder_idx = if let Some(&existing) = folders.get(&(parent, seg)) {
-                        existing
-                    } else {
-                        let idx = nodes.len();
-                        let prefix = key[..prefix_len].to_string();
-                        nodes.push(KeyNode::Folder {
-                            prefix,
-                            segment: seg.to_string(),
-                            key_count: 0,
-                            children: Vec::new(),
-                        });
-                        if let KeyNode::Folder { children, .. } = &mut nodes[parent] {
-                            children.push(idx);
-                        }
-                        folders.insert((parent, seg), idx);
-                        idx
-                    };
-                    parent = folder_idx;
-                }
+                    folders.insert((parent, seg), idx);
+                    idx
+                };
+                parent = folder_idx;
+            }
+            let idx = nodes.len();
+            nodes.push(KeyNode::Key {
+                segment: leaf.to_string(),
+                row_index,
+            });
+            if let KeyNode::Folder { children, .. } = &mut nodes[parent] {
+                children.push(idx);
             }
         }
 
@@ -217,9 +241,8 @@ pub(crate) struct KeyTreeState {
     pub(crate) enabled: bool,
     pub(crate) delimiter: String,
     pub(crate) expanded: HashSet<String>,
-    pub(crate) selected_node: Option<usize>,
-    pub(crate) tree: Option<KeyTree>,
-    pub(crate) visible: Vec<VisibleRow>,
+    pub(crate) tree: Option<Arc<KeyTree>>,
+    pub(crate) visible: Arc<Vec<VisibleRow>>,
     pub(crate) rows_id: u64,
     pub(crate) built_delimiter: String,
 }
@@ -230,9 +253,8 @@ impl KeyTreeState {
             enabled: false,
             delimiter,
             expanded: HashSet::new(),
-            selected_node: None,
             tree: None,
-            visible: Vec::new(),
+            visible: Arc::new(Vec::new()),
             rows_id: u64::MAX,
             built_delimiter: String::new(),
         }
@@ -247,11 +269,10 @@ impl KeyTreeState {
         }
         let pairs = keys();
         let tree = KeyTree::build(pairs.into_iter(), &self.delimiter);
-        self.visible = tree.flatten(&self.expanded);
-        self.tree = Some(tree);
+        self.visible = Arc::new(tree.flatten(&self.expanded));
+        self.tree = Some(Arc::new(tree));
         self.rows_id = rows_id;
         self.built_delimiter = self.delimiter.clone();
-        self.selected_node = None;
     }
 
     pub(crate) fn toggle_folder(&mut self, prefix: &str) {
@@ -259,7 +280,7 @@ impl KeyTreeState {
             self.expanded.insert(prefix.to_string());
         }
         if let Some(tree) = &self.tree {
-            self.visible = tree.flatten(&self.expanded);
+            self.visible = Arc::new(tree.flatten(&self.expanded));
         }
     }
 
@@ -349,6 +370,76 @@ mod tests {
             })
             .collect();
         assert_eq!(leaf_rows.len(), 4);
+    }
+
+    #[test]
+    fn an_empty_segment_is_not_read_as_a_literal_empty_label() {
+        assert_eq!(segment_label(""), EMPTY_SEGMENT_LABEL);
+        assert_eq!(segment_label(EMPTY_SEGMENT_LABEL), "\"(empty)\"");
+        assert_eq!(segment_label("user"), "user");
+        // Only the exact indicator is quoted: anything else keeps its text.
+        assert_eq!(segment_label(" (empty)"), " (empty)");
+    }
+
+    #[test]
+    fn multibyte_segments_and_empty_leading_segments_keep_char_boundaries() {
+        // A leading empty segment makes a naive byte count cut inside `é`.
+        let tree = build_from(&[":é:x", "é:x"], ":");
+        let mut expanded = HashSet::new();
+        expanded.insert("".to_string());
+        expanded.insert(":é".to_string());
+        expanded.insert("é".to_string());
+        let rows = tree.flatten(&expanded);
+        let segments: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match tree.node(row.node_index)? {
+                KeyNode::Folder { segment, .. } | KeyNode::Key { segment, .. } => {
+                    Some(segment.as_str())
+                }
+            })
+            .collect();
+        assert_eq!(segments, vec!["", "é", "x", "é", "x"]);
+    }
+
+    #[test]
+    fn keys_deeper_than_the_cap_keep_their_tail_as_one_leaf() {
+        let deep: String = (0..40)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let expected_tail: String = (MAX_FOLDER_DEPTH..40)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let tree = build_from(&[deep.as_str()], ":");
+
+        let folders = tree
+            .nodes
+            .iter()
+            .filter(|node| matches!(node, KeyNode::Folder { prefix, .. } if !prefix.is_empty()))
+            .count();
+        assert_eq!(folders, MAX_FOLDER_DEPTH);
+
+        let expanded: HashSet<String> = tree
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                KeyNode::Folder { prefix, .. } => Some(prefix.clone()),
+                KeyNode::Key { .. } => None,
+            })
+            .collect();
+        let tail = tree
+            .flatten(&expanded)
+            .into_iter()
+            .find_map(|row| match tree.node(row.node_index)? {
+                KeyNode::Key {
+                    segment,
+                    row_index: 0,
+                } => Some(segment.as_str()),
+                _ => None,
+            })
+            .expect("the deep key stays reachable");
+        assert_eq!(tail, expected_tail);
     }
 
     #[test]
