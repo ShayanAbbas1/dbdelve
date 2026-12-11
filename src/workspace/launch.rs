@@ -10,6 +10,7 @@
 //! [`Workspace::open_database_files`] as macOS's already do.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,14 +39,61 @@ pub(crate) enum Opening {
 /// detection reads the same bytes, and hands such a file over as SQLite.
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
-/// What `path` comes to against the configs of the saved profiles, in their
-/// order. A profile is the file's when both name the same file once links and
-/// spellings are resolved, whatever its engine, so a profile the user set up
-/// by hand keeps its own settings and mode.
+/// A path handed over, with what the file system says about it.
+pub(crate) struct Handed {
+    path: PathBuf,
+    /// The file it names once links and spellings are resolved, when it names
+    /// one.
+    file: Option<PathBuf>,
+    engine: Option<Engine>,
+}
+
+/// Everything [`opening`] reads off the disk: the paths handed over, and the
+/// files the saved profiles open, keyed as they are written.
+pub(crate) struct Resolved {
+    handed: Vec<Handed>,
+    saved: HashMap<String, PathBuf>,
+}
+
+/// Read off the window's thread wherever the window is on screen, since a
+/// file on a stalled mount would hold it for as long as it waits.
+pub(crate) fn resolve(paths: Vec<PathBuf>, saved: Vec<String>) -> Resolved {
+    let saved = match paths.is_empty() {
+        true => HashMap::new(),
+        false => saved
+            .into_iter()
+            .map(|file| {
+                let resolved = canonical(&crate::store::home_expanded(&file));
+                (file, resolved)
+            })
+            .collect(),
+    };
+    let handed = paths
+        .into_iter()
+        .map(|path| {
+            // Only a file's header is read: a pipe would never answer.
+            let file = path.is_file().then(|| canonical(&path));
+            let engine = file.as_ref().and_then(|_| {
+                engine_by_extension(&path)
+                    .or_else(|| starts_as_sqlite(&path).then_some(Engine::Sqlite))
+            });
+            Handed { path, file, engine }
+        })
+        .collect();
+    Resolved { handed, saved }
+}
+
+/// What `handed` comes to against the configs of the saved profiles, in
+/// their order, and `saved`, their files resolved. A profile is the file's
+/// when both name the same file once links and spellings are resolved,
+/// whatever its engine, so a profile the user set up by hand keeps its own
+/// settings and mode.
 pub(crate) fn opening<'a>(
-    path: &Path,
+    handed: &Handed,
     profiles: impl IntoIterator<Item = &'a ConnectionConfig>,
+    saved: &HashMap<String, PathBuf>,
 ) -> Opening {
+    let path = &handed.path;
     let refused = || {
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
@@ -53,19 +101,16 @@ pub(crate) fn opening<'a>(
         );
         Opening::Refuse(format!("{name} is not a database file DBDelve can open."))
     };
-    let Some(spelled) = path.to_str().filter(|_| path.is_file()) else {
+    let (Some(spelled), Some(wanted)) = (path.to_str(), &handed.file) else {
         return refused();
     };
-    let wanted = canonical(path);
-    let saved = profiles.into_iter().position(|config| {
-        config
-            .file()
-            .is_some_and(|file| canonical(&crate::store::home_expanded(file)) == wanted)
-    });
-    if let Some(index) = saved {
+    let found = profiles
+        .into_iter()
+        .position(|config| config.file().and_then(|file| saved.get(file)) == Some(wanted));
+    if let Some(index) = found {
         return Opening::Reuse(index);
     }
-    match engine_by_extension(path).or_else(|| starts_as_sqlite(path).then_some(Engine::Sqlite)) {
+    match handed.engine {
         Some(Engine::Sqlite) => Opening::Create(ConnectionConfig::Sqlite {
             path: spelled.to_string(),
             statement_timeout: 0,
@@ -138,8 +183,7 @@ impl Default for Receiver {
 
 impl Opener {
     pub(crate) fn open(&self, paths: Vec<PathBuf>) {
-        let receiver = &mut *self.0.borrow_mut();
-        let (cx, window, workspace) = match receiver {
+        let (cx, window, workspace) = match &mut *self.0.borrow_mut() {
             Receiver::Waiting(waiting) => return waiting.extend(paths),
             Receiver::Ready {
                 cx,
@@ -149,55 +193,79 @@ impl Opener {
         };
         // The platform calls this from its own event loop, with nothing in
         // the app borrowed, as it does every handler on `Application`.
-        cx.update(|cx| {
-            window
-                .update(cx, |_, window, cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        workspace.open_database_files(paths, window, cx);
-                    })
-                })
-                .ok();
-        });
+        cx.update(|cx| open_in(paths, window, &workspace, cx));
     }
 
+    /// Called with the app `cx` borrowed, as `Application::run`'s closure
+    /// has it, so what waited is opened through it: `AsyncApp` would borrow
+    /// the app again, and panic. macOS sends what a launch from Finder opens
+    /// before it has finished launching.
     pub(crate) fn ready(
         &self,
-        cx: AsyncApp,
         window: AnyWindowHandle,
         workspace: WeakEntity<Workspace>,
+        cx: &mut App,
     ) {
         let waiting = std::mem::replace(
             &mut *self.0.borrow_mut(),
             Receiver::Ready {
-                cx,
+                cx: cx.to_async(),
                 window,
-                workspace,
+                workspace: workspace.clone(),
             },
         );
         if let Receiver::Waiting(paths) = waiting
             && !paths.is_empty()
         {
-            self.open(paths);
+            open_in(paths, window, &workspace, cx);
         }
     }
 }
 
+fn open_in(
+    paths: Vec<PathBuf>,
+    window: AnyWindowHandle,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut App,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_database_files(paths, window, cx);
+            })
+        })
+        .ok();
+}
+
 impl Workspace {
+    /// The files the saved profiles open, as written, for [`resolve`].
+    pub(super) fn saved_files(&self) -> Vec<String> {
+        self.profiles
+            .iter()
+            .filter_map(|profile| profile.config.file().map(str::to_string))
+            .collect()
+    }
+
     /// Finds or makes each path's profile. Returns the last one found or made,
-    /// for the caller to bring to the front, and what was refused, as one
-    /// message for the notice that has room for one.
+    /// for the caller to bring to the front, and what was refused.
     pub(super) fn take_database_files(
         &mut self,
-        paths: Vec<PathBuf>,
+        resolved: Resolved,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Option<usize>, Option<String>) {
+    ) -> (Option<usize>, Vec<String>) {
+        let Resolved { handed, mut saved } = resolved;
         let mut front = None;
         let mut refused = Vec::new();
-        for path in paths {
-            match opening(&path, self.profiles.iter().map(|profile| &profile.config)) {
+        for handed in handed {
+            let configs = self.profiles.iter().map(|profile| &profile.config);
+            match opening(&handed, configs, &saved) {
                 Opening::Reuse(index) => front = Some(index),
                 Opening::Create(config) => {
+                    // For a later path to the same file to find this profile.
+                    if let (Some(file), Some(resolved)) = (config.file(), handed.file) {
+                        saved.insert(file.to_string(), resolved);
+                    }
                     front = Some(self.create_profile(
                         default_profile_name(&config),
                         config,
@@ -211,7 +279,7 @@ impl Workspace {
                 Opening::Refuse(message) => refused.push(message),
             }
         }
-        (front, (!refused.is_empty()).then(|| refused.join(" ")))
+        (front, refused)
     }
 
     /// The files a running app is handed: the last one comes to the front
@@ -222,13 +290,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (front, refused) = self.take_database_files(paths, window, cx);
-        if let Some(index) = front {
-            self.activate(index, cx);
-        }
-        if let Some(message) = refused {
-            self.note(message, cx);
-        }
+        self.open_sorted(paths, Vec::new(), Vec::new(), window, cx);
     }
 }
 
@@ -243,6 +305,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// `path` against `profiles`, resolved as a drop resolves it.
+    fn opening_of(path: &Path, profiles: &[ConnectionConfig]) -> Opening {
+        let files = profiles
+            .iter()
+            .filter_map(|config| config.file().map(str::to_string))
+            .collect();
+        let resolved = resolve(vec![path.to_path_buf()], files);
+        opening(&resolved.handed[0], profiles, &resolved.saved)
     }
 
     fn sqlite(path: &Path) -> ConnectionConfig {
@@ -260,9 +332,9 @@ mod tests {
         std::fs::write(&lite, "").unwrap();
         std::fs::write(&duck, "").unwrap();
 
-        assert_eq!(opening(&lite, []), Opening::Create(sqlite(&lite)));
+        assert_eq!(opening_of(&lite, &[]), Opening::Create(sqlite(&lite)));
         assert_eq!(
-            opening(&duck, []),
+            opening_of(&duck, &[]),
             Opening::Create(ConnectionConfig::duckdb(
                 duck.to_str().unwrap().to_string(),
                 0
@@ -278,9 +350,9 @@ mod tests {
         std::fs::write(&headed, b"SQLite format 3\0and pages after").unwrap();
         std::fs::write(&other, b"SQLite format 2\0").unwrap();
 
-        assert_eq!(opening(&headed, []), Opening::Create(sqlite(&headed)));
+        assert_eq!(opening_of(&headed, &[]), Opening::Create(sqlite(&headed)));
         assert_eq!(
-            opening(&other, []),
+            opening_of(&other, &[]),
             Opening::Refuse("notes.txt is not a database file DBDelve can open.".to_string())
         );
     }
@@ -298,17 +370,30 @@ mod tests {
             sqlite(&roundabout),
         ];
 
-        assert_eq!(opening(&file, &profiles), Opening::Reuse(2));
+        assert_eq!(opening_of(&file, &profiles), Opening::Reuse(2));
+    }
+
+    /// The driver opens any of these in memory, so none is a file to match a
+    /// path against.
+    #[test]
+    fn a_duckdb_in_memory_however_spelled_names_no_file() {
+        for path in ["", ":memory:", " :memory: "] {
+            assert_eq!(
+                ConnectionConfig::duckdb(path.to_string(), 0).file(),
+                None,
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
     fn a_missing_file_or_a_directory_is_refused() {
         let dir = scratch("refuse");
         assert_eq!(
-            opening(&dir.join("gone.db"), []),
+            opening_of(&dir.join("gone.db"), &[]),
             Opening::Refuse("gone.db is not a database file DBDelve can open.".to_string())
         );
-        assert!(matches!(opening(&dir, []), Opening::Refuse(_)));
+        assert!(matches!(opening_of(&dir, &[]), Opening::Refuse(_)));
     }
 
     #[test]

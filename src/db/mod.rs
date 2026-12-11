@@ -1958,7 +1958,7 @@ impl ConnectionConfig {
     pub fn file(&self) -> Option<&str> {
         match self {
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => Some(path),
-            Self::DuckDb { path, .. } if path != DUCKDB_IN_MEMORY => Some(path),
+            Self::DuckDb { path, .. } if !duckdb::is_in_memory(path) => Some(path),
             _ => None,
         }
     }
