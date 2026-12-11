@@ -4620,6 +4620,11 @@ pub(crate) enum ObjectBody {
         /// that pages by key writes the key's `ORDER BY` into the first, which
         /// the headers must not show as a sort the user chose.
         sent_from: Option<(String, String)>,
+        /// Delimiter-grouped folder tree state for key-value results.
+        key_tree: crate::key_tree::KeyTreeState,
+        /// Inline delimiter input for the key tree toolbar, present when the
+        /// engine supports key tree grouping.
+        key_delimiter_input: Option<Entity<InputState>>,
     },
     /// A relation's definition, opened only when asked for. It runs no query:
     /// the structure is all it loads.

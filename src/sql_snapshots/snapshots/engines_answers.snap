@@ -16,6 +16,7 @@ source: src/sql_snapshots.rs
 [postgres] skips_duplicates => |true|
 [postgres] takes_new_fields => |false|
 [postgres] opened_column => |None|
+[postgres] groups_keys_as_tree => |false|
 [postgres] sorts_on_server => |true|
 [postgres] pages => |true|
 [postgres] pages_by_key => |false|
@@ -172,6 +173,7 @@ source: src/sql_snapshots.rs
 [mysql] skips_duplicates => |true|
 [mysql] takes_new_fields => |false|
 [mysql] opened_column => |None|
+[mysql] groups_keys_as_tree => |false|
 [mysql] sorts_on_server => |true|
 [mysql] pages => |true|
 [mysql] pages_by_key => |false|
@@ -328,6 +330,7 @@ source: src/sql_snapshots.rs
 [mariadb] skips_duplicates => |true|
 [mariadb] takes_new_fields => |false|
 [mariadb] opened_column => |None|
+[mariadb] groups_keys_as_tree => |false|
 [mariadb] sorts_on_server => |true|
 [mariadb] pages => |true|
 [mariadb] pages_by_key => |false|
@@ -484,6 +487,7 @@ source: src/sql_snapshots.rs
 [sqlite] skips_duplicates => |true|
 [sqlite] takes_new_fields => |false|
 [sqlite] opened_column => |None|
+[sqlite] groups_keys_as_tree => |false|
 [sqlite] sorts_on_server => |true|
 [sqlite] pages => |true|
 [sqlite] pages_by_key => |false|
@@ -640,6 +644,7 @@ source: src/sql_snapshots.rs
 [turso] skips_duplicates => |true|
 [turso] takes_new_fields => |false|
 [turso] opened_column => |None|
+[turso] groups_keys_as_tree => |false|
 [turso] sorts_on_server => |true|
 [turso] pages => |true|
 [turso] pages_by_key => |false|
@@ -796,6 +801,7 @@ source: src/sql_snapshots.rs
 [duckdb] skips_duplicates => |true|
 [duckdb] takes_new_fields => |false|
 [duckdb] opened_column => |None|
+[duckdb] groups_keys_as_tree => |false|
 [duckdb] sorts_on_server => |true|
 [duckdb] pages => |true|
 [duckdb] pages_by_key => |false|
@@ -952,6 +958,7 @@ source: src/sql_snapshots.rs
 [snowflake] skips_duplicates => |false|
 [snowflake] takes_new_fields => |false|
 [snowflake] opened_column => |None|
+[snowflake] groups_keys_as_tree => |false|
 [snowflake] sorts_on_server => |true|
 [snowflake] pages => |true|
 [snowflake] pages_by_key => |false|
@@ -1108,6 +1115,7 @@ source: src/sql_snapshots.rs
 [clickhouse] skips_duplicates => |false|
 [clickhouse] takes_new_fields => |false|
 [clickhouse] opened_column => |None|
+[clickhouse] groups_keys_as_tree => |false|
 [clickhouse] sorts_on_server => |true|
 [clickhouse] pages => |true|
 [clickhouse] pages_by_key => |true|
@@ -1264,6 +1272,7 @@ source: src/sql_snapshots.rs
 [mssql] skips_duplicates => |false|
 [mssql] takes_new_fields => |false|
 [mssql] opened_column => |None|
+[mssql] groups_keys_as_tree => |false|
 [mssql] sorts_on_server => |true|
 [mssql] pages => |true|
 [mssql] pages_by_key => |true|
@@ -1420,6 +1429,7 @@ source: src/sql_snapshots.rs
 [mongodb] skips_duplicates => |false|
 [mongodb] takes_new_fields => |true|
 [mongodb] opened_column => |None|
+[mongodb] groups_keys_as_tree => |false|
 [mongodb] sorts_on_server => |true|
 [mongodb] pages => |true|
 [mongodb] pages_by_key => |false|
@@ -1576,6 +1586,7 @@ source: src/sql_snapshots.rs
 [redis] skips_duplicates => |false|
 [redis] takes_new_fields => |false|
 [redis] opened_column => |Some("key")|
+[redis] groups_keys_as_tree => |true|
 [redis] sorts_on_server => |false|
 [redis] pages => |false|
 [redis] pages_by_key => |false|
@@ -1732,6 +1743,7 @@ source: src/sql_snapshots.rs
 [generic] skips_duplicates => |false|
 [generic] takes_new_fields => |false|
 [generic] opened_column => |None|
+[generic] groups_keys_as_tree => |false|
 [generic] sorts_on_server => |true|
 [generic] pages => |true|
 [generic] pages_by_key => |false|

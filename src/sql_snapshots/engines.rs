@@ -121,6 +121,12 @@ fn engine_answers_per_engine() {
         answer(
             &mut out,
             engine,
+            "groups_keys_as_tree",
+            engine.groups_keys_as_tree(),
+        );
+        answer(
+            &mut out,
+            engine,
             "sorts_on_server",
             engine.sorts_on_server(),
         );

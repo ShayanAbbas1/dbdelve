@@ -203,6 +203,26 @@ impl Workspace {
                     .into_iter()
                     .map(|bar| filter_row(engine, id, bar, completions.clone(), window, cx))
                     .collect();
+                let delimiter = crate::key_tree::DEFAULT_DELIMITER.to_string();
+                let key_delimiter_input = engine.groups_keys_as_tree().then(|| {
+                    let input = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx);
+                        state.set_value(&delimiter, window, cx);
+                        state
+                    });
+                    cx.subscribe_in(
+                        &input,
+                        window,
+                        move |workspace, entity, event: &InputEvent, _window, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let value = entity.read(cx).value().to_string();
+                                workspace.set_key_tree_delimiter(id, value, cx);
+                            }
+                        },
+                    )
+                    .detach();
+                    input
+                });
                 ObjectBody::Relation {
                     structure: StructureState::Loading,
                     results: result_grid::new_grid(window, cx),
@@ -223,6 +243,8 @@ impl Workspace {
                     row_panel_split: cx.new(|_| ResizableState::default()),
                     count: RowCount::Unasked,
                     sent_from: None,
+                    key_tree: crate::key_tree::KeyTreeState::new(delimiter),
+                    key_delimiter_input,
                 }
             }
         };
@@ -1745,6 +1767,201 @@ impl Workspace {
         if let Some(id) = self.open_object(opened, database, window, cx) {
             self.activate_tab(Tab::Object(id), window, cx);
             self.remember_profiles(cx);
+        }
+    }
+
+    pub(crate) fn toggle_key_tree(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !self.engine().groups_keys_as_tree() {
+            return;
+        }
+        let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) else {
+            return;
+        };
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile.session.objects.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if let ObjectBody::Relation { key_tree, .. } = &mut tab.body {
+            key_tree.enabled = enabled;
+        }
+        if enabled {
+            self.sync_key_tree(id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_key_tree_delimiter(
+        &mut self,
+        tab_id: u64,
+        delimiter: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        if let ObjectBody::Relation { key_tree, .. } = &mut tab.body {
+            key_tree.set_delimiter(delimiter);
+        }
+        self.sync_key_tree(tab_id, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_key_tree(&mut self, tab_id: u64, cx: &App) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let (id, generation) = (profile.id.clone(), profile.generation);
+        self.sync_key_tree_on(&id, generation, tab_id, cx);
+    }
+
+    /// Rebuild `tab_id`'s folder tree from the rows its grid now holds, on the
+    /// profile the tab belongs to: a result can land on a connection that is
+    /// not in front, and a filter, a clear or a refresh must not leave the
+    /// previous rows' folders on screen.
+    pub(crate) fn sync_key_tree_on(
+        &mut self,
+        profile_id: &str,
+        generation: u64,
+        tab_id: u64,
+        cx: &App,
+    ) {
+        let Some(profile) = self.issued_to(profile_id, generation) else {
+            return;
+        };
+        let Some(key_col_name) = profile.config.engine().opened_column() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        let ObjectBody::Relation {
+            key_tree, results, ..
+        } = &mut tab.body
+        else {
+            return;
+        };
+        if !key_tree.enabled {
+            return;
+        }
+        let grid = results.read(cx).delegate();
+        let rows_id = grid.rows_id();
+        // No key column is no keys: an empty result still clears the folders
+        // the previous one drew.
+        let keys: Vec<(usize, &str)> = grid
+            .column_named(key_col_name)
+            .map(|key_col| {
+                (0..grid.fetched_rows())
+                    .filter_map(|row| grid.cell(row, key_col).map(|key| (row, key)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        key_tree.sync(rows_id, || keys);
+    }
+
+    pub(crate) fn toggle_key_tree_folder(
+        &mut self,
+        tab_id: u64,
+        prefix: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        if let ObjectBody::Relation { key_tree, .. } = &mut tab.body {
+            key_tree.toggle_folder(&prefix);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_key_tree_row(
+        &mut self,
+        tab_id: u64,
+        node_index: usize,
+        row_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        if let ObjectBody::Relation {
+            key_tree, results, ..
+        } = &mut tab.body
+        {
+            key_tree.selected_node = Some(node_index);
+            if let Some(row) = row_index {
+                results.update(cx, |table, cx| {
+                    table.set_selected_row(row, cx);
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_key_tree_row(
+        &mut self,
+        tab_id: u64,
+        row_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine();
+        if engine.opened_column().is_none() {
+            return;
+        }
+        let rows = self
+            .settings
+            .row_limit
+            .unwrap_or(explorer::PREVIEW_ROW_LIMIT);
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let ObjectBody::Relation { results, .. } = &tab.body else {
+            return;
+        };
+        let binding = profile.binding_of(profile.session.active);
+        let opened = {
+            let grid = results.read(cx).delegate();
+            explorer::open_row_sql(engine, rows, |column| {
+                grid.cell(row_index, grid.column_named(column)?)
+            })
+        };
+        match opened {
+            Some(statement) => self.run_in_new_query(statement, binding, rows, window, cx),
+            None => self.note("There is no read for this row's type.".into(), cx),
         }
     }
 
