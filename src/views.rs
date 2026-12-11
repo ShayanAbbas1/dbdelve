@@ -31,6 +31,7 @@ use gpui_component::{
     },
     menu::DropdownMenu,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    scroll::Scrollbar,
     spinner::Spinner,
     table::{DataTable, TableDelegate, TableState},
     tooltip::Tooltip,
@@ -4259,6 +4260,7 @@ fn render_key_tree(
                 });
             }
         })
+        .relative()
         .bg(t.data_glass())
         .rounded_bl(bottom_corners.bottom_left)
         .rounded_br(bottom_corners.bottom_right)
@@ -4436,7 +4438,20 @@ fn render_key_tree(
             // The tab's own handle, so leaving it and coming back finds the
             // list where it was left.
             .track_scroll(&scroll)
-            .size_full(),
+            .size_full()
+            // Flat draws a bar over its rows; without one a tree taller than
+            // the pane said nothing about the keys below. Its gutter is
+            // reserved so the labels do not sit under the bar.
+            .pr(Scrollbar::width()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(Scrollbar::width())
+                .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
         )
         .into_any_element()
 }
