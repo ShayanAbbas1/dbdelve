@@ -45,6 +45,10 @@ pub(crate) enum KeyNode {
         segment: String,
         /// Index into `QueryResult::rows` to read key, type, ttl, value in O(1).
         row_index: usize,
+        /// The key's type, when the result named one: a chain of folders is
+        /// only merged when every leaf under it shares this. `None` means the
+        /// result named no type, and those leaves count as one kind.
+        type_name: Option<Arc<str>>,
     },
 }
 
@@ -61,24 +65,36 @@ pub(crate) struct KeyTree {
 }
 
 impl KeyTree {
-    /// Build a prefix tree from `(row_index, key)` pairs using `delimiter`.
+    /// Build a prefix tree from `(row_index, key, type)` triples using
+    /// `delimiter`, then fold every unbranched chain of folders whose leaves
+    /// share a type into a single folder (see [`Self::compressed`]).
     ///
     /// An empty `delimiter` produces a flat root-level list of keys.
-    pub(crate) fn build<'a>(keys: impl Iterator<Item = (usize, &'a str)>, delimiter: &str) -> Self {
+    pub(crate) fn build<'a>(
+        keys: impl Iterator<Item = (usize, &'a str, Option<&'a str>)>,
+        delimiter: &str,
+    ) -> Self {
         let mut nodes = vec![KeyNode::Folder {
             prefix: String::new(),
             segment: String::new(),
             key_count: 0,
             children: Vec::new(),
         }];
+        // One `Arc` per distinct type, so the string is held once rather than
+        // once per row.
+        let mut types: HashMap<&'a str, Arc<str>> = HashMap::new();
+        let mut intern = |name: Option<&'a str>| {
+            name.map(|name| types.entry(name).or_insert_with(|| Arc::from(name)).clone())
+        };
 
         if delimiter.is_empty() {
             let mut root_children = Vec::new();
-            for (row_index, key) in keys {
+            for (row_index, key, type_name) in keys {
                 let idx = nodes.len();
                 nodes.push(KeyNode::Key {
                     segment: key.to_string(),
                     row_index,
+                    type_name: intern(type_name),
                 });
                 root_children.push(idx);
             }
@@ -99,7 +115,7 @@ impl KeyTree {
         // Maps (parent_node_index, segment) -> folder_node_index for O(1) lookup.
         let mut folders: HashMap<(usize, &str), usize> = HashMap::new();
 
-        for (row_index, key) in keys {
+        for (row_index, key, type_name) in keys {
             let segments: Vec<&str> = key.split(delimiter).collect();
             let folders_in_path = segments.len().saturating_sub(1);
             let split_at = folders_in_path.min(MAX_FOLDER_DEPTH);
@@ -141,6 +157,7 @@ impl KeyTree {
             nodes.push(KeyNode::Key {
                 segment: leaf.to_string(),
                 row_index,
+                type_name: intern(type_name),
             });
             if let KeyNode::Folder { children, .. } = &mut nodes[parent] {
                 children.push(idx);
@@ -149,7 +166,7 @@ impl KeyTree {
 
         let mut tree = Self { nodes };
         tree.finalize(0);
-        tree
+        tree.compressed(delimiter)
     }
 
     fn finalize(&mut self, node_idx: usize) -> usize {
@@ -190,6 +207,129 @@ impl KeyTree {
 
     pub(crate) fn node(&self, index: usize) -> Option<&KeyNode> {
         self.nodes.get(index)
+    }
+
+    /// A copy with each unbranched chain of folders folded into one node: root,
+    /// `a`, `b`, `c` with only leaves under `c` becomes root and one `a:b:c`
+    /// folder to open instead of three. The fold stops at a branch (a folder
+    /// with several children, a key among them) or where the leaves under the
+    /// chain do not all share a type, which are then left as built. Prefixes,
+    /// which identify a folder in `expanded`, are the deepest one's, so a fold
+    /// never changes what a toggle means for the leaves.
+    fn compressed(&self, delimiter: &str) -> Self {
+        let mut nodes = vec![KeyNode::Folder {
+            prefix: String::new(),
+            segment: String::new(),
+            key_count: 0,
+            children: Vec::new(),
+        }];
+        let root_children = self.copy_compressed(0, &mut nodes, delimiter);
+        if let KeyNode::Folder { children, .. } = &mut nodes[0] {
+            *children = root_children;
+        }
+        let mut tree = Self { nodes };
+        tree.finalize(0);
+        tree
+    }
+
+    /// Copy `folder`'s children into `out`, folding each folder child's
+    /// unbranched chain, and return their indices in `out`.
+    fn copy_compressed(
+        &self,
+        folder: usize,
+        out: &mut Vec<KeyNode>,
+        delimiter: &str,
+    ) -> Vec<usize> {
+        let Some(KeyNode::Folder { children, .. }) = self.nodes.get(folder) else {
+            return Vec::new();
+        };
+        let children = children.clone();
+        let mut copied = Vec::with_capacity(children.len());
+        for child in children {
+            match &self.nodes[child] {
+                KeyNode::Key {
+                    segment,
+                    row_index,
+                    type_name,
+                } => {
+                    copied.push(out.len());
+                    out.push(KeyNode::Key {
+                        segment: segment.clone(),
+                        row_index: *row_index,
+                        type_name: type_name.clone(),
+                    });
+                }
+                KeyNode::Folder {
+                    prefix, segment, ..
+                } => {
+                    let mut deepest = child;
+                    let mut label = segment.clone();
+                    let mut prefix = prefix.clone();
+                    // Fold while the chain stays one folder deep and every
+                    // leaf below it is the same kind.
+                    if self.homogeneous(child) {
+                        while let Some(next) = self.only_folder_child(deepest) {
+                            let KeyNode::Folder {
+                                prefix: next_prefix,
+                                segment: next_segment,
+                                ..
+                            } = &self.nodes[next]
+                            else {
+                                break;
+                            };
+                            label.push_str(delimiter);
+                            label.push_str(next_segment);
+                            prefix = next_prefix.clone();
+                            deepest = next;
+                        }
+                    }
+                    let nested = self.copy_compressed(deepest, out, delimiter);
+                    let idx = out.len();
+                    out.push(KeyNode::Folder {
+                        prefix,
+                        segment: label,
+                        key_count: 0,
+                        children: nested,
+                    });
+                    copied.push(idx);
+                }
+            }
+        }
+        copied
+    }
+
+    /// The only child of `folder`, when it is a folder: a chain to fold.
+    fn only_folder_child(&self, folder: usize) -> Option<usize> {
+        let KeyNode::Folder { children, .. } = self.nodes.get(folder)? else {
+            return None;
+        };
+        match children.as_slice() {
+            [only] if matches!(self.nodes.get(*only), Some(KeyNode::Folder { .. })) => Some(*only),
+            _ => None,
+        }
+    }
+
+    /// Whether every leaf under `node` names the same type, or none does.
+    fn homogeneous(&self, node: usize) -> bool {
+        fn walk(nodes: &[KeyNode], node: usize) -> Option<Option<Arc<str>>> {
+            match &nodes[node] {
+                KeyNode::Key { type_name, .. } => Some(type_name.clone()),
+                KeyNode::Folder { children, .. } => {
+                    let mut common: Option<Option<Arc<str>>> = None;
+                    for &child in children {
+                        let found = walk(nodes, child)?;
+                        if let Some(existing) = &common
+                            && *existing != found
+                        {
+                            return None;
+                        }
+                        common = Some(found);
+                    }
+                    Some(common.unwrap_or(None))
+                }
+            }
+        }
+        walk(&self.nodes, node).is_some()
     }
 
     /// Flatten visible rows according to `expanded` folder prefixes.
@@ -262,7 +402,15 @@ impl KeyTreeState {
 
     /// Ensure `tree` and `visible` are up to date for `(rows_id, delimiter)`.
     /// Rebuilds only when `rows_id` or `delimiter` changed.
-    pub(crate) fn sync<'a>(&mut self, rows_id: u64, keys: impl FnOnce() -> Vec<(usize, &'a str)>) {
+    ///
+    /// `keys` yields `(row, key, type)`: the type is what lets an unbranched
+    /// chain of folders fold into one, and is `None` where the result names
+    /// none.
+    pub(crate) fn sync<'a>(
+        &mut self,
+        rows_id: u64,
+        keys: impl FnOnce() -> Vec<(usize, &'a str, Option<&'a str>)>,
+    ) {
         if self.tree.is_some() && self.rows_id == rows_id && self.built_delimiter == self.delimiter
         {
             return;
@@ -298,7 +446,22 @@ mod tests {
     use super::*;
 
     fn build_from(keys: &[&str], delimiter: &str) -> KeyTree {
-        KeyTree::build(keys.iter().copied().enumerate(), delimiter)
+        KeyTree::build(
+            keys.iter()
+                .copied()
+                .enumerate()
+                .map(|(row, key)| (row, key, None)),
+            delimiter,
+        )
+    }
+
+    fn build_typed(keys: &[(&str, &str)], delimiter: &str) -> KeyTree {
+        KeyTree::build(
+            keys.iter()
+                .enumerate()
+                .map(|(row, (key, kind))| (row, *key, Some(*kind))),
+            delimiter,
+        )
     }
 
     #[test]
@@ -398,12 +561,17 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(segments, vec!["", "é", "x", "é", "x"]);
+        // The leading empty folder folded with `é` into one `:é` label.
+        assert_eq!(segments, vec![":é", "x", "é", "x"]);
     }
 
     #[test]
     fn keys_deeper_than_the_cap_keep_their_tail_as_one_leaf() {
         let deep: String = (0..40)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let expected_head: String = (0..MAX_FOLDER_DEPTH)
             .map(|i| format!("s{i}"))
             .collect::<Vec<_>>()
             .join(":");
@@ -413,12 +581,18 @@ mod tests {
             .join(":");
         let tree = build_from(&[deep.as_str()], ":");
 
-        let folders = tree
+        // The capped chain folds into a single folder, its label the first
+        // `MAX_FOLDER_DEPTH` segments and no deeper.
+        let folders: Vec<&KeyNode> = tree
             .nodes
             .iter()
             .filter(|node| matches!(node, KeyNode::Folder { prefix, .. } if !prefix.is_empty()))
-            .count();
-        assert_eq!(folders, MAX_FOLDER_DEPTH);
+            .collect();
+        assert_eq!(folders.len(), 1);
+        assert!(matches!(
+            folders[0],
+            KeyNode::Folder { segment, .. } if segment == &expected_head
+        ));
 
         let expanded: HashSet<String> = tree
             .nodes
@@ -435,6 +609,7 @@ mod tests {
                 KeyNode::Key {
                     segment,
                     row_index: 0,
+                    ..
                 } => Some(segment.as_str()),
                 _ => None,
             })
@@ -462,6 +637,7 @@ mod tests {
             Some(KeyNode::Key {
                 segment,
                 row_index: 0,
+                ..
             }) if segment == "user"
         ));
 
@@ -475,7 +651,13 @@ mod tests {
         let keys: Vec<String> = (0..10_000)
             .map(|i| format!("ns{}:group{}:item:{i}", i % 10, i % 100))
             .collect();
-        let tree = KeyTree::build(keys.iter().map(String::as_str).enumerate(), ":");
+        let tree = KeyTree::build(
+            keys.iter()
+                .map(String::as_str)
+                .enumerate()
+                .map(|(row, key)| (row, key, None)),
+            ":",
+        );
         let mut expanded = HashSet::new();
         expanded.insert("ns0".to_string());
         let visible = tree.flatten(&expanded);
@@ -504,11 +686,11 @@ mod tests {
         let mut state = KeyTreeState::new(DEFAULT_DELIMITER.to_string());
         state.enabled = true;
         let all = [
-            (0, "app:db:one"),
-            (1, "app:db:two"),
-            (2, "app:cache"),
-            (3, "bin:item"),
-            (4, "plain_key"),
+            (0, "app:db:one", None),
+            (1, "app:db:two", None),
+            (2, "app:cache", None),
+            (3, "bin:item", None),
+            (4, "plain_key", None),
         ];
         state.sync(1, || all.to_vec());
         state.toggle_folder("app");
@@ -517,20 +699,18 @@ mod tests {
 
         // What a `MATCH app:db:one` filter lands: a new grid, so a new
         // `rows_id`, and only the matching key.
-        state.sync(2, || vec![(0, "app:db:one")]);
+        state.sync(2, || vec![(0, "app:db:one", None)]);
 
         assert_eq!(state.rows_id, 2);
         assert_eq!(state.delimiter, DEFAULT_DELIMITER);
         assert!(state.expanded.contains("app"));
         assert!(state.expanded.contains("app:db"));
+        // The remaining key folds its unbranched chain into one `app:db`
+        // folder, still expanded.
         let rows: Vec<(String, Option<usize>)> = labels(&state);
         assert_eq!(
             rows,
-            vec![
-                ("app".to_string(), Some(1)),
-                ("db".to_string(), Some(1)),
-                ("one".to_string(), None),
-            ]
+            vec![("app:db".to_string(), Some(1)), ("one".to_string(), None),]
         );
         assert!(!rows.iter().any(|(label, _)| label == "bin"));
         assert!(!rows.iter().any(|(label, _)| label == "plain_key"));
@@ -540,7 +720,7 @@ mod tests {
     fn sync_rebuilds_with_the_active_delimiter() {
         let mut state = KeyTreeState::new("/".to_string());
         state.enabled = true;
-        state.sync(1, || vec![(0, "a/b/c"), (1, "a/d")]);
+        state.sync(1, || vec![(0, "a/b/c", None), (1, "a/d", None)]);
         state.toggle_folder("a");
         assert_eq!(
             labels(&state),
@@ -553,12 +733,97 @@ mod tests {
 
         // A `key = a/d` filter: same delimiter, expanded folder kept, and the
         // counts follow the one key left.
-        state.sync(2, || vec![(0, "a/d")]);
+        state.sync(2, || vec![(0, "a/d", None)]);
         assert_eq!(state.delimiter, "/");
         assert!(state.expanded.contains("a"));
         assert_eq!(
             labels(&state),
             vec![("a".to_string(), Some(1)), ("d".to_string(), None)]
         );
+    }
+
+    #[test]
+    fn unbranched_same_type_chain_folds_into_one_folder() {
+        let tree = build_typed(&[("app:db:one", "string"), ("app:db:two", "string")], ":");
+        // Nothing to open: the chain is one folder, so each leaf appears as
+        // soon as it is expanded rather than after two folders.
+        let collapsed = tree.flatten(&HashSet::new());
+        assert_eq!(collapsed.len(), 1);
+        let Some(KeyNode::Folder {
+            prefix,
+            segment,
+            key_count,
+            ..
+        }) = tree.node(collapsed[0].node_index)
+        else {
+            panic!("the chain should fold into a folder");
+        };
+        assert_eq!(segment, "app:db");
+        assert_eq!(prefix, "app:db");
+        assert_eq!(*key_count, 2);
+
+        let mut expanded = HashSet::new();
+        expanded.insert(prefix.clone());
+        let leaves: Vec<(&str, usize)> = tree
+            .flatten(&expanded)
+            .iter()
+            .filter_map(|row| match tree.node(row.node_index)? {
+                KeyNode::Key {
+                    segment, row_index, ..
+                } => Some((segment.as_str(), *row_index)),
+                KeyNode::Folder { .. } => None,
+            })
+            .collect();
+        // Row indices survive the fold, so the grid and the panel stay in step.
+        assert_eq!(leaves, vec![("one", 0), ("two", 1)]);
+    }
+
+    #[test]
+    fn a_chain_of_mixed_types_is_left_as_built() {
+        let tree = build_typed(&[("app:db:one", "string"), ("app:db:two", "hash")], ":");
+        let collapsed = tree.flatten(&HashSet::new());
+        assert_eq!(collapsed.len(), 1);
+        // Not folded past the first folder: the group's leaves differ in type.
+        assert!(matches!(
+            tree.node(collapsed[0].node_index),
+            Some(KeyNode::Folder { segment, .. }) if segment == "app"
+        ));
+
+        let mut expanded = HashSet::new();
+        expanded.insert("app".to_string());
+        let next: Vec<&str> = tree
+            .flatten(&expanded)
+            .iter()
+            .filter_map(|row| match tree.node(row.node_index)? {
+                KeyNode::Folder { segment, .. } => Some(segment.as_str()),
+                KeyNode::Key { .. } => None,
+            })
+            .collect();
+        assert_eq!(next, vec!["app", "db"]);
+    }
+
+    #[test]
+    fn a_branch_stops_the_fold() {
+        let tree = build_typed(&[("app:db:one", "string"), ("app:cache:x", "string")], ":");
+        // `app` has two subfolders, so it is not folded away; each child is a
+        // folder holding only a leaf, so neither folds either.
+        let collapsed = tree.flatten(&HashSet::new());
+        assert_eq!(collapsed.len(), 1);
+        assert!(matches!(
+            tree.node(collapsed[0].node_index),
+            Some(KeyNode::Folder { segment, .. }) if segment == "app"
+        ));
+
+        let mut expanded = HashSet::new();
+        expanded.insert("app".to_string());
+        let folders: Vec<&str> = tree
+            .flatten(&expanded)
+            .iter()
+            .filter_map(|row| match tree.node(row.node_index)? {
+                KeyNode::Folder { segment, .. } => Some(segment.as_str()),
+                KeyNode::Key { .. } => None,
+            })
+            .collect();
+        assert_eq!(folders, vec!["app", "cache", "db"]);
     }
 }

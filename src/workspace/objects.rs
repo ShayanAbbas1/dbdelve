@@ -1861,12 +1861,18 @@ impl Workspace {
         let grid = results.read(cx).delegate();
         let rows_id = grid.rows_id();
         // No key column is no keys: an empty result still clears the folders
-        // the previous one drew.
-        let keys: Vec<(usize, &str)> = grid
+        // the previous one drew. The type (when the result carries one) lets
+        // an unbranched chain of folders fold into a single node.
+        let type_col = grid.column_named("type");
+        let keys: Vec<(usize, &str, Option<&str>)> = grid
             .column_named(key_col_name)
             .map(|key_col| {
                 (0..grid.fetched_rows())
-                    .filter_map(|row| grid.cell(row, key_col).map(|key| (row, key)))
+                    .filter_map(|row| {
+                        let key = grid.cell(row, key_col)?;
+                        let type_name = type_col.and_then(|col| grid.cell(row, col));
+                        Some((row, key, type_name))
+                    })
                     .collect()
             })
             .unwrap_or_default();

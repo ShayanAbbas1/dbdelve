@@ -4306,7 +4306,9 @@ fn render_key_tree(
                                         )
                                         .into_any_element()
                                 }
-                                Some(crate::key_tree::KeyNode::Key { segment, row_index }) => {
+                                Some(crate::key_tree::KeyNode::Key {
+                                    segment, row_index, ..
+                                }) => {
                                     let row_index = *row_index;
                                     let is_selected = selected_row == Some(row_index);
                                     let placeholder = segment.is_empty();
