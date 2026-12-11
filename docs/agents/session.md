@@ -1507,9 +1507,9 @@ one waiting on a column ignores whatever is typed into it.
 ## Opening a database file from the desktop
 
 A SQLite or DuckDB file handed over by the desktop (a double-click, Open With,
-a path on the command line, or Finder sending one on macOS) connects at once
-(`workspace::launch`). Each path is decided by `launch::opening` and nowhere
-else:
+a path on the command line, Finder sending one on macOS, or one dropped on the
+window) connects at once (`workspace::launch`). Each path is decided by
+`launch::opening` and nowhere else:
 
 - **A saved profile on the same file is reused**, matched by canonical path
   (`sql_file::canonical`, with `~/` expanded), whatever its engine. It keeps
@@ -1523,6 +1523,11 @@ else:
   can open." and makes no profile: a missing file, a directory, or a file of
   any other kind. A file that is a database and then fails to open is a
   connection failure, shown as any other is.
+
+A drop is sorted by extension alone (`launch::named_as_database`), since it is
+sorted on the window's thread: a dropped database without one of the
+extensions goes to the data files and is refused there. The databases are
+opened before the drop's SQL and data files, which then open in front of them.
 
 Several paths at once are each found or made, and the last comes to the front.
 At launch it replaces the profile the last session was left on, after the

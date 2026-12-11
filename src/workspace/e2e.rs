@@ -18715,6 +18715,65 @@ fn front_file(
     })
 }
 
+#[gpui::test]
+fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_it(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let drop_on = |cx: &mut VisualTestContext, path: &std::path::Path| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_files(vec![path.to_path_buf()], window, cx)
+                });
+            });
+            settle(cx);
+        };
+        let front = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().expect("a profile in front");
+                (
+                    profile.config.file().map(str::to_string),
+                    profile.mode,
+                    workspace.profiles.len(),
+                )
+            })
+        };
+
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "a new file gets a Read-only profile of its own, in front"
+        );
+
+        let e2e = store::dbdelve_directory()
+            .expect("the data directory")
+            .join("e2e.db");
+        drop_on(cx, &e2e);
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "dropping either file again brings its profile back rather than making one"
+        );
+        quit(workspace, cx);
+    });
+}
+
 fn front_dirty(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
     query_tab(workspace, cx, |tab, _, _| tab.dirty)
 }

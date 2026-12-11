@@ -10,6 +10,9 @@
 //! A SQL file is the other kind: it opens in a query tab bound to it on the
 //! connection in front, as the user's buffer, runs only when they run it, and
 //! is written only when they save it.
+//!
+//! A database file dropped on the window is neither: it connects, as one the
+//! desktop hands over does (`launch.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -90,7 +93,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (sql, data) = paths.into_iter().partition(|path| is_sql_file(path));
+        let (databases, files): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| super::launch::named_as_database(path));
+        // First, so the files below open in a tab of the database brought
+        // to the front rather than behind it.
+        if !databases.is_empty() {
+            self.open_database_files(databases, window, cx);
+        }
+        let (sql, data) = files.into_iter().partition(|path| is_sql_file(path));
         self.open_sql_files(sql, data, window, cx);
     }
 
