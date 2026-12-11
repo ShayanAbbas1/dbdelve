@@ -34440,6 +34440,21 @@ fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
             "the inspector shows the key the ring is on"
         );
 
+        // Flat and back to Tree: the ring is dropped so it follows the grid's
+        // selection (row 2, left by the tree) rather than a stale position.
+        workspace.update(cx, |workspace, cx| workspace.toggle_key_tree(false, cx));
+        settle(cx);
+        workspace.update(cx, |workspace, cx| workspace.toggle_key_tree(true, cx));
+        settle(cx);
+        assert_eq!(state(cx).1, None, "the ring follows the grid again");
+        assert_eq!(selected(cx), Some(2), "the selection is kept");
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(3), "the first arrow starts from the key");
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2));
+
         // A result the tree was not rebuilt from names other rows: the arrow
         // does nothing rather than selecting by an index that moved.
         let (_, _, grid) = state(cx);

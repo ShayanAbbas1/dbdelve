@@ -1785,6 +1785,12 @@ impl Workspace {
         };
         if let ObjectBody::Relation { key_tree, .. } = &mut tab.body {
             key_tree.enabled = enabled;
+            // Back in Tree, the ring follows the grid's current selection
+            // rather than a row position left over from the last visit, which
+            // the selection may have moved past while Flat was showing.
+            if enabled {
+                key_tree.cursor = None;
+            }
         }
         if enabled {
             self.sync_key_tree(id, cx);
