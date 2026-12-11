@@ -1,7 +1,7 @@
 //! Database files handed to DBDelve by the desktop: a file manager's
-//! double-click or Open With, a path on the command line, or Finder sending
-//! one to the app on macOS. Each connects at once, in a profile of its own
-//! that the next launch on the same file finds again.
+//! double-click or Open With, a path on the command line, Finder sending one
+//! to the app on macOS, or one dropped on the window. Each connects at once,
+//! in a profile of its own that the next time on the same file finds again.
 //!
 //! ponytail: every launch on Linux and Windows is a new process with a window
 //! of its own, even when DBDelve is already open. Handing the paths to the
@@ -65,12 +65,7 @@ pub(crate) fn opening<'a>(
     if let Some(index) = saved {
         return Opening::Reuse(index);
     }
-    let engine = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .and_then(Engine::from_extension)
-        .or_else(|| starts_as_sqlite(path).then_some(Engine::Sqlite));
-    match engine {
+    match engine_by_extension(path).or_else(|| starts_as_sqlite(path).then_some(Engine::Sqlite)) {
         Some(Engine::Sqlite) => Opening::Create(ConnectionConfig::Sqlite {
             path: spelled.to_string(),
             statement_timeout: 0,
@@ -78,6 +73,19 @@ pub(crate) fn opening<'a>(
         Some(Engine::DuckDb) => Opening::Create(ConnectionConfig::duckdb(spelled.to_string(), 0)),
         _ => refused(),
     }
+}
+
+fn engine_by_extension(path: &Path) -> Option<Engine> {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(Engine::from_extension)
+}
+
+/// Whether a dropped file is a database to connect to rather than a data
+/// file to read. By its extension alone: the drop is sorted on the window's
+/// thread, which must not wait on a read from a mount that has stalled.
+pub(crate) fn named_as_database(path: &Path) -> bool {
+    engine_by_extension(path).is_some()
 }
 
 fn starts_as_sqlite(path: &Path) -> bool {
