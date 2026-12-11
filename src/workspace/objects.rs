@@ -2005,6 +2005,11 @@ impl Workspace {
             None => len - 1,
         };
         key_tree.cursor = Some(next);
+        // The row the ring landed on is not necessarily the one on screen:
+        // a tree taller than the pane would otherwise step past its edge.
+        key_tree
+            .scroll
+            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
         let selected = key_tree
             .tree
             .as_ref()
