@@ -1,0 +1,338 @@
+//! Database files handed to DBDelve by the desktop: a file manager's
+//! double-click or Open With, a path on the command line, or Finder sending
+//! one to the app on macOS. Each connects at once, in a profile of its own
+//! that the next launch on the same file finds again.
+//!
+//! ponytail: every launch on Linux and Windows is a new process with a window
+//! of its own, even when DBDelve is already open. Handing the paths to the
+//! running instance instead needs a single-instance lock and a channel to it,
+//! and the paths would then come in through
+//! [`Workspace::open_database_files`] as macOS's already do.
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::{AnyWindowHandle, AsyncApp, WeakEntity};
+
+use super::*;
+use crate::connection_form::{default_profile_name, starting_mode};
+use crate::sql_file::canonical;
+
+/// What one path handed over at launch comes to.
+// One per path, decided and spent at once: boxing saves nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Opening {
+    /// The saved profile at this index already opens the file.
+    Reuse(usize),
+    /// A profile to make for it.
+    Create(ConnectionConfig),
+    Refuse(String),
+}
+
+/// What every SQLite database starts with, which is how a file named without
+/// one of the extensions is still known for one: the desktop's own type
+/// detection reads the same bytes, and hands such a file over as SQLite.
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// What `path` comes to against the configs of the saved profiles, in their
+/// order. A profile is the file's when both name the same file once links and
+/// spellings are resolved, whatever its engine, so a profile the user set up
+/// by hand keeps its own settings and mode.
+pub(crate) fn opening<'a>(
+    path: &Path,
+    profiles: impl IntoIterator<Item = &'a ConnectionConfig>,
+) -> Opening {
+    let refused = || {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.display().to_string(),
+        );
+        Opening::Refuse(format!("{name} is not a database file DBDelve can open."))
+    };
+    let Some(spelled) = path.to_str().filter(|_| path.is_file()) else {
+        return refused();
+    };
+    let wanted = canonical(path);
+    let saved = profiles.into_iter().position(|config| {
+        config
+            .file()
+            .is_some_and(|file| canonical(&crate::store::home_expanded(file)) == wanted)
+    });
+    if let Some(index) = saved {
+        return Opening::Reuse(index);
+    }
+    let engine = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(Engine::from_extension)
+        .or_else(|| starts_as_sqlite(path).then_some(Engine::Sqlite));
+    match engine {
+        Some(Engine::Sqlite) => Opening::Create(ConnectionConfig::Sqlite {
+            path: spelled.to_string(),
+            statement_timeout: 0,
+        }),
+        Some(Engine::DuckDb) => Opening::Create(ConnectionConfig::duckdb(spelled.to_string(), 0)),
+        _ => refused(),
+    }
+}
+
+fn starts_as_sqlite(path: &Path) -> bool {
+    let mut header = [0; SQLITE_HEADER.len()];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| &header == SQLITE_HEADER)
+}
+
+/// The paths on the command line, each made absolute against where DBDelve
+/// was started, since that is the spelling a profile keeps. An argument
+/// starting with `-` is a switch rather than a file: macOS still passes a
+/// `-psn_` one to an app some ways of launching it start.
+pub(crate) fn paths_from_args(args: impl IntoIterator<Item = OsString>) -> Vec<PathBuf> {
+    args.into_iter()
+        .skip(1)
+        .filter(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+        .map(|arg| std::path::absolute(&arg).unwrap_or_else(|_| arg.into()))
+        .collect()
+}
+
+/// The files among the URLs macOS hands the app; anything but a `file:` URL
+/// is not one DBDelve registered for.
+pub(crate) fn paths_from_urls(urls: Vec<String>) -> Vec<PathBuf> {
+    urls.iter()
+        .filter_map(|url| url::Url::parse(url).ok()?.to_file_path().ok())
+        .collect()
+}
+
+/// Files the platform hands the app once it is running. macOS sends what
+/// Finder opens that way, at launch too, and only the window can take them,
+/// so any that come before it exists wait here for it.
+#[derive(Clone, Default)]
+pub(crate) struct Opener(Rc<RefCell<Receiver>>);
+
+enum Receiver {
+    Waiting(Vec<PathBuf>),
+    Ready {
+        cx: AsyncApp,
+        window: AnyWindowHandle,
+        workspace: WeakEntity<Workspace>,
+    },
+}
+
+impl Default for Receiver {
+    fn default() -> Self {
+        Self::Waiting(Vec::new())
+    }
+}
+
+impl Opener {
+    pub(crate) fn open(&self, paths: Vec<PathBuf>) {
+        let receiver = &mut *self.0.borrow_mut();
+        let (cx, window, workspace) = match receiver {
+            Receiver::Waiting(waiting) => return waiting.extend(paths),
+            Receiver::Ready {
+                cx,
+                window,
+                workspace,
+            } => (cx.clone(), *window, workspace.clone()),
+        };
+        // The platform calls this from its own event loop, with nothing in
+        // the app borrowed, as it does every handler on `Application`.
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_database_files(paths, window, cx);
+                    })
+                })
+                .ok();
+        });
+    }
+
+    pub(crate) fn ready(
+        &self,
+        cx: AsyncApp,
+        window: AnyWindowHandle,
+        workspace: WeakEntity<Workspace>,
+    ) {
+        let waiting = std::mem::replace(
+            &mut *self.0.borrow_mut(),
+            Receiver::Ready {
+                cx,
+                window,
+                workspace,
+            },
+        );
+        if let Receiver::Waiting(paths) = waiting
+            && !paths.is_empty()
+        {
+            self.open(paths);
+        }
+    }
+}
+
+impl Workspace {
+    /// Finds or makes each path's profile. Returns the last one found or made,
+    /// for the caller to bring to the front, and what was refused, as one
+    /// message for the notice that has room for one.
+    pub(super) fn take_database_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<usize>, Option<String>) {
+        let mut front = None;
+        let mut refused = Vec::new();
+        for path in paths {
+            match opening(&path, self.profiles.iter().map(|profile| &profile.config)) {
+                Opening::Reuse(index) => front = Some(index),
+                Opening::Create(config) => {
+                    front = Some(self.create_profile(
+                        default_profile_name(&config),
+                        config,
+                        None,
+                        starting_mode(None),
+                        Origin::Form,
+                        window,
+                        cx,
+                    ));
+                }
+                Opening::Refuse(message) => refused.push(message),
+            }
+        }
+        (front, (!refused.is_empty()).then(|| refused.join(" ")))
+    }
+
+    /// The files a running app is handed: the last one comes to the front
+    /// and connects.
+    pub(crate) fn open_database_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (front, refused) = self.take_database_files(paths, window, cx);
+        if let Some(index) = front {
+            self.activate(index, cx);
+        }
+        if let Some(message) = refused {
+            self.note(message, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory of its own per test, since tests run at once.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("dbdelve-launch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sqlite(path: &Path) -> ConnectionConfig {
+        ConnectionConfig::Sqlite {
+            path: path.to_str().unwrap().to_string(),
+            statement_timeout: 0,
+        }
+    }
+
+    #[test]
+    fn a_database_file_makes_a_profile_for_its_engine() {
+        let dir = scratch("create");
+        let lite = dir.join("app.sqlite3");
+        let duck = dir.join("warehouse.duckdb");
+        std::fs::write(&lite, "").unwrap();
+        std::fs::write(&duck, "").unwrap();
+
+        assert_eq!(opening(&lite, []), Opening::Create(sqlite(&lite)));
+        assert_eq!(
+            opening(&duck, []),
+            Opening::Create(ConnectionConfig::duckdb(
+                duck.to_str().unwrap().to_string(),
+                0
+            ))
+        );
+    }
+
+    #[test]
+    fn a_file_with_no_known_extension_is_sqlite_only_by_its_header() {
+        let dir = scratch("header");
+        let headed = dir.join("places");
+        let other = dir.join("notes.txt");
+        std::fs::write(&headed, b"SQLite format 3\0and pages after").unwrap();
+        std::fs::write(&other, b"SQLite format 2\0").unwrap();
+
+        assert_eq!(opening(&headed, []), Opening::Create(sqlite(&headed)));
+        assert_eq!(
+            opening(&other, []),
+            Opening::Refuse("notes.txt is not a database file DBDelve can open.".to_string())
+        );
+    }
+
+    #[test]
+    fn a_saved_profile_on_the_same_file_is_reused_however_it_spells_it() {
+        let dir = scratch("reuse");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("app.db");
+        std::fs::write(&file, "").unwrap();
+        let roundabout = dir.join("sub").join("..").join("app.db");
+        let profiles = [
+            ConnectionConfig::duckdb(crate::db::DUCKDB_IN_MEMORY.to_string(), 0),
+            sqlite(&dir.join("other.db")),
+            sqlite(&roundabout),
+        ];
+
+        assert_eq!(opening(&file, &profiles), Opening::Reuse(2));
+    }
+
+    #[test]
+    fn a_missing_file_or_a_directory_is_refused() {
+        let dir = scratch("refuse");
+        assert_eq!(
+            opening(&dir.join("gone.db"), []),
+            Opening::Refuse("gone.db is not a database file DBDelve can open.".to_string())
+        );
+        assert!(matches!(opening(&dir, []), Opening::Refuse(_)));
+    }
+
+    #[test]
+    fn the_command_line_gives_absolute_paths_and_skips_switches() {
+        let args = ["dbdelve", "-psn_0_12345", "data/app.db"].map(OsString::from);
+        assert_eq!(
+            paths_from_args(args),
+            [std::env::current_dir().unwrap().join("data").join("app.db")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_file_urls_are_files() {
+        let urls = [
+            "file:///Users/ada/My%20Data.sqlite",
+            "https://example.com/x.db",
+        ];
+        assert_eq!(
+            paths_from_urls(urls.map(String::from).to_vec()),
+            [PathBuf::from("/Users/ada/My Data.sqlite")]
+        );
+    }
+
+    /// The file manager hands every selected file to one launch only with
+    /// `%F`; `%f` starts a process per file, each in a window of its own.
+    #[test]
+    fn the_desktop_entry_takes_every_file_in_one_launch() {
+        let entry = include_str!("../../assets/linux/dbdelve.desktop");
+        assert!(
+            entry.lines().any(|line| line == "Exec=dbdelve %F"),
+            "{entry}"
+        );
+    }
+}
