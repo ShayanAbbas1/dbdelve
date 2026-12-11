@@ -332,7 +332,8 @@ none takes the double-click from whatever already has it:
 - **Windows**: the installer writes a ProgID per channel and lists it in each
   extension's `OpenWithProgids` under `HKA`, the user's classes or the
   machine's as the install mode picked. The extension's default is never
-  written.
+  written. Open With lists the app by the name `build.rs` gives the exe
+  per channel, never by anything the installer writes.
 - **macOS**: `assets/macos/document-types.plist`, spliced into the Info.plist by
   both `dev/bundle.sh` and `nix/package.nix`, imports a type for each format
   and lists DBDelve at `Alternate` rank.
