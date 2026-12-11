@@ -34241,3 +34241,378 @@ fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppConte
         quit(workspace, cx);
     });
 }
+
+/// The keys the folder-tree tests put in a Redis preview.
+const KEY_TREE_KEYS: [(&str, &str); 3] = [
+    ("app:db:one", "string"),
+    ("app:db:two", "string"),
+    ("app:cache:x", "string"),
+];
+
+/// `KEY_TREE_KEYS` as Redis answers `SCAN`: the key, its type, its TTL, a value.
+fn key_tree_result() -> crate::db::QueryResult {
+    let column = |name: &str| crate::db::Column {
+        name: name.into(),
+        data_type: Some("text".into()),
+    };
+    crate::db::QueryResult {
+        columns: vec![
+            column("key"),
+            column("type"),
+            column("ttl"),
+            column("value"),
+        ],
+        rows: crate::db::rows(
+            KEY_TREE_KEYS
+                .iter()
+                .map(|(key, kind)| {
+                    vec![
+                        Some((*key).to_string()),
+                        Some((*kind).to_string()),
+                        Some("-1".to_string()),
+                        Some("value".to_string()),
+                    ]
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// A relation tab of `name` whose grid holds `key_tree_result`, put behind the
+/// editor and made active, its tree enabled and synced. No statement is run.
+fn key_tree_tab(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut gpui::Context<Workspace>,
+    name: &str,
+    result: crate::db::QueryResult,
+) -> u64 {
+    let rows = result.rows.len();
+    let results = crate::result_grid::new_grid(window, cx);
+    results.update(cx, |table, _| {
+        *table.delegate_mut() =
+            crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
+    });
+    let profile = workspace.profile_mut().expect("a connection is in front");
+    let id = profile.session.next_object_id;
+    profile.session.next_object_id += 1;
+    profile.session.objects.push(crate::session::ObjectTab {
+        id,
+        database: None,
+        schema: "0".into(),
+        name: name.into(),
+        kind: None,
+        body: ObjectBody::Relation {
+            structure: crate::session::StructureState::Loading,
+            results,
+            query: QueryState::Complete {
+                rows,
+                bytes: 0,
+                elapsed: std::time::Duration::ZERO,
+                rows_affected: None,
+                messages: Vec::new(),
+            },
+            sort: Vec::new(),
+            sorting: crate::session::Sorting::Client(Vec::new()),
+            edit_mode: crate::session::EditMode::default(),
+            filter: String::new(),
+            filters: Vec::new(),
+            next_join: crate::filter::Conjunction::default(),
+            limit: None,
+            offset: 0,
+            stale: false,
+            hydrated: true,
+            row_panel_folded: false,
+            row_panel_editing: false,
+            row_panel_filter: Default::default(),
+            row_panel_split: cx.new(|_| gpui_component::resizable::ResizableState::default()),
+            count: crate::session::RowCount::Unasked,
+            sent_from: None,
+            key_tree: crate::key_tree::KeyTreeState::new(
+                crate::key_tree::DEFAULT_DELIMITER.to_string(),
+            ),
+            key_delimiter_input: None,
+        },
+    });
+    profile.session.active = Tab::Object(id);
+    workspace.toggle_key_tree(true, cx);
+    id
+}
+
+/// The relation tab `id` of `workspace`, which is in front.
+fn key_tree_relation(workspace: &Workspace, id: u64) -> &ObjectBody {
+    &workspace
+        .profile()
+        .and_then(|profile| profile.session.objects.iter().find(|tab| tab.id == id))
+        .expect("the relation tab is open")
+        .body
+}
+
+/// The tree of tab `id`: its visible labels, where its ring is, and its grid.
+fn key_tree_state(
+    workspace: &Workspace,
+    id: u64,
+) -> (
+    Vec<String>,
+    Option<usize>,
+    Entity<gpui_component::table::TableState<crate::result_grid::ResultGrid>>,
+) {
+    let ObjectBody::Relation {
+        key_tree, results, ..
+    } = key_tree_relation(workspace, id)
+    else {
+        panic!("the tab is a relation");
+    };
+    let tree = key_tree.tree.as_ref().expect("the tree is built");
+    let labels = key_tree
+        .visible
+        .iter()
+        .map(
+            |row| match tree.node(row.node_index).expect("a visible node") {
+                crate::key_tree::KeyNode::Folder { segment, .. }
+                | crate::key_tree::KeyNode::Key { segment, .. } => segment.clone(),
+            },
+        )
+        .collect();
+    (labels, key_tree.cursor, results.clone())
+}
+
+/// A Redis profile in front with one key-tree tab, its grid focused so keys
+/// reach the tree. Redis needs no server: the rows are the test's own.
+fn launch_key_tree(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext, u64) {
+    let (workspace, cx) = launch_with_profiles(
+        cx,
+        "[[profiles]]\nid = \"cache\"\nname = \"Cache\"\nhost = \"127.0.0.1\"\nport = 1\n\
+         database = \"0\"\nuser = \"\"\nengine = \"redis\"\n",
+    );
+    let id = workspace.update_in(cx, |workspace, window, cx| {
+        let id = key_tree_tab(workspace, window, cx, "keys", key_tree_result());
+        cx.notify();
+        id
+    });
+    settle(cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        let (_, _, results) = key_tree_state(workspace, id);
+        window.focus(&results.focus_handle(cx), cx);
+    });
+    settle(cx);
+    (workspace, cx, id)
+}
+
+#[gpui::test]
+fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx, id) = launch_key_tree(cx);
+        let state =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| key_tree_state(w, id));
+        let selected = |cx: &mut VisualTestContext| {
+            let (_, _, grid) = state(cx);
+            grid.read_with(cx, |table, _| table.delegate().selected_row())
+        };
+        // Nothing is reached until an arrow moves the ring.
+        assert_eq!(state(cx).0, vec!["app"]);
+        assert_eq!(state(cx).1, None);
+        assert_eq!(selected(cx), None);
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(0), "the ring is on the folder");
+        assert_eq!(selected(cx), None, "a folder selects no row");
+
+        // Right opens the folder, in Tree, without going back to Flat.
+        cx.simulate_keystrokes("right");
+        settle(cx);
+        assert_eq!(state(cx).0, vec!["app", "cache", "db"]);
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        cx.simulate_keystrokes("right");
+        settle(cx);
+        assert_eq!(state(cx).0, vec!["app", "cache", "x", "db"]);
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2), "the ring is on the key");
+        assert_eq!(selected(cx), Some(2), "the key is selected in the grid");
+        assert!(
+            workspace.read_with(cx, |workspace, _| workspace.row_panel.on_screen.get()),
+            "the inspector shows the key the ring is on"
+        );
+
+        // A result the tree was not rebuilt from names other rows: the arrow
+        // does nothing rather than selecting by an index that moved.
+        let (_, _, grid) = state(cx);
+        grid.update(cx, |grid, _| {
+            *grid.delegate_mut() =
+                crate::result_grid::ResultGrid::new(key_tree_result(), crate::sql::Mode::ReadOnly);
+        });
+        settle(cx);
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2), "the obsolete tree is not stepped");
+        assert_eq!(selected(cx), None, "nor does it select a row");
+
+        quit(workspace, cx);
+    });
+}
+
+/// `count` keys under ten roots, so their tree is taller than the list.
+fn many_key_tree_keys(count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|i| (format!("ns{}:{i}", i % 10), "string".to_string()))
+        .collect()
+}
+
+/// A Redis preview of `keys`: the key, its type, its TTL, a value.
+fn key_tree_result_of(keys: &[(String, String)]) -> crate::db::QueryResult {
+    let column = |name: &str| crate::db::Column {
+        name: name.into(),
+        data_type: Some("text".into()),
+    };
+    crate::db::QueryResult {
+        columns: vec![
+            column("key"),
+            column("type"),
+            column("ttl"),
+            column("value"),
+        ],
+        rows: crate::db::rows(
+            keys.iter()
+                .map(|(key, kind)| {
+                    vec![
+                        Some(key.clone()),
+                        Some(kind.clone()),
+                        Some("-1".to_string()),
+                        Some("value".to_string()),
+                    ]
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// Replace tab `id`'s rows with `result`, open every root folder, and rebuild
+/// its tree, so the list is long enough to scroll.
+fn fill_scrolling_tree(
+    workspace: &mut Workspace,
+    cx: &mut gpui::Context<Workspace>,
+    id: u64,
+    result: crate::db::QueryResult,
+) {
+    let ObjectBody::Relation { results, .. } = &mut workspace
+        .profile_mut()
+        .expect("a connection is in front")
+        .session
+        .objects
+        .iter_mut()
+        .find(|tab| tab.id == id)
+        .expect("the tab is open")
+        .body
+    else {
+        panic!("a relation");
+    };
+    results.update(cx, |table, _| {
+        *table.delegate_mut() =
+            crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
+    });
+    // Built for the new rows first, then the roots it names are opened, since
+    // the previous tree's folders say nothing about these.
+    workspace.sync_key_tree(id, cx);
+    let ObjectBody::Relation { key_tree, .. } = &mut workspace
+        .profile_mut()
+        .unwrap()
+        .session
+        .objects
+        .iter_mut()
+        .find(|tab| tab.id == id)
+        .unwrap()
+        .body
+    else {
+        panic!("a relation");
+    };
+    let roots: Vec<String> = match key_tree.tree.as_ref().and_then(|tree| tree.node(0)) {
+        Some(crate::key_tree::KeyNode::Folder { children, .. }) => {
+            let tree = key_tree.tree.as_ref().unwrap();
+            children
+                .iter()
+                .filter_map(|child| match tree.node(*child)? {
+                    crate::key_tree::KeyNode::Folder { prefix, .. } => Some(prefix.clone()),
+                    crate::key_tree::KeyNode::Key { .. } => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    for prefix in roots {
+        key_tree.toggle_folder(&prefix);
+    }
+}
+
+#[gpui::test]
+fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx, first) = launch_key_tree(cx);
+        workspace.update(cx, |workspace, cx| {
+            fill_scrolling_tree(
+                workspace,
+                cx,
+                first,
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+        });
+        let second = workspace.update_in(cx, |workspace, window, cx| {
+            let id = key_tree_tab(
+                workspace,
+                window,
+                cx,
+                "keys2",
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+            fill_scrolling_tree(
+                workspace,
+                cx,
+                id,
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+            cx.notify();
+            id
+        });
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            let (labels, ..) = key_tree_state(workspace, first);
+            labels.len() > 20
+        }));
+
+        use gpui_component::scroll::ScrollbarHandle as _;
+        let handle = |workspace: &Workspace, id: u64| {
+            let ObjectBody::Relation { key_tree, .. } = key_tree_relation(workspace, id) else {
+                panic!("a relation");
+            };
+            key_tree.scroll.clone()
+        };
+        // Each tab scrolled somewhere of its own.
+        let first_scroll = workspace.read_with(cx, |w, _| handle(w, first));
+        first_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-200.0)));
+        let second_scroll = workspace.read_with(cx, |w, _| handle(w, second));
+        second_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-50.0)));
+        settle(cx);
+
+        // Away to the other tab and back: each list found its own offset, so
+        // neither took the other's.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Object(second), window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Object(first), window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
+        assert_eq!(second_scroll.offset().y, gpui::px(-50.0));
+
+        quit(workspace, cx);
+    });
+}

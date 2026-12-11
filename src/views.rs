@@ -4206,6 +4206,8 @@ fn render_key_tree(
     let visible = key_tree.visible.clone();
     let tree = tree.clone();
     let rows_id = key_tree.rows_id;
+    let cursor = key_tree.cursor;
+    let scroll = key_tree.scroll.clone();
     let results_entity = results.clone();
     let workspace = cx.entity().clone();
     let count = visible.len();
@@ -4217,6 +4219,46 @@ fn render_key_tree(
         // dispatch path at all.
         .key_context("DataTable")
         .track_focus(&results.focus_handle(cx))
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectDown, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, 1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectUp, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, -1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectNextColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(true), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectPrevColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(false), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &crate::actions::EditCell, window: &mut Window, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, None, Some(window), cx)
+                });
+            }
+        })
         .bg(t.data_glass())
         .rounded_bl(bottom_corners.bottom_left)
         .rounded_br(bottom_corners.bottom_right)
@@ -4229,14 +4271,15 @@ fn render_key_tree(
                     let grid = results_entity.read(cx).delegate();
                     let type_col = grid.column_named("type");
                     let ttl_col = grid.column_named("ttl");
-                    // The tree's highlight is the grid's own selection, so a row
-                    // picked here, by the keyboard or on the grid, agrees.
+                    // The ring is the tree's own once it has been reached;
+                    // before that, the key the grid shows says where it is.
                     let selected_row = grid
                         .selected_row()
                         .or_else(|| grid.active().map(|(row, _)| row));
                     range
                         .map(|ix| {
                             let row = visible[ix];
+                            let ring = cursor == Some(ix);
                             let indent = px((row.depth as f32) * 16.0 + 8.0);
                             match tree.node(row.node_index) {
                                 Some(crate::key_tree::KeyNode::Folder {
@@ -4261,6 +4304,7 @@ fn render_key_tree(
                                         .flex()
                                         .items_center()
                                         .gap(px(layout::SPACE_XS))
+                                        .when(ring, |el| el.bg(t.selection))
                                         .hover(|el| el.bg(t.element_hover))
                                         .cursor_pointer()
                                         .on_click({
@@ -4310,7 +4354,10 @@ fn render_key_tree(
                                     segment, row_index, ..
                                 }) => {
                                     let row_index = *row_index;
-                                    let is_selected = selected_row == Some(row_index);
+                                    let is_selected = match cursor {
+                                        Some(_) => ring,
+                                        None => selected_row == Some(row_index),
+                                    };
                                     let placeholder = segment.is_empty();
                                     let label = crate::key_tree::segment_label(segment);
                                     let kind = type_col
@@ -4386,6 +4433,9 @@ fn render_key_tree(
                         .collect()
                 },
             )
+            // The tab's own handle, so leaving it and coming back finds the
+            // list where it was left.
+            .track_scroll(&scroll)
             .size_full(),
         )
         .into_any_element()

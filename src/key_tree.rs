@@ -7,6 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use gpui::UniformListScrollHandle;
+
 pub(crate) const DEFAULT_DELIMITER: &str = ":";
 
 /// What an empty segment shows, since it has no text of its own.
@@ -403,6 +405,14 @@ pub(crate) struct KeyTreeState {
     pub(crate) visible: Arc<Vec<VisibleRow>>,
     pub(crate) rows_id: u64,
     pub(crate) built_delimiter: String,
+    /// The row the keyboard or a click put the ring on, as a position in
+    /// `visible`: a folder has none of its own, so the grid's selection alone
+    /// cannot draw it. `None` until the tree is reached, when the grid's
+    /// selected row says where the ring is.
+    pub(crate) cursor: Option<usize>,
+    /// Where the list was scrolled to, kept per tab so switching away and back
+    /// finds the same offset.
+    pub(crate) scroll: UniformListScrollHandle,
 }
 
 impl KeyTreeState {
@@ -415,6 +425,8 @@ impl KeyTreeState {
             visible: Arc::new(Vec::new()),
             rows_id: u64::MAX,
             built_delimiter: String::new(),
+            cursor: None,
+            scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -439,6 +451,8 @@ impl KeyTreeState {
         self.tree = Some(Arc::new(tree));
         self.rows_id = rows_id;
         self.built_delimiter = self.delimiter.clone();
+        // The positions name rows of a result that is gone.
+        self.cursor = None;
     }
 
     pub(crate) fn toggle_folder(&mut self, prefix: &str) {
