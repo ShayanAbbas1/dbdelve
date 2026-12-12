@@ -1669,6 +1669,25 @@ pub(crate) fn classify(text: &str) -> Verdict {
         .unwrap_or(unreadable)
 }
 
+pub(crate) fn snapshot_read(text: &str) -> bool {
+    let Ok(statements) = parse(text) else {
+        return false;
+    };
+    let [Statement { target, .. }] = statements.as_slice() else {
+        return false;
+    };
+    let reads_rows = match target {
+        Target::Show(_) => true,
+        Target::Collection { cursor, .. } => cursor
+            .iter()
+            .all(|call| call.method != CursorMethod::Explain),
+        Target::Database { call, .. } => {
+            matches!(call.method, DbMethod::GetCollectionNames | DbMethod::Stats)
+        }
+    };
+    reads_rows && statement_verdict(target) == Some(Verdict::READ)
+}
+
 /// Whether `text` is a statement `.explain(verbosity)` can be put on the end
 /// of, and why not when it is not. Only a lone read is: Analyze runs what it
 /// explains, so a statement that writes, or that cannot be read whole, is

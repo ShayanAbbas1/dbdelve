@@ -756,7 +756,7 @@ impl Workspace {
             connected,
             &profile.databases.names,
         );
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        views::copy_to_clipboard(ClipboardItem::new_string(text), cx);
     }
 
     /// Whether `id`'s roles are edited here, not only listed.

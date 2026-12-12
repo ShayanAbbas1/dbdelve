@@ -698,7 +698,7 @@ fn write_field(out: &mut impl Write, delimiter: char, value: &str) -> io::Result
 /// other one. Nothing is lost, so nothing is loud — the reader just gets the
 /// wrong column. Skipping the taken name costs a set and leaves a gap in the
 /// numbering, which is the honest outcome.
-fn json_keys(columns: &[Column]) -> Vec<String> {
+pub(crate) fn json_keys(columns: &[Column]) -> Vec<String> {
     let names: HashSet<&str> = columns.iter().map(|column| column.name.as_str()).collect();
     let mut used: HashSet<String> = HashSet::new();
     let mut keys = Vec::with_capacity(columns.len());

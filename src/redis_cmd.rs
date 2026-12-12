@@ -317,6 +317,27 @@ pub(crate) fn classify(text: &str) -> Verdict {
     verdict
 }
 
+pub(crate) fn snapshot_read(text: &str) -> bool {
+    let Ok(commands) = parse(text) else {
+        return false;
+    };
+    let [command] = commands.as_slice() else {
+        return false;
+    };
+    kind(command) == Some(Kind::Read)
+        && match command.name().as_str() {
+            "TOUCH" | "WAIT" | "WAITAOF" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" | "FT.CURSOR"
+            | "FT.AGGREGATE" | "FT.PROFILE" => false,
+            "XREAD" => !command
+                .words
+                .iter()
+                .skip(1)
+                .take_while(|word| !word.eq_ignore_ascii_case(b"STREAMS"))
+                .any(|word| word.eq_ignore_ascii_case(b"BLOCK")),
+            _ => true,
+        }
+}
+
 /// What `text` leaves on its session that a fresh connection would not have:
 /// a `MULTI` still open, or a session setting.
 pub(crate) fn leaves(text: &str) -> Leaves {
