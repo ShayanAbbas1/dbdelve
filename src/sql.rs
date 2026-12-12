@@ -169,21 +169,6 @@ pub(crate) fn queued_statements(
         .collect()
 }
 
-/// How many result sets one submission of `sql` is expected to return: the
-/// statements inside it on SQL Server, where the unit submitted is the batch,
-/// and one everywhere else, where the unit submitted is the statement.
-///
-/// An expectation, not a promise. A statement returns at most one set and
-/// usually none, so this is an upper bound for the ordinary batch -- but a
-/// procedure call, a loop or a trigger can return more sets than the batch has
-/// statements, and there is no reading that off the text.
-pub(crate) fn expected_sets(engine: Engine, sql: &str) -> usize {
-    match batches_on(engine) {
-        true => tsql_statements(sql, 0..sql.len()).len().max(1),
-        false => 1,
-    }
-}
-
 /// One range per `GO`-separated batch, trimmed, skipping any that holds no
 /// statement -- a batch of nothing but comments is not a batch to send, the
 /// same judgement `one_batch` makes.
@@ -7453,18 +7438,6 @@ mod tests {
         ] {
             assert!(split_texts(Engine::SqlServer, sql).is_empty(), "{sql}");
         }
-    }
-
-    /// A batch is what SQL Server is sent, so a grid is reserved per statement
-    /// inside it; everywhere else a submission is one statement and answers
-    /// with at most one set.
-    #[test]
-    fn a_sql_server_batch_expects_a_result_set_per_statement_in_it() {
-        let sql = "SELECT 1; SELECT 2;";
-        assert_eq!(expected_sets(Engine::SqlServer, sql), 2);
-        assert_eq!(expected_sets(Engine::Postgres, sql), 1);
-        assert_eq!(expected_sets(Engine::SqlServer, "SELECT 1"), 1);
-        assert_eq!(expected_sets(Engine::SqlServer, ""), 1);
     }
 
     #[test]

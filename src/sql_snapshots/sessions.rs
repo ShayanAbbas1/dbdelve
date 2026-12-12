@@ -74,12 +74,6 @@ fn statement_units_per_engine() {
                 sql,
                 &sql::queued_statements(engine, sql, Some(0..9)),
             );
-            fragment(
-                &mut out,
-                engine,
-                "expected_sets",
-                Some(&sql::expected_sets(engine, sql).to_string()),
-            );
             ranges(
                 &mut out,
                 engine,

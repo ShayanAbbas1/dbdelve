@@ -521,11 +521,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   once.** `sql::queued_statements` splits it and `Queue` on
   the tab is the queue: `remaining` is what has not gone out, `done` holds a
   `Finished` per result kept, and `showing` says which of them the tab's one
-  `query`/`results` pair is displaying. That is one per statement on four
-  engines, where a submission holds one statement; on SQL Server the unit is
-  the batch, so one submission can land several (see the SQL Server batch-results bullet in
-  `docs/agents/engines.md`). Every statement has a chip from the moment Run is
-  pressed: those not yet sent read "queued" and cannot be selected. Each
+  `query`/`results` pair is displaying. A SQL Server batch or a MySQL or
+  MariaDB `CALL` can land several sets from one submission. Every statement
+  in a multi-statement run has a chip from the moment Run is pressed. Those
+  not yet sent read "queued" and cannot be selected. Each
   statement goes out through
   `execute_sql` separately, so `sql::classify` and `sql::gate` answer for each
   one on its own and a statement the gate stops parks a `PendingRun` the rest
