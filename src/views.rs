@@ -1644,7 +1644,7 @@ fn copy_editor_selection(
     let editor = editor.clone();
     move |_, _, cx| {
         if cx.has_global::<JsonCopy>() && editor.read(cx).is_copyable() {
-            cx.global_mut::<JsonCopy>().cancel();
+            cx.global_mut::<JsonCopy>().next_click();
         }
     }
 }
@@ -1652,9 +1652,21 @@ fn copy_editor_selection(
 /// A later copy from any view supersedes the array still being formatted.
 pub(crate) fn copy_to_clipboard(item: ClipboardItem, cx: &mut App) {
     if cx.has_global::<JsonCopy>() {
-        cx.global_mut::<JsonCopy>().cancel();
+        cx.global_mut::<JsonCopy>().next_click();
     }
     cx.write_to_clipboard(item);
+}
+
+/// Reading DDL or formatting an import can finish after a newer Copy JSON.
+pub(crate) fn copy_when_ready(cx: &mut App) -> impl FnOnce(String, &mut App) -> bool + 'static {
+    let click = cx.default_global::<JsonCopy>().next_click();
+    move |text, cx| {
+        if cx.global::<JsonCopy>().clicks.load(Ordering::Relaxed) != click {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
 }
 
 impl JsonCopy {
@@ -1664,15 +1676,15 @@ impl JsonCopy {
         if self.asked == Some(result) {
             return None;
         }
+        let click = self.next_click();
         self.asked = Some(result);
-        Some(self.clicks.fetch_add(1, Ordering::Relaxed) + 1)
+        Some(click)
     }
 
-    fn cancel(&mut self) {
-        if self.asked.take().is_some() {
-            self.clicks.fetch_add(1, Ordering::Relaxed);
-            self.writing = None;
-        }
+    fn next_click(&mut self) -> u64 {
+        self.asked = None;
+        self.writing = None;
+        self.clicks.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Whether `click`'s write is still the latest, which it stops being once
@@ -4594,7 +4606,7 @@ mod tests {
         // Landed, the same result can be asked for again.
         assert!(!copy.finish(newer));
         let pending = copy.ask((id(1), (0, 1))).unwrap();
-        copy.cancel();
+        copy.next_click();
         assert_ne!(copy.clicks.load(Ordering::Relaxed), pending);
         assert!(!copy.finish(pending));
         assert!(copy.ask((id(1), (0, 1))).is_some());
@@ -4603,12 +4615,20 @@ mod tests {
     #[gpui::test]
     fn copying_from_another_view_supersedes_a_pending_json_array(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let click = cx
-                .default_global::<JsonCopy>()
-                .ask((gpui::EntityId::from(1u64), (0, 0)))
-                .unwrap();
-            copy_to_clipboard(ClipboardItem::new_string("title".into()), cx);
+            let result = (gpui::EntityId::from(1u64), (0, 0));
+            let earlier = copy_when_ready(cx);
+            let click = cx.global_mut::<JsonCopy>().ask(result).unwrap();
+            assert!(!earlier("old DDL".into(), cx));
+            assert!(cx.global_mut::<JsonCopy>().finish(click));
+
+            let click = cx.global_mut::<JsonCopy>().ask(result).unwrap();
+            let later = copy_when_ready(cx);
             assert!(!cx.global_mut::<JsonCopy>().finish(click));
+            assert!(later("new DDL".into(), cx));
+
+            let pending = copy_when_ready(cx);
+            copy_to_clipboard(ClipboardItem::new_string("title".into()), cx);
+            assert!(!pending("import".into(), cx));
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().as_deref(),
                 Some("title")

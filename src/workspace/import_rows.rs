@@ -601,12 +601,15 @@ impl Workspace {
         else {
             return;
         };
+        let copy = views::copy_when_ready(cx);
         let script = cx.background_executor().spawn(async move { plan.script() });
         let profile = profile.to_string();
         cx.spawn(async move |workspace, cx| {
             let script = script.await;
             _ = workspace.update(cx, |workspace, cx| match script {
-                Ok(sql) => views::copy_to_clipboard(ClipboardItem::new_string(sql), cx),
+                Ok(sql) => {
+                    copy(sql, cx);
+                }
                 Err(message) => {
                     if let Some(dialog) = workspace.import_dialog_mut(&profile) {
                         dialog.error = Some(message);

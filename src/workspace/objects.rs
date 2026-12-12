@@ -1127,6 +1127,7 @@ impl Workspace {
     /// them. A definition that could not be read is said so and left out.
     fn copy_definitions(&mut self, nodes: Vec<SelectedNode>, cx: &mut Context<Self>) {
         self.clear_notice();
+        let copy = views::copy_when_ready(cx);
         let names: Vec<String> = nodes.iter().map(|node| node.name.clone()).collect();
         self.read_definitions(
             nodes,
@@ -1142,18 +1143,17 @@ impl Workspace {
                     }
                 }
                 let copied = texts.len();
-                if copied > 0 {
-                    views::copy_to_clipboard(ClipboardItem::new_string(texts.join("\n\n")), cx);
-                }
-                match (refusals.is_empty(), copied) {
-                    (true, _) => workspace.confirm(
+                let superseded = copied > 0 && !copy(texts.join("\n\n"), cx);
+                if !refusals.is_empty() {
+                    workspace.note(refusals.join(" "), cx);
+                } else if !superseded {
+                    workspace.confirm(
                         match copied {
                             1 => "Copied the CREATE statement.".to_string(),
                             n => format!("Copied {n} CREATE statements."),
                         },
                         cx,
-                    ),
-                    (false, _) => workspace.note(refusals.join(" "), cx),
+                    );
                 }
             },
             cx,
@@ -1255,6 +1255,7 @@ impl Workspace {
             return;
         };
 
+        let copy = views::copy_when_ready(cx);
         cx.spawn(async move |workspace, cx| {
             let result = task.await;
             workspace
@@ -1264,8 +1265,9 @@ impl Workspace {
                     }
                     match result {
                         Ok(ddl) => {
-                            views::copy_to_clipboard(ClipboardItem::new_string(ddl), cx);
-                            workspace.confirm("Copied the CREATE statement.".into(), cx);
+                            if copy(ddl, cx) {
+                                workspace.confirm("Copied the CREATE statement.".into(), cx);
+                            }
                         }
                         Err(error) => {
                             workspace.note(format!("Could not read the DDL: {error}"), cx)
