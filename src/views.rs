@@ -188,8 +188,7 @@ pub fn render_main_content(
     let body = match profile.session.active_object() {
         Some(tab) => render_object(
             tab,
-            &profile.id,
-            profile.config.target(),
+            profile,
             // A diagram reads the connection's own database, so a tab of
             // another one offers none.
             profile.draws_diagrams() && tab.database.is_none(),
@@ -414,7 +413,7 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
-            tab.json_results.as_ref(),
+            &profile.session,
             tab.row_panel_folded,
             tab.row_panel_editing,
             &tab.row_panel_split,
@@ -868,8 +867,7 @@ fn round_count(value: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     tab: &ObjectTab,
-    profile_id: &str,
-    target: Target,
+    profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
     row_panel: &RowPanel,
@@ -880,10 +878,11 @@ fn render_object(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
+    let target = profile.config.target();
     let engine = target.engine;
     // Scopes this tab's scroll state to its own id -- see the same line in
     // `render_query_surface`.
-    let scope = Tab::Object(tab.id).scroll_scope(profile_id);
+    let scope = Tab::Object(tab.id).scroll_scope(&profile.id);
     if let ObjectBody::Diagram { view, .. } = &tab.body {
         view.update(cx, |view, cx| {
             if view.set_window_corners(bottom_corners) {
@@ -943,7 +942,6 @@ fn render_object(
         query,
         filters,
         next_join,
-        json_results,
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
@@ -953,14 +951,7 @@ fn render_object(
         return render_routine(tab, &scope, bottom_corners, cx);
     };
 
-    let takes_inserts = tab.takes_inserts(target)
-        && !(json_results.is_some()
-            && JsonResults::available(query, results.read(cx).delegate())
-            && !JsonResults::blocked(
-                results.read(cx).delegate(),
-                *row_panel_editing && !*row_panel_folded,
-                form,
-            ));
+    let takes_inserts = tab.takes_inserts(target) && !profile.session.shows_json_results(cx);
     let controls = relation_controls(false, takes_inserts, cx).into_any_element();
     div()
         .size_full()
@@ -980,7 +971,7 @@ fn render_object(
             query,
             results,
             None,
-            json_results.as_ref(),
+            &profile.session,
             *row_panel_folded,
             *row_panel_editing,
             row_panel_split,
@@ -1521,7 +1512,7 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
-    json: Option<&JsonResults>,
+    session: &Session,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -1537,11 +1528,9 @@ fn render_results(
 ) -> AnyElement {
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
-    let available =
-        !query_tab.is_some_and(QueryTab::messages_shown) && JsonResults::available(query, grid);
-    let blocked = JsonResults::blocked(grid, editing && !folded, form);
-    let json = json.filter(|_| available && !blocked);
-    let switch = available.then(|| {
+    let json = session.shown_json_results(cx);
+    let switch = session.offers_json_results(cx).then(|| {
+        let blocked = session.json_blocked(cx);
         control_row().border_b_1().border_color(t.border).children(
             [
                 ("table-results", "Table", false),
@@ -1551,10 +1540,8 @@ fn render_results(
                 choice_button(id, label, json.is_some() == show, t, cx)
                     .accessibility_label(format!("Show results as {label}"))
                     .debug_selector(move || id.into())
-                    .disabled(show && blocked)
-                    .when(show && blocked, |button| {
-                        button.tooltip("Finish editing before opening JSON")
-                    })
+                    .disabled(show && blocked.is_some())
+                    .when_some(blocked.filter(|_| show), |button, why| button.tooltip(why))
                     .on_click(cx.listener(move |workspace, _, window, cx| {
                         workspace.show_json_results(show, window, cx);
                     }))
@@ -1691,22 +1678,6 @@ impl JsonResults {
             shown: Rc::default(),
             writing: RefCell::default(),
         }
-    }
-
-    pub(crate) fn available(query: &QueryState, grid: &ResultGrid) -> bool {
-        // The Explain command leaves the fetched result in the grid for Data.
-        matches!(
-            query,
-            QueryState::Complete { .. } | QueryState::Explained { .. }
-        ) && grid.has_json_rows()
-    }
-
-    pub(crate) fn blocked(grid: &ResultGrid, editing: bool, form: Option<&InsertForm>) -> bool {
-        (editing && grid.selected_row().is_some())
-            || form.is_some()
-            || grid.has_pending()
-            || grid.input_open()
-            || grid.sending_row().is_some()
     }
 }
 

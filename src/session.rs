@@ -2329,9 +2329,33 @@ impl Session {
         }
     }
 
-    pub(crate) fn can_show_json_results(&self, cx: &App) -> bool {
-        use crate::views::JsonResults;
+    pub(crate) fn offers_json_results(&self, cx: &App) -> bool {
+        if self.active_query_tab().is_some_and(|tab| {
+            tab.results_hidden || tab.plan_shown().is_some() || tab.messages_shown()
+        }) {
+            return false;
+        }
+        // Explain leaves the fetched result in the grid for Data.
+        matches!(
+            self.active_query(),
+            Some(QueryState::Complete { .. } | QueryState::Explained { .. })
+        ) && self
+            .active_results()
+            .is_some_and(|results| results.read(cx).delegate().has_json_rows())
+    }
 
+    pub(crate) fn json_blocked(&self, cx: &App) -> Option<&'static str> {
+        let grid = self.active_results()?.read(cx).delegate();
+        if self
+            .insert_form
+            .as_ref()
+            .is_some_and(|form| form.tab == self.active)
+            || grid.has_pending()
+            || grid.input_open()
+            || grid.sending_row().is_some()
+        {
+            return Some("Finish editing before opening JSON");
+        }
         let editing = match self.active_object() {
             Some(tab) => match &tab.body {
                 ObjectBody::Relation {
@@ -2339,28 +2363,18 @@ impl Session {
                     row_panel_folded,
                     ..
                 } => *row_panel_editing && !*row_panel_folded,
-                _ => return false,
+                _ => false,
             },
-            None => {
-                let Some(tab) = self.active_query_tab() else {
-                    return false;
-                };
-                if tab.results_hidden || tab.plan_shown().is_some() || tab.messages_shown() {
-                    return false;
-                }
-                tab.row_panel_editing && !tab.row_panel_folded
-            }
+            None => self
+                .active_query_tab()
+                .is_some_and(|tab| tab.row_panel_editing && !tab.row_panel_folded),
         };
-        let form = self
-            .insert_form
-            .as_ref()
-            .filter(|form| form.tab == self.active);
-        self.active_query()
-            .zip(self.active_results())
-            .is_some_and(|(query, results)| {
-                let grid = results.read(cx).delegate();
-                JsonResults::available(query, grid) && !JsonResults::blocked(grid, editing, form)
-            })
+        (editing && grid.selected_row().is_some())
+            .then_some("Finish editing before opening JSON")
+    }
+
+    pub(crate) fn can_show_json_results(&self, cx: &App) -> bool {
+        self.offers_json_results(cx) && self.json_blocked(cx).is_none()
     }
 
     pub(crate) fn shown_json_results(&self, cx: &App) -> Option<&crate::views::JsonResults> {
