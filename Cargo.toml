@@ -112,7 +112,9 @@ calamine = { version = "=0.37.0", features = ["dates"] }
 uuid = "=1.24.1"
 num-bigint = "=0.4.8"
 
-# Turso, a local file only, through the blocking rsapi; turso_core for its Value.
+# Turso, a local file only, through the blocking rsapi; turso_core for its Value
+# and its schema parser (`db::turso::foreign_keys`), which the ER diagram reads
+# foreign keys through, so this pin also decides which keys a diagram draws.
 turso_sdk_kit = { version = "=0.8.2", default-features = false, features = ["fts"] }
 turso_core = "=0.8.2"
 

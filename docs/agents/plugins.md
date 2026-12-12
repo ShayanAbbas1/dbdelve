@@ -119,7 +119,9 @@ unsupported }` from a plugin.
   key's name distinct among its table's (a unique key's may repeat: Db2
   names a primary key after another column's unique index). The host turns
   the answer into the three results `db::graph::assemble_schema_graph`
-  takes, so a plugin's graph is assembled exactly as a built-in's. Unlike
+  takes, so a plugin's graph is assembled exactly as a built-in's. A
+  diagram of several schemas sends one `graph` for each, each only once the
+  one before is answered, so the protocol needs no list. Unlike
   the other catalog requests it is cancelled as a query is and has no
   deadline (see Cancel below). Whether a connection draws diagrams is asked
   of it (`Connection::draws_diagrams`), not of `Target`: a plugin that did
@@ -237,8 +239,9 @@ tested.
   does and any Cancel on its connection stops it, `CANCEL_DEADLINE` and all.
   It belongs to no run either, but it runs alone on a connection of its own
   (`apart`), so a Cancel there can only be for it. One that comes before the
-  request is sent (a diagram closed just as its connection opened) is kept,
-  and refuses the read unsent, as a run's does.
+  request is sent (a diagram closed just as its connection opened, or one
+  schema's `graph` just answered) is kept, and refuses the next request
+  unsent, as a run's does.
 - **A crash is a reported reset, never a replay.** On a violation, EOF or exit
   every pending request gets "The ODBC plugin stopped (exit status: 139). The
   connection was reset: any open transaction, temporary tables and session
