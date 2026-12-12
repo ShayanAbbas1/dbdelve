@@ -997,37 +997,38 @@ impl Engine {
         self.spec().syntax
     }
 
-    /// A fetched value in the JSON result view. Only its reported type can turn
-    /// text into JSON: a string containing `[1]` still names a string.
     pub(crate) fn json_cell<'a>(self, text: &'a str, tag: Option<&str>) -> JsonCell<'a> {
+        self.json_type(tag).cell(text)
+    }
+
+    /// Only a reported type can turn cell text into JSON.
+    pub(crate) fn json_type(self, tag: Option<&str>) -> JsonType<'_> {
         let Some(tag) = tag else {
-            return JsonCell::Text(text);
+            return JsonType::Text;
         };
         if self == Self::MongoDb {
-            return mongo::json_cell(text, tag).map_or(JsonCell::Text(text), JsonCell::Value);
+            return JsonType::Mongo(tag);
+        }
+        // Redis also reports per-cell types, with canonical spellings.
+        if self == Self::Redis
+            && let Some(tag) = crate::redis_cmd::edit::cell_type(tag)
+        {
+            use crate::redis_cmd::edit::{DOUBLE, INTEGER, JSON};
+
+            return match tag {
+                DOUBLE | INTEGER => JsonType::Number,
+                JSON => JsonType::Raw,
+                _ => JsonType::Text,
+            };
         }
         let name = self.spec().unwrapped_type(tag);
-        let boolean = matches!(name.as_str(), "bool" | "boolean")
-            || (self == Self::SqlServer && name == "bit");
-        if boolean {
-            match text.to_ascii_lowercase().as_str() {
-                "t" | "true" | "1" => return JsonCell::Value(true.into()),
-                "f" | "false" | "0" => return JsonCell::Value(false.into()),
-                _ => {}
-            }
+        match name.as_str() {
+            "bool" | "boolean" => JsonType::Boolean,
+            "bit" if self == Self::SqlServer => JsonType::Boolean,
+            "json" | "jsonb" => JsonType::Raw,
+            _ if self.is_numeric_type(&name) => JsonType::Number,
+            _ => JsonType::Text,
         }
-        // Keep SQL JSON verbatim, including repeated keys, and decimals beyond
-        // the range of a JSON number read through f64.
-        let number = text
-            .trim_start()
-            .starts_with(|c: char| c == '-' || c.is_ascii_digit())
-            && self.is_numeric_type(&name);
-        if (matches!(name.as_str(), "json" | "jsonb") || number)
-            && let Ok(raw) = serde_json::from_str(text)
-        {
-            return JsonCell::Raw(raw);
-        }
-        JsonCell::Text(text)
     }
 
     /// A database the server keeps for itself, listed after the user's own.
@@ -3293,6 +3294,52 @@ pub fn cell_type(name: &str) -> Option<&'static str> {
 /// A cell value, already formatted by the server. `None` is SQL NULL, which is
 /// distinct from an empty string and must stay distinguishable in the grid.
 pub type Cell = Option<String>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum JsonType<'a> {
+    Text,
+    Boolean,
+    Number,
+    Raw,
+    Mongo(&'a str),
+}
+
+impl JsonType<'_> {
+    pub(crate) fn cell<'a>(self, text: &'a str) -> JsonCell<'a> {
+        match self {
+            Self::Mongo(tag) => {
+                return mongo::json_cell(text, tag).map_or(JsonCell::Text(text), JsonCell::Value);
+            }
+            Self::Boolean => {
+                if text == "1"
+                    || text.eq_ignore_ascii_case("t")
+                    || text.eq_ignore_ascii_case("true")
+                {
+                    return JsonCell::Value(true.into());
+                }
+                if text == "0"
+                    || text.eq_ignore_ascii_case("f")
+                    || text.eq_ignore_ascii_case("false")
+                {
+                    return JsonCell::Value(false.into());
+                }
+            }
+            Self::Number
+                if !text
+                    .trim_start()
+                    .starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {}
+            // Keep SQL JSON and numbers verbatim, including repeated keys and
+            // decimals beyond the range of a JSON number read through f64.
+            Self::Raw | Self::Number => {
+                if let Ok(raw) = serde_json::from_str(text) {
+                    return JsonCell::Raw(raw);
+                }
+            }
+            Self::Text => {}
+        }
+        JsonCell::Text(text)
+    }
+}
 
 #[derive(Serialize)]
 #[serde(untagged)]

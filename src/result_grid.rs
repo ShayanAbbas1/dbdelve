@@ -2494,11 +2494,23 @@ pub(crate) struct JsonPreview {
 pub(crate) const JSON_PREVIEW_BYTES: usize = 1 << 20;
 
 impl JsonRows {
+    fn columns(&self) -> Vec<(String, db::JsonType<'_>)> {
+        let columns = &self.result.columns;
+        export::json_keys(columns)
+            .into_iter()
+            .zip(
+                columns
+                    .iter()
+                    .map(|column| self.engine.json_type(column.data_type.as_deref())),
+            )
+            .collect()
+    }
+
     /// Every row held, as one pretty-printed array.
     pub(crate) fn all_while(&self, current: impl Fn() -> bool) -> Option<String> {
         use serde::{Serializer, ser::SerializeSeq};
 
-        let keys = export::json_keys(&self.result.columns);
+        let columns = self.columns();
         let mut json = Vec::new();
         let mut serializer = serde_json::Serializer::pretty(&mut json);
         let mut array = serializer
@@ -2512,7 +2524,7 @@ impl JsonRows {
             array
                 .serialize_element(&JsonRow {
                     rows: self,
-                    keys: &keys,
+                    columns: &columns,
                     row,
                 })
                 .expect("writing to memory never fails");
@@ -2529,7 +2541,7 @@ impl JsonRows {
     /// `budget` of them: even a row of nothing but absent fields is written
     /// as the five bytes `\n  {}`.
     pub(crate) fn preview(&self, budget: usize) -> JsonPreview {
-        let keys = export::json_keys(&self.result.columns);
+        let columns = self.columns();
         let mut text = String::from("[");
         let mut shown = 0;
         for (row, held) in self.result.rows.iter().enumerate() {
@@ -2556,7 +2568,7 @@ impl JsonRows {
                 &mut serde_json::Serializer::pretty(&mut one),
                 [JsonRow {
                     rows: self,
-                    keys: &keys,
+                    columns: &columns,
                     row,
                 }],
             );
@@ -2602,25 +2614,29 @@ impl std::io::Write for Bounded {
 
 struct JsonRow<'a> {
     rows: &'a JsonRows,
-    keys: &'a [String],
+    columns: &'a [(String, db::JsonType<'a>)],
     row: usize,
 }
 
 impl serde::Serialize for JsonRow<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let rows = self.rows;
+        let tags = rows.result.cell_types.get(self.row);
         let fields = self
-            .keys
+            .columns
             .iter()
             .zip(rows.result.rows[self.row].iter())
             .enumerate()
-            .filter(|(col, _)| !rows.result.missing(self.row, *col))
-            .map(|(col, (key, value))| {
-                let data_type = rows.result.cell_type(self.row, col);
-                (
-                    key,
-                    value.map(|text| rows.engine.json_cell(text, data_type)),
-                )
+            .filter_map(|(col, ((key, data_type), value))| {
+                let tag = tags.and_then(|tags| tags.get(col)).copied();
+                if tag == Some(db::MISSING) {
+                    return None;
+                }
+                let value = value.map(|text| match tag {
+                    Some(tag) => rows.engine.json_cell(text, Some(tag)),
+                    None => data_type.cell(text),
+                });
+                Some((key, value))
             });
         serializer.collect_map(fields)
     }
@@ -6090,6 +6106,75 @@ mod tests {
         assert_eq!(
             grid.json_rows(),
             "[\n  {\n    \"v\": 123456789012345678901234567890.50,\n    \"v_3\": {\"n\":1.50,\"n\":2},\n    \"v_2\": \"[1.50]\"\n  }\n]"
+        );
+    }
+
+    #[test]
+    fn json_rows_read_sql_booleans_by_column_type() {
+        for (engine, data_type, yes, no) in [
+            (db::Engine::Postgres, "bool", "t", "f"),
+            (db::Engine::Postgres, "BOOLEAN", "TrUe", "FaLsE"),
+            (db::Engine::SqlServer, "bit", "1", "0"),
+            (db::Engine::ClickHouse, "Nullable(Bool)", "1", "0"),
+        ] {
+            let grid = typed_column(
+                Some(data_type),
+                &[Some(yes), Some(no), Some("unknown"), None],
+            )
+            .with_engine(engine);
+            let json = grid.json_rows();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                serde_json::json!([{"a": true}, {"a": false}, {"a": "unknown"}, {"a": null}]),
+                "{data_type}"
+            );
+            assert_eq!(grid.json_snapshot().preview(json.len()).text, json);
+        }
+    }
+
+    #[test]
+    fn json_rows_keep_non_json_numbers_and_unrecognized_types_as_text() {
+        for (data_type, values) in [
+            ("float8", &["NaN", "Infinity", "-inf", "00012"][..]),
+            ("unknown", &["true", "12", "[1]"][..]),
+            ("bit", &["1", "0"][..]),
+        ] {
+            let cells: Vec<_> = values.iter().copied().map(Some).collect();
+            let grid = typed_column(Some(data_type), &cells).with_engine(db::Engine::Postgres);
+            let expected: Vec<_> = values
+                .iter()
+                .map(|value| serde_json::json!({"a": value}))
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Vec<serde_json::Value>>(&grid.json_rows()).unwrap(),
+                expected,
+                "{data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_rows_keep_redis_cell_types_over_column_types() {
+        use crate::redis_cmd::edit::{INTEGER, JSON, STRING};
+
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![typed("a", "string")],
+                rows: [
+                    db::Row::new([Some("12")]).unwrap(),
+                    db::Row::new([Some("12")]).unwrap(),
+                    db::Row::new([Some("[1.50]")]).unwrap(),
+                ]
+                .into(),
+                cell_types: vec![vec![INTEGER], vec![STRING], vec![JSON]],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::Redis);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([{"a": 12}, {"a": "12"}, {"a": [1.5]}])
         );
     }
 
