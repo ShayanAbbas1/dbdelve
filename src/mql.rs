@@ -2079,7 +2079,7 @@ pub(crate) fn insert_row(
     columns: &[(&str, Option<&str>)],
     types: &[(String, String)],
 ) -> Result<String, String> {
-    let fields = document(columns, types, false)?;
+    let fields = document(columns, |_, field| type_of(types, field), false)?;
     if fields.is_empty() {
         return Err("There is nothing in this row to insert.".into());
     }
@@ -2091,19 +2091,20 @@ pub(crate) fn insert_row(
 }
 
 /// The fields of one document, each value read as the type its field was
-/// sampled as. A `None` is a null. `keep_empty` keeps a field of empty text,
-/// which the insert form leaves out as a field left empty.
-fn document(
+/// sampled as, which `type_of` names for the field at that position. A `None`
+/// is a null. `keep_empty` keeps a field of empty text, which the insert form
+/// leaves out as a field left empty.
+fn document<'t>(
     columns: &[(&str, Option<&str>)],
-    types: &[(String, String)],
+    type_of: impl Fn(usize, &str) -> Option<&'t str>,
     keep_empty: bool,
 ) -> Result<Vec<(String, Value)>, String> {
     let mut fields = Vec::with_capacity(columns.len());
-    for &(field, value) in columns {
+    for (at, &(field, value)) in columns.iter().enumerate() {
         let value = match value {
             None => Value::Null,
             Some("") if !keep_empty => continue,
-            Some(text) => typed(field, text, sampled_type(type_of(types, field)))?,
+            Some(text) => typed(field, text, sampled_type(type_of(at, field)))?,
         };
         fields.push((field.to_owned(), value));
     }
@@ -2113,8 +2114,9 @@ fn document(
     Ok(fields)
 }
 
-/// A row's cells by column name, and the type each was read as.
-pub(crate) type ResultRow<'a> = (Vec<(&'a str, Option<&'a str>)>, Vec<(String, String)>);
+/// A row's cells by column name, and the type each was read as, in the same
+/// order: a type is found by its cell's position, not looked up by name.
+pub(crate) type ResultRow<'a> = (Vec<(&'a str, Option<&'a str>)>, Vec<Option<&'a str>>);
 
 /// The `insertOne` of one row, or the `insertMany` of several, that writes
 /// result rows back into `table`: each row's own fields, with the types its
@@ -2124,7 +2126,8 @@ pub(crate) fn insert_result_rows(table: &str, rows: &[ResultRow<'_>]) -> Result<
     let documents: Vec<String> = rows
         .iter()
         .map(|(columns, types)| {
-            document(columns, types, true).map(|fields| spelled(&Value::Document(fields)))
+            document(columns, |at, _| types.get(at).copied().flatten(), true)
+                .map(|fields| spelled(&Value::Document(fields)))
         })
         .collect::<Result<_, String>>()?;
     Ok(match documents.as_slice() {

@@ -225,11 +225,13 @@ fn insert_literal(engine: Engine, cell: Option<&str>, column: &Column, one_line:
         // Spelled out in either arm below: the grammar that cuts a file into
         // statements stops reading at a raw NUL, and a raw line break would
         // split a One-Row line.
-        Some(value) if engine.spec().sql.backslash_escapes => engine
-            .quote_value(value, data_type)
-            .replace('\0', r"\0")
-            .replace('\n', if one_line { r"\n" } else { "\n" })
-            .replace('\r', if one_line { r"\r" } else { "\r" }),
+        Some(value) if engine.spec().sql.backslash_escapes => {
+            let literal = engine.quote_value(value, data_type).replace('\0', r"\0");
+            match one_line {
+                true => literal.replace('\n', r"\n").replace('\r', r"\r"),
+                false => literal,
+            }
+        }
         Some(value) => engine
             .spec()
             .text_around_breaks(value, data_type, one_line)
@@ -794,17 +796,18 @@ impl<W: Write> Writer<W> {
                     .enumerate()
                     .map(|(row_ix, row)| {
                         let mut fields = Vec::with_capacity(names.len());
-                        let mut types = Vec::new();
+                        let mut types = Vec::with_capacity(names.len());
                         for (col_ix, name) in names.iter().enumerate() {
                             if missing(row_ix, col_ix) {
                                 continue;
                             }
                             fields.push((name.as_str(), row.get(col_ix)));
-                            if let Some(tag) =
-                                cell_types.get(row_ix).and_then(|types| types.get(col_ix))
-                            {
-                                types.push((name.clone(), (*tag).to_string()));
-                            }
+                            types.push(
+                                cell_types
+                                    .get(row_ix)
+                                    .and_then(|types| types.get(col_ix))
+                                    .copied(),
+                            );
                         }
                         (fields, types)
                     })
@@ -1726,7 +1729,7 @@ mod tests {
 
         // An item the driver read as bytes goes back as those bytes, not as
         // the text of their spelling.
-        let items = vec![column("index"), column("value")];
+        let list_columns = vec![column("index"), column("value")];
         let binary = rows(vec![vec![Some("0".into()), Some("\"\\xff\"".into())]]);
         let tags = [vec![
             crate::redis_cmd::edit::INTEGER,
@@ -1734,16 +1737,29 @@ mod tests {
         ]];
         assert_eq!(
             Format::Inserts
-                .render_rows(Engine::Redis, &target("list"), &items, &binary, &tags, true)
+                .render_rows(
+                    Engine::Redis,
+                    &target("list"),
+                    &list_columns,
+                    &binary,
+                    &tags,
+                    true
+                )
                 .unwrap(),
             "RPUSH h \"\\xff\"\n"
         );
 
-        let items = vec![column("index"), column("value")];
         let list = rows(vec![vec![Some("0".into()), Some("x y".into())]]);
         assert_eq!(
             Format::Inserts
-                .render_rows(Engine::Redis, &target("list"), &items, &list, &[], true)
+                .render_rows(
+                    Engine::Redis,
+                    &target("list"),
+                    &list_columns,
+                    &list,
+                    &[],
+                    true
+                )
                 .unwrap(),
             "RPUSH h \"x y\"\n"
         );
@@ -1840,6 +1856,64 @@ mod tests {
     }
 
     #[test]
+    fn one_row_keeps_a_value_with_a_line_break_on_one_line_on_every_engine() {
+        // A quote, a backslash and both line breaks: each engine spells them
+        // its own way, and none may leave a raw break in the line.
+        let tricky = "a'b\\c\nd\re";
+        let cases = [
+            (
+                Engine::Postgres,
+                "'a''b\\c' || chr(10) || 'd' || chr(13) || 'e'",
+            ),
+            (Engine::MySql, "'a''b\\\\c\\nd\\re'"),
+            (Engine::MariaDb, "'a''b\\\\c\\nd\\re'"),
+            (
+                Engine::Sqlite,
+                "'a''b\\c' || char(10) || 'd' || char(13) || 'e'",
+            ),
+            (
+                Engine::SqlServer,
+                "CAST(N'a''b\\c' AS nvarchar(max)) + NCHAR(10) + N'd' + NCHAR(13) + N'e'",
+            ),
+            (
+                Engine::Generic,
+                "'a''b\\c' || chr(10) || 'd' || chr(13) || 'e'",
+            ),
+        ];
+        let columns = vec![column("v")];
+        let data = rows(vec![vec![Some(tricky.into())]]);
+        for (engine, expected) in cases {
+            let text = Format::OneRow
+                .render_rows(engine, &InsertTarget::default(), &columns, &data, &[], true)
+                .unwrap();
+            assert_eq!(text, expected, "{engine:?}");
+            assert!(!text.contains(['\n', '\r']), "{engine:?} split a line");
+        }
+        // The engines that do not write SQL have a line of their own.
+        for engine in [Engine::MongoDb, Engine::Redis] {
+            let text = Format::OneRow
+                .render_rows(engine, &InsertTarget::default(), &columns, &data, &[], true)
+                .unwrap();
+            assert!(
+                !text.contains(['\n', '\r']),
+                "{engine:?} split a line: {text:?}"
+            );
+        }
+        // Not asked to stay on one line, a MySQL-style literal keeps its breaks.
+        let raw = Format::Inserts
+            .render_rows(
+                Engine::MySql,
+                &InsertTarget::default(),
+                &columns,
+                &data,
+                &[],
+                true,
+            )
+            .unwrap();
+        assert!(raw.contains("c\nd\re"), "{raw:?}");
+    }
+
+    #[test]
     fn a_header_is_a_choice_of_tsv_and_csv_alone() {
         let result = QueryResult {
             columns: vec![column("a")],
@@ -1909,8 +1983,8 @@ mod tests {
             vec![None, Some("漢字".into())],
         ]);
         let text = |format: Format, chunks: &[&[Row]]| {
-            let dir = std::env::temp_dir().join(format!("dbdelve-table-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().to_path_buf();
             let mut writer = writer(format, Engine::Postgres, &InsertTarget::default(), &columns)
                 .spooling_in(&dir);
             for chunk in chunks {
@@ -1919,7 +1993,6 @@ mod tests {
             let text = String::from_utf8(writer.finish().unwrap()).unwrap();
             let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
             assert!(left.is_empty(), "the spool is removed");
-            std::fs::remove_dir(&dir).unwrap();
             text
         };
         assert_eq!(
@@ -1965,8 +2038,8 @@ mod tests {
         );
         assert!(refused.unwrap_err().contains("16 MiB"));
 
-        let dir = std::env::temp_dir().join(format!("dbdelve-big-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let mut writer = writer(
             Format::UnicodeTable,
             Engine::Postgres,
@@ -1987,13 +2060,12 @@ mod tests {
                 .all(|line| line.chars().count() == lines[0].chars().count())
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
     fn a_dropped_table_writer_removes_its_spool() {
-        let dir = std::env::temp_dir().join(format!("dbdelve-spool-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let columns = vec![column("a")];
         let mut writer = writer(
             Format::AsciiTable,
@@ -2008,13 +2080,12 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         drop(writer);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
     fn a_cancel_stops_the_tables_second_pass_and_removes_its_spool() {
-        let dir = std::env::temp_dir().join(format!("dbdelve-replay-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let columns = vec![column("a")];
         let mut writer = writer(
             Format::UnicodeTable,
@@ -2032,7 +2103,6 @@ mod tests {
         let error = writer.finish_unless(&|| true).expect_err("stopped");
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

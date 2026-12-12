@@ -373,10 +373,11 @@ impl Workspace {
 
     /// The save panel, then `then` with the path it chose: after a warning if
     /// the file's extension names another format than the one being written,
-    /// which "Go back" answers by asking for a path again. The warning goes to
-    /// `owner`, the profile whose export it is, by id and generation: the
-    /// panel is modeless, and another profile can be in front once it closes.
-    /// With that profile gone, the export is dropped unasked.
+    /// which "Go back" answers by asking for a path again, in the folder the
+    /// user had picked. The warning goes to `owner`, the profile whose export
+    /// it is, by id and generation: the panel is modeless, and another profile
+    /// can be in front once it closes. With that profile gone, the export is
+    /// dropped unasked.
     pub(super) fn ask_path(
         &mut self,
         owner: (String, u64),
@@ -434,11 +435,10 @@ impl Workspace {
         match save {
             true => then(self, path, cx),
             false => {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.ask_path(owner, name, format, engine, then, cx);
+                // The whole path, so the panel opens in the folder it was
+                // closed in, and not the home directory.
+                let suggested = path.to_string_lossy().into_owned();
+                self.ask_path(owner, suggested, format, engine, then, cx);
             }
         }
     }
@@ -614,7 +614,10 @@ impl Workspace {
     /// Run `refetch` and stream its rows into `path`, once the save panel has
     /// answered. Asked again here, since the panel is modeless: a `BEGIN` or a
     /// mode change while it was open would change the answer.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the panel's answer arrives as the export's id, generation and path"
+    )]
     pub(super) fn start_export(
         &mut self,
         id: &str,
@@ -957,15 +960,28 @@ pub(super) fn choose_path(
     choose_file(&format!("{stem}.{extension}"), cx)
 }
 
-/// The save panel, opened on the home directory with `suggested` named in it.
+/// The save panel, with `suggested` named in it. A bare name opens it on the
+/// home directory; a path opens it on that path's folder, which is how "Go
+/// back" returns to the folder the user had picked.
 fn choose_file(
     suggested: &str,
     cx: &mut Context<Workspace>,
 ) -> impl Future<Output = Option<PathBuf>> + use<> {
-    let directory = crate::store::home().unwrap_or_else(|_| PathBuf::from("/"));
+    let path = Path::new(suggested);
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let name = path.file_name().map_or_else(
+        || suggested.to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let directory = folder
+        .or_else(|| crate::store::home().ok())
+        .unwrap_or_else(|| PathBuf::from("/"));
     #[cfg(test)]
-    SUGGESTED_NAMES.with_borrow_mut(|names| names.push(suggested.to_string()));
-    let chosen = cx.prompt_for_new_path(&directory, Some(suggested));
+    SUGGESTED_NAMES.with_borrow_mut(|names| names.push(name.clone()));
+    let chosen = cx.prompt_for_new_path(&directory, Some(&name));
     async move { chosen.await.ok()?.ok()? }
 }
 
@@ -1229,7 +1245,10 @@ fn unless_cancelled<T: Send + 'static>(
 }
 
 /// Run `refetch` and write every row it returns to `path`, as they arrive.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a different input of the one pass over the rows, with no struct that holds them yet"
+)]
 fn export_every_row(
     connection: &Connection,
     refetch: &Refetch,

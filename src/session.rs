@@ -1814,7 +1814,8 @@ pub(crate) struct Refetch {
 
 /// An export of every row, running on a connection of its own.
 pub(crate) struct Exporting {
-    /// The file's name, for the status bar.
+    /// The file's name, for the notice that refuses to close the connection
+    /// while the export runs.
     pub(crate) file: String,
     /// What the status bar says it is written as.
     pub(crate) format: crate::export::ExportFormat,

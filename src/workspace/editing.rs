@@ -1783,14 +1783,22 @@ impl Workspace {
         else {
             return;
         };
-        self.knowing_the_table_then(format == ExportFormat::Inserts, cx, move |workspace, cx| {
+        // A single cell is copied as it is, and needs nothing from the table.
+        let inserts =
+            format == ExportFormat::Inserts && matches!(picked, result_grid::Picked::Rows(_));
+        self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
             let Some(results) = workspace
                 .profile()
                 .and_then(|profile| profile.session.active_results())
             else {
                 return;
             };
-            match results.read(cx).delegate().render_copy(format, &picked) {
+            let relation = workspace.insert_target(cx).relation;
+            match results
+                .read(cx)
+                .delegate()
+                .render_copy(format, &picked, relation)
+            {
                 Ok(item) => cx.write_to_clipboard(item),
                 Err(message) => workspace.note(message, cx),
             }
@@ -1801,9 +1809,12 @@ impl Workspace {
     /// table, for a copy as INSERTs that leaves those columns out as a file
     /// export does. Read on a session of its own and off this thread, once per
     /// grid. A read that fails leaves it unknown and the copy names every
-    /// column. Dropped if another grid came to the front meanwhile, if a rerun
-    /// or a sort replaced the rows it was asked on (`rows_id`), or if another
-    /// copy was asked for: its text is the newer one.
+    /// column, and the attempt is remembered, so a table whose structure cannot
+    /// be read costs one lookup rather than one per copy. Dropped if another
+    /// grid came to the front meanwhile, if a rerun or a sort replaced the rows
+    /// it was asked on (`rows_id`), if another copy was asked for, or if the
+    /// clipboard holds something other than what it held when this one was
+    /// asked for: whatever was put there since is the newer text.
     fn knowing_the_table_then(
         &mut self,
         inserts: bool,
@@ -1830,6 +1841,9 @@ impl Workspace {
             then(self, cx);
             return;
         };
+        let clipboard = cx.read_from_clipboard();
+        // The lookup can take a connection's time, so say what the copy waits on.
+        self.confirm(WAITING_ON_TABLE.to_string(), cx);
         cx.spawn(async move |workspace, cx| {
             let structure = spawn_blocking(cx.background_executor(), move || {
                 let (connection, _) = routed.resolve().ok()?;
@@ -1839,26 +1853,56 @@ impl Workspace {
             _ = workspace.update(cx, |workspace, cx| {
                 // Fills read for the old table must not land on a new grid.
                 if results.read(cx).delegate().rows_id() != rows_id {
+                    workspace.copy_dropped(cx);
                     return;
                 }
-                if let Some(structure) = structure {
-                    let known = InsertTarget::default().knowing(engine, &structure.columns);
-                    results.update(cx, |state, _| {
-                        state
-                            .delegate_mut()
-                            .learn_table_fills(known.computed, known.numbered);
-                    });
-                }
+                // A failed read is learnt as nothing filled: every column is
+                // named, and the next copy does not look again.
+                let known = structure
+                    .map(|structure| InsertTarget::default().knowing(engine, &structure.columns))
+                    .unwrap_or_default();
+                results.update(cx, |state, _| {
+                    state
+                        .delegate_mut()
+                        .learn_table_fills(known.computed, known.numbered);
+                });
                 let in_front = workspace
                     .profile()
                     .and_then(|profile| profile.session.active_results())
                     == Some(&results);
-                if in_front && workspace.copies == asked {
-                    then(workspace, cx);
+                // Another copy, or anything else put on the clipboard since,
+                // is the newer text, and its own notice speaks for it.
+                let superseded = workspace.copies != asked || cx.read_from_clipboard() != clipboard;
+                match (in_front, superseded) {
+                    (true, false) => {
+                        workspace.take_down_waiting_note(cx);
+                        then(workspace, cx);
+                    }
+                    (false, false) => workspace.copy_dropped(cx),
+                    (_, true) => workspace.take_down_waiting_note(cx),
                 }
             });
         })
         .detach();
+    }
+
+    /// Say a copy that waited on the table was dropped, which would otherwise
+    /// leave the clipboard as it was with nothing to show why.
+    fn copy_dropped(&mut self, cx: &mut Context<Self>) {
+        self.note(
+            "The copy was dropped: the rows changed while the table was read.".to_string(),
+            cx,
+        );
+    }
+
+    /// Clear [`WAITING_ON_TABLE`], where it still shows.
+    fn take_down_waiting_note(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut()
+            && profile.session.notice.as_deref() == Some(WAITING_ON_TABLE)
+        {
+            profile.session.notice = None;
+            cx.notify();
+        }
     }
 
     /// The active cell's row, whole values under a header, as TSV: what pastes
@@ -1919,7 +1963,12 @@ impl Workspace {
             else {
                 return;
             };
-            let Some(item) = results.read(cx).delegate().render_rows_as(kind, &picked) else {
+            let relation = workspace.insert_target(cx).relation;
+            let Some(item) = results
+                .read(cx)
+                .delegate()
+                .render_rows_as(kind, &picked, relation)
+            else {
                 return;
             };
             cx.write_to_clipboard(item);
@@ -3280,6 +3329,9 @@ fn names_rows_by_every_column(grid: &ResultGrid) -> bool {
 }
 
 /// Why Delete row refuses a row its grid gives no other reason for.
+/// What shows while a copy as INSERTs reads what the server fills of its table.
+const WAITING_ON_TABLE: &str = "Reading the table for the copy\u{2026}";
+
 const UNNAMEABLE: &str =
     "dbdelve cannot name this row by its primary key, so it will not delete it.";
 

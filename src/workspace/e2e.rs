@@ -11009,23 +11009,31 @@ fn the_ways_to_import_show_only_where_rows_can_be_imported(cx: &mut TestAppConte
 #[gpui::test]
 fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
-        let (workspace, cx) =
-            launch_on_sqlite_holding(cx, "create table birds (id integer primary key);");
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key); insert into birds values (1);",
+        );
         cx.executor().allow_parking();
         cx.simulate_input("select * from birds");
         cx.simulate_keystrokes("secondary-enter");
         settle(cx);
+        let directory = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("selected-formats");
+        std::fs::create_dir_all(&directory).unwrap();
 
         use crate::export::ExportFormat::*;
-        for (format, name) in [
-            (Tsv, "results.tsv"),
-            (Csv, "results.csv"),
-            (Json, "results.json"),
-            (Inserts, "results.sql"),
-            (Markdown, "results.md"),
-            (UnicodeTable, "results.txt"),
-            (AsciiTable, "results.txt"),
-            (OneRow, "results.txt"),
+        // The extension alone cannot tell the three `.txt` formats apart, so
+        // each file also opens as its own format does.
+        for (format, name, opening) in [
+            (Tsv, "results.tsv", "id\n1"),
+            (Csv, "results.csv", "id\n1"),
+            (Json, "results.json", "["),
+            (Inserts, "results.sql", "INSERT INTO"),
+            (Markdown, "results.md", "| id"),
+            (UnicodeTable, "results.txt", "┌"),
+            (AsciiTable, "results.txt", "+"),
+            (OneRow, "results.txt", "1"),
         ] {
             workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
             settle(cx);
@@ -11038,10 +11046,20 @@ fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestApp
             // "Copy to clipboard", then "Export to file".
             cx.simulate_keystrokes("down down");
             press(cx, "enter");
-            cx.simulate_new_path_selection(|_| None);
-            settle(cx);
+            let path = directory.join(format!("{format:?}-{name}"));
+            let chosen = path.clone();
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            for _ in 0..500 {
+                settle(cx);
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let asked = super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone);
             assert_eq!(asked, [name], "{format:?}");
+            let written = std::fs::read_to_string(&path).expect("the file is written");
+            assert!(written.starts_with(opening), "{format:?} wrote {written:?}");
         }
 
         quit(workspace, cx);
@@ -11069,11 +11087,15 @@ fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppCo
         assert_eq!(format(cx), crate::export::ExportFormat::Tsv);
         assert!(cx.debug_bounds("export-format").is_some());
 
-        // Markdown is the fifth entry of the selector.
+        // One `down` per entry up to Markdown's, wherever the list puts it.
+        let markdown = crate::export::ExportFormat::ALL
+            .iter()
+            .position(|format| *format == crate::export::ExportFormat::Markdown)
+            .expect("the selector lists Markdown");
         let bounds = cx.debug_bounds("export-format").unwrap();
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         settle(cx);
-        cx.simulate_keystrokes("down down down down down");
+        cx.simulate_keystrokes(&"down ".repeat(markdown + 1));
         press(cx, "enter");
         assert_eq!(format(cx), crate::export::ExportFormat::Markdown);
 
@@ -11123,6 +11145,163 @@ fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppCo
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(copied(cx), "bo");
 
+        quit(workspace, cx);
+    });
+}
+
+/// A relation tab of `birds` with the selector on INSERTs and two rows
+/// picked at the gutter, ready for a copy that waits on the table.
+fn birds_tab_with_two_rows_picked(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<gpui_component::table::TableState<crate::result_grid::ResultGrid>> {
+    let row = explorer_row(workspace, "relation-main\0birds", cx).center();
+    cx.simulate_click(row, gpui::Modifiers::default());
+    settle(cx);
+    workspace.update(cx, |workspace, cx| {
+        workspace.set_export_format(crate::export::ExportFormat::Inserts, cx)
+    });
+    settle(cx);
+    let gutter = |row: usize, cx: &mut VisualTestContext| {
+        let selector: &'static str = format!("row-number-{row}").leak();
+        cx.debug_bounds(selector)
+            .expect("the row is drawn")
+            .center()
+    };
+    let first = gutter(0, cx);
+    cx.simulate_click(first, gpui::Modifiers::default());
+    let second = gutter(1, cx);
+    cx.simulate_click(second, gpui::Modifiers::secondary_key());
+    settle(cx);
+    cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .profile()
+            .unwrap()
+            .session
+            .active_results()
+            .unwrap()
+            .clone()
+    })
+}
+
+const COPY_BIRDS: &str = "create table birds (id integer primary key, name text);
+     insert into birds values (1, 'wren'), (2, 'tit'), (3, 'kite');";
+
+/// A copy as INSERTs of rows reads what the server fills of the table first,
+/// and remembers it. One cell is its own value and asks the server nothing.
+#[gpui::test]
+fn only_a_copy_of_rows_as_inserts_reads_the_table(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        let results = birds_tab_with_two_rows_picked(&workspace, cx);
+        let knows = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| results.read(cx).delegate().knows_table_fills())
+        };
+        assert!(!knows(cx));
+
+        // One cell, whatever the selector says.
+        let header: &'static str = "column-header-1";
+        let x = cx
+            .debug_bounds(header)
+            .expect("the column is drawn")
+            .center()
+            .x;
+        let y = cx
+            .debug_bounds("row-number-2")
+            .expect("the row is drawn")
+            .center()
+            .y;
+        cx.simulate_click(gpui::point(x, y), gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("kite")
+        );
+        assert!(!knows(cx), "one cell waited on the table");
+
+        // Two rows.
+        let first = cx.debug_bounds("row-number-0").unwrap().center();
+        cx.simulate_click(first, gpui::Modifiers::default());
+        let second = cx.debug_bounds("row-number-1").unwrap().center();
+        cx.simulate_click(second, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("something was copied");
+        assert!(
+            copied.contains("INSERT INTO \"main\".\"birds\""),
+            "{copied}"
+        );
+        assert!(knows(cx), "the table was read and remembered");
+
+        quit(workspace, cx);
+    });
+}
+
+/// Whatever lands on the clipboard while a copy reads the table is newer than
+/// the copy, so the copy does not overwrite it. The SQL editor's own copy, the
+/// row panel's, Copy Plan and Copy DDL never count as copies.
+#[gpui::test]
+fn a_copy_that_waits_on_the_table_does_not_overwrite_a_later_copy(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        birds_tab_with_two_rows_picked(&workspace, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.copy_selection(&crate::actions::CopySelection, window, cx)
+        });
+        // Not settled yet, so the lookup has not answered.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("newer".into()));
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("newer")
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A rerun or a sort that replaces the rows a copy was asked on drops the copy,
+/// and says so, rather than writing rows the user no longer sees there.
+#[gpui::test]
+fn a_copy_that_waits_on_the_table_is_dropped_when_its_rows_are_replaced(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        let results = birds_tab_with_two_rows_picked(&workspace, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.copy_selection(&crate::actions::CopySelection, window, cx)
+        });
+        results.update(cx, |table, _| {
+            table.delegate_mut().sort_in_memory(vec![(1, false)])
+        });
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("before")
+        );
+        workspace.read_with(cx, |workspace, _| {
+            let notice = workspace.profile().unwrap().session.notice.clone();
+            assert!(
+                notice.is_some_and(|notice| notice.contains("The copy was dropped")),
+                "the drop was silent"
+            );
+        });
         quit(workspace, cx);
     });
 }
@@ -33902,6 +34081,16 @@ fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut Tes
 
 #[gpui::test]
 fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
+    // The export has to run beside the test to be cancelled part way, rather
+    // than as one blocking task that holds the test's own thread to its end.
+    struct Threaded;
+    impl Drop for Threaded {
+        fn drop(&mut self) {
+            THREADED_BLOCKING.set(false);
+        }
+    }
+    THREADED_BLOCKING.set(true);
+    let _threaded = Threaded;
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         // A directory of its own, so whatever the writer staged beside the
@@ -33916,8 +34105,7 @@ fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
                 let profile = workspace.profile().unwrap();
                 (profile.id.clone(), profile.generation)
             };
-            // Far more rows than the test would wait for. Cancelled before
-            // anything is parked, so the writer sees the flag on its first pass.
+            // Far more rows than the test would wait for.
             let refetch = crate::session::Refetch {
                 sql: "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n \
                       WHERE x < 500000000) SELECT x FROM n"
@@ -33938,8 +34126,29 @@ fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
                 workspace.profile().unwrap().session.exporting.is_some(),
                 "the export started"
             );
-            workspace.cancel_export(cx);
         });
+        // Cancelled only once the writer has staged its hidden file, so there
+        // is something for the cancel to clean up.
+        let staged = |directory: &std::path::Path| {
+            std::fs::read_dir(directory).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".partial")
+            })
+        };
+        // Polled on the disk alone: the executor has no moment to settle while
+        // the export feeds its writer, until it is cancelled.
+        cx.executor().allow_parking();
+        for _ in 0..500 {
+            if staged(&directory) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(staged(&directory), "the writer never staged a file");
+        workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
         for _ in 0..500 {
             settle(cx);
             if workspace.read_with(cx, |workspace, _| {
@@ -33949,7 +34158,13 @@ fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
             }
         }
         workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.profile().unwrap().session.exporting.is_none());
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.exporting.is_none());
+            let notice = session.notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("The export was cancelled. Nothing was written to"),
+                "the notice was {notice:?}"
+            );
         });
         let left: Vec<_> = std::fs::read_dir(&directory)
             .unwrap()

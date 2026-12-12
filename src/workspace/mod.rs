@@ -2396,14 +2396,19 @@ impl Render for Workspace {
         let has_results = self.has_results(cx);
         let show_result_actions = has_results && !has_pending;
         // What the selector beside Export offers of this result, and which of
-        // its formats the tab writes it in.
-        let export_choice = profile.session.export_format();
-        let export_target = self.insert_target(cx);
-        let export_offered: Vec<(ExportFormat, bool)> = ExportFormat::ALL
-            .into_iter()
-            .map(|format| (format, format.offered_on(engine, &export_target)))
-            .collect();
-        let export_shown_as = export_choice.effective(engine, &export_target);
+        // its formats the tab writes it in. Read only where the buttons show:
+        // the target copies every column name of the result.
+        let export_selector = show_result_actions.then(|| {
+            let target = self.insert_target(cx);
+            let offered: Vec<(ExportFormat, bool)> = ExportFormat::ALL
+                .into_iter()
+                .map(|format| (format, format.offered_on(engine, &target)))
+                .collect();
+            (
+                offered,
+                profile.session.export_format().effective(engine, &target),
+            )
+        });
         // Its menu dispatches into the grid, the context `cmd-v` is bound in.
         let import_menu = profile
             .session
@@ -2461,7 +2466,8 @@ impl Render for Workspace {
         // The status bar owns the content's bottom edge when it is there; a
         // notice line below the body does too. Only when nothing sits below
         // the body do its corners meet the frame.
-        let content_corners = if bar_has_content || notice.is_some() {
+        let has_strip = export_status.is_some() || notice.is_some();
+        let content_corners = if bar_has_content || has_strip {
             gpui::Corners::default()
         } else {
             edge_corners
@@ -2476,8 +2482,9 @@ impl Render for Workspace {
 
         // On a line of its own above the bar, free to wrap, so no width cuts it
         // and the bar keeps its room for what a keystroke will do. A running
-        // export holds it ahead of any notice, which shows again once the
-        // export's own outcome has taken its place.
+        // export's status sits at its right end beside any notice, so neither
+        // hides the other: a refusal or a confirmation made while the export
+        // runs is read at once, not after it.
         let notice_strip = || {
             div()
                 .id("status-notice")
@@ -2494,11 +2501,19 @@ impl Render for Workspace {
                 .rounded_br(notice_corners.bottom_right)
                 .text_color(t.text_muted)
         };
-        let notice_line = match (export_status, notice) {
-            (Some(status), _) => Some(notice_strip().flex().justify_end().child(status)),
-            (None, Some(notice)) => Some(notice_strip().child(one_line(&notice))),
-            (None, None) => None,
-        };
+        let notice_line = has_strip.then(|| {
+            notice_strip()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(notice.as_deref().map(one_line)),
+                )
+                .children(export_status)
+        });
 
         let status_bar = bar_has_content.then(|| {
             div()
@@ -2602,13 +2617,13 @@ impl Render for Workspace {
                         // Not beside pending edits: these write the rows as
                         // fetched, not the values on screen, and the review
                         // controls need the room.
-                        .children(show_result_actions.then(|| {
+                        .children(export_selector.map(|(export_offered, export_shown_as)| {
                             let export = ExportMenu {
                                 workspace: copy_menu_workspace.clone(),
                             };
                             let formats = ExportFormatMenu {
                                 workspace: format_workspace.clone(),
-                                offered: export_offered.clone(),
+                                offered: export_offered,
                                 shown: export_shown_as,
                             };
                             div()

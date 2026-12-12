@@ -127,17 +127,17 @@ impl EngineSpec {
         data_type: Option<&str>,
         one_line: bool,
     ) -> Option<String> {
-        let call = match self.sql.nul_text {
-            NulText::Unspelled => return None,
-            NulText::PipedChar => |code: u8| format!("char({code})"),
-            NulText::PipedChr | NulText::PipedChrLinesOnly => |code: u8| format!("chr({code})"),
-            NulText::AddedNchar => |code: u8| format!("NCHAR({code})"),
+        let call = match self.sql.break_text {
+            BreakText::Unspelled => return None,
+            BreakText::PipedChar => |code: u8| format!("char({code})"),
+            BreakText::PipedChr | BreakText::PipedChrLinesOnly => |code: u8| format!("chr({code})"),
+            BreakText::AddedNchar => |code: u8| format!("NCHAR({code})"),
         };
-        let joiner = match self.sql.nul_text {
-            NulText::AddedNchar => " + ",
+        let joiner = match self.sql.break_text {
+            BreakText::AddedNchar => " + ",
             _ => " || ",
         };
-        let nul = self.sql.nul_text != NulText::PipedChrLinesOnly;
+        let nul = self.sql.break_text != BreakText::PipedChrLinesOnly;
         let is_break = |c: char| (nul && c == '\0') || (one_line && matches!(c, '\n' | '\r'));
         if !value.contains(is_break) {
             return None;
@@ -150,9 +150,9 @@ impl EngineSpec {
             start = at + 1;
         }
         parts.push(self.quote_value(&value[start..], data_type));
-        Some(match self.sql.nul_text {
+        Some(match self.sql.break_text {
             // Without a `max` operand, `+` stops at 4,000 characters.
-            NulText::AddedNchar => {
+            BreakText::AddedNchar => {
                 format!(
                     "CAST({} AS nvarchar(max)) + {}",
                     parts[0],
@@ -399,11 +399,13 @@ impl Hints {
     };
 }
 
-/// How a text is pieced together around a NUL, on an engine whose text can
-/// hold one and whose literal cannot.
+/// How a text is pieced together around a NUL and a line break, on an engine
+/// whose literal cannot hold them: a NUL has no spelling in one, and a raw line
+/// break would split a One-Row line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NulText {
-    /// Nothing to spell: the text cannot hold one, or a literal already can.
+pub enum BreakText {
+    /// Nothing to spell: the text cannot hold a NUL, and the engine writes a
+    /// line break inside its literal, as MySQL's `\n` does.
     Unspelled,
     /// `'a' || char(0) || 'b'`
     PipedChar,
@@ -444,8 +446,9 @@ pub struct SqlSpec {
     /// rather than lower. A server that folds neither way is treated as
     /// folding down: quoting a name it would have matched bare costs nothing.
     pub identifier_folds_upper: bool,
-    /// How a NUL in text is written, where a literal has no escape for it.
-    pub nul_text: NulText,
+    /// How a NUL or a line break in text is written, where a literal has no
+    /// escape for it.
+    pub break_text: BreakText,
     /// String literals are written `N'…'`, because a bare one is converted to
     /// the database's code page first, and a character it lacks arrives as `?`.
     pub national_strings: bool,
@@ -531,7 +534,7 @@ impl SqlSpec {
         backslash_escapes: false,
         identifier_backslash_escapes: false,
         identifier_folds_upper: false,
-        nul_text: NulText::Unspelled,
+        break_text: BreakText::Unspelled,
         national_strings: false,
         literal_offsets: true,
         boolean_literal: BooleanLiteral::TrueFalse,
@@ -1043,7 +1046,7 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         session_time_zone: SessionTimeZone::SetTimeZone,
         builtins: builtins::postgres::BUILTINS,
         binary_literal: Some(BinaryLiteral::EscapeString),
-        nul_text: NulText::PipedChrLinesOnly,
+        break_text: BreakText::PipedChrLinesOnly,
         ..SqlSpec::ANSI
     },
     abilities: Abilities {
@@ -1264,7 +1267,7 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
     sql: SqlSpec {
         null_terms: true,
         drafts: true,
-        nul_text: NulText::PipedChar,
+        break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
         truncate: Truncate::DeleteFrom,
         skip_duplicates: SkipDuplicates::OnConflictDoNothing {
@@ -1322,7 +1325,7 @@ pub(crate) const TURSO: EngineSpec = EngineSpec {
     type_wrappers: &[],
     hints: Hints::DEFAULT,
     sql: SqlSpec {
-        nul_text: NulText::PipedChar,
+        break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
         truncate: Truncate::DeleteFrom,
         skip_duplicates: SkipDuplicates::OnConflictDoNothing {
@@ -1378,7 +1381,7 @@ pub(crate) const DUCKDB: EngineSpec = EngineSpec {
     sql: SqlSpec {
         null_terms: true,
         drafts: true,
-        nul_text: NulText::PipedChr,
+        break_text: BreakText::PipedChr,
         skip_duplicates: SkipDuplicates::OnConflictDoNothing {
             needs_unique_key: true,
         },
@@ -1527,7 +1530,7 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     sql: SqlSpec {
         null_terms: true,
         drafts: true,
-        nul_text: NulText::AddedNchar,
+        break_text: BreakText::AddedNchar,
         national_strings: true,
         boolean_literal: BooleanLiteral::OneZero,
         params: Params::AtP,
@@ -1847,6 +1850,10 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
         // plugin target admits yet; false is the answer that cannot send an
         // offset to a server whose timestamp literal takes none (Db2).
         literal_offsets: false,
+        // Db2 and Oracle spell a line break `chr(10)`. Another driver's
+        // dialect may not, but a One-Row line that is wrong there is better
+        // than one that is two lines everywhere.
+        break_text: BreakText::PipedChrLinesOnly,
         builtins: builtins::ansi::BUILTINS,
         ..SqlSpec::ANSI
     },

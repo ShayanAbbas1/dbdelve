@@ -1333,37 +1333,62 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   do; rows the gutter picked stay picked.
 - **One export format per tab, and one serializer behind every copy and
   export.** `ExportFormat` (`src/export/format.rs`) is the only list of
-  formats: TSV, CSV, JSON, INSERTs, Markdown, the Unicode and ASCII tables
-  and One-Row. The status bar's "Export as" selector sets it on the tab
+  formats. The status bar's "Export as" selector sets it on the tab
   (`QueryTab::export_format`, and the object tab's), not persisted, and kept
   across runs in that tab like its sorting. The Export menu's Copy to
-  Clipboard and Export to File, `cmd+c` and the palette all write it, so a
-  new format is one variant, never a new menu entry per action. TSV is the
-  default because a spreadsheet splits it into cells on paste.
+  Clipboard and Export to File, the explorer's Export submenu, `cmd+c` and the
+  palette all write it, so a new format is one variant, never a new menu entry
+  per action. TSV is the default because a spreadsheet splits it into cells on
+  paste.
 
   INSERTs are the engine's own: `INSERT` on SQL, `insertOne`/`insertMany` on
   MongoDB, and the command that adds a row on a browsed Redis key. A result
   with nowhere to insert (a Redis `KEYS *`) greys it out and is written as
   TSV (`ExportFormat::effective`), without changing the tab's choice. One-Row
-  spells each value as an INSERT would (`insert_literal`), comma-separated
-  on one line, so it pastes into `WHERE … IN (…)`.
+  spells each value as an INSERT would (`insert_literal`) on one line, so it
+  pastes into `WHERE … IN (…)`. Values are joined as the engine joins
+  arguments: with commas on SQL and with spaces on Redis. A line break in a
+  value never ends the line. It is spelled as an escape where the literal has
+  one, and otherwise pieced together with the engine's function
+  (`BreakText`), as `chr(10)` is on Postgres and on a plugin's generic dialect.
 
-  Copy Rows As and the `copy_rows_*` keybindings keep a fixed format each
-  (`FixedCopy`), because the ids are a contract in users' keymaps. Only
-  `copy` follows the selector, and a single cell still copies its raw value.
+  Of the fixed keybindings, `copy_rows_*` keep one format each (`FixedCopy`),
+  because the ids are a contract in users' keymaps, so what they write is
+  byte-identical to what it was before the selector. Text stays literal, where
+  TSV escapes, and INSERT SQL ends on no line break, where an export ends each
+  statement on one. `copy` follows the selector, and a single cell still
+  copies its raw value without waiting on anything.
+
+  A copy as INSERTs of a table needs what the server fills of it, which one
+  read on a session of its own tells (`knowing_the_table_then`). Three things
+  about that wait are easy to break:
+  - The selection is taken before the wait, and the copy is dropped if its
+    grid is replaced meanwhile. A rerun or a sort changes what an index in the
+    selection names, so a copy written after it would hold other rows.
+  - The copy is also dropped if anything else was put on the clipboard while
+    it waited. Not every writer counts copies, and a slow lookup landing last
+    would overwrite the newer text.
+  - A failed read is remembered as knowing nothing, so one table the server
+    will not describe costs one lookup. On ODBC each lookup starts a process.
 
   A file is written in the selected format whatever its name says. An
   extension that names another known format asks first
-  (`ExportFormat::extension_conflict`). An unknown extension is the user's
-  choice. Markdown streams without padding. The Unicode and ASCII tables pad each
-  column to its widest cell, unknown until the last row, so an export of
-  every row spools the rows beside the file while measuring and writes the
-  table from the spool (`Writer::spooling_in`). The 16 MiB limit is the
-  clipboard's only.
+  (`ExportFormat::extension_conflict`), and "Go back" asks for a path again in
+  the folder the user had picked. The warning lives on the profile that
+  asked (`pending_extension`), because the save panel is modeless and another
+  profile can be in front by the time it closes. An unknown extension is the
+  user's choice. Markdown streams without padding. The Unicode and ASCII
+  tables pad each column to its widest cell, unknown until the last row, so
+  an export of every row spools the rows beside the file while measuring and
+  writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
+  the clipboard's only. A cancelled or failed export leaves no `.partial` file
+  and no spool, and nothing under the name the user chose.
 
-  An export of every row shows its progress on the notice line, at the
-  right end above the Export buttons. A click on it cancels the export. Its outcome then takes
-  that line, so the start, the count and the result are read in one place.
+  An export of every row shows its progress at the right end of the notice
+  line, above the Export buttons, and a click on it cancels the export. A
+  notice shows beside it, so a refusal made while the export runs is read at
+  once. The outcome then takes the line, so the start, the count and the
+  result are read in one place.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's

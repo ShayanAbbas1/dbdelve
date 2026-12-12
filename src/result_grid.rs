@@ -2503,7 +2503,7 @@ impl ResultGrid {
     /// and has no default.
     #[cfg(test)]
     pub fn rows_as(&self, kind: FixedCopy) -> Option<ClipboardItem> {
-        self.render_rows_as(kind, &self.pick_rows_as(kind)?)
+        self.render_rows_as(kind, &self.pick_rows_as(kind)?, None)
     }
 
     /// The rows [`Self::rows_as`] copies, picked now.
@@ -2517,20 +2517,34 @@ impl ResultGrid {
 
     /// `result`, picked by [`Self::pick_rows_as`], as [`Self::rows_as`]
     /// writes it, with what the grid knows of its table's fills by now.
-    pub fn render_rows_as(&self, kind: FixedCopy, result: &QueryResult) -> Option<ClipboardItem> {
+    ///
+    /// `relation` names the table of a result with no edit target of its own,
+    /// a view, as the tab in front names it.
+    pub fn render_rows_as(
+        &self,
+        kind: FixedCopy,
+        result: &QueryResult,
+        relation: Option<(String, String)>,
+    ) -> Option<ClipboardItem> {
         let (format, header) = kind.format();
         let text = match kind {
             FixedCopy::Text => export::text_rows(&result.rows),
             _ => format
                 .render_rows(
                     self.engine,
-                    &self.export_target_of(&result.columns),
+                    &self.export_target_of(&result.columns, relation),
                     &result.columns,
                     &result.rows,
                     &result.cell_types,
                     header,
                 )
                 .ok()?,
+        };
+        // Copy Rows As → INSERT SQL has always joined its statements with a
+        // line break and ended on none; keymaps and pastes may lean on that.
+        let text = match kind {
+            FixedCopy::InsertSql => text.strip_suffix('\n').map(str::to_string).unwrap_or(text),
+            _ => text,
         };
         Some(copied_row_slice(
             text,
@@ -2544,16 +2558,25 @@ impl ResultGrid {
     /// Where the rows of this result are inserted back into, for a copy as
     /// INSERTs: nowhere for a result with no table, collection or key behind it.
     pub fn export_target(&self) -> export::InsertTarget {
-        self.export_target_of(&self.result.columns)
+        self.export_target_of(&self.result.columns, None)
     }
 
-    fn export_target_of(&self, columns: &[db::Column]) -> export::InsertTarget {
-        let target = self
+    /// [`Self::export_target`] for `columns`, naming `relation` where the
+    /// result has no table of its own behind it.
+    fn export_target_of(
+        &self,
+        columns: &[db::Column],
+        relation: Option<(String, String)>,
+    ) -> export::InsertTarget {
+        let mut target = self
             .result
             .edit
             .as_ref()
             .map(|edit| export::InsertTarget::read_from(edit, columns))
             .unwrap_or_default();
+        if target.relation.is_none() {
+            target.relation = relation;
+        }
         self.with_table_fills(target)
     }
 
@@ -2587,7 +2610,7 @@ impl ResultGrid {
     #[cfg(test)]
     pub fn copy_as(&self, format: ExportFormat) -> Option<Result<ClipboardItem, String>> {
         let picked = self.pick_copy(format)?;
-        Some(self.render_copy(format, &picked))
+        Some(self.render_copy(format, &picked, None))
     }
 
     /// What [`Self::copy_as`] copies, picked now.
@@ -2623,13 +2646,14 @@ impl ResultGrid {
         &self,
         format: ExportFormat,
         picked: &Picked,
+        relation: Option<(String, String)>,
     ) -> Result<ClipboardItem, String> {
         let result = match picked {
             Picked::Rows(result) => result,
             Picked::Value(value) => return Ok(ClipboardItem::new_string(value.clone())),
         };
         let format = format.effective(self.engine, &self.export_target());
-        let target = self.export_target_of(&result.columns);
+        let target = self.export_target_of(&result.columns, relation);
         format.render(self.engine, &target, result).map(|text| {
             copied_row_slice(
                 text,
@@ -9263,19 +9287,57 @@ mod tests {
         let cells = grid.pick_copy(ExportFormat::Tsv).unwrap();
         grid.click_row(3, false, false);
         let text = grid
-            .render_rows_as(FixedCopy::Text, &rows)
+            .render_rows_as(FixedCopy::Text, &rows, None)
             .and_then(|item| item.text());
         assert_eq!(
             text.as_deref(),
             Some("id1\tname1\temail1\tat1\nid2\tname2\temail2\tat2")
         );
-        let copied = grid.render_copy(ExportFormat::Tsv, &cells).unwrap().text();
+        let copied = grid
+            .render_copy(ExportFormat::Tsv, &cells, None)
+            .unwrap()
+            .text();
         let copied = copied.unwrap();
         assert!(
             copied.contains("name1") && copied.contains("name2"),
             "{copied}"
         );
         assert!(!copied.contains("name3"), "{copied}");
+    }
+
+    /// The fixed Copy Rows As → INSERT SQL joins its statements with a line
+    /// break and ends on none, as it always has; only an export ends each one.
+    #[test]
+    fn copy_rows_as_insert_sql_ends_on_no_line_break() {
+        let mut grid = people_grid();
+        grid.click_row(1, false, false);
+        grid.click_row(2, true, false);
+        let text = grid
+            .rows_as(FixedCopy::InsertSql)
+            .and_then(|item| item.text())
+            .unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!text.ends_with('\n'), "{text:?}");
+    }
+
+    /// A result with no table of its own behind it, a view, still names the
+    /// tab's relation in a copy as INSERTs, as Copy Results does.
+    #[test]
+    fn a_copy_as_inserts_names_the_relation_the_tab_gives_a_view() {
+        let mut grid = people_grid();
+        grid.click_row(1, false, false);
+        let picked = grid.pick_rows_as(FixedCopy::InsertSql).unwrap();
+        let text = |relation| {
+            grid.render_rows_as(FixedCopy::InsertSql, &picked, relation)
+                .and_then(|item| item.text())
+                .unwrap()
+        };
+        assert!(text(None).contains("INTO table_name "));
+        let named = text(Some(("public".into(), "people_view".into())));
+        assert!(
+            named.contains("INTO \"public\".\"people_view\" "),
+            "{named}"
+        );
     }
 
     /// Text is what it was before the TSV writer: a NULL spelled out, so

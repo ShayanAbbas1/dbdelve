@@ -4313,13 +4313,18 @@ pub(super) fn explorer_menu(
                 });
             })
         };
-        let submenu = submenu
-            .item(export("CSV", ExportFormat::Csv))
-            .item(export("JSON", ExportFormat::Json));
-        match engine.syntax() {
-            db::Syntax::Sql => submenu.item(export("SQL", ExportFormat::Inserts)),
-            _ => submenu,
-        }
+        // The same list the selector beside Export offers, for the relation
+        // this row names.
+        let target = InsertTarget {
+            relation: Some((export_names.1.clone(), export_names.2.clone())),
+            ..InsertTarget::default()
+        };
+        ExportFormat::ALL
+            .into_iter()
+            .filter(|format| format.offered_on(engine, &target))
+            .fold(submenu, |submenu, format| {
+                submenu.item(export(format.label(), format))
+            })
     });
     let mut menu = menu
         .item(open("Open Data", false))
