@@ -6752,7 +6752,11 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
         // Dispatch both copies before the executor can finish the full array.
         let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
         let sql = buffer(&workspace, cx);
-        for (source, expected) in [(&json, &selection), (&editor, &sql)] {
+        for (source, expected, cut) in [
+            (&json, &selection, false),
+            (&editor, &sql, false),
+            (&editor, &sql, true),
+        ] {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
             let position = cx.debug_bounds("copy-json-results").unwrap().center();
             cx.simulate_mouse_down(position, left, none);
@@ -6771,11 +6775,21 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
                     focus.focus(window, cx);
                     focus.dispatch_action(&gpui_component::input::SelectAll, window, cx);
                 }
-                focus.dispatch_action(&gpui_component::input::Copy, window, cx);
-                json.focus_handle(cx).focus(window, cx);
+                if cut {
+                    focus.dispatch_action(&gpui_component::input::Cut, window, cx);
+                } else {
+                    focus.dispatch_action(&gpui_component::input::Copy, window, cx);
+                }
             });
             settle(cx);
             assert_eq!(&cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+            if cut {
+                assert!(buffer(&workspace, cx).is_empty());
+                cx.simulate_keystrokes("secondary-v");
+                settle(cx);
+                assert_eq!(buffer(&workspace, cx), sql);
+            }
+            cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
         }
 
         let original = json.read_with(cx, |state, _| state.text().to_string());

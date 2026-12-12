@@ -282,7 +282,8 @@ fn render_editor_surface(
     // The editor is the prompt, one tone behind its results -- and one step
     // more transparent, since it is also one step further from the data.
     let buffer = completion_target(editor)
-        .capture_action(copy_editor_selection(editor))
+        .capture_action(copy_editor_selection::<input::Copy>(editor))
+        .capture_action(copy_editor_selection::<input::Cut>(editor))
         .key_context("Editor")
         .flex_1()
         .min_h_0()
@@ -1637,10 +1638,10 @@ struct JsonCopy {
 
 impl gpui::Global for JsonCopy {}
 
-// A selection copied while a large array is still being written wins.
-fn copy_editor_selection(
+// A selection copied or cut while a large array is still being written wins.
+fn copy_editor_selection<A: gpui::Action>(
     editor: &Entity<EditorState>,
-) -> impl Fn(&input::Copy, &mut Window, &mut App) + 'static {
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
     let editor = editor.clone();
     move |_, _, cx| {
         if cx.has_global::<JsonCopy>() && editor.read(cx).is_copyable() {
@@ -1875,7 +1876,7 @@ fn render_json_results(
                 .min_h_0()
                 .w_full()
                 .debug_selector(|| "json-array-scroll".into())
-                .capture_action(copy_editor_selection(&json.editor))
+                .capture_action(copy_editor_selection::<input::Copy>(&json.editor))
                 .child(
                     Editor::new(&json.editor)
                         .h_full()
