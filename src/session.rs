@@ -1310,6 +1310,8 @@ pub(crate) struct Session {
     /// `cmd+enter` reaches the workspace only through the focused element's
     /// dispatch path, so an unfocused editor makes the primary keystroke dead.
     pub(crate) editor_needs_focus: bool,
+    /// The view switch can hold focus before the JSON editor has ever opened.
+    pub(crate) json_focus: gpui::FocusHandle,
     /// Every query file this profile has, open in a tab or not: what the
     /// sidebar's Files group and the palette list.
     pub(crate) saved_queries: Vec<String>,
@@ -1945,6 +1947,7 @@ impl Session {
             explorer_shortcuts: Arc::new(HashMap::new()),
             explorer_category_sizes: Arc::new(HashMap::new()),
             editor_needs_focus: true,
+            json_focus: cx.focus_handle(),
             saved_queries,
             query_directory,
             history: store::history(&id),

@@ -19,8 +19,8 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
-    Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
+    Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
@@ -1571,7 +1571,7 @@ fn render_results(
             )
         }
         (_, switch) => (
-            switch,
+            switch.map(|switch| switch.track_focus(&session.json_focus)),
             render_result_body(
                 engine,
                 disconnected,
@@ -1603,14 +1603,13 @@ fn render_results(
             div()
                 .flex_1()
                 .min_h_0()
-                .when_some(json, |pane, json| pane.track_focus(&json.focus))
+                .when(json.is_some(), |pane| pane.track_focus(&session.json_focus))
                 .child(content),
         )
         .into_any_element()
 }
 
 pub(crate) struct JsonResults {
-    pub(crate) focus: FocusHandle,
     pub(crate) visible: bool,
     pub(crate) editor: Entity<EditorState>,
     /// The result the editor is being given, by its grid's fetched revision.
@@ -1674,7 +1673,6 @@ impl JsonResults {
         });
         Self {
             editor,
-            focus: cx.focus_handle(),
             visible: true,
             revision: Rc::default(),
             shown: Rc::default(),
