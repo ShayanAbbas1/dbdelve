@@ -665,6 +665,9 @@ Decided, and not to be re-litigated:
   `MS_Description` extended property, the one SSMS writes; any other property
   is the user's own and not a comment. MySQL's `COLUMN_COMMENT` predates every
   server DBDelve reaches, so it is named outright rather than probed.
+  Postgres sends it as hex bytes, read with `�` for a byte that is not UTF-8:
+  a SQL_ASCII database stores whatever bytes it is given, and one such comment
+  would otherwise fail the whole tab.
 - **A SQLite generated column's expression is parsed out of the `CREATE
   TABLE`**, the only place SQLite keeps it. `pragma_table_xinfo` says which
   columns are generated (`table_info` leaves them out); one whose `CREATE`

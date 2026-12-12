@@ -239,8 +239,14 @@ SELECT
             ''
         )
     END AS column_default,
-    COALESCE(pg_catalog.col_description(attribute.attrelid, attribute.attnum), '')
-        AS column_comment
+    -- As bytes, because a SQL_ASCII database keeps whatever bytes it was given
+    -- and a comment is free text: one that is not UTF-8 would fail the whole
+    -- row, and the tab with it. There the conversion is to its own encoding,
+    -- which hands the bytes over as stored where UTF8 would refuse them.
+    COALESCE(pg_catalog.encode(pg_catalog.convert_to(
+        pg_catalog.col_description(attribute.attrelid, attribute.attnum),
+        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
+    ), 'hex'), '') AS column_comment_hex
 FROM pg_catalog.pg_attribute AS attribute
 JOIN pg_catalog.pg_class AS class
     ON class.oid = attribute.attrelid
@@ -2095,6 +2101,7 @@ impl Connection {
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
         let columns =
             self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
+        let comments = comments(&columns);
         let indexes =
             self.internal_query(&structure_sql(STRUCTURE_INDEXES_SQL, schema, relation))?;
         let constraints =
@@ -2102,6 +2109,9 @@ impl Connection {
         let keys =
             self.internal_query(&structure_sql(STRUCTURE_FOREIGN_KEYS_SQL, schema, relation))?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for (column, comment) in structure.columns.iter_mut().zip(comments) {
+            column.comment = comment;
+        }
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
     }
@@ -2979,6 +2989,19 @@ fn outside_bounds(value: &str, minimum: &str, maximum: &str) -> bool {
 }
 
 /// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
+/// Each column's comment, read from the bytes `STRUCTURE_COLUMNS_SQL` sends:
+/// a byte that is not UTF-8 shows as `�` rather than failing the tab.
+fn comments(columns: &QueryResult) -> Vec<Option<String>> {
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            let bytes = hex::decode(optional_cell(columns, row, "column_comment_hex")?).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect()
+}
+
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
     super::structure_sql_quoted(template, schema, relation, super::postgres_literal)
 }
@@ -8224,6 +8247,66 @@ mod tests {
             [
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_comment_that_is_not_utf8_reads_with_a_replacement_and_keeps_the_tab() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP DATABASE IF EXISTS dbdelve_test_sql_ascii WITH (FORCE)";
+        for statement in [
+            drop,
+            "CREATE DATABASE dbdelve_test_sql_ascii ENCODING 'SQL_ASCII' \
+             LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the scratch database should be created");
+        }
+        let structure = connection
+            .on_database("dbdelve_test_sql_ascii")
+            .and_then(|scratch| {
+                scratch.query(
+                    "CREATE TABLE t (latin1 int, utf8 int); \
+                     COMMENT ON COLUMN t.latin1 IS E'caff\\xe8'; \
+                     COMMENT ON COLUMN t.utf8 IS 'città ✓'",
+                    Fetch::default(),
+                )?;
+                scratch.structure("public", "t")
+            });
+        connection
+            .query(drop, Fetch::default())
+            .expect("the scratch database should be cleaned up");
+
+        let comments: Vec<_> = structure
+            .expect("a comment the server cannot send as UTF-8 should not fail the tab")
+            .columns
+            .into_iter()
+            .map(|column| column.comment)
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                Some("caff\u{fffd}".to_string()),
+                Some("città ✓".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_reads_from_its_bytes_and_a_column_without_one_has_none() {
+        let columns = crate::db::result(
+            &["column_comment_hex"],
+            &[&[Some("63697474c3a0")], &[Some("63616666e8")], &[Some("")]],
+        );
+        assert_eq!(
+            comments(&columns),
+            [
+                Some("città".to_string()),
+                Some("caff\u{fffd}".to_string()),
+                None
             ]
         );
     }
