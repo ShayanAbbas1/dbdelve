@@ -718,7 +718,8 @@ impl Connection {
                         CASE WHEN is_nullable THEN 'yes' ELSE 'no' END AS nullable,
                         CASE WHEN is_generated
                              THEN 'GENERATED ALWAYS AS (' || generation_expression || ')'
-                             ELSE COALESCE(column_default, '') END AS column_default
+                             ELSE COALESCE(column_default, '') END AS column_default,
+                        COALESCE(comment, '') AS column_comment
                  FROM duckdb_columns()
                  WHERE database_name = current_database()
                    AND schema_name = {schema_literal} AND table_name = {relation_literal}
@@ -2691,7 +2692,8 @@ mod tests {
                                     cliente INTEGER REFERENCES clientes(id));
              CREATE INDEX facturas_cliente ON facturas (cliente);
              CREATE UNIQUE INDEX facturas_par ON facturas (cliente, coalesce(id, 0));
-             CREATE VIEW v AS SELECT id FROM clientes;",
+             CREATE VIEW v AS SELECT id FROM clientes;
+             COMMENT ON COLUMN clientes.nombre IS 'Nombre completo';",
         );
         let catalog = connection.catalog().unwrap();
         let main = &catalog.schemas[0];
@@ -2708,12 +2710,16 @@ mod tests {
                     column.name.as_str(),
                     column.nullable,
                     column.default.as_deref(),
+                    column.comment.as_deref(),
                 )
             })
             .collect();
         assert_eq!(
             columns,
-            [("id", false, None), ("nombre", false, Some("'x'"))]
+            [
+                ("id", false, None, None),
+                ("nombre", false, Some("'x'"), Some("Nombre completo"))
+            ]
         );
 
         let facturas = connection.structure("main", "facturas").unwrap();

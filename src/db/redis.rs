@@ -752,6 +752,7 @@ impl Connection {
             data_type: data_type.into(),
             nullable,
             default: None,
+            comment: None,
         };
         Ok(Structure {
             columns: vec![

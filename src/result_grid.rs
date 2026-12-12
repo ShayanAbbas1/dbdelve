@@ -10190,6 +10190,7 @@ mod tests {
             data_type: "int4".into(),
             nullable: false,
             default: Some(default.into()),
+            comment: None,
         };
         let generated = |engine: db::Engine, columns: &[db::ColumnDefinition]| -> Vec<String> {
             columns

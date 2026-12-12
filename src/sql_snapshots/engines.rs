@@ -18,6 +18,7 @@ fn column(default: Option<&str>) -> ColumnDefinition {
         data_type: "int".into(),
         nullable: true,
         default: default.map(Into::into),
+        comment: None,
     }
 }
 

@@ -238,7 +238,9 @@ SELECT
             pg_catalog.pg_get_expr(attribute_default.adbin, attribute_default.adrelid),
             ''
         )
-    END AS column_default
+    END AS column_default,
+    COALESCE(pg_catalog.col_description(attribute.attrelid, attribute.attnum), '')
+        AS column_comment
 FROM pg_catalog.pg_attribute AS attribute
 JOIN pg_catalog.pg_class AS class
     ON class.oid = attribute.attrelid
@@ -8193,6 +8195,37 @@ mod tests {
             .expect("structure should load");
 
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        connection
+            .query(
+                "DROP TABLE IF EXISTS dbdelve_test_comments; \
+                 CREATE TABLE dbdelve_test_comments (id bigint, note text); \
+                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("public", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
     }
 
     #[test]

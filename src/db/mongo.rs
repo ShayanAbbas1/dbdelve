@@ -1662,6 +1662,7 @@ fn sampled_columns(documents: &[Document]) -> Vec<ColumnDefinition> {
                 nullable: present < documents.len() || types.contains(&"null"),
                 data_type: types.join(" | "),
                 default: None,
+                comment: None,
             }
         })
         .collect()

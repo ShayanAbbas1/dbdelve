@@ -3194,18 +3194,21 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                     data_type: "INTEGER".into(),
                     nullable: false,
                     default: None,
+                    comment: None,
                 },
                 ColumnDefinition {
                     name: "label".into(),
                     data_type: "TEXT".into(),
                     nullable: false,
                     default: Some("'none'".into()),
+                    comment: None,
                 },
                 ColumnDefinition {
                     name: "note".into(),
                     data_type: "TEXT".into(),
                     nullable: true,
                     default: None,
+                    comment: None,
                 },
             ]
         );

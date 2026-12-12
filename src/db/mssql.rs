@@ -227,7 +227,10 @@ SELECT
             CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
         )
         ELSE COALESCE(default_constraint.definition COLLATE DATABASE_DEFAULT, N'')
-    END AS column_default
+    END AS column_default,
+    -- The comment SSMS and most tools write; any other extended property is
+    -- the user's own and not a comment.
+    COALESCE(CAST(description.value AS nvarchar(max)), N'') AS column_comment
 FROM sys.columns AS p
 LEFT JOIN sys.identity_columns AS identity_column
     ON identity_column.object_id = p.object_id AND identity_column.column_id = p.column_id
@@ -235,6 +238,11 @@ LEFT JOIN sys.computed_columns AS computed
     ON computed.object_id = p.object_id AND computed.column_id = p.column_id
 LEFT JOIN sys.default_constraints AS default_constraint
     ON default_constraint.object_id = p.default_object_id
+LEFT JOIN sys.extended_properties AS description
+    ON description.class = 1
+    AND description.major_id = p.object_id
+    AND description.minor_id = p.column_id
+    AND description.name = N'MS_Description'
 WHERE p.object_id = {object}
 ORDER BY p.column_id
 ";
@@ -5225,6 +5233,7 @@ mod tests {
             nullable: false,
             // The server supplies it, and no default constraint says so.
             default: Some("IDENTITY(1,1)".into()),
+            comment: None,
         }));
         assert!(structure.columns.iter().any(|column| {
             column.name == "email" && column.nullable && column.data_type == "nvarchar(200)"
@@ -5305,6 +5314,41 @@ mod tests {
                 referenced_table: "accounts".into(),
                 referenced_column: "id".into(),
             }]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = live();
+        connection
+            .query(
+                "IF OBJECT_ID('dbo.dbdelve_test_comments') IS NOT NULL \
+                     DROP TABLE dbo.dbdelve_test_comments; \
+                 CREATE TABLE dbo.dbdelve_test_comments (id bigint, note nvarchar(20)); \
+                 EXEC sys.sp_addextendedproperty N'MS_Description', N'The row''s key', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'id'; \
+                 EXEC sys.sp_addextendedproperty N'Owner', N'not a comment', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'note';",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("dbo", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbo.dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
         );
     }
 
