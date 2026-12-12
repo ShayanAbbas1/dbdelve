@@ -5238,14 +5238,18 @@ pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
     plain_error(format!("Catalog query returned unknown {label} {value}."))
 }
 
-pub(super) fn non_utf8_error(columns: &[Column], index: usize) -> DbError {
+/// `row` counts from 1 in the order the rows arrived, kept or not: a table's
+/// value is found again with the same statement, which a rowid would not be
+/// for a view or a join.
+pub(super) fn non_utf8_error(columns: &[Column], index: usize, row: usize) -> DbError {
     let column = columns
         .get(index)
         .map(|column| format!("column {}", column.name))
         .unwrap_or_else(|| format!("column {index}"));
 
     plain_error(format!(
-        "A value in {column} is not valid UTF-8 text and cannot be displayed."
+        "The value in {column}, row {row} of the rows this statement returned, is not \
+         valid UTF-8 text and cannot be displayed."
     ))
 }
 

@@ -3149,9 +3149,9 @@ impl<'a> Assembly<'a> {
                         _ => None,
                     };
                     for index in 0..row.len() {
-                        let cell = row
-                            .try_get(index)
-                            .map_err(|_| non_utf8_error(&self.result.columns, index))?;
+                        let cell = row.try_get(index).map_err(|_| {
+                            non_utf8_error(&self.result.columns, index, self.returned)
+                        })?;
                         self.result.bytes += cell.map_or(0, str::len);
                         let wkt = cell
                             .filter(|_| {

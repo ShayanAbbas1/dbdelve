@@ -1367,6 +1367,7 @@ fn render<'a>(
     value: ValueRef<'a>,
     columns: &[Column],
     index: usize,
+    row: usize,
 ) -> Result<Option<Cow<'a, str>>, DbError> {
     Ok(match value {
         ValueRef::Null => None,
@@ -1374,10 +1375,10 @@ fn render<'a>(
         ValueRef::Real(real) => Some(render_real(real).into()),
         // A database whose text was written as something other than UTF-8 can
         // return bytes that are not text at all. Postgres raises the same error
-        // for the same reason, naming the column rather than the row.
+        // for the same reason, naming the column.
         ValueRef::Text(bytes) => Some(
             std::str::from_utf8(bytes)
-                .map_err(|_| non_utf8_error(columns, index))?
+                .map_err(|_| non_utf8_error(columns, index, row))?
                 .into(),
         ),
         // SQLite's own literal syntax for a blob, rather than bare hex, so a
@@ -1562,7 +1563,7 @@ fn ran(
                             _ => {}
                         }
                     }
-                    let cell = render(value, &columns, index)?;
+                    let cell = render(value, &columns, index, returned)?;
                     builder.push(cell.as_deref());
                 }
                 let cells = builder.finish()?;
@@ -3002,6 +3003,24 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
             )
             .expect("a read");
         assert!(text.edit.is_some(), "the text row is still edited");
+    }
+
+    /// SQLite stores text in whatever encoding it was handed, and the error
+    /// says which row holds the value that is not UTF-8, so it can be found.
+    #[test]
+    fn text_that_is_not_utf8_names_its_row() {
+        let connection = memory(
+            "create table notes (id integer primary key, note text);
+             insert into notes values (1, 'fine'), (2, CAST(x'636166E8' AS TEXT));",
+        );
+        let error = connection
+            .query("SELECT id, note FROM notes ORDER BY id", Fetch::default())
+            .expect_err("bytes that are not UTF-8");
+        assert_eq!(
+            error.message,
+            "The value in column note, row 2 of the rows this statement returned, is not \
+             valid UTF-8 text and cannot be displayed."
+        );
     }
 
     /// An infinite REAL renders as `inf`, which is also a text a REAL column

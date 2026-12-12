@@ -1482,7 +1482,7 @@ impl Connection {
                     }
                     for (index, column) in described.iter().enumerate() {
                         let value = row.as_ref(index).unwrap_or(&Value::NULL);
-                        let cell = render(value, column.binary, &columns, index)?;
+                        let cell = render(value, column.binary, &columns, index, returned)?;
                         builder.push(cell.as_deref());
                     }
                     let cells = builder.finish()?;
@@ -1998,6 +1998,7 @@ fn render<'a>(
     binary: bool,
     columns: &[Column],
     index: usize,
+    row: usize,
 ) -> Result<Option<Cow<'a, str>>, DbError> {
     Ok(match value {
         Value::NULL => None,
@@ -2010,7 +2011,7 @@ fn render<'a>(
             // stored can return bytes that are not text at all. Postgres raises
             // the same error for the same reason, naming the column.
             std::str::from_utf8(bytes)
-                .map_err(|_| non_utf8_error(columns, index))?
+                .map_err(|_| non_utf8_error(columns, index, row))?
                 .into(),
         ),
         // Unreachable through the text protocol, which sends everything as
