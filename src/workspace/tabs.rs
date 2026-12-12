@@ -221,6 +221,39 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn show_json_results(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let session = &mut profile.session;
+        let Some(results) = session.active_results().cloned() else {
+            return;
+        };
+        if show && !session.can_show_json_results(cx) {
+            return;
+        }
+        let Some(json) = session.json_results_mut() else {
+            return;
+        };
+        if show {
+            let pane = json.get_or_insert_with(|| views::JsonResults::new(window, cx));
+            pane.visible = true;
+            pane.editor.focus_handle(cx).focus(window, cx);
+        } else {
+            if let Some(pane) = json {
+                pane.visible = false;
+            }
+            results.focus_handle(cx).focus(window, cx);
+        }
+        session.editor_needs_focus = false;
+        cx.notify();
+    }
+
     pub(crate) fn toggle_row_panel(
         &mut self,
         _: &ToggleRowPanel,
@@ -268,6 +301,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.shows_json_results(cx))
+        {
+            self.note("Switch to Table to edit a row.".into(), cx);
+            return;
+        }
         let editing = self
             .active_row_panel()
             .is_some_and(|(_, editing, _)| *editing);
@@ -1240,7 +1280,9 @@ impl Workspace {
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
             Focus::Diagram(handle) | Focus::Users(handle) => handle.focus(window, cx),
-            Focus::Buffer(editor) => editor.focus_handle(cx).focus(window, cx),
+            Focus::Buffer(editor) | Focus::Json(editor) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Focus::Window => return,
         }
         // A hand-back asked for earlier would take the keyboard straight back.
@@ -1250,11 +1292,30 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The grid in front that can take the keyboard: one drawn, with a row for
-    /// the ring to sit on. A plan, the run's messages, or the line standing in
-    /// for rows that never came, has nothing in it to step through.
+    pub(crate) fn focus_shown_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.front_grid(cx) {
+            Some(Focus::Json(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
+                result_grid::take_keyboard(table, window, cx)
+            }),
+            _ => {
+                self.refocus_front();
+                return;
+            }
+        }
+        if let Some(profile) = self.profile_mut() {
+            profile.session.editor_needs_focus = false;
+        }
+        cx.notify();
+    }
+
+    /// The result in front that can take the keyboard. A table needs a row
+    /// for the ring to sit on, while the JSON editor can also show an empty array.
     pub(super) fn front_grid(&self, cx: &App) -> Option<Focus> {
         let session = &self.profile()?.session;
+        if let Some(json) = session.shown_json_results(cx) {
+            return Some(Focus::Json(json.editor.clone()));
+        }
         let has_rows = |grid: &Entity<gpui_component::table::TableState<ResultGrid>>| {
             !grid.read(cx).delegate().result().rows.is_empty()
         };

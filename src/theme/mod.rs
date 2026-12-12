@@ -1280,7 +1280,7 @@ impl Theme {
             "preproc": style(self.syntax_keyword),
             "primary": style(self.text),
             "property": style(self.syntax_variable),
-            "punctuation": style(self.syntax_operator),
+            "punctuation": style(self.text_muted),
             "punctuation.bracket": style(self.syntax_operator),
             "punctuation.delimiter": style(self.syntax_operator),
             "punctuation.list_marker": style(self.syntax_operator),
@@ -2270,6 +2270,47 @@ mod tests {
                 missing.is_empty(),
                 "highlighter categories fell back to the component theme: {missing:?}"
             );
+        }
+    }
+
+    #[test]
+    fn json_tokens_use_distinct_roles_in_light_and_dark_themes() {
+        use gpui_component::{highlighter::SyntaxHighlighter, input::Rope};
+
+        let text = r#"{"text":"value","number":12,"true":true,"false":false,"null":null}"#;
+        let mut highlighter = SyntaxHighlighter::new("json");
+        highlighter.update(None, &Rope::from_str(text), None);
+
+        for theme in Theme::built_in() {
+            let highlight = theme.highlight_theme();
+            let styles = highlighter.styles(&(0..text.len()), &*highlight);
+            let color = |role| highlight.style.syntax.style(role).unwrap().color.unwrap();
+            let roles = ["property", "string", "number", "variant", "keyword"];
+            for (index, role) in roles.into_iter().enumerate() {
+                for previous in &roles[..index] {
+                    assert_ne!(color(role), color(previous), "{}: {role}", theme.name);
+                }
+            }
+            for (token, role) in [
+                (r#""text""#, "property"),
+                (r#""value""#, "string"),
+                ("12", "number"),
+                (":true", "variant"),
+                (":false", "variant"),
+                (":null", "keyword"),
+                ("{", "punctuation"),
+            ] {
+                let offset = text.find(token).unwrap() + usize::from(token.starts_with(':'));
+                assert_eq!(
+                    styles
+                        .iter()
+                        .find(|(range, _)| range.contains(&offset))
+                        .and_then(|(_, style)| style.color),
+                    Some(color(role)),
+                    "{}: {token}",
+                    theme.name
+                );
+            }
         }
     }
 

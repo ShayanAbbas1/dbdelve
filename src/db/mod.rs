@@ -997,6 +997,57 @@ impl Engine {
         self.spec().syntax
     }
 
+    pub(crate) fn json_cell<'a>(self, text: &'a str, tag: Option<&str>) -> JsonCell<'a> {
+        self.json_type(tag).cell(text)
+    }
+
+    pub(crate) fn json_copy_warning(self, result: &QueryResult) -> Option<&'static str> {
+        if self != Self::MongoDb {
+            return None;
+        }
+        // Older snapshots kept the rendered text without the BSON round-trip check.
+        let ambiguous = result.ambiguous_json.unwrap_or_else(|| {
+            result.columns.iter().any(|column| {
+                matches!(
+                    column.data_type.as_deref(),
+                    Some("object" | "array" | "javascriptWithScope" | "mixed")
+                )
+            })
+        });
+        ambiguous
+            .then_some("Copy JSON may change BSON types for fields that look like Extended JSON.")
+    }
+
+    /// Only a reported type can turn cell text into JSON.
+    pub(crate) fn json_type(self, tag: Option<&str>) -> JsonType<'_> {
+        let Some(tag) = tag else {
+            return JsonType::Text;
+        };
+        if self == Self::MongoDb {
+            return JsonType::Mongo(tag);
+        }
+        // Redis also reports per-cell types, with canonical spellings.
+        if self == Self::Redis
+            && let Some(tag) = crate::redis_cmd::edit::cell_type(tag)
+        {
+            use crate::redis_cmd::edit::{DOUBLE, INTEGER, JSON};
+
+            return match tag {
+                DOUBLE | INTEGER => JsonType::Number,
+                JSON => JsonType::Raw,
+                _ => JsonType::Text,
+            };
+        }
+        let name = self.spec().unwrapped_type(tag);
+        match name.as_str() {
+            "bool" | "boolean" => JsonType::Boolean,
+            "bit" if self == Self::SqlServer => JsonType::Boolean,
+            "json" | "jsonb" => JsonType::Raw,
+            _ if self.is_numeric_type(&name) => JsonType::Number,
+            _ => JsonType::Text,
+        }
+    }
+
     /// A database the server keeps for itself, listed after the user's own.
     pub fn is_system_database(self, name: &str) -> bool {
         self.spec().system_databases.contains(&name)
@@ -3261,6 +3312,60 @@ pub fn cell_type(name: &str) -> Option<&'static str> {
 /// distinct from an empty string and must stay distinguishable in the grid.
 pub type Cell = Option<String>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum JsonType<'a> {
+    Text,
+    Boolean,
+    Number,
+    Raw,
+    Mongo(&'a str),
+}
+
+impl JsonType<'_> {
+    pub(crate) fn cell<'a>(self, text: &'a str) -> JsonCell<'a> {
+        match self {
+            Self::Mongo(tag) => {
+                return mongo::json_cell(text, tag).map_or(JsonCell::Text(text), JsonCell::Value);
+            }
+            Self::Boolean => {
+                if text == "1"
+                    || text.eq_ignore_ascii_case("t")
+                    || text.eq_ignore_ascii_case("true")
+                {
+                    return JsonCell::Value(true.into());
+                }
+                if text == "0"
+                    || text.eq_ignore_ascii_case("f")
+                    || text.eq_ignore_ascii_case("false")
+                {
+                    return JsonCell::Value(false.into());
+                }
+            }
+            Self::Number
+                if !text
+                    .trim_start()
+                    .starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {}
+            // Keep SQL JSON and numbers verbatim, including repeated keys and
+            // decimals beyond the range of a JSON number read through f64.
+            Self::Raw | Self::Number => {
+                if let Ok(raw) = serde_json::from_str(text) {
+                    return JsonCell::Raw(raw);
+                }
+            }
+            Self::Text => {}
+        }
+        JsonCell::Text(text)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum JsonCell<'a> {
+    Text(&'a str),
+    Raw(&'a serde_json::value::RawValue),
+    Value(serde_json::Value),
+}
+
 /// A row's cells, packed: every value's text in one buffer, and where each
 /// ends. A `Vec<Cell>` spends a 24-byte header and a heap block of its own on
 /// every cell, which on a wide table of small values outweighs the values --
@@ -3878,6 +3983,11 @@ pub struct Reference {
 pub struct QueryResult {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
+    /// A document read can have a row set without inferred columns.
+    pub empty_document_rows: bool,
+    /// Whether a literal document and a typed value share the same JSON spelling.
+    /// Only a driver holding the original values can tell.
+    pub ambiguous_json: Option<bool>,
     /// Total bytes of returned cell text. Shown in the status bar so the cost
     /// of a wide or geometry-heavy result is visible rather than mysterious.
     pub bytes: usize,
@@ -4227,6 +4337,22 @@ pub fn render(cells: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String, 
 }
 
 impl QueryResult {
+    pub(crate) fn missing(&self, row: usize, col: usize) -> bool {
+        self.cell_types.get(row).and_then(|types| types.get(col)) == Some(&MISSING)
+    }
+
+    pub(crate) fn cell_type(&self, row: usize, col: usize) -> Option<&str> {
+        match self.cell_types.get(row).and_then(|types| types.get(col)) {
+            Some(tag) => Some(tag),
+            None => self.columns.get(col)?.data_type.as_deref(),
+        }
+    }
+
+    /// An empty document result has no fields from which to infer columns.
+    pub(crate) fn has_grid(&self) -> bool {
+        !self.columns.is_empty() || !self.rows.is_empty() || self.empty_document_rows
+    }
+
     /// The rows the statement returned, held or not.
     pub fn total_rows(&self) -> usize {
         self.capped_from.unwrap_or(self.rows.len())

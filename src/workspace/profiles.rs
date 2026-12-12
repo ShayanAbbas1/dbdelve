@@ -1930,6 +1930,7 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         profile.session_changed = false;
         profile.session.clear_prompts();
         mark_objects_stale(profile);
@@ -2585,6 +2586,7 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         // The transaction it was holding died with the session, and silently
         // opening another on a connection the user has just watched drop is
         // the kind of surprise this feature exists to avoid.
@@ -2736,15 +2738,24 @@ impl Workspace {
                     // before the edit lands -- was not the one this ran.
                     let regate = profile.mode < mode && script_refused(profile, profile.mode);
                     let script_moved = profile.behaviour.startup_script != ran_script;
+                    let refresh = profile.session.refresh_on_connect.take();
                     if ((held_otherwise || regate) && result.is_ok()) || script_moved {
                         if let Some(index) = workspace.profiles.iter().position(|p| p.id == id) {
                             workspace.begin_connect(index, cx);
+                            if !script_moved {
+                                workspace.profiles[index].session.refresh_on_connect = refresh;
+                            } else if refresh.is_some() {
+                                workspace.profiles[index].session.notice = Some(
+                                    "Refresh cancelled because the startup script changed.".into(),
+                                );
+                            }
                         }
                         return;
                     }
                     // A picked database or schema that is gone opens where
                     // nothing is picked, and the profile follows it there.
                     let unpicked = result.as_ref().ok().and_then(Connection::unpicked).cloned();
+                    let refresh = refresh.filter(|_| result.is_ok() && unpicked.is_none());
                     if let Some(unpicked) = &unpicked {
                         match unpicked.database {
                             true => {
@@ -2798,6 +2809,9 @@ impl Workspace {
                     workspace.load_import_columns(&id, cx);
                     workspace.reload_front_object(&id, cx);
                     workspace.run_waiting_files(&id, cx);
+                    if let Some(refresh) = refresh {
+                        workspace.resume_snapshot_refresh(&id, refresh, cx);
+                    }
                     cx.notify();
                 })
                 .ok();

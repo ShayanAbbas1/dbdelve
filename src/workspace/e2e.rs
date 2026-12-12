@@ -6628,7 +6628,15 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         cx.executor().allow_parking();
-        cx.simulate_input("select 1; select 2");
+        cx.update(|_, cx| {
+            cx.bind_keys(keybindings::build_bindings(
+                &std::collections::HashMap::from([
+                    ("next_result".into(), "secondary-k n".into()),
+                    ("previous_result".into(), "secondary-k p".into()),
+                ]),
+            ));
+        });
+        cx.simulate_input("select 'first' as note; select 'second' as note");
         cx.simulate_keystrokes("secondary-a secondary-enter");
         settle(cx);
         cx.simulate_keystrokes("secondary-k r");
@@ -6637,17 +6645,1741 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
             query_tab(&workspace, cx, |tab, window, cx| {
                 (
                     tab.switcher_selected(),
-                    tab.shown().1.focus_handle(cx).is_focused(window),
+                    tab.shown().1.focus_handle(cx).contains_focused(window, cx),
                 )
             })
         };
         assert_eq!(shown(cx), (Some(0), true));
 
-        cx.dispatch_action(crate::actions::NextResult);
+        cx.simulate_keystrokes("secondary-k n");
         settle(cx);
         assert_eq!(shown(cx), (Some(1), true));
         assert!(!editor_has_keyboard(&workspace, cx));
 
+        click_selector(cx, "json-results");
+        let json = query_tab(&workspace, cx, |tab, _, _| {
+            tab.json_results.as_ref().unwrap().editor.clone()
+        });
+        let documents = |cx: &mut VisualTestContext| {
+            json.read_with(cx, |state, _| {
+                serde_json::from_str::<serde_json::Value>(&state.text().to_string()).unwrap()
+            })
+        };
+        assert_eq!(documents(cx), serde_json::json!([{ "note": "second" }]));
+        let history = history_sql(&workspace, cx);
+        let json_has_keyboard = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| json.focus_handle(cx).is_focused(window))
+        };
+        assert!(json_has_keyboard(cx));
+        for (chord, index, note) in [
+            ("secondary-k p", 0, "first"),
+            ("secondary-k n", 1, "second"),
+        ] {
+            cx.simulate_keystrokes(chord);
+            settle(cx);
+            assert_eq!(shown(cx), (Some(index), true));
+            assert_eq!(documents(cx), serde_json::json!([{ "note": note }]));
+            assert!(json_has_keyboard(cx));
+
+            click_selector(cx, "copy-json-results");
+            let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+                serde_json::json!([{ "note": note }])
+            );
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        settle(cx);
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2) });
+        cx.simulate_input(
+            "select replace(printf('%020000d', 0), '0', '雪') as note \
+             union all select 'second' union all select 'capped'",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        let json = query_tab(&workspace, cx, |tab, _, _| {
+            tab.json_results.as_ref().unwrap().editor.clone()
+        });
+        let has_focus = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| json.focus_handle(cx).is_focused(window))
+        };
+        assert!(has_focus(cx));
+        let (bounds, line_height) = json.read_with(cx, |state, _| {
+            (state.input_bounds(), state.line_height().unwrap())
+        });
+        let from = gpui::point(
+            bounds.left() + gpui::px(60.),
+            bounds.top() + line_height * 1.5,
+        );
+        let to = gpui::point(from.x, bounds.top() + line_height * 6.5);
+        let left = gpui::MouseButton::Left;
+        let none = gpui::Modifiers::default();
+        cx.simulate_mouse_down(from, left, none);
+        let long_note = "雪".repeat(20_000);
+        let selected = |cx: &mut VisualTestContext| {
+            json.read_with(cx, |state, _| {
+                state.text().slice(state.selected_range()).to_string()
+            })
+        };
+        assert!(!selected(cx).contains("second"));
+        // The entire long value occupies a single visual line.
+        cx.simulate_mouse_move(to, left, none);
+        cx.simulate_mouse_up(to, left, none);
+        settle(cx);
+        let selection = selected(cx);
+        assert!(selection.contains(&long_note));
+        assert!(selection.contains("second"));
+        click_selector(cx, "table-results");
+        click_selector(cx, "json-results");
+        assert!(has_focus(cx));
+        assert_eq!(selected(cx), selection);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), selection);
+
+        // Dispatch both copies before the executor can finish the full array.
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        let sql = buffer(&workspace, cx);
+        for (source, expected, cut) in [
+            (&json, &selection, false),
+            (&editor, &sql, false),
+            (&editor, &sql, true),
+        ] {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            let position = cx.debug_bounds("copy-json-results").unwrap().center();
+            cx.simulate_mouse_down(position, left, none);
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position,
+                        modifiers: none,
+                        button: left,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                let focus = source.focus_handle(cx);
+                if source == &editor {
+                    focus.focus(window, cx);
+                    focus.dispatch_action(&gpui_component::input::SelectAll, window, cx);
+                }
+                if cut {
+                    focus.dispatch_action(&gpui_component::input::Cut, window, cx);
+                } else {
+                    focus.dispatch_action(&gpui_component::input::Copy, window, cx);
+                }
+            });
+            settle(cx);
+            assert_eq!(&cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+            if cut {
+                assert!(buffer(&workspace, cx).is_empty());
+                cx.simulate_keystrokes("secondary-v");
+                settle(cx);
+                assert_eq!(buffer(&workspace, cx), sql);
+            }
+            cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
+        }
+
+        let original = json.read_with(cx, |state, _| state.text().to_string());
+        cx.simulate_keystrokes("secondary-x secondary-v backspace enter secondary-z");
+        cx.simulate_input("mutated");
+        settle(cx);
+        assert_eq!(
+            json.read_with(cx, |state, _| state.text().to_string()),
+            original
+        );
+        assert_eq!(buffer(&workspace, cx), sql);
+
+        let copied = |cx: &mut VisualTestContext| {
+            click_selector(cx, "copy-json-results");
+            cx.read_from_clipboard().unwrap().text().unwrap()
+        };
+        let documents = |cx: &mut VisualTestContext| {
+            serde_json::from_str::<serde_json::Value>(&copied(cx)).unwrap()
+        };
+        assert_eq!(
+            copied(cx),
+            serde_json::to_string_pretty(
+                &serde_json::json!([{ "note": long_note }, { "note": "second" }])
+            )
+            .unwrap()
+        );
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        grid.read_with(cx, |table, _| {
+            let result = table.delegate().result();
+            assert_eq!(result.rows.len(), 2);
+            assert!(
+                result.stopped == Some(crate::db::Stopped::AtLimit)
+                    || result.capped_from == Some(3)
+            );
+        });
+        grid.update(cx, |table, cx| {
+            table.delegate_mut().write_sent(
+                0,
+                &[(0, crate::result_grid::NewValue::Value("written".into()))],
+            );
+            cx.notify();
+        });
+        settle(cx);
+        let visible = json.read_with(cx, |state, _| {
+            assert_eq!(state.selected_range(), 0..0);
+            assert_eq!(state.scroll_offset().y, gpui::px(0.));
+            state.text().to_string()
+        });
+        assert_eq!(
+            visible,
+            "[\n  {\n    \"note\": \"written\"\n  },\n  {\n    \"note\": \"second\"\n  }\n]"
+        );
+        assert_eq!(copied(cx), visible);
+        grid.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .apply_rendered(vec![(0, 0, "written".into(), long_note.clone())]);
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(
+            documents(cx),
+            serde_json::json!([{ "note": long_note }, { "note": "second" }])
+        );
+        grid.update(cx, |table, cx| {
+            table.delegate_mut().sort_in_memory(vec![(0, true)]);
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(
+            documents(cx),
+            serde_json::json!([{ "note": "second" }, { "note": long_note }])
+        );
+
+        assert!(has_focus(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(has_focus(cx));
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert!(grid_has_keyboard(&workspace, cx));
+        assert_eq!(history_sql(&workspace, cx), history);
+
+        cx.simulate_keystrokes("secondary-k r secondary-a");
+        cx.simulate_input("select 1 as note where 0");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert_eq!(copied(cx), "[]");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "copies wide values and up to a million rows through the results pane"]
+fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: None });
+        for (rows, value_bytes) in [
+            (1, 8_800_000),
+            (1_000, 8_800),
+            (10_000, 128),
+            (100_000, 16),
+            (1_000_000, 16),
+        ] {
+            let sql = format!(
+                "with recursive result(id) as (values(1) union all \
+                 select id + 1 from result where id < {rows}) \
+                 select id, 'row-' || id || ':' || \
+                 replace(printf('%0{value_bytes}d', 0), '0', 'x') as note \
+                 from result order by id"
+            );
+            run_in_front(&workspace, cx, &sql);
+            cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+            settle(cx);
+
+            let status = if rows == 1 {
+                "json-row-too-large"
+            } else {
+                "json-preview-cut"
+            };
+            let start = Instant::now();
+            click_selector(cx, "json-results");
+            drive_until(cx, |cx| cx.debug_bounds(status).is_some());
+            let open = start.elapsed();
+
+            let wide = cx.debug_bounds("json-result-pane").unwrap();
+            let start = Instant::now();
+            cx.simulate_resize(gpui::size(gpui::px(950.), gpui::px(900.)));
+            settle(cx);
+            let resize = start.elapsed();
+            let narrow = cx.debug_bounds("json-result-pane").unwrap();
+            assert!(narrow.size.width < wide.size.width);
+            assert!(cx.debug_bounds(status).is_some());
+            let preview = query_tab(&workspace, cx, |tab, _, cx| {
+                tab.json_results
+                    .as_ref()
+                    .unwrap()
+                    .editor
+                    .read(cx)
+                    .text()
+                    .to_string()
+            });
+
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            let start = Instant::now();
+            click_selector(cx, "copy-json-results");
+            let mut copied = String::new();
+            drive_until(cx, |cx| {
+                copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                !copied.is_empty()
+            });
+            let copy = start.elapsed();
+            assert!(preview.len() <= crate::result_grid::JSON_PREVIEW_BYTES);
+            let preview: Vec<serde_json::Value> = serde_json::from_str(&preview).unwrap();
+            assert_eq!(preview.is_empty(), rows == 1);
+            assert!(preview.len() < rows);
+            // Verify every row without keeping a second million-document result in the test.
+            let mut remaining = copied.strip_prefix('[').unwrap();
+            let payload = "x".repeat(value_bytes);
+            for id in 1..=rows {
+                let mut stream =
+                    serde_json::Deserializer::from_str(remaining).into_iter::<serde_json::Value>();
+                let document = stream.next().unwrap().unwrap();
+                remaining = remaining[stream.byte_offset()..].trim_start();
+                if id < rows {
+                    remaining = remaining.strip_prefix(',').unwrap();
+                }
+                if let Some(shown) = preview.get(id - 1) {
+                    assert_eq!(&document, shown);
+                }
+                assert_eq!(document.as_object().unwrap().len(), 2, "row {id}");
+                // SQLite reports no declared type for this recursive expression.
+                assert_eq!(document["id"], id.to_string());
+                let note = document["note"].as_str().unwrap();
+                assert!(
+                    note.strip_prefix(&format!("row-{id}:")) == Some(payload.as_str()),
+                    "row {id}: copied value differs ({} bytes)",
+                    note.len()
+                );
+            }
+            assert_eq!(remaining.trim_end(), "]");
+            println!(
+                "JSON results: {rows} rows, {} copied bytes, open {open:?}, resize {resize:?}, copy {copy:?}",
+                copied.len()
+            );
+
+            click_selector(cx, "table-results");
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            click_selector(cx, "json-results");
+            drive_until(cx, |cx| cx.debug_bounds(status).is_some());
+            click_selector(cx, "table-results");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn running_from_the_table_view_switch_keeps_shortcuts_working(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        run_in_front(&workspace, cx, "select 1");
+        cx.update(|window, cx| {
+            let session = &workspace.read(cx).profile().unwrap().session;
+            assert!(session.json_results().is_none());
+            let switch = session.json_focus.clone();
+            let editor = session.active_query_tab().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value("select * from absent_birds", window, cx)
+            });
+            switch.focus(window, cx);
+            window.focus_next(cx);
+            window.focus_next(cx);
+            assert!(switch.contains_focused(window, cx));
+            assert!(!switch.is_focused(window));
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert!(matches!(front_state(&workspace, cx), QueryState::Failed(_)));
+        assert!(cx.debug_bounds("json-results").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        for copy_has_keyboard in [true, false] {
+            run_in_front(&workspace, cx, "select 'wren' as bird");
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("copy-json-results").is_some());
+            let (editor, results, json) = query_tab(&workspace, cx, |tab, _, _| {
+                (
+                    tab.editor.clone(),
+                    tab.shown().1.clone(),
+                    tab.json_results.as_ref().unwrap().editor.clone(),
+                )
+            });
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_value("select bird from absent_birds", window, cx)
+                });
+            });
+            settle(cx);
+
+            let before = if copy_has_keyboard {
+                let button = cx.update(|window, cx| {
+                    let pane = results.focus_handle(cx);
+                    pane.focus(window, cx);
+                    // The pane starts with Table, JSON, then Copy JSON.
+                    for _ in 0..3 {
+                        window.focus_next(cx);
+                    }
+                    assert!(pane.contains_focused(window, cx));
+                    assert!(!json.focus_handle(cx).is_focused(window));
+                    window.focused(cx).unwrap()
+                });
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                press(cx, "enter");
+                let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+                    serde_json::json!([{ "bird": "wren" }])
+                );
+                cx.update(|window, cx| button.focus(window, cx));
+                button
+            } else {
+                cx.simulate_keystrokes("secondary-k e");
+                settle(cx);
+                assert!(sidebar_has_keyboard(&workspace, cx));
+                cx.update(|window, cx| window.focused(cx).unwrap())
+            };
+            settle(cx);
+            assert!(cx.update(|window, _| before.is_focused(window)));
+            cx.simulate_keystrokes("secondary-enter");
+            settle(cx);
+            assert!(matches!(front_state(&workspace, cx), QueryState::Failed(_)));
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            if copy_has_keyboard {
+                assert!(editor_has_keyboard(&workspace, cx));
+                cx.simulate_keystrokes("secondary-k e");
+                settle(cx);
+                assert!(sidebar_has_keyboard(&workspace, cx));
+            } else {
+                assert!(cx.update(|window, _| before.is_focused(window)));
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn explain_keeps_json_available_on_data(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 'wren' as bird union all select 'tit' union all select 'kite'");
+        cx.simulate_keystrokes("secondary-shift-enter");
+        settle(cx);
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-results").is_none());
+
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "json-results");
+
+        cx.simulate_keystrokes("secondary-shift-enter");
+        settle(cx);
+        assert!(query_tab(&workspace, cx, |tab, _, _| tab
+            .plan_shown()
+            .is_some()));
+        assert!(cx.debug_bounds("json-results").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        click_selector(cx, "table-results");
+        click_selector(cx, "json-results");
+        click_selector(cx, "copy-json-results");
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+            serde_json::json!([{ "bird": "wren" }, { "bird": "tit" }, { "bird": "kite" }])
+        );
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn explain_keeps_the_row_limit_visible_on_json_data(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        let run = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(crate::actions::RunQuery);
+            settle(cx);
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("json-result-pane").is_some());
+        };
+        let explain = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(crate::actions::ExplainQuery {
+                mode: crate::db::ExplainMode::Plan,
+            });
+            settle(cx);
+        };
+        cx.simulate_input("select 'wren' as bird union all select 'tit' union all select 'kite'");
+        explain(cx);
+        click_selector(cx, "Data");
+        // Nothing fetched yet: no count to give.
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+
+        run(cx);
+        // A complete run's footer gives its own count.
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        explain(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2) });
+        run(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        explain(cx);
+        assert!(cx.debug_bounds("json-row-limit").is_none());
+        click_selector(cx, "Data");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(cx.debug_bounds("json-row-limit").is_some());
+        click_selector(cx, "copy-json-results");
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copied).unwrap(),
+            serde_json::json!([{ "bird": "wren" }, { "bird": "tit" }])
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
+    use crate::{
+        db::{Column, ExplainMode, QueryResult, Row},
+        result_grid::ResultGrid,
+        session::{Explained, Finished, OpenedObject, Queue, restored_state},
+    };
+
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("profiles.toml"),
+            r#"
+            [settings]
+            check_for_updates = false
+            [[profiles]]
+            id = "mongo"
+            name = "Mongo"
+            engine = "mongodb"
+            host = "localhost"
+            database = "catalog"
+            user = ""
+            "#,
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        // Bring the profile forward without connecting. The fixtures below are
+        // the grid and plan left by completion, before the normal disk save.
+        workspace.update(cx, |workspace, _| {
+            workspace.active = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "mongo");
+        });
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::query_grid_key(id);
+        let columns = vec!["answer".into()];
+        let rows = vec![Row::new([Some("retained")]).unwrap()];
+        for (name, fetched, with_rows, explained, typed) in [
+            ("nonempty find and plan", true, true, true, false),
+            ("plan only", false, false, true, false),
+            ("empty find and plan", true, false, true, false),
+            ("typed explain", true, true, true, true),
+            ("empty find", true, false, false, false),
+        ] {
+            workspace.update(cx, |workspace, cx| {
+                let target = workspace.target();
+                let profile = workspace.profile_mut().unwrap();
+                let tab = profile.session.query_tab_mut(id).unwrap();
+                let grid = if fetched {
+                    let mut result = QueryResult {
+                        empty_document_rows: !with_rows,
+                        ..QueryResult::default()
+                    };
+                    if with_rows {
+                        result.columns = vec![Column {
+                            name: "answer".into(),
+                            data_type: Some("string".into()),
+                        }];
+                        result.rows = rows.clone();
+                    }
+                    ResultGrid::new(result, profile.mode).with_target(target)
+                } else {
+                    ResultGrid::empty()
+                };
+                tab.query = if explained && !typed {
+                    QueryState::Explained {
+                        mode: ExplainMode::Plan,
+                        elapsed: Default::default(),
+                        messages: Vec::new(),
+                    }
+                } else {
+                    restored_state(&grid.stored())
+                };
+                tab.plan = explained.then(|| Explained {
+                    plan: crate::explain::parse(&columns, &rows),
+                    mode: ExplainMode::Plan,
+                    sql: "db.books.find()".into(),
+                    typed,
+                    columns: if typed { Vec::new() } else { columns.clone() },
+                    rows: if typed { Vec::new() } else { rows.clone() },
+                });
+                tab.showing_plan = explained;
+                tab.results
+                    .update(cx, |table, _| *table.delegate_mut() = grid);
+                workspace.persist_buffer(cx).unwrap();
+            });
+
+            let stored = store::read_grid("mongo", &key).expect(name);
+            assert_eq!(stored.empty_document_rows, fetched && !with_rows, "{name}");
+            for legacy in [false, true] {
+                if legacy {
+                    store::write_grid(
+                        "mongo",
+                        &key,
+                        &store::StoredGrid {
+                            empty_document_rows: false,
+                            ..stored.clone()
+                        },
+                    )
+                    .unwrap();
+                }
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let session = &mut workspace.profile_mut().unwrap().session;
+                    let tab = session.query_tab_mut(id).unwrap();
+                    tab.query = QueryState::Idle;
+                    tab.hydrated = false;
+                    tab.plan = None;
+                    tab.showing_plan = false;
+                    tab.results
+                        .update(cx, |table, _| *table.delegate_mut() = ResultGrid::empty());
+                    workspace.hydrate_tab(Tab::Query(id), window, cx);
+
+                    let session = &workspace.profile().unwrap().session;
+                    let tab = session.active_query_tab().unwrap();
+                    assert_eq!(tab.plan_shown().is_some(), explained, "{name}");
+                    assert_eq!(tab.flips_to_plan(), explained && !typed, "{name}");
+                    let grid = tab.results.read(cx).delegate();
+                    let should_have_data = if legacy { with_rows } else { fetched };
+                    assert_eq!(
+                        grid.has_json_rows(),
+                        should_have_data,
+                        "{name} (legacy={legacy})"
+                    );
+                    if should_have_data {
+                        let json: serde_json::Value =
+                            serde_json::from_str(&grid.json_rows()).unwrap();
+                        let expected = if with_rows {
+                            serde_json::json!([{ "answer": "retained" }])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        assert_eq!(json, expected, "{name}");
+                    }
+                    workspace.show_plan(false, cx);
+                    assert_eq!(
+                        workspace
+                            .profile()
+                            .unwrap()
+                            .session
+                            .can_show_json_results(cx),
+                        should_have_data && !typed,
+                        "{name} (legacy={legacy})"
+                    );
+                });
+            }
+        }
+
+        // Identical text can be a typed long or a literal subdocument.
+        for ambiguous in [true, false] {
+            workspace.update(cx, |workspace, cx| {
+                let target = workspace.target();
+                let tab = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                let grid = ResultGrid::new(
+                    QueryResult {
+                        columns: vec![Column {
+                            name: "answer".into(),
+                            data_type: Some("object".into()),
+                        }],
+                        rows: vec![Row::new([Some(r#"{"n":{"$numberLong":"7"}}"#)]).unwrap()],
+                        ambiguous_json: Some(ambiguous),
+                        ..QueryResult::default()
+                    },
+                    crate::sql::Mode::ReadOnly,
+                )
+                .with_target(target);
+                tab.query = restored_state(&grid.stored());
+                tab.results
+                    .update(cx, |table, _| *table.delegate_mut() = grid);
+                cx.notify();
+            });
+            settle(cx);
+            click_selector(cx, "json-results");
+            assert_eq!(cx.debug_bounds("json-copy-warning").is_some(), ambiguous);
+            click_selector(cx, "table-results");
+        }
+
+        let keys = [
+            store::queued_grid_key(id, 0),
+            store::object_grid_key("catalog", "books", ""),
+        ];
+        let old: store::StoredGrid = serde_json::from_value(serde_json::json!({
+            "columns": ["answer"], "rows": [["retained"]], "total_rows": 1
+        }))
+        .unwrap();
+        for key in &keys {
+            store::write_grid("mongo", key, &old).unwrap();
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .open_object(
+                    OpenedObject::Relation {
+                        schema: "catalog".into(),
+                        name: "books".into(),
+                        kind: RelationKind::Table,
+                        filter: String::new(),
+                        filters: Vec::new(),
+                    },
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            let target = workspace.target();
+            let profile = workspace.profile_mut().unwrap();
+            let mode = profile.mode;
+            let empty_find = || {
+                ResultGrid::new(
+                    QueryResult {
+                        empty_document_rows: true,
+                        ..QueryResult::default()
+                    },
+                    mode,
+                )
+                .with_target(target)
+            };
+            let state = restored_state(&empty_find().stored());
+            let grid = crate::result_grid::new_grid(window, cx);
+            grid.update(cx, |table, _| *table.delegate_mut() = empty_find());
+            profile.session.query_tab_mut(id).unwrap().queue = Some(Queue {
+                sql: String::new(),
+                remaining: Vec::new(),
+                showing: 0,
+                done: vec![Finished {
+                    start: 0,
+                    sql: "db.books.find()".into(),
+                    state,
+                    grid,
+                }],
+                awaiting: false,
+                spare: Vec::new(),
+            });
+            let ObjectBody::Relation { query, results, .. } = &mut profile.session.objects[0].body
+            else {
+                panic!("the preview is open");
+            };
+            let grid = empty_find();
+            *query = restored_state(&grid.stored());
+            results.update(cx, |table, _| *table.delegate_mut() = grid);
+            workspace.persist_buffer(cx).unwrap();
+        });
+        for key in keys {
+            let stored = store::read_grid("mongo", &key).unwrap();
+            assert!(stored.empty_document_rows, "{key}");
+            assert_eq!(stored.total_rows, 0, "{key}");
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_command_without_rows_does_not_restore_the_preceding_read(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        let read = "select * from birds";
+        run_in_front(&workspace, cx, read);
+        cx.simulate_keystrokes("secondary-shift-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some());
+            assert_eq!(tab.last_query.as_deref(), Some(read));
+            tab.id
+        });
+        let key = store::query_grid_key(id);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let explained = store::read_grid("e2e", &key).unwrap();
+        assert!(explained.plan.is_some());
+        assert_eq!(explained.last_query.as_deref(), Some(read));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.execute_sql("select nonexistent from birds".into(), Tab::Query(id), cx);
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Failed(_)));
+            assert!(tab.last_query.is_none());
+        });
+
+        // The read again, so the command below starts from it rather than
+        // from the failure that already cleared it.
+        run_in_front(&workspace, cx, read);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan.is_some());
+            assert_eq!(tab.last_query.as_deref(), Some(read));
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let reread = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(reread.last_query.as_deref(), Some(read));
+
+        run_in_front(&workspace, cx, "update birds set name = 'tit' where id = 2");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan.is_some());
+            assert!(tab.last_query.is_none());
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert!(store::read_grid("e2e", &key).is_none());
+
+        // Older message-only snapshots could pair a retained plan and the
+        // previous read's SQL with a command that produced no data.
+        let mut legacy = explained;
+        legacy.columns.clear();
+        legacy.rows.clear();
+        legacy.total_rows = 0;
+        legacy.messages = vec!["Command completed".into()];
+        store::write_grid("e2e", &key, &legacy).unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            tab.hydrated = false;
+            tab.query = QueryState::Idle;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            assert!(tab.plan_shown().is_some());
+            assert_eq!(tab.query.messages(), ["Command completed"]);
+            assert!(tab.last_query.is_none());
+            assert!(tab.snapshot_refresh(Engine::Sqlite, cx).is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn restored_transaction_messages_cannot_end_the_current_transaction(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "begin");
+        run_in_front(
+            &workspace,
+            cx,
+            "update birds set name = 'uncommitted' where id = 1",
+        );
+        assert!(in_transaction(&workspace, cx));
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::queued_grid_key(id, 0);
+        let before = history_sql(&workspace, cx);
+        for statement in ["COMMIT", "ROLLBACK"] {
+            // PostgreSQL can leave only a warning for these commands.
+            let mut snapshot = crate::result_grid::ResultGrid::empty().stored();
+            snapshot.last_query = Some(statement.into());
+            snapshot.messages = vec!["there is no transaction in progress".into()];
+            store::write_grid("e2e", &key, &snapshot).unwrap();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let session = &mut workspace.profile_mut().unwrap().session;
+                let tab = session.query_tab_mut(id).unwrap();
+                tab.query = QueryState::Idle;
+                tab.hydrated = false;
+                tab.queued_results = 1;
+                workspace.hydrate_tab(Tab::Query(id), window, cx);
+                let tab = workspace.profile().unwrap().session.query_tab(id).unwrap();
+                assert_eq!(tab.shown().0.messages(), snapshot.messages.as_slice());
+                assert!(tab.snapshot_refresh(Engine::Sqlite, cx).is_none());
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+            });
+            settle(cx);
+            assert_eq!(history_sql(&workspace, cx), before);
+            assert!(in_transaction(&workspace, cx), "{statement}");
+        }
+        run_in_front(&workspace, cx, "rollback");
+        assert!(!in_transaction(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_abandoned_batch_entry_does_not_restore_an_older_result(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 1; select 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::queued_grid_key(id, 1);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let stored = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(
+            stored.last_query.as_deref().map(str::trim),
+            Some("select 2")
+        );
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("select 3; select absent from birds");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(
+                tab.queue.as_ref().unwrap().done[1].state,
+                QueryState::Failed(_)
+            ));
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert!(store::read_grid("e2e", &key).is_none());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 2;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, _| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 1);
+            assert!(queue.done[0].sql.starts_with("select 3"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn refreshing_a_restored_final_chip_updates_data_beside_the_plan(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        let earlier = "select * from birds where id = 1";
+        let final_read = "select * from birds where id = 2";
+        cx.simulate_input(&format!("{earlier}; {final_read}"));
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let tab = Tab::Query(id);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace
+                .profile()
+                .unwrap()
+                .session
+                .query_tab(id)
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| editor.set_value(final_read, window, cx));
+        });
+        cx.dispatch_action(crate::actions::ExplainQuery {
+            mode: crate::db::ExplainMode::Plan,
+        });
+        settle(cx);
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some())
+        });
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let key = store::query_grid_key(id);
+        let mut stored = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(stored.queued_slot, Some(1));
+        let batch_save = stored.batch_save;
+        assert!(batch_save.is_some());
+        let queued_key = store::queued_grid_key(id, 1);
+        let mut queued = store::read_grid("e2e", &queued_key).unwrap();
+        assert_eq!(queued.batch_save, batch_save);
+        for slot in [None, Some(1)] {
+            stored.queued_slot = slot;
+            stored.batch_save = slot.and(batch_save);
+            queued.batch_save = stored.batch_save;
+            store::write_grid("e2e", &key, &stored).unwrap();
+            store::write_grid("e2e", &queued_key, &queued).unwrap();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let query = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                query.query = QueryState::Idle;
+                query.hydrated = false;
+                query.queued_results = 2;
+                query.plan = None;
+                workspace.hydrate_tab(tab, window, cx);
+                workspace.show_queued_result(tab, 1, cx);
+                workspace.show_plan(false, cx);
+            });
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let queue = tab.queue.as_ref().unwrap();
+                assert_ne!(queue.done[0].grid, tab.results);
+                assert_eq!(queue.done[1].grid, tab.results);
+                assert_eq!(
+                    tab.snapshot_refresh(Engine::Sqlite, cx),
+                    Some((None, final_read))
+                );
+            });
+        }
+        let before = history_sql(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            let query = profile.session.query_tab_mut(id).unwrap();
+            let previous = std::mem::replace(
+                &mut query.query,
+                QueryState::Running {
+                    started: std::time::Instant::now(),
+                    cancelling: None,
+                    cancel: CancelToken::default(),
+                },
+            );
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let profile = workspace.profile_mut().unwrap();
+            assert_eq!(
+                profile.session.notice.as_deref(),
+                Some("The statement was not run: this tab is already running.")
+            );
+            let query = profile.session.query_tab_mut(id).unwrap();
+            query.query = previous;
+
+            let earlier = query.queue.as_ref().unwrap().done[0].grid.clone();
+            earlier.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                grid.confirm_stale();
+                assert!(grid.set_pending(
+                    0,
+                    1,
+                    crate::result_grid::NewValue::Value("robin".into())
+                ));
+            });
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            assert_eq!(
+                workspace.profile().unwrap().session.notice.as_deref(),
+                Some("The statement was not run: this tab has unapplied edits.")
+            );
+            earlier.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                assert!(grid.has_pending());
+                grid.discard_pending();
+            });
+        });
+        assert_eq!(history_sql(&workspace, cx), before);
+        behind_the_grid("update birds set name = 'finch' where id = 2");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().behaviour.idle_timeout = Some(1);
+            workspace.mark_activity("e2e", cx);
+            workspace.arm_idle("e2e", cx);
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        let before = history_lines("e2e");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(matches!(profile.state, ProfileState::Idle));
+            profile.behaviour.idle_timeout = None;
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connecting { .. }));
+            let parked = profile.session.refresh_on_connect.as_ref().unwrap();
+            assert_eq!(
+                (parked.query, parked.index, parked.sql.as_str()),
+                (id, None, final_read)
+            );
+        });
+        settle(cx);
+        assert_eq!(history_lines("e2e"), before + 2);
+        workspace.update(cx, |workspace, cx| workspace.show_plan(true, cx));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some())
+        });
+        workspace.update(cx, |workspace, cx| workspace.show_plan(false, cx));
+        query_tab(&workspace, cx, |tab, _, cx| {
+            assert_eq!(tab.switcher_selected(), Some(1));
+            assert_eq!(tab.shown().1.read(cx).delegate().cell(0, 1), Some("finch"));
+            let earlier = &tab.queue.as_ref().unwrap().done[0].grid;
+            assert!(earlier.read(cx).delegate().captured().is_some());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_older_primary_snapshot_does_not_share_a_new_batch_chip(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select 1; select * from birds where id = 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::query_grid_key(id);
+        let queued_key = store::queued_grid_key(id, 1);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let primary = store::read_grid("e2e", &key).unwrap();
+        assert_eq!(primary.queued_slot, Some(1));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            // The replacement batch already landed two results. Its third
+            // statement is in the primary slot, so the old file stays.
+            tab.results = crate::result_grid::new_grid(window, cx);
+            tab.query = QueryState::Running {
+                started: std::time::Instant::now(),
+                cancelling: None,
+                cancel: CancelToken::default(),
+            };
+            tab.queue.as_mut().unwrap().awaiting = true;
+            workspace.persist_buffer(cx).unwrap();
+        });
+        assert_eq!(store::read_grid("e2e", &key).unwrap(), primary);
+        let replaced = store::read_grid("e2e", &queued_key).unwrap();
+        assert_eq!(replaced.last_query, primary.last_query);
+        assert_eq!(replaced.rows, primary.rows);
+        assert_ne!(replaced.batch_save, primary.batch_save);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tab = workspace
+                .profile_mut()
+                .unwrap()
+                .session
+                .query_tab_mut(id)
+                .unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 2;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            let chip = &tab.queue.as_ref().unwrap().done[1].grid;
+            assert_ne!(*chip, tab.results);
+            assert_eq!(chip.read(cx).delegate().cell(0, 1), Some("tit"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_failed_refresh_keeps_the_saved_result_for_its_chip(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from birds where id = 1; select * from birds where id = 2");
+        cx.simulate_keystrokes("secondary-a secondary-enter");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let primary_key = store::query_grid_key(id);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        let first_key = store::queued_grid_key(id, 0);
+        let second_key = store::queued_grid_key(id, 1);
+        let mut first = store::read_grid("e2e", &first_key).unwrap();
+        let mut second = store::read_grid("e2e", &second_key).unwrap();
+        let mut primary = store::read_grid("e2e", &primary_key).unwrap();
+        // A message-free command at the start leaves no snapshot of its own.
+        first.captured = 1_700_000_000;
+        second.captured = first.captured;
+        primary.captured = second.captured;
+        primary.queued_slot = Some(2);
+        store::write_grid("e2e", &store::queued_grid_key(id, 2), &second).unwrap();
+        store::write_grid("e2e", &second_key, &first).unwrap();
+        store::remove_grid("e2e", &first_key).unwrap();
+        store::write_grid("e2e", &primary_key, &primary).unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = 3;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+
+        let assert_saved = || {
+            let saved_primary = store::read_grid("e2e", &primary_key).unwrap();
+            assert_eq!(saved_primary.queued_slot, Some(1));
+            assert_eq!(saved_primary.last_query, primary.last_query);
+            assert_eq!(saved_primary.captured, primary.captured);
+            assert_eq!(saved_primary.rows, primary.rows);
+            for (key, original) in [(&first_key, &first), (&second_key, &second)] {
+                let saved = store::read_grid("e2e", key).unwrap();
+                assert_eq!(saved.last_query, original.last_query);
+                assert_eq!(saved.captured, original.captured);
+                assert_eq!(saved.rows, original.rows);
+                assert_eq!(saved.batch_save, saved_primary.batch_save);
+            }
+        };
+
+        let before = history_lines("e2e");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.profile_mut().unwrap().behaviour.startup_script =
+                "SELECT * FROM absent_at_connect".into();
+            workspace.show_queued_result(Tab::Query(id), 0, cx);
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Failed(_)));
+            assert!(profile.session.refresh_on_connect.is_none());
+            let query = profile.session.query_tab(id).unwrap();
+            assert!(matches!(query.shown().0, QueryState::Complete { .. }));
+            assert_eq!(query.shown().1.read(cx).delegate().cell(0, 1), Some("wren"));
+        });
+        assert_eq!(history_lines("e2e"), before);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert_saved();
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .profile_mut()
+                .unwrap()
+                .behaviour
+                .startup_script
+                .clear();
+        });
+
+        let active = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            workspace.active.take()
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = active;
+            cx.notify();
+        });
+        assert_eq!(history_lines("e2e"), before);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Refresh cancelled because the profile is no longer active.")
+        );
+        assert_saved();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let query = workspace.profile().unwrap().session.query_tab(id).unwrap();
+            query.shown().1.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                grid.confirm_stale();
+                assert!(grid.set_pending(
+                    0,
+                    1,
+                    crate::result_grid::NewValue::Value("robin".into())
+                ));
+            });
+        });
+        settle(cx);
+        assert_eq!(history_lines("e2e"), before);
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connected(_)));
+            assert!(profile.session.refresh_on_connect.is_none());
+            let query = profile.session.query_tab(id).unwrap();
+            query.shown().1.update(cx, |table, _| {
+                assert!(table.delegate().has_pending());
+                table.delegate_mut().discard_pending();
+            });
+        });
+
+        behind_the_grid("drop table birds");
+        for (index, name) in [(0, "wren"), (1, "tit")] {
+            if index == 0 {
+                workspace.update(cx, |workspace, _| {
+                    workspace.close_sessions(workspace.active.unwrap());
+                });
+            }
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.show_queued_result(Tab::Query(id), index, cx);
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+                let profile = workspace.profile().unwrap();
+                if index == 0 {
+                    let parked = profile.session.refresh_on_connect.as_ref().unwrap();
+                    assert_eq!((parked.query, parked.index), (id, Some(0)));
+                    workspace.show_queued_result(Tab::Query(id), 1, cx);
+                } else {
+                    let tab = profile.session.query_tab(id).unwrap();
+                    assert!(matches!(tab.shown().0, QueryState::Running { .. }));
+                }
+                workspace.persist_buffer(cx).unwrap();
+            });
+            assert_saved();
+            settle(cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_queued_result(Tab::Query(id), index, cx);
+            });
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let (state, grid) = tab.shown();
+                assert!(matches!(state, QueryState::Failed(_)));
+                assert_eq!(grid.read(cx).delegate().cell(0, 1), Some(name));
+            });
+            workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+            assert_saved();
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.query = QueryState::Idle;
+            tab.hydrated = false;
+            tab.queued_results = tab.stored(true).queued_results;
+            workspace.hydrate_tab(Tab::Query(id), window, cx);
+        });
+        query_tab(&workspace, cx, |tab, _, cx| {
+            let queue = tab.queue.as_ref().unwrap();
+            assert_eq!(queue.done.len(), 2);
+            assert_ne!(queue.done[0].grid, tab.results);
+            assert_eq!(queue.done[1].grid, tab.results);
+            for (finished, (name, original)) in
+                queue.done.iter().zip([("wren", &first), ("tit", &second)])
+            {
+                let grid = finished.grid.read(cx).delegate();
+                assert_eq!(grid.cell(0, 1), Some(name));
+                assert_eq!(grid.captured(), Some(original.captured));
+                assert_eq!(Some(&finished.sql), original.last_query.as_ref());
+            }
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "requires the repository development database configured through dbdelve_MONGO_URL"]
+fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut TestAppContext) {
+    let url = std::env::var("dbdelve_MONGO_URL").expect("dbdelve_MONGO_URL is required");
+    let config = ConnectionConfig::from_url(&url).unwrap();
+    let connection = crate::db::Connection::open(config).unwrap();
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("profiles.toml"),
+            r#"
+            [settings]
+            check_for_updates = false
+            [[profiles]]
+            id = "mongo"
+            name = "Mongo"
+            engine = "mongodb"
+            host = ""
+            database = ""
+            user = ""
+            mode = "read-only"
+            "#,
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "mongo");
+            workspace.profile_mut().unwrap().state = ProfileState::Connected(Box::new(connection));
+            cx.notify();
+        });
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let key = store::query_grid_key(id);
+        let restore = |cx: &mut VisualTestContext, queued_results| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let tab = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                tab.query = QueryState::Idle;
+                tab.hydrated = false;
+                tab.last_query = None;
+                tab.queue = None;
+                tab.queued_results = queued_results;
+                workspace.hydrate_tab(Tab::Query(id), window, cx);
+                cx.notify();
+            });
+            settle(cx);
+        };
+        let confirm_refresh = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.ask_refresh_stale(cx);
+                workspace.refresh_stale(window, cx);
+            });
+            settle(cx);
+        };
+        let refresh = |cx: &mut VisualTestContext| {
+            confirm_refresh(cx);
+            query_tab(&workspace, cx, |tab, _, cx| {
+                let (state, grid) = tab.shown();
+                match state {
+                    QueryState::Complete { rows, .. } => assert_eq!(*rows, 0),
+                    QueryState::Failed(error) => panic!("refresh failed: {error}"),
+                    _ => panic!("refresh never completed"),
+                }
+                assert!(grid.read(cx).delegate().captured().is_none());
+            });
+        };
+
+        // Selectors match nothing on the seeded development database, and
+        // the test's statements only read it.
+        let nonempty = "db.getCollectionNames()";
+        let empty = "db.dbdelve_refresh.find({ _id: { $in: [] } })";
+        let distinct = "db.dbdelve_refresh.distinct('_id', { _id: { $in: [] } })";
+        let count = "db.dbdelve_refresh.countDocuments()";
+        for (previous, statement) in [
+            (None, empty),
+            (Some(nonempty), empty),
+            (Some(nonempty), distinct),
+        ] {
+            if let Some(previous) = previous {
+                run_in_front(&workspace, cx, previous);
+                query_tab(&workspace, cx, |tab, _, cx| {
+                    assert!(tab.results.read(cx).delegate().fetched_rows() > 0);
+                });
+            }
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap()
+                    .results_hidden = true;
+                cx.notify();
+            });
+            run_in_front(&workspace, cx, statement);
+            assert!(!query_tab(&workspace, cx, |tab, _, _| tab.results_hidden));
+            workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+            let stored = store::read_grid("mongo", &key).unwrap();
+            assert_eq!(stored.last_query.as_deref(), Some(statement));
+            assert!(stored.empty_document_rows);
+            restore(cx, 0);
+            refresh(cx);
+            assert_eq!(
+                history_sql(&workspace, cx).first().map(String::as_str),
+                Some(statement)
+            );
+        }
+
+        // A snapshot written before columnless results had provenance may
+        // name an earlier run. A later save must not make that source valid.
+        let mut old = store::read_grid("mongo", &key).unwrap();
+        old.empty_document_rows = false;
+        old.last_query = Some(nonempty.into());
+        store::write_grid("mongo", &key, &old).unwrap();
+        restore(cx, 0);
+        assert!(query_tab(&workspace, cx, |tab, _, _| tab
+            .last_query
+            .is_none()));
+
+        for selection in [
+            format!("{nonempty};\n{empty}"),
+            format!("{nonempty};\n{empty};\n{count}"),
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let editor = workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .active_query_tab()
+                    .unwrap()
+                    .editor
+                    .clone();
+                editor.update(cx, |input, cx| {
+                    input.set_value(&selection, window, cx);
+                    input.focus(window, cx);
+                });
+            });
+            cx.simulate_keystrokes("secondary-a secondary-enter");
+            settle(cx);
+            let (count, last) = query_tab(&workspace, cx, |tab, _, _| {
+                let queue = tab.queue.as_ref().unwrap();
+                assert!(
+                    queue
+                        .done
+                        .iter()
+                        .all(|entry| matches!(entry.state, QueryState::Complete { .. }))
+                );
+                (queue.done.len(), queue.done.last().unwrap().sql.clone())
+            });
+            assert_eq!(
+                query_tab(&workspace, cx, |tab, _, _| tab.last_query.clone()),
+                Some(last)
+            );
+            workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+            restore(cx, count);
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_queued_result(Tab::Query(id), 1, cx)
+            });
+            settle(cx);
+            if count == 3 {
+                let connected = workspace.update(cx, |workspace, _| {
+                    std::mem::replace(
+                        &mut workspace.profile_mut().unwrap().state,
+                        ProfileState::Idle,
+                    )
+                });
+                confirm_refresh(cx);
+                query_tab(&workspace, cx, |tab, _, cx| {
+                    assert!(matches!(tab.query, QueryState::Complete { rows: 1, .. }));
+                    assert!(tab.shown().1.read(cx).delegate().captured().is_some());
+                });
+                workspace.update(cx, |workspace, _| {
+                    workspace.profile_mut().unwrap().state = connected;
+                });
+            }
+            refresh(cx);
+            assert!(history_sql(&workspace, cx)[0].starts_with(empty));
+            assert_eq!(
+                query_tab(&workspace, cx, |tab, _, _| tab.switcher_selected()),
+                Some(1)
+            );
+        }
+
+        run_in_front(&workspace, cx, "db.dbdelve_refresh.find().explain()");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.plan_shown().is_some());
+            assert!(tab.last_query.is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_and_an_open_row_editor_explain_how_to_switch(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        assert_eq!(pending_of(&grid, cx), 0);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .unwrap()
+                .session
+                .json_blocked(cx)),
+            Some("Close the row panel before opening JSON")
+        );
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        click_selector(cx, "json-results");
+        press(cx, "secondary-shift-e");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to edit a row.")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        let history = history_sql(&workspace, cx);
+        stage(
+            &grid,
+            cx,
+            0,
+            1,
+            crate::result_grid::NewValue::Value("robin".into()),
+        );
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert_eq!(pending_of(&grid, cx), 1);
+
+        focus_grid(&grid, cx);
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        let json_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .profile()
+                    .unwrap()
+                    .session
+                    .shown_json_results(cx)
+                    .unwrap()
+                    .editor
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+        };
+        assert!(json_focused(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(json_focused(cx));
+        click_selector(cx, "copy-json-results");
+        let text = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!([
+                {"id": 1, "name": "wren", "n": 1},
+                {"id": 2, "name": "tit", "n": 2},
+                {"id": 3, "name": "kite", "n": 3}
+            ])
+        );
+        new_row_directly(&workspace, cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.insert_form.is_none()
+        }));
+        click_selector(cx, "table-results");
+        assert_eq!(history_sql(&workspace, cx), history);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn json_preview_hides_and_refuses_row_imports(cx: &mut TestAppContext) {
+    use crate::actions::{ImportRows, MenuImportRowsFromClipboard};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        open_own_table(&workspace, cx, "birds");
+        let offered = |cx: &mut VisualTestContext| {
+            let labels = palette_listing(&workspace, cx);
+            [
+                workspace.read_with(cx, |workspace, _| workspace.menu_imports_rows),
+                cx.debug_bounds("import-rows").is_some(),
+                labels
+                    .iter()
+                    .any(|label| label == "Import Rows into birds…"),
+                labels
+                    .iter()
+                    .any(|label| label == "Import Rows into birds from Clipboard…"),
+            ]
+        };
+        assert_eq!(offered(cx), [true; 4]);
+
+        click_selector(cx, "json-results");
+        assert_eq!(offered(cx), [false; 4]);
+        cx.dispatch_action(ImportRows);
+        settle(cx);
+        assert!(!cx.did_prompt_for_paths());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to import rows.")
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("name\nfinch\n".into()));
+        cx.dispatch_action(ImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to import rows.")
+        );
+        cx.dispatch_action(MenuImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+
+        click_selector(cx, "table-results");
+        assert_eq!(offered(cx), [true; 4]);
+        cx.dispatch_action(ImportRows);
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        settle(cx);
+        cx.dispatch_action(MenuImportRowsFromClipboard);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_palette_offers_insert_only_in_table_view_even_without_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        open_own_table(&workspace, cx, "birds");
+        let insert = |cx: &mut VisualTestContext| {
+            palette_listing(&workspace, cx)
+                .iter()
+                .any(|label| label == "Insert…")
+        };
+        assert!(insert(cx));
+        click_selector(cx, "json-results");
+        assert!(!insert(cx));
+        click_selector(cx, "table-results");
+        assert!(insert(cx));
         quit(workspace, cx);
     });
 }

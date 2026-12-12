@@ -3059,7 +3059,8 @@ impl Workspace {
         let refresh_sql = profile
             .session
             .active_query_tab()
-            .and_then(|tab| tab.last_query.as_deref())
+            .and_then(|tab| tab.snapshot_refresh(profile.config.engine(), cx))
+            .map(|(_, sql)| sql)
             .map(|sql| {
                 code_lines(
                     sql,
@@ -4276,7 +4277,7 @@ pub(super) fn explorer_menu(
     let engine = target.engine;
     let copy = |label: &'static str, text: String| {
         PopupMenuItem::new(label).on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            views::copy_to_clipboard(ClipboardItem::new_string(text.clone()), cx);
         })
     };
     let ddl_names = (schema.clone(), relation.clone());

@@ -188,6 +188,15 @@ impl EngineSpec {
     /// [`Engine::is_numeric_type`](super::Engine::is_numeric_type). Wrappers
     /// come off first, so `Nullable(UInt64)` answers as `UInt64` does.
     pub fn is_numeric_type(&self, data_type: &str) -> bool {
+        let name = self.unwrapped_type(data_type);
+        let base = name
+            .split_once('(')
+            .map_or(name.as_str(), |(base, _)| base)
+            .trim();
+        super::is_numeric_type(&name) || self.numeric_types.contains(&base)
+    }
+
+    pub(super) fn unwrapped_type(&self, data_type: &str) -> String {
         let mut name = data_type.to_ascii_lowercase();
         while let Some(inner) = self
             .type_wrappers
@@ -196,11 +205,7 @@ impl EngineSpec {
         {
             name = inner.to_string();
         }
-        let base = name
-            .split_once('(')
-            .map_or(name.as_str(), |(base, _)| base)
-            .trim();
-        super::is_numeric_type(&name) || self.numeric_types.contains(&base)
+        name
     }
 
     /// [`Engine::writes_back`](super::Engine::writes_back).

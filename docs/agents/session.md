@@ -416,8 +416,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   gate judges it when it runs; a connect that fails drops it and the text stays
   in its tab. A relation tab visited on it (`load_relation`) and a tree expand
   connect it too, and the status bar offers Reconnect as it does for a failed
-  connection. An explain, a refresh or an edit's read-back is not parked: on an
-  idle profile it fails with `The connection is not open.`.
+  connection. A confirmed Refresh of restored rows parks the saved read and
+  its result slot on `refresh_on_connect`. A different chip may be in front
+  by the time it lands, so it rechecks the original grid, statement, binding
+  and pending edits before going through the mode gate. Other refreshes,
+  Explain and an edit's read-back still need an open connection.
 - **A dialog's keyboard is its ring** (`Workspace::dialog_layer`): the layer
   holds focus, and `left`/`right`/`tab` step a ring across its buttons and
   then its one other control, the "Don't ask again" box (`enter` or `space`
@@ -631,10 +634,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   starts, not per statement, and is read through `messages_shown`, so a flag
   left on over a run that said nothing falls back to the result. While shown it
   stands in for the result, so `query_insert_target` yields nothing.
-- **`write_grids` saves a column-less statement when it has messages**
-  (`StoredGrid::messages`, `serde(default)` for older snapshots), so what the
-  server said survives a restart; otherwise a statement with no columns writes
-  no snapshot.
+- **An empty MongoDB result survives a restart.** `StoredGrid::empty_document_rows`
+  identifies a document result even when it has no fields to infer columns
+  from. Explain can save a plan before the first read, and server messages
+  can survive on their own. Neither supplies a query for Refresh. A fresh command
+  with no results or messages removes the previous result's snapshot.
 - **`Queue::awaiting` is load-bearing.** A finished queue stays on the tab so
   its results can still be switched between, and every completion on that tab
   reaches `advance_queue`. Without the flag an ordinary Run, a header sort or
@@ -1242,13 +1246,20 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   a restored grid asks first, because its rows may be stale. A queue's results
   are snapshotted too, one key each (`store::queued_grid_key`), each carrying
   its own statement as the snapshot's `last_query` -- which is what a restored
-  chip is labelled from, so there is no second metadata file. How many there
+  chip is labelled from. Refresh requires a grid result and a single plain
+  read, and keeps the saved rows if that read fails. An unfinished entry
+  removes the old snapshot at its position unless its grid still holds
+  restored rows. How many there
   are is `StoredQueryTab::queued_results`, without which a tab that ran five
   statements and later two would restore three results it no longer has:
   the later run overwrites the first two files and leaves the rest. The count
   is also what keeps the startup prune off them. `hydrate_tab` rebuilds the
   strip, which is why it takes a `&mut Window`: a grid per result cannot be
-  built without one. A query tab's plan rides in its own snapshot
+  built without one. The final result's chip and the tab's primary slot share
+  their grid, so a refresh there is also visible after switching Plan to Data.
+  A save while another batch is running can leave the old primary snapshot
+  in place. A shared grid requires the same saved batch and result.
+  A query tab's plan rides in its own snapshot
   (`StoredGrid::plan`) as the rows it was parsed from, never the parsed tree,
   and is parsed again on restore: a typed `EXPLAIN`'s are the snapshot's own
   rows, the Explain command's are kept beside the grid's, which still hold the

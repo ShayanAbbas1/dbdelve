@@ -211,7 +211,7 @@ impl Workspace {
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(drawing.mermaid()));
+        views::copy_to_clipboard(ClipboardItem::new_string(drawing.mermaid()), cx);
         self.confirm("Copied the diagram as Mermaid.".to_string(), cx);
     }
 

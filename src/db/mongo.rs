@@ -17,7 +17,7 @@
 //! `mql` reads it into a method and literals, and each method is run as the
 //! server command mongosh would send for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,7 +27,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::TryStreamExt;
 use mongodb::bson::oid::ObjectId;
-use mongodb::bson::{Binary, Bson, DateTime, Document, Regex, Timestamp, Uuid, doc};
+use mongodb::bson::{
+    Binary, Bson, DateTime, Document, RawDocument, RawDocumentBuf, Regex, Timestamp, Uuid, doc,
+};
 use mongodb::error::{Error, ErrorKind};
 use mongodb::event::{EventHandler, sdam::SdamEvent};
 use mongodb::options::{ClientOptions, ConnectionString, HostInfo, ServerAddress, Tls, TlsOptions};
@@ -865,7 +867,7 @@ impl Connection {
             })
             .unwrap_or_default();
         databases.sort_by(|a, b| a.get_str("name").ok().cmp(&b.get_str("name").ok()));
-        documents(databases)
+        document_rows(databases)
     }
 
     fn database_call(
@@ -1026,9 +1028,13 @@ impl Connection {
                 }
             }
             Method::Aggregate => {
+                let pipeline = args.pipeline(0)?;
+                let writes = pipeline.last().is_some_and(|stage| {
+                    stage.contains_key("$out") || stage.contains_key("$merge")
+                });
                 let mut sent = doc! {
                     "aggregate": collection,
-                    "pipeline": args.pipeline(0)?,
+                    "pipeline": pipeline,
                     "cursor": {},
                 };
                 let mut options = args.document(1)?.unwrap_or_default();
@@ -1053,7 +1059,13 @@ impl Connection {
                 )?;
                 match chained(&mut sent, cursor, false)? {
                     Some(verbosity) => explained(run, &database, sent, verbosity),
-                    None => read_cursor(run, &database, sent, fetch)?.rows(),
+                    None => {
+                        let mut result = read_cursor(run, &database, sent, fetch)?.rows()?;
+                        if writes {
+                            result.empty_document_rows = false;
+                        }
+                        Ok(result)
+                    }
                 }
             }
             // As the drivers count: a `$group` over the matching documents,
@@ -1078,11 +1090,11 @@ impl Connection {
                     return explained(run, &database, sent, verbosity);
                 }
                 let counted = read_cursor(run, &database, sent, Fetch::default())?.documents;
-                let n = counted
-                    .first()
-                    .and_then(|counted| counted.get("n"))
-                    .cloned()
-                    .unwrap_or(Bson::Int32(0));
+                let n = match counted.first() {
+                    Some(counted) => decoded(counted)?.remove("n"),
+                    None => None,
+                }
+                .unwrap_or(Bson::Int32(0));
                 documents(vec![doc! { "count": n }])
             }
             Method::EstimatedDocumentCount => {
@@ -1112,16 +1124,7 @@ impl Connection {
                 if let Some(verbosity) = chained(&mut Document::new(), cursor, false)? {
                     return explained(run, &database, sent, verbosity);
                 }
-                let values = command(run, &database, sent)?
-                    .get_array("values")
-                    .cloned()
-                    .unwrap_or_default();
-                documents(
-                    values
-                        .into_iter()
-                        .map(|value| doc! { key.as_str(): value })
-                        .collect(),
-                )
+                distinct_rows(command(run, &database, sent)?, &key, fetch.limit)
             }
             Method::GetIndexes => read_cursor(
                 run,
@@ -2098,7 +2101,9 @@ fn read_cursor(
         if let Some(comment) = comment {
             action = action.comment(comment);
         }
-        let mut cursor = action.await?;
+        // Kept as the server's bytes: a decoded document is several times
+        // larger, and is only made one at a time as it becomes a row.
+        let mut cursor = action.await?.with_type::<RawDocumentBuf>();
         let mut stream = cursor.stream(session);
         let mut fetched = Fetched::default();
         while let Some(document) = stream.try_next().await? {
@@ -2141,7 +2146,7 @@ fn sized_to(sent: &mut Document, limit: usize) {
 /// What [`read_cursor`] kept of a cursor's documents.
 #[derive(Default)]
 struct Fetched {
-    documents: Vec<Document>,
+    documents: Vec<RawDocumentBuf>,
     /// Every document the cursor returned, kept or not.
     returned: usize,
     /// When the kept documents reached the limit.
@@ -2156,7 +2161,8 @@ impl Fetched {
     /// the last kept one, for [`Connection::query`] to take off its clock.
     fn rows(self) -> Result<QueryResult, DbError> {
         let past = self.returned > self.documents.len();
-        let mut result = documents(self.documents)?;
+        let mut result = raw_documents(self.documents)?;
+        result.empty_document_rows = result.columns.is_empty();
         result.rows_affected = Some(self.returned as u64);
         result.capped_from = (past && !self.stopped).then_some(self.returned);
         result.stopped = self.stopped.then_some(Stopped::AtLimit);
@@ -2264,12 +2270,14 @@ fn collection_names(run: Run, database: &Database) -> Result<QueryResult, DbErro
         Fetch::default(),
     )?
     .documents;
-    let mut names: Vec<&str> = listed
-        .iter()
-        .filter_map(|listed| listed.get_str("name").ok())
-        .collect();
+    let mut names = Vec::with_capacity(listed.len());
+    for raw in listed {
+        if let Some(Bson::String(name)) = decoded(&raw)?.remove("name") {
+            names.push(name);
+        }
+    }
     names.sort_unstable();
-    documents(
+    document_rows(
         names
             .into_iter()
             .map(|name| doc! { "name": name })
@@ -2734,33 +2742,105 @@ fn bson(value: &Value) -> Result<Bson, DbError> {
     })
 }
 
+fn document_rows(rows: Vec<Document>) -> Result<QueryResult, DbError> {
+    let mut result = documents(rows)?;
+    result.empty_document_rows = result.columns.is_empty();
+    Ok(result)
+}
+
+fn distinct_rows(
+    mut reply: Document,
+    key: &str,
+    limit: Option<usize>,
+) -> Result<QueryResult, DbError> {
+    let values = match reply.remove("values") {
+        Some(Bson::Array(values)) => values,
+        _ => Vec::new(),
+    };
+    let returned = values.len();
+    let mut result = document_rows(
+        values
+            .into_iter()
+            .take(limit.unwrap_or(returned))
+            .map(|value| doc! { key: value })
+            .collect(),
+    )?;
+    result.rows_affected = Some(returned as u64);
+    result.capped_from = (returned > result.rows.len()).then_some(returned);
+    Ok(result)
+}
+
 /// Documents as rows. Every top-level field any of them has is a column, `_id`
 /// first and the rest in the order first seen; a document without the field
 /// leaves its cell [`MISSING`], which is not the null a document can hold.
 fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
-    let mut names: Vec<&str> = Vec::new();
-    let mut positions = HashMap::new();
-    for document in &documents {
-        for name in document.keys() {
-            positions.entry(name.as_str()).or_insert_with(|| {
-                names.push(name);
-                names.len() - 1
-            });
+    let names = field_names(
+        documents
+            .iter()
+            .flat_map(Document::keys)
+            .map(|name| Ok(name.as_str())),
+    )?;
+    packed(&names, documents.into_iter().map(Ok))
+}
+
+/// A cursor's documents as rows, as [`documents`] makes them, each decoded
+/// only as it is packed and its bytes freed once it is.
+fn raw_documents(documents: Vec<RawDocumentBuf>) -> Result<QueryResult, DbError> {
+    let names = field_names(
+        documents
+            .iter()
+            .flat_map(|document| document.iter_elements())
+            .map(|field| {
+                field
+                    .map(|element| element.key())
+                    .map_err(|error| plain_error(error.to_string()))
+            }),
+    )?;
+    packed(
+        &names,
+        documents.into_iter().map(|document| decoded(&document)),
+    )
+}
+
+fn decoded(document: &RawDocument) -> Result<Document, DbError> {
+    Document::try_from(document).map_err(|error| plain_error(error.to_string()))
+}
+
+/// Every top-level field name once, `_id` first and the rest in the order
+/// first seen.
+fn field_names<'a>(
+    fields: impl Iterator<Item = Result<&'a str, DbError>>,
+) -> Result<Vec<String>, DbError> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for name in fields {
+        let name = name?;
+        if seen.insert(name) {
+            names.push(name.to_string());
         }
     }
-    names.sort_by_key(|name| *name != "_id");
-    for (at, name) in names.iter().enumerate() {
-        positions.insert(name, at);
-    }
+    names.sort_by_key(|name| name != "_id");
+    Ok(names)
+}
 
+fn packed(
+    names: &[String],
+    documents: impl ExactSizeIterator<Item = Result<Document, DbError>>,
+) -> Result<QueryResult, DbError> {
+    let positions: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| (name.as_str(), at))
+        .collect();
     let mut rows = Vec::with_capacity(documents.len());
     let mut cell_types = Vec::with_capacity(documents.len());
     let mut bytes = 0;
     let mut ambiguous = false;
-    for document in &documents {
+    for document in documents {
+        let document = document?;
         let mut row = vec![None; names.len()];
         let mut types = vec![MISSING; names.len()];
-        for (name, value) in document {
+        for (name, value) in &document {
             let at = positions[name.as_str()];
             row[at] = cell(value);
             types[at] = type_alias(value);
@@ -2775,7 +2855,7 @@ fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
         .iter()
         .enumerate()
         .map(|(at, name)| Column {
-            name: name.to_string(),
+            name: name.clone(),
             data_type: Some(shared_type(cell_types.iter().map(|types| types[at])).into()),
         })
         .collect();
@@ -2785,6 +2865,7 @@ fn documents(documents: Vec<Document>) -> Result<QueryResult, DbError> {
         rows,
         cell_types,
         bytes,
+        ambiguous_json: Some(ambiguous),
         read_only_reason: ambiguous.then(|| AMBIGUOUS.to_string()),
         ..QueryResult::default()
     })
@@ -2860,7 +2941,28 @@ fn cell(value: &Bson) -> Cell {
             (subtype, _) => format!("BinData({subtype}, '{}')", STANDARD.encode(&binary.bytes)),
         },
         Bson::Timestamp(at) => format!("Timestamp({{ t: {}, i: {} }})", at.time, at.increment),
-        Bson::RegularExpression(regex) => regex_literal(&regex.pattern, &regex.options),
+        Bson::RegularExpression(regex) => {
+            let literal = format!("/{}/{}", regex.pattern, regex.options);
+            let plain = !regex.pattern.is_empty()
+                && !regex.pattern.starts_with('*')
+                && !regex.pattern.ends_with('\\')
+                && !regex
+                    .pattern
+                    .contains(['/', '[', '\0', '\n', '\r', '\u{2028}', '\u{2029}'])
+                && regex.options.bytes().all(|flag| b"imsux".contains(&flag));
+            // Let the parser check delimiters and classes. Adding an escape would change the BSON.
+            if plain
+                || matches!(
+                    mql::coerce(&literal, Some("regex")),
+                    Ok(Value::Regex { pattern, flags })
+                        if pattern == regex.pattern && flags == regex.options
+                )
+            {
+                literal
+            } else {
+                typed_json(value).to_string()
+            }
+        }
         Bson::JavaScriptCode(code) => format!("Code({})", single_quoted(code)),
         Bson::MinKey => "MinKey()".into(),
         Bson::MaxKey => "MaxKey()".into(),
@@ -2874,19 +2976,46 @@ fn cell(value: &Bson) -> Cell {
     })
 }
 
+/// Containers and legacy BSON types already have Extended JSON cell text.
+pub(super) fn json_cell(text: &str, tag: &str) -> Option<serde_json::Value> {
+    let tag = cell_type(tag)?;
+    if tag == "string" {
+        return None;
+    }
+    if text.starts_with(['{', '[']) {
+        return serde_json::from_str(text).ok();
+    }
+    let value = mql::coerce(text, Some(tag)).ok()?;
+    match value {
+        Value::ObjectId(None) => None,
+        value => Some(typed_json(&bson(&value).ok()?)),
+    }
+}
+
 /// Relaxed Extended JSON, except that a long and a whole double keep their
 /// canonical wrappers. Relaxed spells both as a bare number, which reads back
 /// -- by Extended JSON's rules and the shell's alike -- as an int, so editing
 /// a document's cell would quietly retype every such value inside it.
 fn typed_json(value: &Bson) -> serde_json::Value {
-    match value {
-        Bson::Document(document) => serde_json::Value::Object(
+    let typed_document = |document: &Document| {
+        serde_json::Value::Object(
             document
                 .iter()
                 .map(|(key, value)| (key.clone(), typed_json(value)))
                 .collect(),
-        ),
+        )
+    };
+    match value {
+        Bson::Document(document) => typed_document(document),
         Bson::Array(values) => serde_json::Value::Array(values.iter().map(typed_json).collect()),
+        Bson::JavaScriptCodeWithScope(code) => serde_json::Value::Object(
+            [
+                ("$code".into(), code.code.clone().into()),
+                ("$scope".into(), typed_document(&code.scope)),
+            ]
+            .into_iter()
+            .collect(),
+        ),
         Bson::Int64(_) => value.clone().into_canonical_extjson(),
         Bson::Double(n) if n.fract() == 0.0 => value.clone().into_canonical_extjson(),
         _ => value.clone().into_relaxed_extjson(),
@@ -2916,24 +3045,6 @@ fn iso_date(date: DateTime) -> String {
         .ok()
         .and_then(|at| at.format(ISO).ok())
         .unwrap_or_else(|| Bson::DateTime(date).into_relaxed_extjson().to_string())
-}
-
-/// A regex as its literal: a `/` in the pattern escaped, as JavaScript's own
-/// `source` escapes it, and an empty one as the `(?:)` it prints.
-fn regex_literal(pattern: &str, options: &str) -> String {
-    let mut source = String::with_capacity(pattern.len());
-    let mut escaped = false;
-    for c in pattern.chars() {
-        if c == '/' && !escaped {
-            source.push('\\');
-        }
-        escaped = c == '\\' && !escaped;
-        source.push(c);
-    }
-    if source.is_empty() {
-        source.push_str("(?:)");
-    }
-    format!("/{source}/{options}")
 }
 
 /// A JavaScript single-quoted string.
@@ -3607,6 +3718,93 @@ mod tests {
     }
 
     #[test]
+    fn displayed_regex_patterns_read_back_without_an_extra_escape() {
+        for (pattern, literal) in [
+            (r"^a\d+$", Some(r"/^a\d+$/i")),
+            ("[a-z]+", Some("/[a-z]+/i")),
+            (r"a\/b", Some(r"/a\/b/i")),
+            ("", None),
+            ("a/b", None),
+            ("a\nb", None),
+            ("a\\", None),
+            ("*comment*", None),
+        ] {
+            let regex = Bson::RegularExpression(Regex {
+                pattern: pattern.into(),
+                options: "i".into(),
+            });
+            let shown = cell(&regex).unwrap();
+            match literal {
+                Some(literal) => assert_eq!(shown, literal),
+                None => assert_eq!(shown, typed_json(&regex).to_string()),
+            }
+            let value = mql::coerce(&shown, Some("regex")).unwrap();
+            assert_eq!(bson(&value).unwrap(), regex);
+        }
+    }
+
+    #[test]
+    fn json_cells_keep_ambiguous_restored_values_as_text() {
+        for (text, tag, expected) in [
+            ("[1]", "array", serde_json::json!([1])),
+            (r#"{"x":1}"#, "object", serde_json::json!({"x": 1})),
+        ] {
+            for ambiguous in [Some("mixed"), Some("unknown"), None] {
+                let value = Engine::MongoDb.json_cell(text, ambiguous);
+                assert_eq!(serde_json::to_value(value).unwrap(), text);
+            }
+            let value = Engine::MongoDb.json_cell(text, Some(tag));
+            assert_eq!(serde_json::to_value(value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_double_bits() {
+        let x = 96002.76856767405_f64;
+        let value = Bson::Document(doc! {
+            "nested": [{ "x": x, "long": 5_i64, "infinity": f64::INFINITY }],
+        });
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read = literal(&json);
+        let nested = read.as_document().unwrap().get_array("nested").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(nested.get_f64("x").unwrap().to_bits(), x.to_bits());
+        assert_eq!(nested.get_i64("long").unwrap(), 5);
+        assert_eq!(nested.get_f64("infinity").unwrap(), f64::INFINITY);
+        assert!(json.contains("\n  \"nested\": [\n    {\n"));
+    }
+
+    #[test]
+    fn json_cells_keep_nested_bson_values_in_javascript_scope() {
+        let value = Bson::Array(vec![Bson::Document(doc! {
+            "inner": mongodb::bson::JavaScriptCodeWithScope {
+                code: "return x".into(),
+                scope: doc! { "small": 7_i64, "inf": f64::INFINITY, "x": 96002.76856767405_f64 },
+            },
+        })]);
+        let shown = cell(&value).unwrap();
+        let json = serde_json::to_string_pretty(
+            &Engine::MongoDb.json_cell(&shown, Some(type_alias(&value))),
+        )
+        .unwrap();
+        let read =
+            Bson::try_from(serde_json::from_str::<serde_json::Value>(&json).unwrap()).unwrap();
+        assert_eq!(read, value);
+        assert!(reads_back(&value));
+
+        let ambiguous = Bson::JavaScriptCodeWithScope(mongodb::bson::JavaScriptCodeWithScope {
+            code: "return x".into(),
+            scope: doc! { "x": { "$numberLong": "7" } },
+        });
+        assert!(!reads_back(&ambiguous));
+    }
+
+    #[test]
     fn a_cell_shows_its_value_as_the_shell_spells_it() {
         let oid = "65a4f1c0ffffffffffffffff";
         for (text, shown, alias) in [
@@ -3685,6 +3883,38 @@ mod tests {
     }
 
     #[test]
+    fn distinct_keeps_only_rows_within_the_limit_and_counts_the_whole_reply() {
+        for (limit, kept, capped_from) in [
+            (None, 3, None),
+            (Some(4), 3, None),
+            (Some(3), 3, None),
+            (Some(2), 2, Some(3)),
+            (Some(0), 0, Some(3)),
+        ] {
+            let result = distinct_rows(doc! { "values": ["b", "a", "c"] }, "plan", limit).unwrap();
+            assert_eq!(result.rows.len(), kept);
+            assert_eq!(result.rows_affected, Some(3));
+            assert_eq!(result.capped_from, capped_from);
+            assert_eq!(result.stopped, None);
+            assert_eq!(result.empty_document_rows, kept == 0);
+            for (row, plan) in ["b", "a", "c"].into_iter().take(kept).enumerate() {
+                assert_eq!(field(&result, row, "plan"), (Some(plan), "string"));
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_with_no_values_is_an_empty_document_result() {
+        let result =
+            distinct_rows(doc! { "values": Bson::Array(Vec::new()) }, "plan", Some(1)).unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.rows_affected, Some(0));
+        assert_eq!(result.capped_from, None);
+        assert!(result.empty_document_rows);
+        assert!(result.has_grid());
+    }
+
+    #[test]
     fn documents_become_rows_over_the_union_of_their_fields() {
         let result = documents(vec![
             doc! { "name": "Ada", "_id": 1, "email": "ada@example.test" },
@@ -3720,6 +3950,32 @@ mod tests {
                 .as_deref(),
             Some("null")
         );
+    }
+
+    #[test]
+    fn a_cursors_raw_documents_become_the_rows_their_decoded_ones_do() {
+        let sparse = vec![
+            doc! { "name": "Ada", "email": null },
+            doc! { "seats": 3, "name": "Grace" },
+            doc! { "late": { "$numberLong": "7" }, "_id": 3 },
+        ];
+        let raw = sparse
+            .iter()
+            .map(|document| RawDocumentBuf::from_document(document).unwrap())
+            .collect();
+        let result = raw_documents(raw).unwrap();
+        let names = result
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["_id", "name", "email", "seats", "late"]);
+        assert_eq!(
+            result.cell_types[0],
+            [MISSING, "string", "null", MISSING, MISSING]
+        );
+        assert!(result.read_only_reason.is_some());
+        assert_eq!(result, documents(sparse).unwrap());
     }
 
     #[test]
@@ -3857,6 +4113,8 @@ mod tests {
         assert_eq!(long.cell_types, literal.cell_types);
         assert_eq!(long.read_only_reason, None);
         assert_eq!(literal.read_only_reason.as_deref(), Some(AMBIGUOUS));
+        assert!(Engine::MongoDb.json_copy_warning(&long).is_none());
+        assert!(Engine::MongoDb.json_copy_warning(&literal).is_some());
 
         let fetched: Vec<FetchedCell> = long
             .columns
@@ -5235,6 +5493,11 @@ mod tests {
         assert_eq!(counted.stopped, None);
         assert!(counted.edit.is_some());
 
+        let distinct = limited(&connection, "db.accounts.distinct('plan')", 2);
+        assert_eq!((distinct.rows.len(), distinct.capped_from), (2, Some(3)));
+        assert_eq!(distinct.rows_affected, Some(3));
+        assert_eq!(distinct.stopped, None);
+
         let whole = limited(&connection, "db.accounts.find()", 5);
         assert_eq!((whole.rows.len(), whole.capped_from), (5, None));
         assert_eq!(whole.stopped, None);
@@ -5290,6 +5553,7 @@ mod tests {
             assert!(!crate::sql::rerunnable(Engine::MongoDb, &statement));
             let result = limited(&connection, &statement, 1);
             assert_eq!(result.stopped, None, "{stage}");
+            assert!(!result.has_grid(), "{stage}");
             assert_eq!(count(&connection, &scratch.1), 1_000_000, "{stage}");
         }
     }
