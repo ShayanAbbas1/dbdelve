@@ -1124,16 +1124,7 @@ impl Connection {
                 if let Some(verbosity) = chained(&mut Document::new(), cursor, false)? {
                     return explained(run, &database, sent, verbosity);
                 }
-                let values = command(run, &database, sent)?
-                    .get_array("values")
-                    .cloned()
-                    .unwrap_or_default();
-                document_rows(
-                    values
-                        .into_iter()
-                        .map(|value| doc! { key.as_str(): value })
-                        .collect(),
-                )
+                distinct_rows(command(run, &database, sent)?, &key, fetch.limit)
             }
             Method::GetIndexes => read_cursor(
                 run,
@@ -2757,6 +2748,28 @@ fn document_rows(rows: Vec<Document>) -> Result<QueryResult, DbError> {
     Ok(result)
 }
 
+fn distinct_rows(
+    mut reply: Document,
+    key: &str,
+    limit: Option<usize>,
+) -> Result<QueryResult, DbError> {
+    let values = match reply.remove("values") {
+        Some(Bson::Array(values)) => values,
+        _ => Vec::new(),
+    };
+    let returned = values.len();
+    let mut result = document_rows(
+        values
+            .into_iter()
+            .take(limit.unwrap_or(returned))
+            .map(|value| doc! { key: value })
+            .collect(),
+    )?;
+    result.rows_affected = Some(returned as u64);
+    result.capped_from = (returned > result.rows.len()).then_some(returned);
+    Ok(result)
+}
+
 /// Documents as rows. Every top-level field any of them has is a column, `_id`
 /// first and the rest in the order first seen; a document without the field
 /// leaves its cell [`MISSING`], which is not the null a document can hold.
@@ -3843,6 +3856,38 @@ mod tests {
         assert_eq!(double(f64::INFINITY), "Infinity");
         assert_eq!(double(1e300), "1e300");
         assert_eq!(double(0.000001), "0.000001");
+    }
+
+    #[test]
+    fn distinct_keeps_only_rows_within_the_limit_and_counts_the_whole_reply() {
+        for (limit, kept, capped_from) in [
+            (None, 3, None),
+            (Some(4), 3, None),
+            (Some(3), 3, None),
+            (Some(2), 2, Some(3)),
+            (Some(0), 0, Some(3)),
+        ] {
+            let result = distinct_rows(doc! { "values": ["b", "a", "c"] }, "plan", limit).unwrap();
+            assert_eq!(result.rows.len(), kept);
+            assert_eq!(result.rows_affected, Some(3));
+            assert_eq!(result.capped_from, capped_from);
+            assert_eq!(result.stopped, None);
+            assert_eq!(result.empty_document_rows, kept == 0);
+            for (row, plan) in ["b", "a", "c"].into_iter().take(kept).enumerate() {
+                assert_eq!(field(&result, row, "plan"), (Some(plan), "string"));
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_with_no_values_is_an_empty_document_result() {
+        let result =
+            distinct_rows(doc! { "values": Bson::Array(Vec::new()) }, "plan", Some(1)).unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.rows_affected, Some(0));
+        assert_eq!(result.capped_from, None);
+        assert!(result.empty_document_rows);
+        assert!(result.has_grid());
     }
 
     #[test]
@@ -5421,6 +5466,11 @@ mod tests {
         assert_eq!(counted.capped_from, Some(5));
         assert_eq!(counted.stopped, None);
         assert!(counted.edit.is_some());
+
+        let distinct = limited(&connection, "db.accounts.distinct('plan')", 2);
+        assert_eq!((distinct.rows.len(), distinct.capped_from), (2, Some(3)));
+        assert_eq!(distinct.rows_affected, Some(3));
+        assert_eq!(distinct.stopped, None);
 
         let whole = limited(&connection, "db.accounts.find()", 5);
         assert_eq!((whole.rows.len(), whole.capped_from), (5, None));
