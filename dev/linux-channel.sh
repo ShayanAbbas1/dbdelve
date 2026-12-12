@@ -34,7 +34,7 @@ desktop_entry() {
     -e "s/^StartupWMClass=dbdelve$/StartupWMClass=$SLUG/" \
     "$entry")"
   local line
-  for line in "Name=DBDelve Nightly" "Exec=$SLUG %f" "Icon=$SLUG" "StartupWMClass=$SLUG"; do
+  for line in "Name=DBDelve Nightly" "Exec=$SLUG %F" "Icon=$SLUG" "StartupWMClass=$SLUG"; do
     if ! grep -qxF "$line" <<<"$swapped"; then
       echo "$entry changed shape: the nightly entry has no $line" >&2
       return 1

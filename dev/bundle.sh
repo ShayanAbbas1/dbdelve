@@ -135,6 +135,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>LSMinimumSystemVersion</key><string>12.0</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 	<key>NSHighResolutionCapable</key><true/>${ENVIRONMENT}
+$(cat assets/macos/document-types.plist)
 </dict>
 </plist>
 PLIST

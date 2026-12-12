@@ -24,6 +24,7 @@ mod grant_edits;
 mod grants_dialog;
 mod import_dialog;
 mod import_rows;
+mod launch;
 mod modes;
 mod objects;
 mod profiles;
@@ -52,6 +53,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
 pub(crate) use exports::SchemaExportDialog;
 pub(crate) use import_dialog::PreviewGrid;
+pub(crate) use launch::{Opener, paths_from_args, paths_from_urls};
 pub(crate) use profiles::unavailable_reason;
 pub(crate) use projects::project_name_refusal;
 pub(crate) use queries::error_in_buffer;
@@ -547,8 +549,11 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    /// `opened` is the database files DBDelve was launched with, the last of
+    /// which is the profile it starts in front.
     pub(crate) fn new(
         plugins: Vec<&'static crate::db::Plugin>,
+        opened: Vec<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -927,6 +932,20 @@ impl Workspace {
                 workspace.form = Some(form);
             }
         }
+
+        // After the environment, since a file is what this launch was asked to
+        // open, and before the connect below, which then connects it. Read
+        // here rather than off the window's thread, since nothing is on
+        // screen yet for a stalled mount to hold.
+        let opened = launch::resolve(opened, workspace.saved_files());
+        let (front, refused) = workspace.take_database_files(opened, window, cx);
+        if let Some(index) = front {
+            workspace.active = Some(index);
+            // It replaces the environment's profile, and its form too.
+            workspace.form = None;
+            workspace.remember_profiles(cx);
+        }
+        workspace.note_refused(refused, cx);
 
         // A connection nothing connects at launch gets no other rebuild, and
         // the tree would sit empty over profiles that are all there.

@@ -63,7 +63,7 @@ fn launch_with<'a>(
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, window, cx));
+        let entity = cx.new(|cx| Workspace::new(plugins, Vec::new(), window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -11733,7 +11733,7 @@ fn disconnect_leads_home_and_a_relaunch_stays_there(cx: &mut TestAppContext) {
         drop(workspace);
         let mut relaunched = None;
         let (_, cx) = cx.cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+            let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
             relaunched = Some(entity.clone());
             Root::new(entity, window, cx)
         });
@@ -13143,7 +13143,7 @@ fn a_diagram_card_resizes_from_its_corner_and_a_double_click_there_gives_its_siz
 fn relaunch(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -16116,7 +16116,7 @@ fn close_window(workspace: Entity<Workspace>, cx: &mut VisualTestContext) {
 fn launch_again(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -18681,28 +18681,58 @@ fn user_sql_file(name: &str, text: &str) -> std::path::PathBuf {
     path
 }
 
-/// `path` opened as a dropped file is, waited on until its tab is in front:
-/// the file is read on the blocking pool, which the test scheduler does not
-/// own.
+/// `path` opened as a dropped file is, waited on until its tab is in front.
 fn open_sql_file(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
     path: &std::path::Path,
 ) {
-    cx.executor().allow_parking();
+    drop_files(workspace, cx, vec![path.to_path_buf()]);
+    wait_for(workspace, cx, path, front_query_file);
+}
+
+fn drop_files(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    paths: Vec<std::path::PathBuf>,
+) {
     cx.update(|window, cx| {
-        workspace.update(cx, |workspace, cx| {
-            workspace.open_files(vec![path.to_path_buf()], window, cx)
-        });
+        workspace.update(cx, |workspace, cx| workspace.open_files(paths, window, cx));
     });
+}
+
+/// Waits for what `front` reads to be `path`: a dropped file is read on the
+/// blocking pool, which the test scheduler does not own.
+fn wait_for(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    path: &std::path::Path,
+    front: impl Fn(&Workspace) -> Option<std::path::PathBuf>,
+) {
+    cx.executor().allow_parking();
     for _ in 0..500 {
         settle(cx);
-        if front_file(workspace, cx).as_deref() == Some(path) {
+        if workspace
+            .read_with(cx, |workspace, _| front(workspace))
+            .as_deref()
+            == Some(path)
+        {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("{} never opened", path.display());
+    panic!("{} never came to the front", path.display());
+}
+
+/// The file bound to the tab in front.
+fn front_query_file(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    let tab = workspace.profile()?.session.active_query_tab()?;
+    Some(tab.file.as_ref()?.path.clone())
+}
+
+/// The file of the profile in front.
+fn front_database(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    Some(workspace.profile()?.config.file()?.into())
 }
 
 fn front_file(
@@ -18713,6 +18743,176 @@ fn front_file(
         let tab = workspace.profile()?.session.active_query_tab()?;
         Some(tab.file.as_ref()?.path.clone())
     })
+}
+
+#[gpui::test]
+fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_it(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let drop_on = |cx: &mut VisualTestContext, path: &std::path::Path| {
+            drop_files(&workspace, cx, vec![path.to_path_buf()]);
+            wait_for(&workspace, cx, path, front_database);
+        };
+        let front = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().expect("a profile in front");
+                (
+                    profile.config.file().map(str::to_string),
+                    profile.mode,
+                    workspace.profiles.len(),
+                )
+            })
+        };
+
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "a new file gets a Read-only profile of its own, in front"
+        );
+
+        let e2e = store::dbdelve_directory()
+            .expect("the data directory")
+            .join("e2e.db");
+        drop_on(cx, &e2e);
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "dropping either file again brings its profile back rather than making one"
+        );
+
+        let archive = shop.with_file_name("archive.db");
+        std::fs::create_dir(&archive).expect("the directory must be creatable");
+        let query = user_sql_file("query.sql", "SELECT 1;");
+        drop_files(&workspace, cx, vec![archive, query.clone()]);
+        wait_for(&workspace, cx, &query, front_query_file);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .and_then(|profile| profile.session.notice.clone())
+            }),
+            Some("archive.db is not a database file DBDelve can open.".to_string()),
+            "a database refused stays said after the SQL file dropped with it opens"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A second drop of a new file, made before the first has been read, finds
+/// the profile the first made rather than making another.
+#[gpui::test]
+fn two_drops_of_one_new_file_at_once_make_one_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        wait_for(&workspace, cx, &shop, front_database);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.profiles.len()),
+            2
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A SQL file whose read stalls, as one on a hung mount does, holds back
+/// only itself: the database dropped with it connects in front meanwhile.
+#[cfg(unix)]
+#[gpui::test]
+fn a_database_dropped_with_a_stalled_sql_file_comes_to_the_front_first(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let home = crate::sql_file::canonical(&store::home().expect("the test home"));
+        let shop = home.join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        // Opening a pipe to read waits until something opens it to write.
+        let stalled = home.join("stalled.sql");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&stalled)
+            .status()
+            .expect("mkfifo must run");
+        assert!(made.success());
+
+        // The read has to stall on a thread of its own rather than the test's,
+        // and only ticks drain around it: settling waits for it.
+        cx.executor().allow_parking();
+        let threaded = ThreadedBlocking::new();
+        let tick_until =
+            |cx: &mut VisualTestContext,
+             path: &std::path::Path,
+             front: fn(&Workspace) -> Option<std::path::PathBuf>| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while workspace
+                    .read_with(cx, |workspace, _| front(workspace))
+                    .as_deref()
+                    != Some(path)
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{} never came to the front",
+                        path.display()
+                    );
+                    cx.executor().tick();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+        drop_files(&workspace, cx, vec![shop.clone(), stalled.clone()]);
+        tick_until(cx, &shop, front_database);
+
+        // Written to and closed, the pipe reads as empty and the read ends.
+        drop(std::fs::OpenOptions::new().write(true).open(&stalled));
+        tick_until(cx, &stalled, front_query_file);
+        drop(threaded);
+        quit(workspace, cx);
+    });
+}
+
+/// macOS sends what a launch from Finder opens before the app has finished
+/// launching, so it waits for the window, and is handed over from inside
+/// `Application::run`'s closure, which holds the app.
+#[gpui::test]
+fn a_database_file_sent_before_the_window_opens_once_it_is_ready(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let opener = super::Opener::default();
+        opener.open(vec![shop.clone()]);
+        let window = cx.update(|window, _| window.window_handle());
+        let weak = workspace.downgrade();
+        // The app borrowed and no window updating, as in `run`'s closure.
+        cx.cx.update(|cx| opener.ready(window, weak, cx));
+        wait_for(&workspace, cx, &shop, front_database);
+        quit(workspace, cx);
+    });
 }
 
 fn front_dirty(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
@@ -33386,6 +33586,20 @@ enum SsmCleanupScenario {
 thread_local! {
     pub(super) static THREADED_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+/// Blocking work on threads of its own while this lives.
+struct ThreadedBlocking;
+impl ThreadedBlocking {
+    fn new() -> Self {
+        THREADED_BLOCKING.set(true);
+        Self
+    }
+}
+impl Drop for ThreadedBlocking {
+    fn drop(&mut self) {
+        THREADED_BLOCKING.set(false);
+    }
+}
+
 pub(super) fn threaded_work<T: Send + 'static>(
     executor: &gpui::BackgroundExecutor,
     work: impl FnOnce() -> T + Send + 'static,
@@ -33410,18 +33624,6 @@ pub(super) fn threaded_work<T: Send + 'static>(
 #[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
 fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) {
     use std::os::unix::fs::PermissionsExt;
-    struct ThreadedBlocking;
-    impl ThreadedBlocking {
-        fn new() -> Self {
-            THREADED_BLOCKING.set(true);
-            Self
-        }
-    }
-    impl Drop for ThreadedBlocking {
-        fn drop(&mut self) {
-            THREADED_BLOCKING.set(false);
-        }
-    }
     // Left alone, CI's live job would open a real connection from `PG*`
     // before the fake tools are in place.
     crate::IGNORE_ENVIRONMENT.set(true);
@@ -33904,7 +34106,8 @@ fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppC
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         let attempt = crate::db::ConnectAttempt::default();
-        let other = cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), window, cx)));
+        let other =
+            cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx)));
         let weak = other.downgrade();
         other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
         drop(other);
