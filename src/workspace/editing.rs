@@ -1860,7 +1860,7 @@ impl Workspace {
         else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        views::copy_to_clipboard(ClipboardItem::new_string(value), cx);
     }
 
     /// `cmd+c` in the grid: the rows the gutter picked, or several selected
@@ -1878,7 +1878,7 @@ impl Workspace {
             return;
         };
         if let Some(item) = results.read(cx).delegate().copy() {
-            cx.write_to_clipboard(item);
+            views::copy_to_clipboard(item, cx);
         }
     }
 
@@ -1902,13 +1902,10 @@ impl Workspace {
         };
         let (rows, cell_types) = (rows, result.cell_types.get(row..=row).unwrap_or_default());
         let text = export::render_rows(Format::Tsv, &result.columns, rows, cell_types);
-        cx.write_to_clipboard(result_grid::copied_row_slice(
-            text,
-            true,
-            &result.columns,
-            rows,
-            cell_types,
-        ));
+        views::copy_to_clipboard(
+            result_grid::copied_row_slice(text, true, &result.columns, rows, cell_types),
+            cx,
+        );
     }
 
     /// The selected rows, or the active cell's alone with nothing selected, in
@@ -1923,7 +1920,7 @@ impl Workspace {
         let Some(item) = results.read(cx).delegate().rows_as(action.kind) else {
             return;
         };
-        cx.write_to_clipboard(item);
+        views::copy_to_clipboard(item, cx);
     }
 
     pub(crate) fn copy_results(&mut self, _: &CopyResults, _: &mut Window, cx: &mut Context<Self>) {
@@ -1955,7 +1952,7 @@ impl Workspace {
                 return;
             }
         };
-        cx.write_to_clipboard(result_grid::copied_rows(text, result));
+        views::copy_to_clipboard(result_grid::copied_rows(text, result), cx);
         // A copy changes nothing on screen, and a whole result set is too much
         // to take on trust. Unlike a refusal, the confirmation goes by itself.
         self.confirm(
@@ -2057,7 +2054,7 @@ impl Workspace {
             .delegate()
             .copied_value(row_ix, col_ix)
             .into_owned();
-        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        views::copy_to_clipboard(ClipboardItem::new_string(value), cx);
 
         let copied = Some((row_ix, col_ix));
         self.row_panel.copied = copied;
@@ -2091,7 +2088,7 @@ impl Workspace {
         let Some(explained) = &tab.plan else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(explained.plan.text.clone()));
+        views::copy_to_clipboard(ClipboardItem::new_string(explained.plan.text.clone()), cx);
 
         self.plan_copied = true;
         cx.notify();

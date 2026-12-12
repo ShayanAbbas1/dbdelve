@@ -47,9 +47,10 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(crate::logging::diagnostics(
-            &self.plugins,
-        )));
+        views::copy_to_clipboard(
+            ClipboardItem::new_string(crate::logging::diagnostics(&self.plugins)),
+            cx,
+        );
         self.help_notice(
             Status::Idle,
             "Diagnostics copied. Remove anything sensitive before posting.".into(),
@@ -910,7 +911,9 @@ impl Workspace {
                     self.copy_ddl(database, schema, relation, kind, cx);
                 }
             }
-            Command::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Command::CopyText(text) => {
+                views::copy_to_clipboard(ClipboardItem::new_string(text), cx)
+            }
             Command::NodeAction(node, action) => self.run_node_action(&node, action, window, cx),
             Command::SelectionAction(action) => self.run_selection_action(action, window, cx),
             Command::SetViewSorting(client) => self.set_view_sorting(client, window, cx),

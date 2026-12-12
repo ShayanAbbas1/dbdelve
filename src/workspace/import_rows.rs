@@ -606,7 +606,7 @@ impl Workspace {
         cx.spawn(async move |workspace, cx| {
             let script = script.await;
             _ = workspace.update(cx, |workspace, cx| match script {
-                Ok(sql) => cx.write_to_clipboard(ClipboardItem::new_string(sql)),
+                Ok(sql) => views::copy_to_clipboard(ClipboardItem::new_string(sql), cx),
                 Err(message) => {
                     if let Some(dialog) = workspace.import_dialog_mut(&profile) {
                         dialog.error = Some(message);

@@ -758,7 +758,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match action {
-            NodeAction::CopyName(name) => cx.write_to_clipboard(ClipboardItem::new_string(name)),
+            NodeAction::CopyName(name) => {
+                views::copy_to_clipboard(ClipboardItem::new_string(name), cx)
+            }
             NodeAction::ShowDdl => {
                 if !self.make_front(&node.profile, cx) {
                     return;
@@ -865,7 +867,7 @@ impl Workspace {
             }
             SelectionAction::CopyNames => {
                 let names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
-                cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+                views::copy_to_clipboard(ClipboardItem::new_string(names.join("\n")), cx);
             }
             SelectionAction::CopyDdl => self.copy_definitions(nodes, cx),
             SelectionAction::ShowDdl => match nodes.as_slice() {
@@ -1141,7 +1143,7 @@ impl Workspace {
                 }
                 let copied = texts.len();
                 if copied > 0 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n\n")));
+                    views::copy_to_clipboard(ClipboardItem::new_string(texts.join("\n\n")), cx);
                 }
                 match (refusals.is_empty(), copied) {
                     (true, _) => workspace.confirm(
@@ -1262,7 +1264,7 @@ impl Workspace {
                     }
                     match result {
                         Ok(ddl) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(ddl));
+                            views::copy_to_clipboard(ClipboardItem::new_string(ddl), cx);
                             workspace.confirm("Copied the CREATE statement.".into(), cx);
                         }
                         Err(error) => {
@@ -1379,7 +1381,7 @@ impl Workspace {
         if ready.is_empty() {
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(ready.join("\n\n")));
+        views::copy_to_clipboard(ClipboardItem::new_string(ready.join("\n\n")), cx);
         self.confirm("Copied the CREATE statement.".into(), cx);
     }
 
@@ -1395,7 +1397,7 @@ impl Workspace {
         if text.is_empty() {
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        views::copy_to_clipboard(ClipboardItem::new_string(text.clone()), cx);
         self.confirm("Copied the CREATE statement.".into(), cx);
     }
 
@@ -2240,7 +2242,7 @@ impl Workspace {
             }
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+        views::copy_to_clipboard(ClipboardItem::new_string(sql), cx);
         self.confirm("Copied the INSERT template.".into(), cx);
     }
 

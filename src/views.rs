@@ -282,6 +282,7 @@ fn render_editor_surface(
     // The editor is the prompt, one tone behind its results -- and one step
     // more transparent, since it is also one step further from the data.
     let buffer = completion_target(editor)
+        .capture_action(copy_editor_selection(editor))
         .key_context("Editor")
         .flex_1()
         .min_h_0()
@@ -1636,6 +1637,26 @@ struct JsonCopy {
 
 impl gpui::Global for JsonCopy {}
 
+// A selection copied while a large array is still being written wins.
+fn copy_editor_selection(
+    editor: &Entity<EditorState>,
+) -> impl Fn(&input::Copy, &mut Window, &mut App) + 'static {
+    let editor = editor.clone();
+    move |_, _, cx| {
+        if cx.has_global::<JsonCopy>() && editor.read(cx).is_copyable() {
+            cx.global_mut::<JsonCopy>().cancel();
+        }
+    }
+}
+
+/// A later copy from any view supersedes the array still being formatted.
+pub(crate) fn copy_to_clipboard(item: ClipboardItem, cx: &mut App) {
+    if cx.has_global::<JsonCopy>() {
+        cx.global_mut::<JsonCopy>().cancel();
+    }
+    cx.write_to_clipboard(item);
+}
+
 impl JsonCopy {
     /// The click to start writing for, or `None` when that result is
     /// already being written.
@@ -1645,6 +1666,13 @@ impl JsonCopy {
         }
         self.asked = Some(result);
         Some(self.clicks.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    fn cancel(&mut self) {
+        if self.asked.take().is_some() {
+            self.clicks.fetch_add(1, Ordering::Relaxed);
+            self.writing = None;
+        }
     }
 
     /// Whether `click`'s write is still the latest, which it stops being once
@@ -1835,6 +1863,7 @@ fn render_json_results(
                 .min_h_0()
                 .w_full()
                 .debug_selector(|| "json-array-scroll".into())
+                .capture_action(copy_editor_selection(&json.editor))
                 .child(
                     Editor::new(&json.editor)
                         .h_full()
@@ -3263,7 +3292,7 @@ fn render_structure(
         let grid = grid.clone();
         move |cx: &mut App| {
             if let Some(text) = grid.read(cx).delegate().selection_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                copy_to_clipboard(ClipboardItem::new_string(text), cx);
             }
         }
     };
@@ -4564,7 +4593,27 @@ mod tests {
         assert!(copy.finish(newer));
         // Landed, the same result can be asked for again.
         assert!(!copy.finish(newer));
+        let pending = copy.ask((id(1), (0, 1))).unwrap();
+        copy.cancel();
+        assert_ne!(copy.clicks.load(Ordering::Relaxed), pending);
+        assert!(!copy.finish(pending));
         assert!(copy.ask((id(1), (0, 1))).is_some());
+    }
+
+    #[gpui::test]
+    fn copying_from_another_view_supersedes_a_pending_json_array(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let click = cx
+                .default_global::<JsonCopy>()
+                .ask((gpui::EntityId::from(1u64), (0, 0)))
+                .unwrap();
+            copy_to_clipboard(ClipboardItem::new_string("title".into()), cx);
+            assert!(!cx.global_mut::<JsonCopy>().finish(click));
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("title")
+            );
+        });
     }
 
     #[test]
