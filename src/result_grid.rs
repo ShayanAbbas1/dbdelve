@@ -3876,7 +3876,8 @@ impl ResultGrid {
     /// written to it, where `row` stands: the read is the table's `SELECT *`,
     /// so each of the grid's columns takes the read's column of the same real
     /// name, including its type tag. `false`, with nothing changed, when the
-    /// read is not one row, lacks a column the grid shows, or loses type tags.
+    /// read is not one row, loses type tags, or omits a shown column except
+    /// for an unchanged, absent field of a tagged document.
     ///
     /// A row named by every value is read back by the values it was sent, and
     /// a trigger that stored others leaves that read finding another row that
@@ -3917,12 +3918,27 @@ impl ResultGrid {
                 .iter()
                 .enumerate()
                 .filter(|(_, read)| &read.name == name);
-            let (Some((at, _)), None) = (found.next(), found.next()) else {
-                return false;
-            };
-            cells.push(fetched.get(at).map(str::to_owned));
-            if let Some(read_types) = read_types {
-                types.push(read_types[at]);
+            match (found.next(), found.next()) {
+                (Some((at, _)), None) => {
+                    if let Some(read_types) = read_types {
+                        if documents && read_types[at] == db::MISSING && edit.keys.contains(&col) {
+                            return false;
+                        }
+                        types.push(read_types[at]);
+                    }
+                    cells.push(fetched.get(at).map(str::to_owned));
+                }
+                (None, None)
+                    if documents
+                        && read_types.is_some()
+                        && self.result.missing(row, col)
+                        && !edit.keys.contains(&col)
+                        && !sent.iter().any(|(sent, _)| *sent == col) =>
+                {
+                    cells.push(None);
+                    types.push(db::MISSING);
+                }
+                _ => return false,
             }
         }
         if matches!(edit.row_match, db::RowMatch::EveryColumn { .. }) {
@@ -7283,24 +7299,21 @@ mod tests {
     fn a_document_read_back_puts_an_explicit_null_in_json() {
         let mut grid = ResultGrid::new(
             QueryResult {
-                columns: ["_id", "extra", "payload"].map(column).into(),
+                columns: ["_id", "a", "b", "c"].map(column).into(),
                 rows: vec![
-                    db::Row::new([Some("1"), None, Some("7")]).unwrap(),
-                    db::Row::new([Some("2"), None, Some("7")]).unwrap(),
+                    db::Row::new([Some("1"), Some("7"), None, None]).unwrap(),
+                    db::Row::new([Some("2"), Some("7"), Some("8"), Some("9")]).unwrap(),
                 ],
                 cell_types: vec![
-                    vec!["int", db::MISSING, "long"],
-                    vec!["int", db::MISSING, "string"],
+                    vec!["int", "long", db::MISSING, db::MISSING],
+                    vec!["int", "string", "int", "int"],
                 ],
                 edit: Some(EditTarget {
-                    columns: vec![
-                        Some("_id".into()),
-                        Some("extra".into()),
-                        Some("payload".into()),
-                    ],
+                    columns: ["_id", "a", "b", "c"].map(|name| Some(name.into())).into(),
                     keys: vec![0],
                     ..Default::default()
                 }),
+                ambiguous_json: Some(false),
                 ..Default::default()
             },
             Mode::ReadWrite,
@@ -7309,41 +7322,64 @@ mod tests {
         let json = |grid: &ResultGrid| {
             serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap()
         };
+        assert!(grid.set_pending(0, 2, NewValue::Null));
+        assert!(grid.set_pending(1, 1, value("edited")));
+        grid.set_send_failure(1, "Row changed".into());
         let revision = grid.fetched_revision();
         let before = serde_json::json!([
-            {"_id": 1, "payload": {"$numberLong": "7"}},
-            {"_id": 2, "payload": "7"}
+            {"_id": 1, "a": {"$numberLong": "7"}},
+            {"_id": 2, "a": "7", "b": 8, "c": 9}
         ]);
-        assert_eq!(grid.cell_type(0, 1), Some(db::MISSING));
+        assert_eq!(grid.cell_type(0, 2), Some(db::MISSING));
+        assert_eq!(grid.cell_type(0, 3), Some(db::MISSING));
         assert_eq!(json(&grid), before);
 
-        let sent = [(1, NewValue::Null)];
-        let short = QueryResult {
-            columns: ["_id", "extra"].map(column).into(),
-            rows: vec![db::Row::new([Some("1"), None]).unwrap()],
-            cell_types: vec![vec!["int", "null"]],
-            ..Default::default()
-        };
-        assert!(!grid.place_read_back(0, &short, &sent));
-        assert_eq!(json(&grid), before);
-        assert_eq!(grid.fetched_revision(), revision);
-
+        let sent = [(2, NewValue::Null)];
         let read = QueryResult {
-            columns: ["_id", "payload", "extra"].map(column).into(),
+            columns: ["_id", "a", "b"].map(column).into(),
             rows: vec![db::Row::new([Some("1"), Some("7"), None]).unwrap()],
             cell_types: vec![vec!["int", "long", "null"]],
+            ambiguous_json: Some(false),
             ..Default::default()
         };
+        let tags: &[_] = &["int", "long", "null"];
+        for (names, types) in [
+            (["x", "a", "b"], Some(tags)),
+            (["_id", "x", "b"], Some(tags)),
+            (["_id", "a", "x"], Some(tags)),
+            (["_id", "a", "a"], Some(tags)),
+            (["_id", "a", "b"], Some(&[db::MISSING, "long", "null"])),
+            (["_id", "a", "b"], Some(&tags[..2])),
+            (["_id", "a", "b"], None),
+        ] {
+            let rejected = QueryResult {
+                columns: names.map(column).into(),
+                cell_types: types.into_iter().map(|tags| tags.to_vec()).collect(),
+                ambiguous_json: Some(true),
+                ..read.clone()
+            };
+            assert!(
+                !grid.place_read_back(0, &rejected, &sent),
+                "{names:?}, {types:?}"
+            );
+            assert_eq!(json(&grid), before);
+            assert_eq!(grid.fetched_revision(), revision);
+            assert_eq!(grid.result.ambiguous_json, Some(false));
+        }
         assert!(grid.place_read_back(0, &read, &sent));
 
         assert_eq!(
             json(&grid),
             serde_json::json!([
-                {"_id": 1, "extra": null, "payload": {"$numberLong": "7"}},
-                {"_id": 2, "payload": "7"}
+                {"_id": 1, "a": {"$numberLong": "7"}, "b": null},
+                {"_id": 2, "a": "7", "b": 8, "c": 9}
             ])
         );
-        assert_eq!(grid.cell_type(0, 1), Some("null"));
+        assert_eq!(grid.cell_type(0, 2), Some("null"));
+        assert_eq!(grid.cell_type(0, 3), Some(db::MISSING));
+        assert_eq!(grid.pending_value(0, 2), Some(&NewValue::Null));
+        assert_eq!(grid.pending_value(1, 1), Some(&value("edited")));
+        assert_eq!(grid.send_failure(), Some((1, "Row changed")));
         assert_eq!(grid.fetched_revision(), (revision.0, revision.1 + 1));
     }
 
@@ -7401,6 +7437,10 @@ mod tests {
         assert_eq!(grid.result.rows, before);
 
         let mut keyed = every_column_grid(db::RowMatch::EveryColumn { fixed: Vec::new() });
+        let short = read(&["a", "b"], vec![vec![Some("1".into()), Some("q".into())]]);
+        let revision = keyed.fetched_revision();
+        assert!(!keyed.place_read_back(0, &short, &[(1, value("q"))]));
+        assert_eq!(keyed.fetched_revision(), revision);
         let two = read(
             &["a", "b", "c"],
             vec![
