@@ -241,12 +241,13 @@ impl Workspace {
             return;
         };
         if show {
-            json.get_or_insert_with(|| views::JsonResults::new(window, cx))
-                .editor
-                .focus_handle(cx)
-                .focus(window, cx);
+            let pane = json.get_or_insert_with(|| views::JsonResults::new(window, cx));
+            pane.visible = true;
+            pane.editor.focus_handle(cx).focus(window, cx);
         } else {
-            *json = None;
+            if let Some(pane) = json {
+                pane.visible = false;
+            }
             results.focus_handle(cx).focus(window, cx);
         }
         session.editor_needs_focus = false;

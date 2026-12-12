@@ -6742,6 +6742,10 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
         let selection = selected(cx);
         assert!(selection.contains(&long_note));
         assert!(selection.contains("second"));
+        click_selector(cx, "table-results");
+        click_selector(cx, "json-results");
+        assert!(has_focus(cx));
+        assert_eq!(selected(cx), selection);
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), selection);
 

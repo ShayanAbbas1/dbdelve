@@ -1611,6 +1611,7 @@ fn render_results(
 
 pub(crate) struct JsonResults {
     pub(crate) focus: FocusHandle,
+    pub(crate) visible: bool,
     pub(crate) editor: Entity<EditorState>,
     /// The result the editor is being given, by its grid's fetched revision.
     revision: Rc<Cell<Option<(u64, u64)>>>,
@@ -1674,6 +1675,7 @@ impl JsonResults {
         Self {
             editor,
             focus: cx.focus_handle(),
+            visible: true,
             revision: Rc::default(),
             shown: Rc::default(),
             writing: RefCell::default(),

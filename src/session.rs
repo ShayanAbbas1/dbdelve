@@ -2379,7 +2379,7 @@ impl Session {
 
     pub(crate) fn shown_json_results(&self, cx: &App) -> Option<&crate::views::JsonResults> {
         self.json_results()
-            .filter(|_| self.can_show_json_results(cx))
+            .filter(|json| json.visible && self.can_show_json_results(cx))
     }
 
     pub(crate) fn shows_json_results(&self, cx: &App) -> bool {
