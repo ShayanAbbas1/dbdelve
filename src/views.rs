@@ -1630,8 +1630,8 @@ pub(crate) struct JsonResults {
 /// write it replaced is dropped.
 #[derive(Default)]
 struct JsonCopy {
-    /// The grid and fetched revision being written, and which click asked.
-    asked: Option<(gpui::EntityId, (u64, u64))>,
+    /// The window, grid and fetched revision being written.
+    asked: Option<(gpui::WindowId, gpui::EntityId, (u64, u64))>,
     clicks: Arc<AtomicU64>,
     writing: Option<Task<()>>,
 }
@@ -1670,10 +1670,24 @@ pub(crate) fn copy_when_ready(cx: &mut App) -> impl FnOnce(String, &mut App) -> 
     }
 }
 
+pub(crate) fn cancel_json_copy_on_deactivation(window: &Window, cx: &mut App) {
+    // A trip to another app can change the clipboard even if the user is back
+    // by the time the array finishes.
+    if !window.is_window_active()
+        && cx.has_global::<JsonCopy>()
+        && cx
+            .global::<JsonCopy>()
+            .asked
+            .is_some_and(|(owner, _, _)| owner == window.window_handle().window_id())
+    {
+        cx.global_mut::<JsonCopy>().next_click();
+    }
+}
+
 impl JsonCopy {
     /// The click to start writing for, or `None` when that result is
     /// already being written.
-    fn ask(&mut self, result: (gpui::EntityId, (u64, u64))) -> Option<u64> {
+    fn ask(&mut self, result: (gpui::WindowId, gpui::EntityId, (u64, u64))) -> Option<u64> {
         if self.asked == Some(result) {
             return None;
         }
@@ -1817,14 +1831,18 @@ fn render_json_results(
                         return;
                     };
                     let grid = results.read(cx).delegate();
-                    let asked = (results.entity_id(), grid.fetched_revision());
+                    let clicked_in = window.window_handle();
+                    let asked = (
+                        clicked_in.window_id(),
+                        results.entity_id(),
+                        grid.fetched_revision(),
+                    );
                     let rows = grid.json_snapshot();
                     if let Some(click) = cx.default_global::<JsonCopy>().ask(asked) {
                         let clicks = Arc::clone(&cx.global::<JsonCopy>().clicks);
                         let all = cx.background_executor().spawn(async move {
                             rows.all_while(|| clicks.load(Ordering::Relaxed) == click)
                         });
-                        let clicked_in = window.window_handle();
                         let was_active = window.is_window_active();
                         let writing = cx.spawn(async move |cx| {
                             let Some(all) = all.await else { return };
@@ -4596,27 +4614,33 @@ mod tests {
     #[test]
     fn copy_json_clicks_on_one_result_share_a_write_and_the_latest_click_lands() {
         let id = |n: u64| gpui::EntityId::from(n);
+        let window = gpui::WindowId::from(1u64);
+        let result = |n, revision| (window, id(n), (0, revision));
         let mut copy = JsonCopy::default();
-        let first = copy.ask((id(1), (0, 0))).unwrap();
-        assert_eq!(copy.ask((id(1), (0, 0))), None);
+        let first = copy.ask(result(1, 0)).unwrap();
+        assert_eq!(copy.ask(result(1, 0)), None);
         // Another pane, then the first pane's newer revision, each replace it.
-        let other = copy.ask((id(2), (0, 0))).unwrap();
-        let newer = copy.ask((id(1), (0, 1))).unwrap();
+        let other = copy.ask(result(2, 0)).unwrap();
+        let newer = copy.ask(result(1, 1)).unwrap();
         assert!(!copy.finish(first) && !copy.finish(other));
         assert!(copy.finish(newer));
         // Landed, the same result can be asked for again.
         assert!(!copy.finish(newer));
-        let pending = copy.ask((id(1), (0, 1))).unwrap();
+        let pending = copy.ask(result(1, 1)).unwrap();
         copy.next_click();
         assert_ne!(copy.clicks.load(Ordering::Relaxed), pending);
         assert!(!copy.finish(pending));
-        assert!(copy.ask((id(1), (0, 1))).is_some());
+        assert!(copy.ask(result(1, 1)).is_some());
     }
 
     #[gpui::test]
     fn copying_from_another_view_supersedes_a_pending_json_array(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let result = (gpui::EntityId::from(1u64), (0, 0));
+            let result = (
+                gpui::WindowId::from(1u64),
+                gpui::EntityId::from(1u64),
+                (0, 0),
+            );
             let earlier = copy_when_ready(cx);
             let click = cx.global_mut::<JsonCopy>().ask(result).unwrap();
             assert!(!earlier("old DDL".into(), cx));
@@ -4634,6 +4658,58 @@ mod tests {
                 cx.read_from_clipboard().unwrap().text().as_deref(),
                 Some("title")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn pending_json_copy_stays_cancelled_when_its_window_returns(cx: &mut TestAppContext) {
+        let observe = |window: &mut Window, cx: &mut Context<gpui::EmptyView>| {
+            cx.observe_window_activation(window, |_, window, cx| {
+                cancel_json_copy_on_deactivation(window, cx);
+            })
+            .detach();
+            gpui::EmptyView
+        };
+        let owner = cx.add_window(observe);
+        let other = cx.add_window(observe);
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(other.is_active(cx), Some(true)));
+
+        let result = (owner.window_id(), gpui::EntityId::from(1u64), (0, 0));
+        let ask = |cx: &mut App| cx.default_global::<JsonCopy>().ask(result).unwrap();
+        // The new front window can receive the click before the old window's
+        // deactivation callback runs.
+        let foreground = owner
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                ask(cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(other.is_active(cx), Some(false));
+            assert_eq!(owner.is_active(cx), Some(true));
+            assert!(cx.global_mut::<JsonCopy>().finish(foreground));
+        });
+
+        // Leave the next request pending until after a round trip to another window.
+        let pending = cx.update(ask);
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        owner
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(owner.is_active(cx), Some(true));
+            assert!(!cx.global_mut::<JsonCopy>().finish(pending));
+            let retry = ask(cx);
+            assert!(cx.global_mut::<JsonCopy>().finish(retry));
         });
     }
 

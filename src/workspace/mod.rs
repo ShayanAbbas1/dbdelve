@@ -1029,6 +1029,7 @@ impl Workspace {
         // Another editor may have written the front tab's file while the
         // window was behind it.
         cx.observe_window_activation(window, |workspace, window, cx| {
+            views::cancel_json_copy_on_deactivation(window, cx);
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
