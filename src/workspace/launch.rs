@@ -88,6 +88,12 @@ pub(crate) fn resolve(paths: Vec<PathBuf>, saved: Vec<String>) -> Resolved {
 /// when both name the same file once links and spellings are resolved,
 /// whatever its engine, so a profile the user set up by hand keeps its own
 /// settings and mode.
+///
+/// ponytail: a profile made since `saved` was read, as an open that
+/// overlapped this one makes it, is matched as written, which is the path
+/// that open was handed: the same file handed over spelled another way while
+/// the first was still being read gets a second profile. Matching it fully
+/// means keeping every resolved path on the workspace between opens.
 pub(crate) fn opening<'a>(
     handed: &Handed,
     profiles: impl IntoIterator<Item = &'a ConnectionConfig>,
@@ -104,9 +110,12 @@ pub(crate) fn opening<'a>(
     let (Some(spelled), Some(wanted)) = (path.to_str(), &handed.file) else {
         return refused();
     };
-    let found = profiles
-        .into_iter()
-        .position(|config| config.file().and_then(|file| saved.get(file)) == Some(wanted));
+    let found = profiles.into_iter().position(|config| {
+        config.file().is_some_and(|file| match saved.get(file) {
+            Some(resolved) => resolved == wanted,
+            None => crate::store::home_expanded(file) == *path,
+        })
+    });
     if let Some(index) = found {
         return Opening::Reuse(index);
     }
@@ -384,6 +393,26 @@ mod tests {
                 "{path:?}"
             );
         }
+    }
+
+    /// DuckDB trims the path it opens, so a saved one written with spaces
+    /// around it is the file without them; SQLite opens the name as written.
+    #[test]
+    fn a_saved_profile_is_matched_on_the_file_its_driver_opens() {
+        let dir = scratch("trimmed");
+        let duck = dir.join("shop.duckdb");
+        std::fs::write(&duck, "").unwrap();
+        let padded = format!(" {} ", duck.display());
+
+        assert_eq!(
+            opening_of(&duck, &[ConnectionConfig::duckdb(padded.clone(), 0)]),
+            Opening::Reuse(0)
+        );
+        let lite = ConnectionConfig::Sqlite {
+            path: padded,
+            statement_timeout: 0,
+        };
+        assert!(matches!(opening_of(&duck, &[lite]), Opening::Create(_)));
     }
 
     #[test]
