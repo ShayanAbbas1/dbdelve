@@ -3832,7 +3832,7 @@ impl ResultGrid {
 
     #[cfg(test)]
     pub fn replace_row(&mut self, row: usize, fetched: db::Row) -> bool {
-        self.replace_row_with_types(row, fetched, Vec::new())
+        self.replace_row_with_types(row, fetched, Vec::new(), None)
     }
 
     /// Swaps the values and per-cell types of `row` for what the server now
@@ -3842,6 +3842,7 @@ impl ResultGrid {
         row: usize,
         fetched: db::Row,
         types: Vec<&'static str>,
+        ambiguous_json: Option<bool>,
     ) -> bool {
         if self
             .result
@@ -3858,6 +3859,12 @@ impl ResultGrid {
             result.cell_types.resize_with(rows, Vec::new);
             result.cell_types[row] = types;
         }
+        // One row says nothing about the types in the other rows.
+        result.ambiguous_json = match (result.ambiguous_json, ambiguous_json) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
         self.replaced += 1;
         self.forget_failure(row);
         // A value may now be longer or shorter than the width fitted to it.
@@ -3937,7 +3944,7 @@ impl ResultGrid {
             }
         }
         match db::Row::try_from(cells) {
-            Ok(placed) => self.replace_row_with_types(row, placed, types),
+            Ok(placed) => self.replace_row_with_types(row, placed, types, read.ambiguous_json),
             Err(_) => false,
         }
     }
@@ -6078,6 +6085,57 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&restored.json_rows()).unwrap(),
                 serde_json::json!([{"n": {"a": {"$numberLong":"7"}}}])
             );
+        }
+    }
+
+    #[test]
+    fn a_document_read_back_keeps_json_copy_warnings_conservative() {
+        for (before, read, after, warn) in [
+            (Some(false), Some(true), Some(true), true),
+            (Some(true), Some(false), Some(true), true),
+            (None, Some(true), Some(true), true),
+            (None, Some(false), None, true),
+            (Some(false), None, None, true),
+            (Some(false), Some(false), Some(false), false),
+        ] {
+            let columns = vec![typed("_id", "int"), typed("payload", "object")];
+            let payload = |checked| {
+                if checked == Some(true) {
+                    r#"{"a":{"$numberLong":"7"}}"#
+                } else {
+                    "{}"
+                }
+            };
+            let mut grid = ResultGrid::new(
+                QueryResult {
+                    columns: columns.clone(),
+                    rows: vec![
+                        db::Row::new([Some("1"), Some("{}")]).unwrap(),
+                        db::Row::new([Some("2"), Some(payload(before))]).unwrap(),
+                    ],
+                    cell_types: vec![vec!["int", "object"]; 2],
+                    edit: Some(EditTarget {
+                        columns: vec![Some("_id".into()), Some("payload".into())],
+                        keys: vec![0],
+                        ..Default::default()
+                    }),
+                    ambiguous_json: before,
+                    ..Default::default()
+                },
+                Mode::ReadWrite,
+            )
+            .with_engine(db::Engine::MongoDb);
+            let reread = QueryResult {
+                columns,
+                rows: vec![db::Row::new([Some("1"), Some(payload(read))]).unwrap()],
+                cell_types: vec![vec!["int", "object"]],
+                ambiguous_json: read,
+                ..Default::default()
+            };
+
+            assert!(grid.place_read_back(0, &reread, &[]));
+            assert_eq!(grid.result.ambiguous_json, after, "{before:?}, {read:?}");
+            assert_eq!(grid.json_copy_warning().is_some(), warn);
         }
     }
 
