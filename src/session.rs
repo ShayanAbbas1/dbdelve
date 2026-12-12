@@ -1398,6 +1398,8 @@ pub(crate) struct Session {
     /// generation; a connection opened since has none of what the first
     /// statements left on the session, so the rest is not run there.
     pub(crate) parked: Vec<(Tab, u64)>,
+    /// The restored read confirmed on an idle profile, held for its reconnect.
+    pub(crate) refresh_on_connect: Option<ParkedRefresh>,
     /// The edit held until the user accepts that a restored grid's rows may
     /// be stale.
     pub(crate) stale_edit: Option<StaleEdit>,
@@ -1410,6 +1412,14 @@ pub(crate) struct Session {
     /// issued for its tab is dropped.
     pub(crate) structure_requests: HashMap<u64, u64>,
     pub(crate) last_structure_request: u64,
+}
+
+pub(crate) struct ParkedRefresh {
+    pub(crate) query: u64,
+    pub(crate) index: Option<usize>,
+    pub(crate) sql: String,
+    pub(crate) binding: Option<Binding>,
+    pub(crate) revision: (u64, u64),
 }
 
 /// What a verified apply is refused with while a transaction the user opened
@@ -1963,6 +1973,7 @@ impl Session {
             exporting: None,
             queue_failure: None,
             parked: Vec::new(),
+            refresh_on_connect: None,
             stale_edit: None,
             structure_requests: HashMap::new(),
             last_structure_request: 0,
@@ -4184,21 +4195,36 @@ impl QueryTab {
         engine: Engine,
         cx: &App,
     ) -> Option<(Option<usize>, &str)> {
-        if !self.shown().1.read(cx).delegate().has_json_rows() {
-            return None;
-        }
-        let earlier = self.queue.as_ref().and_then(|queue| {
+        let index = self.queue.as_ref().and_then(|queue| {
             let finished = queue.done.get(queue.showing)?;
-            (finished.grid != self.results).then_some((queue, finished))
+            (finished.grid != self.results).then_some(queue.showing)
         });
-        let (index, sql) = match earlier {
-            Some((queue, finished)) if queue.lane(finished.start) == Some(queue.showing) => {
-                (Some(queue.showing), finished.sql.as_str())
+        let (sql, _) = self.snapshot_read_at(index, engine, cx)?;
+        Some((index, sql))
+    }
+
+    /// A reconnect can land with another chip in front. Recheck the slot
+    /// the user confirmed, including whether a lane can still reach it.
+    pub(crate) fn snapshot_read_at(
+        &self,
+        index: Option<usize>,
+        engine: Engine,
+        cx: &App,
+    ) -> Option<(&str, (u64, u64))> {
+        let (results, sql) = match index {
+            Some(index) => {
+                let queue = self.queue.as_ref()?;
+                let finished = queue.done.get(index)?;
+                if finished.grid == self.results || queue.lane(finished.start) != Some(index) {
+                    return None;
+                }
+                (&finished.grid, finished.sql.as_str())
             }
-            Some(_) => return None,
-            None => (None, self.last_query.as_deref()?),
+            None => (&self.results, self.last_query.as_deref()?),
         };
-        sql::snapshot_read(engine, sql).then_some((index, sql))
+        let grid = results.read(cx).delegate();
+        (grid.has_json_rows() && sql::snapshot_read(engine, sql))
+            .then_some((sql, grid.fetched_revision()))
     }
 
     /// Read one stored buffer back off disk.

@@ -416,8 +416,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   gate judges it when it runs; a connect that fails drops it and the text stays
   in its tab. A relation tab visited on it (`load_relation`) and a tree expand
   connect it too, and the status bar offers Reconnect as it does for a failed
-  connection. An explain, a refresh or an edit's read-back is not parked: on an
-  idle profile it fails with `The connection is not open.`.
+  connection. A confirmed Refresh of restored rows parks the saved read and
+  its result slot on `refresh_on_connect`. A different chip may be in front
+  by the time it lands, so it rechecks the original grid, statement, binding
+  and pending edits before going through the mode gate. Other refreshes,
+  Explain and an edit's read-back still need an open connection.
 - **A dialog's keyboard is its ring** (`Workspace::dialog_layer`): the layer
   holds focus, and `left`/`right`/`tab` step a ring across its buttons and
   then its one other control, the "Don't ask again" box (`enter` or `space`

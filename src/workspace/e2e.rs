@@ -7644,11 +7644,31 @@ fn refreshing_a_restored_final_chip_updates_data_beside_the_plan(cx: &mut TestAp
         });
         assert_eq!(history_sql(&workspace, cx), before);
         behind_the_grid("update birds set name = 'finch' where id = 2");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().behaviour.idle_timeout = Some(1);
+            workspace.mark_activity("e2e", cx);
+            workspace.arm_idle("e2e", cx);
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        let before = history_lines("e2e");
         workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(matches!(profile.state, ProfileState::Idle));
+            profile.behaviour.idle_timeout = None;
             workspace.ask_refresh_stale(cx);
             workspace.refresh_stale(window, cx);
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connecting { .. }));
+            let parked = profile.session.refresh_on_connect.as_ref().unwrap();
+            assert_eq!(
+                (parked.query, parked.index, parked.sql.as_str()),
+                (id, None, final_read)
+            );
         });
         settle(cx);
+        assert_eq!(history_lines("e2e"), before + 2);
         workspace.update(cx, |workspace, cx| workspace.show_plan(true, cx));
         query_tab(&workspace, cx, |tab, _, _| {
             assert!(tab.plan_shown().is_some())
@@ -7773,18 +7793,109 @@ fn a_failed_refresh_keeps_the_saved_result_for_its_chip(cx: &mut TestAppContext)
             }
         };
 
+        let before = history_lines("e2e");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.profile_mut().unwrap().behaviour.startup_script =
+                "SELECT * FROM absent_at_connect".into();
+            workspace.show_queued_result(Tab::Query(id), 0, cx);
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Failed(_)));
+            assert!(profile.session.refresh_on_connect.is_none());
+            let query = profile.session.query_tab(id).unwrap();
+            assert!(matches!(query.shown().0, QueryState::Complete { .. }));
+            assert_eq!(query.shown().1.read(cx).delegate().cell(0, 1), Some("wren"));
+        });
+        assert_eq!(history_lines("e2e"), before);
+        workspace.read_with(cx, |workspace, cx| workspace.persist_buffer(cx).unwrap());
+        assert_saved();
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .profile_mut()
+                .unwrap()
+                .behaviour
+                .startup_script
+                .clear();
+        });
+
+        let active = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            workspace.active.take()
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = active;
+            cx.notify();
+        });
+        assert_eq!(history_lines("e2e"), before);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Refresh cancelled because the profile is no longer active.")
+        );
+        assert_saved();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_sessions(workspace.active.unwrap());
+            workspace.ask_refresh_stale(cx);
+            workspace.refresh_stale(window, cx);
+            let query = workspace.profile().unwrap().session.query_tab(id).unwrap();
+            query.shown().1.update(cx, |table, _| {
+                let grid = table.delegate_mut();
+                grid.confirm_stale();
+                assert!(grid.set_pending(
+                    0,
+                    1,
+                    crate::result_grid::NewValue::Value("robin".into())
+                ));
+            });
+        });
+        settle(cx);
+        assert_eq!(history_lines("e2e"), before);
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connected(_)));
+            assert!(profile.session.refresh_on_connect.is_none());
+            let query = profile.session.query_tab(id).unwrap();
+            query.shown().1.update(cx, |table, _| {
+                assert!(table.delegate().has_pending());
+                table.delegate_mut().discard_pending();
+            });
+        });
+
         behind_the_grid("drop table birds");
         for (index, name) in [(0, "wren"), (1, "tit")] {
+            if index == 0 {
+                workspace.update(cx, |workspace, _| {
+                    workspace.close_sessions(workspace.active.unwrap());
+                });
+            }
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.show_queued_result(Tab::Query(id), index, cx);
                 workspace.ask_refresh_stale(cx);
                 workspace.refresh_stale(window, cx);
-                let tab = workspace.profile().unwrap().session.query_tab(id).unwrap();
-                assert!(matches!(tab.shown().0, QueryState::Running { .. }));
+                let profile = workspace.profile().unwrap();
+                if index == 0 {
+                    let parked = profile.session.refresh_on_connect.as_ref().unwrap();
+                    assert_eq!((parked.query, parked.index), (id, Some(0)));
+                    workspace.show_queued_result(Tab::Query(id), 1, cx);
+                } else {
+                    let tab = profile.session.query_tab(id).unwrap();
+                    assert!(matches!(tab.shown().0, QueryState::Running { .. }));
+                }
                 workspace.persist_buffer(cx).unwrap();
             });
             assert_saved();
             settle(cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_queued_result(Tab::Query(id), index, cx);
+            });
             query_tab(&workspace, cx, |tab, _, cx| {
                 let (state, grid) = tab.shown();
                 assert!(matches!(state, QueryState::Failed(_)));

@@ -8,8 +8,8 @@ use crate::actions::StepPastEdge;
 use crate::db::{StepKind, VerifiedStep};
 use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, Refresh, ReviewSlot, StaleEdit, StaleResume, Verification,
-    insert_placeholder, refreshing,
+    APPLY_IN_TRANSACTION, AfterEdits, ParkedRefresh, Refresh, ReviewSlot, StaleEdit, StaleResume,
+    Verification, insert_placeholder, refreshing,
 };
 
 impl Workspace {
@@ -1337,29 +1337,94 @@ impl Workspace {
             self.run_query(&RunQuery, window, cx);
             return;
         };
-        let tab = Tab::Query(query.id);
-        if profile.session.running(tab) {
-            self.note(
-                "The statement was not run: this tab is already running.".into(),
-                cx,
-            );
-            return;
-        }
-        if self.has_unapplied_edits(tab, cx) {
-            self.note(
-                "The statement was not run: this tab has unapplied edits.".into(),
-                cx,
-            );
+        if let Some(refusal) = self.snapshot_refresh_refusal(query, cx) {
+            self.note(refusal.into(), cx);
             return;
         }
         let Some((index, sql)) = query.snapshot_refresh(profile.config.engine(), cx) else {
             self.note("There is no read to run again for this result.".into(), cx);
             return;
         };
+        let tab = Tab::Query(query.id);
+        if let Some(active) = self.active
+            && matches!(profile.state, ProfileState::Idle)
+        {
+            let waiting = ParkedRefresh {
+                query: query.id,
+                index,
+                sql: sql.to_string(),
+                binding: profile.binding_of(tab),
+                revision: query.shown().1.read(cx).delegate().fetched_revision(),
+            };
+            self.clear_notice();
+            self.begin_connect(active, cx);
+            self.profiles[active].session.refresh_on_connect = Some(waiting);
+            return;
+        }
         self.execute_and_then(
             sql.to_string(),
             tab,
             Some(Refresh::Return { index }),
+            true,
+            None,
+            cx,
+        );
+    }
+
+    fn snapshot_refresh_refusal(&self, query: &QueryTab, cx: &App) -> Option<&'static str> {
+        let tab = Tab::Query(query.id);
+        if self.profile()?.session.running(tab)
+            || query.lent.is_some()
+            || query
+                .queue
+                .as_ref()
+                .is_some_and(|queue| queue.awaiting || !queue.remaining.is_empty())
+        {
+            return Some("The statement was not run: this tab is already running.");
+        }
+        self.would_lose_on_close(tab, cx)
+            .then_some("The statement was not run: this tab has unapplied edits.")
+    }
+
+    pub(super) fn resume_snapshot_refresh(
+        &mut self,
+        id: &str,
+        waiting: ParkedRefresh,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile().filter(|profile| profile.id == id) else {
+            if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
+                profile.session.notice.get_or_insert_with(|| {
+                    "Refresh cancelled because the profile is no longer active.".into()
+                });
+            }
+            return;
+        };
+        let Some(query) = profile.session.query_tab(waiting.query) else {
+            return;
+        };
+        if let Some(refusal) = self.snapshot_refresh_refusal(query, cx) {
+            self.note(refusal.into(), cx);
+            return;
+        }
+        let tab = Tab::Query(waiting.query);
+        if waiting.binding != profile.binding_of(tab)
+            || !profile.connection_for(tab).is_available()
+            || query.snapshot_read_at(waiting.index, profile.config.engine(), cx)
+                != Some((waiting.sql.as_str(), waiting.revision))
+        {
+            self.note(
+                "Refresh cancelled because the result or connection changed.".into(),
+                cx,
+            );
+            return;
+        }
+        self.execute_and_then(
+            waiting.sql,
+            tab,
+            Some(Refresh::Return {
+                index: waiting.index,
+            }),
             true,
             None,
             cx,

@@ -2065,9 +2065,8 @@ impl Workspace {
         // An idle-closed profile stays in front with its tabs (the idle
         // timer), so its next run is its reconnect: parked until the connect
         // lands, where `run_waiting_files` hands it back to `execute_sql` and
-        // the mode gate judges it then. An explain, a refresh or an edit's
-        // read-back is not the user pressing Run and goes on to fail as it
-        // does with no connection.
+        // the mode gate judges it then. A confirmed snapshot refresh carries
+        // its own result slot and is parked from `refresh_stale`.
         if let (Some(index), Tab::Query(query), None, None, false) =
             (self.active, tab, &refresh, &explain, keep_rows)
             && self
