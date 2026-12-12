@@ -8260,10 +8260,18 @@ fn json_preview_hides_and_refuses_row_imports(cx: &mut TestAppContext) {
         cx.dispatch_action(ImportRows);
         settle(cx);
         assert!(!cx.did_prompt_for_paths());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to import rows.")
+        );
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("name\nfinch\n".into()));
         cx.dispatch_action(ImportRowsFromClipboard);
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to import rows.")
+        );
         cx.dispatch_action(MenuImportRowsFromClipboard);
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);

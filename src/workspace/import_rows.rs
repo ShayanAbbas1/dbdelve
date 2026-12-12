@@ -118,15 +118,15 @@ impl Workspace {
         if let Some(tab) = self.importable_object(cx) {
             return Some((tab.database.clone(), tab.schema.clone(), tab.name.clone()));
         }
-        if self
+        let message = match self
             .profile()
             .and_then(|profile| profile.session.active_object())
-            .is_some()
         {
-            self.note("This view takes no imported rows.".into(), cx);
-        } else {
-            self.note("Open a table to import rows into.".into(), cx);
-        }
+            Some(tab) if tab.takes_imports(self.target()) => "Switch to Table to import rows.",
+            Some(_) => "This view takes no imported rows.",
+            None => "Open a table to import rows into.",
+        };
+        self.note(message.into(), cx);
         None
     }
 
