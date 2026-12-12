@@ -2373,7 +2373,7 @@ impl Session {
                 .is_some_and(|tab| tab.row_panel_editing && !tab.row_panel_folded),
         };
         (editing && grid.selected_row().is_some())
-            .then_some("Finish editing before opening JSON")
+            .then_some("Close the row panel before opening JSON")
     }
 
     pub(crate) fn can_show_json_results(&self, cx: &App) -> bool {

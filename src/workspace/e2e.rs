@@ -8168,6 +8168,40 @@ fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut Te
 }
 
 #[gpui::test]
+fn json_and_an_open_row_editor_explain_how_to_switch(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        assert_eq!(pending_of(&grid, cx), 0);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .unwrap()
+                .session
+                .json_blocked(cx)),
+            Some("Close the row panel before opening JSON")
+        );
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        click_selector(cx, "json-results");
+        press(cx, "secondary-shift-e");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to edit a row.")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);

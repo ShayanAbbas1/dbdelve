@@ -301,6 +301,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.shows_json_results(cx))
+        {
+            self.note("Switch to Table to edit a row.".into(), cx);
+            return;
+        }
         let editing = self
             .active_row_panel()
             .is_some_and(|(_, editing, _)| *editing);
