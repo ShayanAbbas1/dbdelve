@@ -18815,6 +18815,83 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
     });
 }
 
+/// A second drop of a new file, made before the first has been read, finds
+/// the profile the first made rather than making another.
+#[gpui::test]
+fn two_drops_of_one_new_file_at_once_make_one_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        wait_for(&workspace, cx, &shop, front_database);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.profiles.len()),
+            2
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A SQL file whose read stalls, as one on a hung mount does, holds back
+/// only itself: the database dropped with it connects in front meanwhile.
+#[cfg(unix)]
+#[gpui::test]
+fn a_database_dropped_with_a_stalled_sql_file_comes_to_the_front_first(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let home = crate::sql_file::canonical(&store::home().expect("the test home"));
+        let shop = home.join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        // Opening a pipe to read waits until something opens it to write.
+        let stalled = home.join("stalled.sql");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&stalled)
+            .status()
+            .expect("mkfifo must run");
+        assert!(made.success());
+
+        // The read has to stall on a thread of its own rather than the test's,
+        // and only ticks drain around it: settling waits for it.
+        cx.executor().allow_parking();
+        let threaded = ThreadedBlocking::new();
+        let tick_until =
+            |cx: &mut VisualTestContext,
+             path: &std::path::Path,
+             front: fn(&Workspace) -> Option<std::path::PathBuf>| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while workspace
+                    .read_with(cx, |workspace, _| front(workspace))
+                    .as_deref()
+                    != Some(path)
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{} never came to the front",
+                        path.display()
+                    );
+                    cx.executor().tick();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+        drop_files(&workspace, cx, vec![shop.clone(), stalled.clone()]);
+        tick_until(cx, &shop, front_database);
+
+        // Written to and closed, the pipe reads as empty and the read ends.
+        drop(std::fs::OpenOptions::new().write(true).open(&stalled));
+        tick_until(cx, &stalled, front_query_file);
+        drop(threaded);
+        quit(workspace, cx);
+    });
+}
+
 /// macOS sends what a launch from Finder opens before the app has finished
 /// launching, so it waits for the window, and is handed over from inside
 /// `Application::run`'s closure, which holds the app.
@@ -33509,6 +33586,20 @@ enum SsmCleanupScenario {
 thread_local! {
     pub(super) static THREADED_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+/// Blocking work on threads of its own while this lives.
+struct ThreadedBlocking;
+impl ThreadedBlocking {
+    fn new() -> Self {
+        THREADED_BLOCKING.set(true);
+        Self
+    }
+}
+impl Drop for ThreadedBlocking {
+    fn drop(&mut self) {
+        THREADED_BLOCKING.set(false);
+    }
+}
+
 pub(super) fn threaded_work<T: Send + 'static>(
     executor: &gpui::BackgroundExecutor,
     work: impl FnOnce() -> T + Send + 'static,
@@ -33533,18 +33624,6 @@ pub(super) fn threaded_work<T: Send + 'static>(
 #[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
 fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) {
     use std::os::unix::fs::PermissionsExt;
-    struct ThreadedBlocking;
-    impl ThreadedBlocking {
-        fn new() -> Self {
-            THREADED_BLOCKING.set(true);
-            Self
-        }
-    }
-    impl Drop for ThreadedBlocking {
-        fn drop(&mut self) {
-            THREADED_BLOCKING.set(false);
-        }
-    }
     // Left alone, CI's live job would open a real connection from `PG*`
     // before the fake tools are in place.
     crate::IGNORE_ENVIRONMENT.set(true);

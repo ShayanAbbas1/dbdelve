@@ -1528,9 +1528,12 @@ A drop is sorted by extension alone (`launch::named_as_database`), since it is
 sorted on the window's thread: a dropped database without one of the
 extensions goes to the data files and is refused there. What `opening` needs
 from the disk, the paths and every saved profile's file resolved, is read by
-`launch::resolve` on the blocking pool with the drop's SQL files
-(`Workspace::open_sorted`), so a stalled mount never holds the window; only at
-launch, with nothing on screen yet, is it read in place. The databases are
+`launch::resolve` on the blocking pool (`Workspace::open_sorted`), so a stalled
+mount never holds the window, and apart from the drop's SQL files, so a stalled
+one of those holds no database back; only at launch, with nothing on screen
+yet, is it read in place. A profile made since that read began, by a drop that
+overlapped it, is matched by the path as written (the `ponytail:` on
+`launch::opening`). The databases are
 opened before the drop's SQL and data files, which then open in front of them,
 and what any of them refused is said once, after all have opened, since each
 new tab clears the notice.

@@ -105,10 +105,11 @@ impl Workspace {
 
     /// `databases` and `sql` read on the background executor, since a file
     /// on a stalled mount or a link to a pipe would hold the window for as
-    /// long as it waits. Then each database connects, the last in front, so
-    /// each SQL file opens in a file tab on it rather than behind it, and only
-    /// after them `data`, since opening a data file brings the DuckDB profile
-    /// to the front. What was refused is said once all have opened.
+    /// long as it waits, and apart, so a SQL file that stalls holds no
+    /// database back. Each database connects, the last in front, so each SQL
+    /// file opens in a file tab on it rather than behind it, and only after
+    /// them `data`, since opening a data file brings the DuckDB profile to
+    /// the front. What was refused is said once all have opened.
     pub(super) fn open_sorted(
         &mut self,
         databases: Vec<PathBuf>,
@@ -119,17 +120,18 @@ impl Workspace {
     ) {
         let front = self.profile().map(|profile| profile.id.clone());
         let saved = self.saved_files();
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            launch::resolve(databases, saved)
+        });
         let read = spawn_blocking(cx.background_executor(), move || {
-            let sql = sql
-                .iter()
+            sql.iter()
                 .map(|path| (sql_file::canonical(path), read_sql_file(path)))
-                .collect::<Vec<_>>();
-            (launch::resolve(databases, saved), sql)
+                .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |workspace, cx| {
-            let (databases, read) = read.await;
-            _ = workspace.update_in(cx, |workspace, window, cx| {
-                let (database, mut refused) = workspace.take_database_files(databases, window, cx);
+            let resolved = resolved.await;
+            let Ok((front, mut refused)) = workspace.update_in(cx, |workspace, window, cx| {
+                let (database, refused) = workspace.take_database_files(resolved, window, cx);
                 let front = match database {
                     Some(index) => {
                         workspace.activate(index, cx);
@@ -137,6 +139,12 @@ impl Workspace {
                     }
                     None => front,
                 };
+                (front, refused)
+            }) else {
+                return;
+            };
+            let read = read.await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
                 refused.extend(workspace.open_sql_tabs(front, read, window, cx));
                 if !data.is_empty() {
                     refused.extend(workspace.open_data_tabs(data, window, cx));
