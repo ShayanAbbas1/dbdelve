@@ -2942,14 +2942,24 @@ fn cell(value: &Bson) -> Cell {
         Bson::Timestamp(at) => format!("Timestamp({{ t: {}, i: {} }})", at.time, at.increment),
         Bson::RegularExpression(regex) => {
             let literal = format!("/{}/{}", regex.pattern, regex.options);
-            // Adding an escape to fit between slashes would change the stored pattern.
-            match mql::coerce(&literal, Some("regex")) {
-                Ok(Value::Regex { pattern, flags })
-                    if pattern == regex.pattern && flags == regex.options =>
-                {
-                    literal
-                }
-                _ => typed_json(value).to_string(),
+            let plain = !regex.pattern.is_empty()
+                && !regex.pattern.starts_with('*')
+                && !regex.pattern.ends_with('\\')
+                && !regex
+                    .pattern
+                    .contains(['/', '[', '\0', '\n', '\r', '\u{2028}', '\u{2029}'])
+                && regex.options.bytes().all(|flag| b"imsux".contains(&flag));
+            // Let the parser check delimiters and classes. Adding an escape would change the BSON.
+            if plain
+                || matches!(
+                    mql::coerce(&literal, Some("regex")),
+                    Ok(Value::Regex { pattern, flags })
+                        if pattern == regex.pattern && flags == regex.options
+                )
+            {
+                literal
+            } else {
+                typed_json(value).to_string()
             }
         }
         Bson::JavaScriptCode(code) => format!("Code({})", single_quoted(code)),
@@ -3708,12 +3718,25 @@ mod tests {
 
     #[test]
     fn displayed_regex_patterns_read_back_without_an_extra_escape() {
-        for pattern in ["", "a/b", r"a\/b"] {
+        for (pattern, literal) in [
+            (r"^a\d+$", Some(r"/^a\d+$/i")),
+            ("[a-z]+", Some("/[a-z]+/i")),
+            (r"a\/b", Some(r"/a\/b/i")),
+            ("", None),
+            ("a/b", None),
+            ("a\nb", None),
+            ("a\\", None),
+            ("*comment*", None),
+        ] {
             let regex = Bson::RegularExpression(Regex {
                 pattern: pattern.into(),
                 options: "i".into(),
             });
             let shown = cell(&regex).unwrap();
+            match literal {
+                Some(literal) => assert_eq!(shown, literal),
+                None => assert_eq!(shown, typed_json(&regex).to_string()),
+            }
             let value = mql::coerce(&shown, Some("regex")).unwrap();
             assert_eq!(bson(&value).unwrap(), regex);
         }
