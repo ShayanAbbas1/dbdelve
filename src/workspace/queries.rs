@@ -3916,6 +3916,14 @@ impl Workspace {
                     if succeeded && let Tab::Object(object) = tab {
                         workspace.mark_columns(object, cx);
                     }
+                    // Every result a relation lands replaces its grid, so the
+                    // folder tree is rebuilt here rather than only on the
+                    // toggle: the first read, a filter, a clear and a refresh
+                    // all arrive through this one landing. A failed stream that
+                    // emptied the grid is rebuilt down to no keys too.
+                    if let Tab::Object(object) = tab {
+                        workspace.sync_key_tree_on(&id, generation, object, cx);
+                    }
                     if lost && bound_db.is_none() {
                         // The connection's row says it failed.
                         workspace.rebuild_connections(cx);

@@ -16,6 +16,7 @@ mod fuzzy;
 mod grants;
 mod import;
 mod import_rows;
+mod key_tree;
 // Nothing calls it until the MongoDB engine is wired in (phase 1b).
 #[cfg_attr(not(test), allow(dead_code))]
 mod mql;

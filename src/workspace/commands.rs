@@ -863,6 +863,7 @@ impl Workspace {
             }
             Command::RecallStatement(sql) => self.recall_statement(sql, window, cx),
             Command::ShowStructure(structure) => self.show_structure(structure, window, cx),
+            Command::ToggleKeyTree(enabled) => self.toggle_key_tree(enabled, cx),
             Command::ShowDiagram {
                 database,
                 schema,

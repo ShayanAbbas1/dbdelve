@@ -346,6 +346,7 @@ pub enum Command {
     /// Put a statement that has already been run back in the buffer.
     RecallStatement(String),
     ShowStructure(bool),
+    ToggleKeyTree(bool),
     RefreshRelation(u64),
     /// Run the relation's `COUNT(*)` under its filter: the status bar's Count.
     CountRows(u64),

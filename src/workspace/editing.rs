@@ -639,6 +639,11 @@ impl Workspace {
             table.clear_selection(cx);
             cx.notify();
         });
+        // The tree holds row indices, and the sort gave every index another
+        // row: rebuilt from the reordered grid, as a landing does.
+        if let Tab::Object(id) = tab {
+            self.sync_key_tree(id, cx);
+        }
     }
 
     /// The status bar's Server and Client chips: who orders the rows of the
