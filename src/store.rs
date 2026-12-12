@@ -672,6 +672,8 @@ pub struct StoredGrid {
     /// Whether a result without columns came from a document row set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty_document_rows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguous_json: Option<bool>,
     /// The row count before [`GRID_ROW_CAP`] trimmed it, so the UI can say
     /// "5000 of N" for a result that did not fit whole.
     pub total_rows: usize,
@@ -2018,6 +2020,7 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
             columns: grid.columns.clone(),
             rows: grid.rows[..GRID_ROW_CAP].to_vec(),
             empty_document_rows: grid.empty_document_rows,
+            ambiguous_json: grid.ambiguous_json,
             total_rows: grid.total_rows,
             stopped: grid.stopped,
             sort: grid.sort.clone(),
@@ -6663,6 +6666,7 @@ active = true
         with_home(|| {
             let grid = StoredGrid {
                 empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["n".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,
@@ -6720,6 +6724,7 @@ active = true
         with_home(|| {
             let small = StoredGrid {
                 empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["id".into(), "name".into()],
                 rows: rows(vec![vec![Some("1".into()), None]]),
                 total_rows: 1,
@@ -6763,6 +6768,7 @@ active = true
             // says the rest existed.
             let oversized = StoredGrid {
                 empty_document_rows: false,
+                ambiguous_json: Some(true),
                 columns: vec!["n".into()],
                 rows: rows(
                     (0..GRID_ROW_CAP + 10)
@@ -6797,6 +6803,7 @@ active = true
             let read_back = read_grid("dev", &big_key).expect("the capped grid must read back");
             assert_eq!(read_back.rows.len(), GRID_ROW_CAP);
             assert_eq!(read_back.total_rows, GRID_ROW_CAP + 10);
+            assert_eq!(read_back.ambiguous_json, Some(true));
             assert_eq!(read_back.client_sort, Some(Vec::new()));
             assert_eq!(
                 oversized.rows.len(),
@@ -6825,6 +6832,7 @@ active = true
         with_home(|| {
             let filtered = StoredGrid {
                 empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["id".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,

@@ -1720,6 +1720,7 @@ fn render_json_results(
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
     let revision = Some(grid.fetched_revision());
+    let warning = grid.json_copy_warning();
     if json.revision.get() != revision {
         // The editor stays mounted, emptied rather than left showing the rows
         // it no longer stands for, so whatever in it holds focus keeps it.
@@ -1839,6 +1840,15 @@ fn render_json_results(
                 }),
             ),
         )
+        .children(warning.map(|text| {
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_SM))
+                .pb(px(layout::SPACE_XS))
+                .text_color(t.text)
+                .debug_selector(|| "json-copy-warning".into())
+                .child(text)
+        }))
         .children(status.map(|(selector, text)| {
             div()
                 .flex_shrink_0()

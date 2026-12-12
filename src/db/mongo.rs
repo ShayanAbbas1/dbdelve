@@ -2865,6 +2865,7 @@ fn packed(
         rows,
         cell_types,
         bytes,
+        ambiguous_json: Some(ambiguous),
         read_only_reason: ambiguous.then(|| AMBIGUOUS.to_string()),
         ..QueryResult::default()
     })
@@ -4112,6 +4113,8 @@ mod tests {
         assert_eq!(long.cell_types, literal.cell_types);
         assert_eq!(long.read_only_reason, None);
         assert_eq!(literal.read_only_reason.as_deref(), Some(AMBIGUOUS));
+        assert!(Engine::MongoDb.json_copy_warning(&long).is_none());
+        assert!(Engine::MongoDb.json_copy_warning(&literal).is_some());
 
         let fetched: Vec<FetchedCell> = long
             .columns

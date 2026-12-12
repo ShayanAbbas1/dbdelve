@@ -7254,6 +7254,40 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
             }
         }
 
+        // Identical text can be a typed long or a literal subdocument.
+        for ambiguous in [true, false] {
+            workspace.update(cx, |workspace, cx| {
+                let target = workspace.target();
+                let tab = workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .query_tab_mut(id)
+                    .unwrap();
+                let grid = ResultGrid::new(
+                    QueryResult {
+                        columns: vec![Column {
+                            name: "answer".into(),
+                            data_type: Some("object".into()),
+                        }],
+                        rows: vec![Row::new([Some(r#"{"n":{"$numberLong":"7"}}"#)]).unwrap()],
+                        ambiguous_json: Some(ambiguous),
+                        ..QueryResult::default()
+                    },
+                    crate::sql::Mode::ReadOnly,
+                )
+                .with_target(target);
+                tab.query = restored_state(&grid.stored());
+                tab.results
+                    .update(cx, |table, _| *table.delegate_mut() = grid);
+                cx.notify();
+            });
+            settle(cx);
+            click_selector(cx, "json-results");
+            assert_eq!(cx.debug_bounds("json-copy-warning").is_some(), ambiguous);
+            click_selector(cx, "table-results");
+        }
+
         let keys = [
             store::queued_grid_key(id, 0),
             store::object_grid_key("catalog", "books", ""),

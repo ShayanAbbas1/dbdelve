@@ -906,6 +906,7 @@ impl ResultGrid {
                     .collect(),
                 rows: stored.rows.clone(),
                 empty_document_rows: stored.empty_document_rows,
+                ambiguous_json: stored.ambiguous_json,
                 capped_from: (stored.total_rows > stored.rows.len()).then_some(stored.total_rows),
                 stopped: stored.stopped,
                 // All or none: a snapshot naming a type this build does not
@@ -1053,6 +1054,7 @@ impl ResultGrid {
         let view = self.column_view();
         StoredGrid {
             empty_document_rows: self.result.empty_document_rows,
+            ambiguous_json: self.result.ambiguous_json,
             columns: self
                 .result
                 .columns
@@ -2248,6 +2250,10 @@ impl ResultGrid {
 
     pub(crate) fn has_json_rows(&self) -> bool {
         self.result.has_grid()
+    }
+
+    pub(crate) fn json_copy_warning(&self) -> Option<&'static str> {
+        self.engine.json_copy_warning(&self.result)
     }
 
     /// The fetched rows in the grid's current order, including hidden columns.
@@ -6050,6 +6056,32 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_document_keeps_its_json_copy_warning_and_type_wrappers() {
+        for (checked, warn) in [(Some(true), true), (Some(false), false), (None, true)] {
+            let grid = ResultGrid::new(
+                QueryResult {
+                    columns: vec![typed("n", "object")],
+                    rows: vec![db::Row::new([Some(r#"{"a":{"$numberLong":"7"}}"#)]).unwrap()],
+                    cell_types: vec![vec!["object"]],
+                    ambiguous_json: checked,
+                    ..Default::default()
+                },
+                Mode::ReadOnly,
+            )
+            .with_engine(db::Engine::MongoDb);
+            let saved = serde_json::to_string(&grid.stored()).unwrap();
+            let restored =
+                ResultGrid::restored(&serde_json::from_str(&saved).unwrap(), Mode::ReadOnly)
+                    .with_engine(db::Engine::MongoDb);
+            assert_eq!(restored.json_copy_warning().is_some(), warn);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&restored.json_rows()).unwrap(),
+                serde_json::json!([{"n": {"a": {"$numberLong":"7"}}}])
+            );
+        }
+    }
+
+    #[test]
     fn json_rows_keep_each_documents_types_and_skip_absent_fields() {
         let grid = ResultGrid::new(
             QueryResult {
@@ -7703,6 +7735,7 @@ mod tests {
         let restored = ResultGrid::restored(
             &StoredGrid {
                 empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["n".into()],
                 rows: rows(
                     (0..GRID_ROW_CAP)

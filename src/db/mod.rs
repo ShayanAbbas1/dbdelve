@@ -1001,6 +1001,23 @@ impl Engine {
         self.json_type(tag).cell(text)
     }
 
+    pub(crate) fn json_copy_warning(self, result: &QueryResult) -> Option<&'static str> {
+        if self != Self::MongoDb {
+            return None;
+        }
+        // Older snapshots kept the rendered text without the BSON round-trip check.
+        let ambiguous = result.ambiguous_json.unwrap_or_else(|| {
+            result.columns.iter().any(|column| {
+                matches!(
+                    column.data_type.as_deref(),
+                    Some("object" | "array" | "javascriptWithScope" | "mixed")
+                )
+            })
+        });
+        ambiguous
+            .then_some("Copy JSON may change BSON types for fields that look like Extended JSON.")
+    }
+
     /// Only a reported type can turn cell text into JSON.
     pub(crate) fn json_type(self, tag: Option<&str>) -> JsonType<'_> {
         let Some(tag) = tag else {
@@ -3968,6 +3985,9 @@ pub struct QueryResult {
     pub rows: Vec<Row>,
     /// A document read can have a row set without inferred columns.
     pub empty_document_rows: bool,
+    /// Whether a literal document and a typed value share the same JSON spelling.
+    /// Only a driver holding the original values can tell.
+    pub ambiguous_json: Option<bool>,
     /// Total bytes of returned cell text. Shown in the status bar so the cost
     /// of a wide or geometry-heavy result is visible rather than mysterious.
     pub bytes: usize,
