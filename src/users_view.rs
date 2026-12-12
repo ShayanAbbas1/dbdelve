@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px, relative,
+    AnyElement, Context, Corners, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, relative,
 };
 use gpui_component::{
     Disableable as _, Icon,
@@ -170,6 +170,10 @@ pub struct UsersView {
     focus: FocusHandle,
     /// The list's scroll, to bring a row the keys picked into view.
     scroll: ScrollHandle,
+    /// The window corners this view paints against. Zero unless its tab is
+    /// the last surface in the window: a status bar below it owns the bottom
+    /// corners instead.
+    window_corners: Corners<Pixels>,
 }
 
 impl EventEmitter<UsersEvent> for UsersView {}
@@ -379,11 +383,20 @@ impl UsersView {
             reports: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            window_corners: Corners::default(),
         }
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// Record the window corners the tab ends against. Returns whether they
+    /// moved, so the caller can repaint a cached view only when they did.
+    pub(crate) fn set_window_corners(&mut self, corners: Corners<Pixels>) -> bool {
+        let changed = self.window_corners != corners;
+        self.window_corners = corners;
+        changed
     }
 
     /// Move the pick by `step`, as a click on that row would, and bring the
@@ -738,22 +751,41 @@ impl UsersView {
                 })
         });
         div()
-            .id("users-list")
-            .key_context("UsersList")
-            .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|view, _: &UsersListPrevious, _, cx| view.step(Step::Previous, cx)),
-            )
-            .on_action(cx.listener(|view, _: &UsersListNext, _, cx| view.step(Step::Next, cx)))
-            .on_action(cx.listener(|view, _: &UsersListFirst, _, cx| view.step(Step::First, cx)))
-            .on_action(cx.listener(|view, _: &UsersListLast, _, cx| view.step(Step::Last, cx)))
             .flex_1()
             .min_w_0()
-            .py(px(layout::SPACE_SM))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(header)
-            .children(rows)
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // The inset sits outside the scroller, so the scroll viewport
+            // itself ends above the window's bottom-left arc.
+            .pb(self.window_corners.bottom_left)
+            .child(
+                div()
+                    .id("users-list")
+                    .key_context("UsersList")
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(|view, _: &UsersListPrevious, _, cx| {
+                        view.step(Step::Previous, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|view, _: &UsersListNext, _, cx| view.step(Step::Next, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|view, _: &UsersListFirst, _, cx| view.step(Step::First, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|view, _: &UsersListLast, _, cx| view.step(Step::Last, cx)),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .pt(px(layout::SPACE_SM))
+                    .pb(px(layout::SPACE_SM))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(header)
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -775,6 +807,7 @@ impl UsersView {
             .border_l_1()
             .border_color(t.border)
             .bg(t.panel_glass())
+            .rounded_br(self.window_corners.bottom_right)
             .debug_selector(|| "users-detail".into());
         let Some(role) = self.selected.as_deref().and_then(|name| roles.role(name)) else {
             return panel
@@ -1269,6 +1302,8 @@ impl Render for UsersView {
             .flex()
             .flex_col()
             .bg(t.data_glass())
+            .rounded_bl(self.window_corners.bottom_left)
+            .rounded_br(self.window_corners.bottom_right)
             .child(body);
         div()
             .size_full()

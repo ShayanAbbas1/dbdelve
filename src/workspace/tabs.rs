@@ -1034,6 +1034,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Only while in front: the quit question and the run prompts go up
+        // over it, and are backed out of first.
+        if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
+            return;
+        }
         if self.project_name.is_some() {
             self.drop_project_name();
             cx.notify();

@@ -378,6 +378,9 @@ impl RenderOnce for Titlebar {
         } = self;
         let client_drawn = cfg!(target_os = "linux")
             && matches!(window.window_decorations(), Decorations::Client { .. });
+        // A coloured titlebar paints the window's top edge; a transparent one
+        // lets the rounded window surface show through.
+        let window_radii = gpui_component::window_corner_radii(window);
         let (start_buttons, end_buttons) = if client_drawn {
             let layout = cx.button_layout().unwrap_or(WindowButtonLayout {
                 left: [None; MAX_BUTTONS_PER_SIDE],
@@ -418,6 +421,8 @@ impl RenderOnce for Titlebar {
             .gap(px(layout::SPACE_SM))
             .border_b_1()
             .border_color(t.border)
+            .rounded_tl(window_radii.top_left)
+            .rounded_tr(window_radii.top_right)
             .when_some(tint, |row, color| row.bg(color.band(t)))
             .pl(px(if cfg!(target_os = "macos") {
                 layout::TITLEBAR_LEADING_INSET
@@ -1327,6 +1332,12 @@ pub(crate) fn compact_count(rows: usize) -> String {
 /// of them falls in the middle instead of its start.
 pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One child per line: a single child carrying newlines is one run of text to
+/// the layout.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = Div> + '_ {
+    text.lines().map(|line| div().child(line.to_string()))
 }
 
 /// `1234567` → `1,234,567`. Row counts are read at a glance, and groups are

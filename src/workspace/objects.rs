@@ -2649,7 +2649,9 @@ impl Workspace {
             Some(id) => self.activate_tab(Tab::Object(id), window, cx),
             // Nothing to activate, but the pending list was drained, so what is
             // on disk has to be rewritten from the tabs that actually resolved.
-            None => self.remember_profiles(cx),
+            None => {
+                self.remember_profiles(cx);
+            }
         }
     }
 

@@ -151,7 +151,9 @@ impl Workspace {
                         workspace.note(message, cx);
                     }
                 }
-                DiagramEvent::Viewed => workspace.remember_profiles(cx),
+                DiagramEvent::Viewed => {
+                    workspace.remember_profiles(cx);
+                }
                 DiagramEvent::Moved => workspace.remember_profiles_soon(cx),
                 DiagramEvent::Export(file) => workspace.export_diagram(view, *file, cx),
                 DiagramEvent::CopyMermaid => workspace.copy_diagram_mermaid(view, cx),

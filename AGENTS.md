@@ -373,8 +373,9 @@ Read the file a task touches before changing that area:
 - `docs/agents/stack.md`: **dependencies**: why each `default-features = false`,
   how the tokio-based drivers stay off GPUI's executor, and where the MongoDB
   and Redis code lives.
-- `docs/agents/ssh-tunnels.md`: **SSH tunnels**: the system-`ssh` forward, its
-  readiness check, watchdog and TLS naming, and the ODBC string rewrite.
+- `docs/agents/ssh-tunnels.md`: **SSH tunnels, SSM and proxies**: the
+  system-`ssh` forward, its readiness check, watchdog and TLS naming, the ODBC
+  string rewrite, and the SSM and SOCKS5/HTTP proxy forwards.
 - `docs/agents/dev-databases.md`: **dev databases** beyond the URLs above:
   SQLite and DuckDB seeds, Snowflake's mock and live tests, Db2 and psqlODBC
   through the bridge, moving ports, and telling a half-seeded container from a

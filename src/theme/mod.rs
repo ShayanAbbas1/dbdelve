@@ -1164,6 +1164,10 @@ impl Theme {
             component.colors.foreground = self.text.into();
             component.colors.input = self.border.into();
             component.colors.border = self.border.into();
+            // The Linux client-side frame draws from its own token, so it is
+            // the same hairline as every other border rather than the
+            // library's default grey.
+            component.colors.window_border = self.border.into();
             component.colors.caret = self.cursor.into();
             component.colors.selection = self.selection.into();
             component.colors.ring = self.accent.into();
@@ -2193,6 +2197,26 @@ pub(crate) fn restored_fonts(stored: Option<store::StoredFonts>, available: &[St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn installing_a_theme_sets_the_window_border(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Fonts::default());
+
+            Theme::black().apply_to_components(cx);
+            assert_eq!(
+                gpui_component::Theme::global(cx).window_border,
+                Theme::black().border.into()
+            );
+
+            Theme::light().apply_to_components(cx);
+            assert_eq!(
+                gpui_component::Theme::global(cx).window_border,
+                Theme::light().border.into()
+            );
+        });
+    }
 
     /// WCAG AA: 4.5 for body text, 3.0 for large text and UI components.
     /// AAA: 7.0. dbdelve holds body text to AAA because a result grid is dense.

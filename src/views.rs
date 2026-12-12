@@ -173,6 +173,7 @@ pub fn render_main_content(
     strip: &TabStrip,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     keybindings: &HashMap<String, String>,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let body = match profile.session.active_object() {
@@ -192,6 +193,7 @@ pub fn render_main_content(
                 .filter(|form| form.tab == profile.session.active),
             (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
                 .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
+            bottom_corners,
             cx,
         ),
         None => render_query_surface(
@@ -200,6 +202,7 @@ pub fn render_main_content(
             row_panel,
             plan_copied,
             custom_limit,
+            bottom_corners,
             cx,
         ),
     };
@@ -350,6 +353,7 @@ fn render_query_surface(
     row_panel: &RowPanel,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let Some(tab) = profile.session.active_query_tab() else {
@@ -408,6 +412,7 @@ fn render_query_surface(
                 .filter(|form| form.tab == Tab::Query(tab.id)),
             None,
             &scope,
+            bottom_corners,
             cx,
         ),
     });
@@ -855,6 +860,7 @@ fn render_object(
     row_panel: &RowPanel,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
@@ -863,6 +869,11 @@ fn render_object(
     // `render_query_surface`.
     let scope = Tab::Object(tab.id).scroll_scope(profile_id);
     if let ObjectBody::Diagram { view, .. } = &tab.body {
+        view.update(cx, |view, cx| {
+            if view.set_window_corners(bottom_corners) {
+                cx.notify();
+            }
+        });
         return view
             .clone()
             .cached(gpui::StyleRefinement::default().size_full())
@@ -871,6 +882,11 @@ fn render_object(
     // Drawn again only when it changes, as the diagram is: not on every
     // frame of the window around it.
     if let ObjectBody::Users { view, .. } = &tab.body {
+        view.update(cx, |view, cx| {
+            if view.set_window_corners(bottom_corners) {
+                cx.notify();
+            }
+        });
         return view
             .clone()
             .cached(gpui::StyleRefinement::default().size_full())
@@ -900,6 +916,8 @@ fn render_object(
                     .flex()
                     .flex_col()
                     .bg(t.data_glass())
+                    .rounded_bl(bottom_corners.bottom_left)
+                    .rounded_br(bottom_corners.bottom_right)
                     .child(render_structure(structure, grid, &scope, cx)),
             )
             .into_any_element();
@@ -915,7 +933,7 @@ fn render_object(
         ..
     } = &tab.body
     else {
-        return render_routine(tab, &scope, cx);
+        return render_routine(tab, &scope, bottom_corners, cx);
     };
 
     let takes_inserts = tab.takes_inserts(target);
@@ -945,6 +963,7 @@ fn render_object(
             form,
             import_invite,
             &scope,
+            bottom_corners,
             cx,
         )))
         .into_any_element()
@@ -1364,7 +1383,12 @@ fn render_new_row_panel(
         .into_any_element()
 }
 
-fn render_routine(tab: &ObjectTab, scope: &str, cx: &mut Context<Workspace>) -> AnyElement {
+fn render_routine(
+    tab: &ObjectTab,
+    scope: &str,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
     let ObjectBody::Routine(routine) = &tab.body else {
@@ -1380,6 +1404,8 @@ fn render_routine(tab: &ObjectTab, scope: &str, cx: &mut Context<Workspace>) -> 
         .flex()
         .flex_col()
         .bg(t.panel_glass())
+        .rounded_bl(bottom_corners.bottom_left)
+        .rounded_br(bottom_corners.bottom_right)
         .child(
             div()
                 .p(px(layout::SPACE_LG))
@@ -1478,6 +1504,7 @@ fn render_results(
     // brought in: one that takes imports, in a mode that writes them.
     import_invite: Option<String>,
     scope: &str,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
@@ -1861,7 +1888,12 @@ fn render_results(
         ),
     };
 
-    let pane = div().size_full().min_h_0().bg(t.data_glass());
+    let pane = div()
+        .size_full()
+        .min_h_0()
+        .bg(t.data_glass())
+        .rounded_bl(bottom_corners.bottom_left)
+        .rounded_br(bottom_corners.bottom_right);
     match query_tab.and_then(|tab| result_switcher(tab, cx)) {
         None => pane.child(content),
         Some(switcher) => pane

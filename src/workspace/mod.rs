@@ -4,6 +4,8 @@
 //! grouped by concern in the sibling modules, which are parts of this same
 //! inherent impl rather than types of their own.
 
+mod about;
+mod cleanup;
 mod commands;
 mod diagrams;
 #[cfg(test)]
@@ -57,7 +59,10 @@ pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
 use crate::channel::Channel;
-use crate::connection_form::{Origin, passphrase_to_persist, password_to_persist};
+use crate::connection_form::{
+    Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
+    proxy_password_to_persist,
+};
 use crate::session::{catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
 use crate::sidebar::{
@@ -133,6 +138,8 @@ pub(crate) struct Settings {
     pub(crate) show_host: bool,
     /// Whether either tree shows sizes, and whether any is read.
     pub(crate) show_sizes: bool,
+    /// Whether the connections tree's rows show how many items they hold.
+    pub(crate) show_counts: bool,
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
@@ -180,6 +187,7 @@ impl Default for Settings {
             density: Density::default(),
             show_host: true,
             show_sizes: true,
+            show_counts: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
         }
@@ -417,7 +425,8 @@ pub(crate) struct Workspace {
     /// What `note` says while there is no connection and no form to say it
     /// on: the welcome surface's line.
     pub(crate) welcome_notice: Option<String>,
-    pub(crate) cleanup_notices: Vec<crate::db::ssm::CleanupResult>,
+    pub(crate) cleanup: crate::db::ssm::cleanup::Manager,
+    _cleanup_updates: gpui::Task<()>,
     pub(crate) queries_notice: Option<query_move::QueriesNotice>,
     /// Statements written for data files opened before their profile had
     /// connected: profile id, query tab, statement. Run once it has.
@@ -499,6 +508,9 @@ pub(crate) struct Workspace {
     /// The dialogs' own, so `enter` answers the one in front instead of
     /// editing the buffer or the grid it covers.
     pub(crate) dialog_focus: FocusHandle,
+    /// The cleanup notice's, which a dialog's Tab steps through as its own:
+    /// the notice stays usable above the dialogs that cover the database.
+    pub(crate) cleanup_focus: FocusHandle,
     /// Which dialog was in front last frame, so a change of it moves the
     /// keyboard to the one now there.
     pub(crate) dialog_in_front: std::cell::Cell<Option<&'static str>>,
@@ -515,6 +527,9 @@ pub(crate) struct Workspace {
     pub(crate) update: Option<update::Update>,
     /// The launch check and the ones after it; dropped, they stop.
     update_checks: Option<gpui::Task<()>>,
+    /// A Check for Updates still out.
+    pub(crate) manual_check: Option<gpui::Task<()>>,
+    pub(crate) about: Option<about::AboutDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
     /// The [`theme::user::revision`] this window last wore.
@@ -603,6 +618,20 @@ impl Workspace {
             .observe_button_layout_changed(|window, _| window.refresh())
             .detach();
 
+        let cleanup = cx.default_global::<cleanup::SharedCleanup>().0.clone();
+        let mut updates = cleanup.subscribe();
+        let cleanup_updates = cx.spawn_in(window, async move |workspace, cx| {
+            while updates.changed().await.is_ok() {
+                if workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.redraw_cleanup(window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut workspace = Self {
             profiles: Vec::new(),
             unavailable: Vec::new(),
@@ -660,7 +689,8 @@ impl Workspace {
             stable_connections: stable_import::stable_connections(),
             stable_import: None,
             welcome_notice: None,
-            cleanup_notices: Vec::new(),
+            cleanup,
+            _cleanup_updates: cleanup_updates,
             queries_notice: None,
             runs_on_connect: Vec::new(),
             sql_directory: None,
@@ -702,6 +732,7 @@ impl Workspace {
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
+            cleanup_focus: cx.focus_handle(),
             dialog_in_front: std::cell::Cell::default(),
             dialog_choice: std::cell::Cell::default(),
             focus_before_dialog: std::cell::RefCell::default(),
@@ -709,6 +740,8 @@ impl Workspace {
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
+            manual_check: None,
+            about: None,
             theme_reloads: None,
             themes_revision: 0,
             profiles_unsaved: false,
@@ -821,6 +854,8 @@ impl Workspace {
                     Density::from_slug(stored_settings.sidebar_density.as_deref());
                 workspace.settings.show_host = stored_settings.sidebar_show_host.unwrap_or(true);
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
+                workspace.settings.show_counts =
+                    stored_settings.sidebar_show_counts.unwrap_or(true);
                 workspace.settings.show_column_types =
                     stored_settings.grid_show_types.unwrap_or(true);
                 cx.set_global(result_grid::ShowColumnTypes(
@@ -978,8 +1013,9 @@ impl Workspace {
         })
         .detach();
 
-        // Finish writes synchronously: the process is going, and nothing
-        // would wait for background work to finish. The profiles only when a
+        // Finish the buffers and profiles synchronously: the process is going,
+        // and nothing would wait for background work to finish (the keychain's
+        // queue alone is waited for, by `main`). The profiles only when a
         // write is pending: written unasked, they would put this session's
         // copy over one another instance saved since.
         // Closing the one window quits, so it asks as Quit does.
@@ -1094,6 +1130,21 @@ impl Workspace {
             Some(profile) => profile.session.editor_needs_focus = true,
             None => self.welcome_needs_focus = true,
         }
+    }
+
+    /// A note that may come long after it was asked for, about profile `id`
+    /// or about none. On a form only when the form edits that profile: on
+    /// another it would read as that one's error.
+    pub(crate) fn note_later(&mut self, id: Option<&str>, message: String, cx: &mut Context<Self>) {
+        if self.profile().is_none()
+            && let Some(form) = &self.form
+            && (id.is_none() || form.editing.as_deref() != id)
+        {
+            self.welcome_notice = Some(message);
+            cx.notify();
+            return;
+        }
+        self.note(message, cx);
     }
 
     pub(crate) fn note(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1305,20 +1356,10 @@ impl Workspace {
     fn check_for_updates(cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             loop {
-                let found = spawn_blocking(cx.background_executor(), update::newer_release).await;
+                let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
                 let open = workspace.update(cx, |workspace, cx| {
-                    // A check that comes back while an update is being
-                    // installed must not take its progress away.
-                    let running = workspace
-                        .update
-                        .as_ref()
-                        .is_some_and(|update| matches!(update.state, update::State::Running(_)));
-                    if let Some(found) = found.filter(|_| !running) {
-                        workspace.update = Some(found);
-                        cx.notify();
-                        if update::installs_unattended() {
-                            workspace.install_update(cx);
-                        }
+                    if let update::Check::Newer(found) = check {
+                        workspace.offer_update(found, cx);
                     }
                 });
                 if open.is_err() {
@@ -1327,6 +1368,28 @@ impl Workspace {
                 cx.background_executor().timer(update::RECHECK).await;
             }
         })
+    }
+
+    /// A newer release a check found, for the titlebar's pill.
+    pub(crate) fn offer_update(&mut self, found: update::Update, cx: &mut Context<Self>) {
+        // A check that comes back while an update is being installed must not
+        // take its progress away, and one after another DBDelve has replaced
+        // this install must not trade the restart into it for an install that
+        // can only fail the same way.
+        let settled = self.update.as_ref().is_some_and(|update| {
+            matches!(
+                update.state,
+                update::State::Running(_) | update::State::Superseded(_)
+            )
+        });
+        if settled {
+            return;
+        }
+        self.update = Some(found);
+        cx.notify();
+        if update::installs_unattended() {
+            self.install_update(cx);
+        }
     }
 
     /// Every [`THEME_RECHECK`], so a theme file another app or the user writes
@@ -1430,92 +1493,65 @@ impl Workspace {
         let version = update.release.version.clone();
         let channel = Channel::current();
         let name = channel.display_name();
-        // A nightly's version is mostly a date stamp, too long for the
-        // titlebar beside the name, which already says nightly.
-        let available = match channel {
-            Channel::Stable => format!("{name} {version} available"),
-            Channel::Nightly => "New nightly available".to_string(),
-        };
+        let label = update_label(update);
         let url = update.release.url.clone();
-        let (label, menu): (String, Rc<dyn Fn(PopupMenu) -> PopupMenu>) = match &update.state {
-            update::State::Link => (
-                available,
-                Rc::new(move |menu| {
-                    menu.label("Update it with your package manager,")
-                        .label("or download it from GitHub.")
-                        .separator()
-                        .link(format!("Download {version}"), url.clone())
-                }),
-            ),
+        let menu: Rc<dyn Fn(PopupMenu) -> PopupMenu> = match &update.state {
+            update::State::Link => Rc::new(move |menu| {
+                menu.label("Update it with your package manager,")
+                    .label("or download it from GitHub.")
+                    .separator()
+                    .link(format!("Download {version}"), url.clone())
+            }),
             update::State::Ready(_) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.item(PopupMenuItem::new("Update and restart").on_click(
-                            move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            },
-                        ))
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.item(
+                        PopupMenuItem::new("Update and restart").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }),
+                    )
+                    .separator()
+                    .link("Release notes", url.clone())
+                })
+            }
+            update::State::Running(_) => {
+                let status = installing_note(&version);
+                Rc::new(move |menu| {
+                    menu.label(status.clone())
                         .separator()
                         .link("Release notes", url.clone())
-                    }),
-                )
-            }
-            update::State::Running(progress) => {
-                let status = match channel {
-                    Channel::Stable => {
-                        format!("{name} {version} opens once it is installed.")
-                    }
-                    Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
-                };
-                (
-                    progress.label(),
-                    Rc::new(move |menu| {
-                        menu.label(status.clone())
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                })
             }
             &update::State::Failed(reason, _) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.label(reason)
-                            .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            }))
-                            .separator()
-                            .link(format!("Download {version}"), url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.label(reason)
+                        .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }))
+                        .separator()
+                        .link(format!("Download {version}"), url.clone())
+                })
             }
             update::State::Superseded(installed) => {
                 let installed = installed.clone();
                 let workspace = cx.weak_entity();
-                (
-                    "Restart to update".into(),
-                    Rc::new(move |menu| {
-                        let installed = installed.clone();
-                        let workspace = workspace.clone();
-                        menu.label(format!("{name} was updated since it started."))
-                            .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
-                                move |_, _, cx| {
-                                    let leaving = Leaving::Restart(Some(installed.clone()));
-                                    _ = workspace
-                                        .update(cx, |workspace, cx| workspace.leave(leaving, cx));
-                                },
-                            ))
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let installed = installed.clone();
+                    let workspace = workspace.clone();
+                    menu.label(format!("{name} was updated since it started."))
+                        .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
+                            move |_, _, cx| {
+                                let leaving = Leaving::Restart(Some(installed.clone()));
+                                _ = workspace
+                                    .update(cx, |workspace, cx| workspace.leave(leaving, cx));
+                            },
+                        ))
+                        .separator()
+                        .link("Release notes", url.clone())
+                })
             }
         };
         // On a wrapper: `dropdown_menu` wraps the button, so a margin on the
@@ -1725,118 +1761,30 @@ impl Workspace {
     }
 }
 
-impl Workspace {
-    fn dismiss_cleanup_notice(
-        &mut self,
-        _: &gpui::ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.cleanup_notices.is_empty() {
-            return;
-        }
-        self.cleanup_notices.remove(0);
-        // A mouse click too: a button never takes focus on mouse-down, so one
-        // tabbed to earlier still holds it as the notice unmounts.
-        if self.cleanup_notices.is_empty() {
-            self.focus.focus(window, cx);
-            self.refocus_front();
-        }
-        cx.notify();
-    }
-
-    fn render_cleanup_notice(&self, t: Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let result = self.cleanup_notices.first()?;
-        let profile = result.profile.as_deref().map_or_else(
-            || "Profile: AWS CLI configuration".to_string(),
-            |profile| format!("Configured profile: {profile}"),
-        );
-        let profile_selector = format!("cleanup-profile: {profile}");
-        let region = result.region.as_deref().unwrap_or("AWS CLI configuration");
-        let session = result.session.clone();
-        let remaining = self.cleanup_notices.len().saturating_sub(1);
-        Some(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .px(px(layout::SPACE_MD))
-                .py(px(layout::SPACE_SM))
-                .border_b_1()
-                .border_color(t.border)
-                .flex()
-                .flex_col()
-                .gap(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .text_color(t.text_muted)
-                .child("AWS session termination could not be confirmed. Check the session in AWS.")
-                .child(
-                    div()
-                        .debug_selector(move || profile_selector.clone())
-                        .child(format!(
-                            "{profile} · Region: {region} (account and effective region unverified)"
-                        )),
-                )
-                .child(session.as_ref().map_or_else(
-                    || "Session ID unavailable".to_string(),
-                    |id| format!("Session ID: {id}"),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(layout::SPACE_SM))
-                        .children(session.map(|id| {
-                            div()
-                                .rounded(px(layout::RADIUS_CONTROL))
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.element_active)
-                                .child(
-                                    ui::button(
-                                        ("cleanup-copy", 0usize),
-                                        "Copy session ID",
-                                        Tone::Primary,
-                                        Control::Compact,
-                                        t,
-                                    )
-                                    .debug_selector(|| "cleanup-copy-0".to_string())
-                                    .on_click(cx.listener(
-                                        move |_, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                id.clone(),
-                                            ))
-                                        },
-                                    )),
-                                )
-                        }))
-                        .child(
-                            div()
-                                .rounded(px(layout::RADIUS_CONTROL))
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.element_active)
-                                .child(
-                                    ui::button(
-                                        ("cleanup-dismiss", 0usize),
-                                        "Dismiss",
-                                        Tone::Primary,
-                                        Control::Compact,
-                                        t,
-                                    )
-                                    .debug_selector(|| "cleanup-dismiss-0".to_string())
-                                    .on_click(cx.listener(Self::dismiss_cleanup_notice)),
-                                ),
-                        )
-                        .when(remaining > 0, |row| row.child(format!("{remaining} more"))),
-                ),
-        )
-    }
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
+        // The content's bottom-left is a window corner only while the sidebar
+        // is folded; otherwise the sidebar owns it and this plane ends against
+        // the sidebar, not the frame.
+        let edge_corners = gpui::Corners {
+            top_left: gpui::px(0.),
+            top_right: gpui::px(0.),
+            bottom_left: if self.sidebar_hidden {
+                window_radii.bottom_left
+            } else {
+                gpui::px(0.)
+            },
+            // Settings sits beside the content, so the content's right edge is
+            // internal while it is open; the window corner belongs to the
+            // surface behind the panel.
+            bottom_right: if self.settings_open {
+                gpui::px(0.)
+            } else {
+                window_radii.bottom_right
+            },
+        };
         let imports_rows = self.profile().is_some_and(|profile| {
             profile
                 .session
@@ -1987,7 +1935,14 @@ impl Render for Workspace {
         // Before the tab's own focus, and separately: the form is a surface of
         // its own, and a field it just unmounted took the window's only
         // dispatch path with it.
-        if let Some(input) = self.form.as_mut().and_then(|form| form.needs_focus.take()) {
+        if let Some(form) = &mut self.form
+            && let Some(mut input) = form.needs_focus.take()
+        {
+            // Password is disabled while a command supplies it, and a
+            // disabled field takes no typing.
+            if input == form.password && form.typed_password_command(cx).is_some() {
+                input = form.password_command.clone();
+            }
             input.focus_handle(cx).focus(window, cx);
         }
         // Asked for by name rather than read off what holds focus: that is
@@ -2076,6 +2031,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::previous_profile))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 // Every surface, or Quit reaches the app's own and quits
                 // unasked over an open transaction.
                 .on_action(cx.listener(Self::quit))
@@ -2091,6 +2048,7 @@ impl Render for Workspace {
                 )
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2120,6 +2078,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::open_settings))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 .on_action(cx.listener(Self::fuzzy_open))
                 .on_action(cx.listener(Self::command_palette))
                 .on_action(cx.listener(Self::search_everything))
@@ -2142,6 +2102,7 @@ impl Render for Workspace {
                 .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2504,6 +2465,22 @@ impl Render for Workspace {
             || structure_copies.is_some()
             || has_pending;
 
+        // The status bar owns the content's bottom edge when it is there; a
+        // notice line below the body does too. Only when nothing sits below
+        // the body do its corners meet the frame.
+        let content_corners = if bar_has_content || notice.is_some() {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+        // The notice takes the body's place as the bottom surface when the bar
+        // is absent; it rounds where the body would have.
+        let notice_corners = if bar_has_content {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+
         // On a line of its own above the bar, free to wrap, so no width cuts it
         // and the bar keeps its room for what a keystroke will do.
         let notice_line = notice.map(|notice| {
@@ -2518,6 +2495,8 @@ impl Render for Workspace {
                 .px(px(layout::SPACE_MD))
                 .py(px(layout::SPACE_XS))
                 .bg(t.data_glass())
+                .rounded_bl(notice_corners.bottom_left)
+                .rounded_br(notice_corners.bottom_right)
                 .text_color(t.text_muted)
                 .child(one_line(&notice))
         });
@@ -2536,6 +2515,8 @@ impl Render for Workspace {
                 .gap(px(layout::SPACE_SM))
                 .px(px(layout::SPACE_MD))
                 .bg(t.data_glass())
+                .rounded_bl(edge_corners.bottom_left)
+                .rounded_br(edge_corners.bottom_right)
                 .children(inline_status)
                 // What a keystroke will do to the database, kept whole outside
                 // the side that gives way, so the bar cuts the Sort menu first.
@@ -2801,6 +2782,7 @@ impl Render for Workspace {
                 &self.tab_strip,
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
+                content_corners,
                 cx,
             )))
             .children(results_status);
@@ -2918,6 +2900,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_logs_folder))
             .on_action(cx.listener(Self::copy_diagnostics))
+            .on_action(cx.listener(Self::check_now))
+            .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
             // Unregistered under the import dialog, which stops only the
             // mouse: these act on the tab it covers, out of sight, and their
@@ -2974,108 +2958,130 @@ impl Render for Workspace {
             .text_size(px(layout::chrome(layout::TEXT_MD)))
             .flex()
             .flex_col()
-            .child(titlebar(
-                t,
-                profile.color.filter(|_| self.settings.color_titlebar),
-                std::iter::once({
-                    let mode = profile.mode;
-                    let silenced = profile
-                        .confirmed
-                        .iter()
-                        .map(|kind| kind.label())
-                        .chain(profile.confirmed_stale.then_some("stale rows"))
-                        .collect::<Vec<_>>();
-                    ui::mode_pill(t, mode)
-                        .dropdown_menu(move |menu, _, _| {
-                            let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
-                                menu.menu_with_check(
-                                    option.label(),
-                                    option == mode,
-                                    Box::new(SetMode { mode: option }),
-                                )
-                            });
-                            // Absent unless this connection has actually
-                            // silenced something: suppression is per
-                            // connection, so the way back out belongs on the
-                            // connection, and one it never asked to reset is
-                            // one entry with nothing to do.
-                            if silenced.is_empty() {
-                                menu
-                            } else {
-                                menu.separator().menu(
-                                    format!(
-                                        "Reset silenced confirmations ({})",
-                                        silenced.join(", ")
-                                    ),
-                                    Box::new(ResetConfirmations),
-                                )
-                            }
+            // Dialogs cover only the database surface below, so the cleanup
+            // notice above it stays usable; the titlebar's controls wait on
+            // the dialog like the surface does.
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(titlebar(
+                        t,
+                        profile.color.filter(|_| self.settings.color_titlebar),
+                        std::iter::once({
+                            let mode = profile.mode;
+                            let silenced = profile
+                                .confirmed
+                                .iter()
+                                .map(|kind| kind.label())
+                                .chain(profile.confirmed_stale.then_some("stale rows"))
+                                .collect::<Vec<_>>();
+                            ui::mode_pill(t, mode)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
+                                        menu.menu_with_check(
+                                            option.label(),
+                                            option == mode,
+                                            Box::new(SetMode { mode: option }),
+                                        )
+                                    });
+                                    // Absent unless this connection has actually
+                                    // silenced something: suppression is per
+                                    // connection, so the way back out belongs on the
+                                    // connection, and one it never asked to reset is
+                                    // one entry with nothing to do.
+                                    if silenced.is_empty() {
+                                        menu
+                                    } else {
+                                        menu.separator().menu(
+                                            format!(
+                                                "Reset silenced confirmations ({})",
+                                                silenced.join(", ")
+                                            ),
+                                            Box::new(ResetConfirmations),
+                                        )
+                                    }
+                                })
+                                .into_any_element()
                         })
-                        .into_any_element()
-                })
-                .chain(update_pill)
-                .collect(),
-                [
-                    icon_button(
-                        "toggle-sidebar",
-                        icon::SIDEBAR,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.toggle_sidebar(&ToggleSidebar, window, cx);
-                    }))
-                    .into_any_element(),
-                    self.render_connection_name(cx),
-                ]
-                .into_iter()
-                .chain(self.render_breadcrumb(cx))
-                .collect(),
-                vec![
-                    icon_button(
-                        "open-settings",
-                        icon::SETTINGS,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .tooltip("Settings")
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSettings), cx);
-                    })
-                    .into_any_element(),
-                ],
-            ))
+                        .chain(update_pill)
+                        .collect(),
+                        [
+                            icon_button(
+                                "toggle-sidebar",
+                                icon::SIDEBAR,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "toggle-sidebar".into())
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.toggle_sidebar(&ToggleSidebar, window, cx);
+                            }))
+                            .into_any_element(),
+                            self.render_connection_name(cx),
+                        ]
+                        .into_iter()
+                        .chain(self.render_breadcrumb(cx))
+                        .collect(),
+                        vec![
+                            icon_button(
+                                "open-settings",
+                                icon::SETTINGS,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .tooltip("Settings")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenSettings), cx);
+                            })
+                            .into_any_element(),
+                        ],
+                    ))
+                    .when(self.dialog_in_front.get().is_some(), |bar| {
+                        bar.child(div().absolute().inset_0().occlude())
+                    }),
+            )
             .children(self.render_cleanup_notice(t, cx))
             .children(self.render_queries_notice(t, cx))
-            .child(self.beside_settings(main_pane, cx))
-            .children(self.dialog_layer(
-                [
-                    ("show-ddl", self.render_show_ddl(cx)),
-                    ("filter-picker", self.render_filter_picker(window, cx)),
-                    ("show-grants", self.render_show_grants(cx)),
-                    ("role-form", self.render_role_form(cx)),
-                    ("apply-review", self.render_apply_review(cx)),
-                    ("import-rows", self.render_import_rows(window, cx)),
-                    ("delete", self.render_delete_confirmation(cx)),
-                    ("discard", self.render_discard_confirmation(cx)),
-                    ("forget-file", self.render_forget_file(cx)),
-                    ("schema-export", self.render_schema_export(cx)),
-                    ("end-transaction", self.render_end_transaction(cx)),
-                    ("import-choice", self.render_import_choice(cx)),
-                    // Below the quit question, which its Restart can raise:
-                    // the question has to be the dialog in front then.
-                    ("stable-import", self.render_stable_import(cx)),
-                    ("quit", self.render_quit(cx)),
-                    ("pending-export", self.render_pending_export(cx)),
-                    ("pending-run", self.render_pending_run(cx)),
-                    ("queue-failure", self.render_queue_failure(cx)),
-                    ("stale-edit", self.render_stale_edit(cx)),
-                ],
-                window,
-                cx,
-            ))
+            // Dialogs cover the database surface, leaving app-wide cleanup actions usable.
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.beside_settings(main_pane, cx))
+                    .children(self.dialog_layer(
+                        [
+                            ("show-ddl", self.render_show_ddl(cx)),
+                            ("filter-picker", self.render_filter_picker(window, cx)),
+                            ("show-grants", self.render_show_grants(window, cx)),
+                            ("role-form", self.render_role_form(cx)),
+                            ("apply-review", self.render_apply_review(cx)),
+                            ("import-rows", self.render_import_rows(window, cx)),
+                            ("delete", self.render_delete_confirmation(cx)),
+                            ("discard", self.render_discard_confirmation(cx)),
+                            ("forget-file", self.render_forget_file(cx)),
+                            ("schema-export", self.render_schema_export(cx)),
+                            ("end-transaction", self.render_end_transaction(cx)),
+                            ("about", self.render_about(cx)),
+                            ("import-choice", self.render_import_choice(cx)),
+                            // Below the quit question, which its Restart can raise:
+                            // the question has to be the dialog in front then.
+                            ("stable-import", self.render_stable_import(cx)),
+                            ("quit", self.render_quit(cx)),
+                            ("pending-export", self.render_pending_export(cx)),
+                            ("pending-run", self.render_pending_run(cx)),
+                            ("queue-failure", self.render_queue_failure(cx)),
+                            ("stale-edit", self.render_stale_edit(cx)),
+                        ],
+                        window,
+                        cx,
+                    )),
+            )
             .children(self.palette.clone())
             .children(self.render_reference_popup(cx))
     }
@@ -3156,6 +3162,35 @@ pub(crate) const EDITOR_FONT_SIZE_MAX: f32 = 24.0;
 
 pub(crate) const FONT_SIZE_STEP: f32 = 1.0;
 
+/// What the titlebar's pill says of `update`, and the About dialog under the
+/// version.
+pub(crate) fn update_label(update: &update::Update) -> String {
+    let channel = Channel::current();
+    let name = channel.display_name();
+    // A nightly's version is mostly a date stamp, too long for the titlebar
+    // beside the name, which already says nightly.
+    let available = || match channel {
+        Channel::Stable => format!("{name} {} available", update.release.version),
+        Channel::Nightly => "New nightly available".to_string(),
+    };
+    match &update.state {
+        update::State::Running(progress) => progress.label(),
+        update::State::Superseded(_) => "Restart to update".into(),
+        update::State::Link | update::State::Ready(_) | update::State::Failed(..) => available(),
+    }
+}
+
+/// What the pill's menu says while the update to `version` installs.
+pub(crate) fn installing_note(version: &str) -> String {
+    match Channel::current() {
+        Channel::Stable => format!(
+            "{} {version} opens once it is installed.",
+            Channel::current().display_name()
+        ),
+        Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
+    }
+}
+
 /// Blocking work -- anything that talks to a connection, the network, the
 /// disk or the Keychain -- on `blocking`'s pool, for the background executor
 /// to await. It never runs on the executor's own threads: there are only as
@@ -3175,6 +3210,10 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
     // thread and fails a test woken from any other, so the end-to-end tests
     // get the work inline, as one blocking task at a time.
     if executor.is_test() {
+        #[cfg(test)]
+        if e2e::THREADED_BLOCKING.get() {
+            return e2e::threaded_work(executor, work);
+        }
         return executor.spawn(async move { work() });
     }
     executor.spawn(blocking::unblock(work))
@@ -3408,6 +3447,7 @@ mod tests {
             password: String::new(),
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
         }))
         .unwrap();

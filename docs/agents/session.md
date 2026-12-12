@@ -1480,18 +1480,22 @@ one waiting on a column ignores whatever is typed into it.
   unknown guard shapes remain unavailable. The guard is derived from `ssm`
   on every serialization, including held-back profiles, so earlier development
   profiles gain protection on save. Direct and SSH profiles keep their format.
+  A proxied profile has a guard of its own (`engine = { proxy = { … } }`),
+  for the reasons in `ssh-tunnels.md`'s Proxy section.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
-  macOS, Secret Service on Linux, Credential Manager on Windows. So does an
-  SSH key's passphrase, as an item per profile in a service of its own.
+  macOS, Secret Service on Linux, Credential Manager on Windows. So do an
+  SSH key's passphrase and a proxy's password, each as an item per profile in
+  a service of its own.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
   a rebind takes effect on the next launch.
-  Minimize is macOS-only; its Cmd-M default yields to any valid override
-  starting with Cmd-M, including a multi-stroke chord.
+  Minimize, Hide and Hide Others are macOS-only (`@macos`); each such default
+  (Cmd-M, Cmd-H, Opt-Cmd-H) yields to any valid override starting with that
+  chord, including a multi-stroke one.
   Collision checks compare parsed keystrokes (`secondary-m` and `cmd-m` are
   equivalent there), and Settings reads the same effective chords as startup,
-  so a suppressed Minimize default is shown as unbound, not as a conflict.
+  so a suppressed macOS default is shown as unbound, not as a conflict.
   `secondary-s` is Save in the query editor (`Editor > Input`) and Apply Edits
   everywhere else. Apply Edits is scoped to the workspace's root
   (`Workspace`) rather than left global, because a global binding outranks
@@ -1514,6 +1518,11 @@ the form first, finds no handler there and lets it through
 (`keybindings::INERT_IN` is what tells the conflict check so). **Test** opens
 the connection the way **Connect** would (keychain password, Read-only hold)
 and throws it away, so a profile can be checked before it is saved.
+**Tunnel** picks one way in, `Transport`: None, SSH, AWS SSM
+(`Target::takes_ssm_tunnel`) or Proxy (`Target::takes_proxy`). One selector
+rather than a switch each, so a profile saved from the form never names two
+(`tunnel::selected` refuses one that does); the fields of the transports not
+picked keep what was typed, unread, and only the picked one is saved.
 Where `Target::takes_password_command`, Password command and Expires after
 sit under Password, always drawn for those engines so neither leaves the screen
 holding focus. While the command holds anything, Password is disabled with
@@ -1531,10 +1540,10 @@ paging and the Read-only hold. There is no URL row and no host or database of
 DBDelve's to draw: the address is the driver's, inside the string. Picking the
 tile again keeps the dialect picked under it. Save refuses a string
 `odbc_string::storable` refuses, so no secret reaches `profiles.toml`; the
-password goes in its own field. With the SSH switch on, the line under
-Connection says what the tunnel will forward to and which keys it points at
-it, or why it cannot, from the same parser `open` uses, and Save refuses what
-it refuses. Test reports what the driver reached ("Connected to DB2/LINUXX8664
+password goes in its own field. With SSH, AWS SSM or a proxy picked under
+Tunnel, the line under Connection says what the forward will reach and which
+keys it points at it, or why it cannot, from the same parser `open` uses, and
+Save refuses what it refuses. Test reports what the driver reached ("Connected to DB2/LINUXX8664
 through …") and, when that names a built-in dialect other than the one picked,
 offers it in one click, never switching unasked. An unnamed profile is called
 "ODBC (Generic SQL)", since the string can carry nothing safe to name it by.

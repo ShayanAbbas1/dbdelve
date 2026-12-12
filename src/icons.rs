@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 92] = [
+const ICONS: [(&str, &IconData); 93] = [
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -112,6 +112,7 @@ const ICONS: [(&str, &IconData); 92] = [
     ),
     ("icons/keyboard.svg", icondata_lu::LuKeyboard),
     ("icons/link.svg", icondata_lu::LuLink),
+    ("icons/info.svg", icondata_lu::LuInfo),
     ("icons/network.svg", icondata_lu::LuNetwork),
     ("icons/import.svg", icondata_lu::LuImport),
     ("icons/ban.svg", icondata_lu::LuBan),
@@ -265,6 +266,7 @@ pub mod icon {
     pub const KEYBOARD: &str = "icons/keyboard.svg";
     /// The welcome surface's URL field, before it knows the engine.
     pub const LINK: &str = "icons/link.svg";
+    pub const INFO: &str = "icons/info.svg";
     /// Connections read in from another client.
     pub const IMPORT: &str = "icons/import.svg";
     /// Back to the default: a font's family or size.

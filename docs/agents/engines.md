@@ -168,7 +168,8 @@ Decided, and not to be re-litigated:
   statement run under `Origin::Generated` or `Origin::Internal` is wrapped in
   `EXEC sp_executesql` (`scoped`) behind `SESSION_OPTIONS` (`XACT_ABORT ON`,
   `QUOTED_IDENTIFIER ON`, `ANSI_NULLS ON`, `ANSI_WARNINGS ON`,
-  `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0`, `DATEFORMAT ymd`), scoped to that
+  `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0`, `DATEFORMAT ymd`, `ANSI_PADDING
+  ON`, `CONCAT_NULL_YIELDS_NULL ON`, `NUMERIC_ROUNDABORT OFF`), scoped to that
   one `sp_executesql` call so a `SET` the user made themselves is exactly as
   they left it once dbdelve's statement returns. An import's lone `BEGIN
   TRANSACTION`, `COMMIT` and `ROLLBACK` (`sql::is_transaction_bracket`) go out
@@ -304,6 +305,23 @@ Decided, and not to be re-litigated:
   its service or `PGSSLMODE` sets. libpq checks a root certificate on any
   encrypted connection, so `require` with one reads as `verify-ca`, which the
   line under Require says too, and `prefer` with one is refused.
+- **A Postgres profile can present a client certificate** (`sslcert` and
+  `sslkey` in a URL or a service, the form's Client certificate and Client key,
+  `PGSSLCERT` and `PGSSLKEY`), both or neither once resolved, which
+  `tls::connector` hands rustls as its client auth on every connection it
+  encrypts. On an SSH socket `prefer` never encrypts, libpq's own reading of a
+  socket, so none is sent there. Beside a service the form keeps a lone
+  certificate or key, since the service may name the other half; the connector
+  checks the pair that results. Only `Target::takes_client_certificate` targets show the
+  fields: every other engine's TLS is its driver's. Where it parts from libpq
+  it fails closed, because a server that requires a certificate answers one
+  that is missing only with a failed login: no default
+  `~/.postgresql/postgresql.crt` or `.key` is read, so what is presented is
+  what the profile names; a named file that is not there is an error where
+  libpq skips it; and `disable` with a certificate is refused where libpq
+  ignores it. The key file's permissions are not checked as libpq's are: the
+  check refuses a working file without securing it. PEM files only, the key
+  unencrypted: libpq's DER keys and `sslpassword` are not read.
 - **A password command is run at every login, inside `src/db/`**
   (`ServerConfig::login_password`, `password_command.rs`), never once at
   connect: an IAM token lasts minutes, and a side session, MySQL's `KILL QUERY`
@@ -651,10 +669,17 @@ Decided, and not to be re-litigated:
   joined by `chr(31)`, since `, ` splits `coalesce(a, b)`. Where a catalog falls
   short: SQLite names no expression key and keeps a partial condition only in
   the `CREATE INDEX` text, so both are read from it; MySQL's `EXPRESSION`
-  (8.0.13+) is read inside a `/*!80013 */` comment, which MariaDB, lacking the
-  column, skips; DuckDB keeps no key order; ClickHouse's keys are split at
+  (8.0.13+, never MariaDB) is read only where a probe of
+  `information_schema.STATISTICS` finds it, not through a `/*!80013 */`
+  comment, which PolarDB-X parses as a hint and fails; DuckDB keeps no key order; ClickHouse's keys are split at
   top-level commas and are all plain; MongoDB's key reads `email`, `created -1`,
   `title text`, and its `partialFilterExpression` is the condition.
+- **A MySQL or MariaDB catalog column newer than the oldest server is probed,
+  not named outright**: one unknown column fails a whole Structure tab. Each
+  probe is a `SELECT * … LIMIT 0` on the `information_schema` table, asked
+  once per session: `STATISTICS.EXPRESSION` (above) and
+  `COLUMNS.GENERATION_EXPRESSION` (MySQL 5.7.6, MariaDB 10.2.5), without which
+  no column reads as generated.
 - **MySQL verifies certificates against `webpki-roots`**, not the platform
   trust store the Postgres path reads. It fails loudly, which `AGENTS.md` hard rule 6 permits.
 - **SQL Server identifiers are double-quoted, not bracketed.** The grammar
@@ -676,6 +701,16 @@ Decided, and not to be re-litigated:
   `timestamp` are binary on SQL Server alone (`Engine::is_binary_type`). A
   binary alias type is known only by its alias name, so it is quoted as an
   unknown type (known limitation).
+- **SQL Server's catalog queries aggregate with `FOR XML PATH`, never
+  `STRING_AGG`.** `STRING_AGG` needs 2017, and its `WITHIN GROUP` is a syntax
+  error in a database at compatibility level 100, even on a newer server,
+  so neither a version check nor the compose server (level 160) would catch
+  it. Reading a list back through xml `.value()` needs `ANSI_PADDING`,
+  `CONCAT_NULL_YIELDS_NULL` and `NUMERIC_ROUNDABORT` as `SESSION_OPTIONS`
+  sets them, or a user's `SET` fails Structure with Msg 1934. `FOR XML`
+  refuses a control character, so an index's columns, an entry of which can
+  hold a comma and so would need one between them, are read a row per
+  column and joined in Rust (`attach_index_columns`).
 - **SQL Server previews page with `OFFSET … FETCH`.** T-SQL has no `LIMIT` and
   the grammar has no `FETCH`, so a preview is generated, sorted and gated as
   `LIMIT n OFFSET m` and re-spelled by `sql::paged` afterwards. `OFFSET`

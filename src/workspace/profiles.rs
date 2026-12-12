@@ -9,6 +9,7 @@ use gpui_component::tree::{TreeEvent, TreeState};
 
 use crate::connection_form::{
     ConnectionTest, Reported, duplicate_profile_name, keep_schema, name_is_automatic,
+    wants_saved_proxy_password,
 };
 use crate::db::{
     ExternalConfig, Include, PasswordCommand, Plugin, Properties, TableFilter, Target,
@@ -207,10 +208,18 @@ const TRANSACTION_BLOCKS_SWITCH: &str = "The database was not switched: a transa
      this connection. Commit or roll it back first.";
 
 impl Workspace {
-    pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) {
+    /// Whether nothing failed, which includes a save [`Self::save_profiles`]
+    /// skipped on purpose; a failure is noted.
+    pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) -> bool {
         match self.save_profiles(cx) {
-            Ok(()) => self.profiles_unsaved = false,
-            Err(message) => self.note(message, cx),
+            Ok(()) => {
+                self.profiles_unsaved = false;
+                true
+            }
+            Err(message) => {
+                self.note(message, cx);
+                false
+            }
         }
     }
 
@@ -282,6 +291,7 @@ impl Workspace {
             sidebar_density: Some(self.settings.density.slug().into()),
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
+            sidebar_show_counts: Some(self.settings.show_counts),
             grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),
@@ -489,7 +499,6 @@ impl Workspace {
             confirmed_stale: stored.confirmed.iter().any(|slug| slug == STALE_ROWS),
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
             holds: Arc::default(),
             in_transaction: false,
@@ -570,6 +579,7 @@ impl Workspace {
         );
         let password = password_to_persist(&config, origin).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
             name,
@@ -588,7 +598,6 @@ impl Workspace {
             confirmed_stale: false,
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
             holds: Arc::default(),
             in_transaction: false,
@@ -624,16 +633,12 @@ impl Workspace {
             recent_generation: 0,
             session,
         });
-        if let Some(password) = password
-            && let Err(message) = store::set_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(&id, &passphrase)
-        {
-            self.note(message, cx);
-        }
+        let saves = [
+            password.map(|password| store::set_password(&id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(&id, &password)),
+        ];
+        self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         self.profiles.len() - 1
@@ -661,6 +666,7 @@ impl Workspace {
         );
 
         let tunnelled = profile.config.ssh().is_some();
+        let proxied = profile.config.proxy().is_some();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
@@ -668,6 +674,9 @@ impl Workspace {
                     store::password(&id).ok().flatten(),
                     tunnelled
                         .then(|| store::ssh_passphrase(&id).ok().flatten())
+                        .flatten(),
+                    proxied
+                        .then(|| store::proxy_password(&id).ok().flatten())
                         .flatten(),
                 ]
             })
@@ -741,21 +750,36 @@ impl Workspace {
             | ConnectionConfig::SqlServer(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
-            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => vec![
-                (&form.name, name.clone()),
-                (&form.host, server.host.clone()),
-                (
-                    &form.port,
-                    server.port.map(|port| port.to_string()).unwrap_or_default(),
-                ),
-                (&form.database, server.database.clone()),
-                (&form.user, server.user.clone()),
-                (&form.password, server.password.clone()),
-                (
-                    &form.root_certificate,
-                    server.root_certificate.clone().unwrap_or_default(),
-                ),
-            ],
+            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
+                let mut fields = vec![
+                    (&form.name, name.clone()),
+                    (&form.host, server.host.clone()),
+                    (
+                        &form.port,
+                        server.port.map(|port| port.to_string()).unwrap_or_default(),
+                    ),
+                    (&form.database, server.database.clone()),
+                    (&form.user, server.user.clone()),
+                    (&form.password, server.password.clone()),
+                    (
+                        &form.root_certificate,
+                        server.root_certificate.clone().unwrap_or_default(),
+                    ),
+                ];
+                if config.target().takes_client_certificate() {
+                    fields.extend([
+                        (
+                            &form.client_certificate,
+                            server.client_certificate.clone().unwrap_or_default(),
+                        ),
+                        (
+                            &form.client_key,
+                            server.client_key.clone().unwrap_or_default(),
+                        ),
+                    ]);
+                }
+                fields
+            }
             // `from_url` refuses the scheme, so no URL arrives as one.
             ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
         };
@@ -1173,6 +1197,25 @@ impl Workspace {
         }
     }
 
+    pub(super) fn observe_ssm_cleanup(
+        &mut self,
+        attempt: &crate::db::ConnectAttempt,
+        cx: &mut Context<Self>,
+    ) {
+        // Holds only the report's slot, never the attempt: setup that fails
+        // before a Tunnel exists resolves it to None once the attempt goes.
+        let result = attempt.observe_cleanup();
+        let cleanup = self.cleanup.clone();
+        // Delivery and retry ownership survive the originating window and form.
+        // The report carries the original selection a retry needs.
+        cx.spawn(async move |_, _| {
+            if let Some(result) = result.await {
+                cleanup.add(result);
+            }
+        })
+        .detach();
+    }
+
     /// The one writer of a profile's [`Behaviour`], which is not part of its
     /// connection: changing it re-reads over the session already open and
     /// never reconnects, so no tab closes. A profile with no session only
@@ -1275,6 +1318,7 @@ impl Workspace {
         let attempt = crate::db::ConnectAttempt::default();
         config.set_connect_attempt(attempt.clone());
         let guard = attempt.guard();
+        let cleanup = config.ssm().is_some().then(|| attempt.clone());
         let engine = config.target().label();
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
@@ -1295,6 +1339,12 @@ impl Workspace {
                     && let Some(passphrase) = store::ssh_passphrase(id)?
                 {
                     ssh.passphrase = passphrase;
+                }
+                if let Some(id) = &editing
+                    && let Some(proxy) = config.proxy_mut()
+                    && wants_saved_proxy_password(proxy)
+                {
+                    proxy.password = store::proxy_password(id)?;
                 }
                 let connection = Connection::open(config).map_err(|error| error.message)?;
                 if mode == Mode::ReadOnly {
@@ -1336,6 +1386,9 @@ impl Workspace {
             });
         });
         form.test = Some(ConnectionTest::Running(task, guard));
+        if let Some(attempt) = cleanup {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         cx.notify();
     }
 
@@ -1357,7 +1410,9 @@ impl Workspace {
 
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
+        let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);
@@ -1398,17 +1453,25 @@ impl Workspace {
 
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
-        if let Some(password) = password
-            && let Err(message) = store::set_password(id, &password)
+        let mut saves: Vec<_> = [
+            password.map(|password| store::set_password(id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(id, &password)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        // After the write: a delete cannot be undone, and a profiles.toml that
+        // failed to save, or was skipped as unreadable, still names the proxy
+        // user the password was for.
+        if self.remember_profiles(cx)
+            && !self.store_unreadable
+            && orphaned_proxy_password
+            && !held_by_unavailable(id, &self.unavailable)
         {
-            self.note(message, cx);
+            saves.push(store::delete_proxy_password(id));
         }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        self.remember_profiles(cx);
+        self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
         self.rebuild_connections(cx);
 
@@ -1839,23 +1902,11 @@ impl Workspace {
     ///
     /// An SSM session the connection held is cleaned up as it closes, and a
     /// cleanup the service did not confirm is said once it answers.
-    pub(super) fn close_sessions(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn close_sessions(&mut self, index: usize) -> bool {
         self.next_generation += 1;
         let generation = self.next_generation;
         let Some(profile) = self.profiles.get_mut(index) else {
             return false;
-        };
-        let cleanup = if matches!(
-            profile.state,
-            ProfileState::Connecting { .. } | ProfileState::Connected(_)
-        ) {
-            profile
-                .cleanup_attempt
-                .take()
-                .map(|attempt| attempt.observe_cleanup())
-        } else {
-            profile.cleanup_attempt = None;
-            None
         };
         let rolled_back = profile.in_transaction && profile.connection().is_some();
         tracing::info!(
@@ -1882,21 +1933,6 @@ impl Workspace {
         profile.session_changed = false;
         profile.session.clear_prompts();
         mark_objects_stale(profile);
-        if let Some(cleanup) = cleanup {
-            cx.spawn(async move |workspace, cx| {
-                if let Ok(result) = cleanup.await
-                    && !result.accepted
-                {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.cleanup_notices.push(result);
-                            cx.notify();
-                        })
-                        .ok();
-                }
-            })
-            .detach();
-        }
         rolled_back
     }
 
@@ -1965,7 +2001,7 @@ impl Workspace {
         let Some(index) = self.active else {
             return;
         };
-        let rolled_back = self.close_sessions(index, cx);
+        let rolled_back = self.close_sessions(index);
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
@@ -2341,8 +2377,7 @@ impl Workspace {
                 // Nothing new to place, so nothing to ask: the summary says
                 // what was skipped and why.
                 if fresh == 0 {
-                    let summary = workspace.add_imported(source, report, None, window, cx);
-                    return workspace.note(summary, cx);
+                    return workspace.add_imported(source, report, None, window, cx);
                 }
                 // The question takes the reading line's place, as a summary
                 // would.
@@ -2365,12 +2400,11 @@ impl Workspace {
         let Some(pending) = self.pending_import.take() else {
             return;
         };
-        let summary =
-            self.add_imported(pending.source, pending.report, pending.project, window, cx);
-        self.note(summary, cx);
+        self.add_imported(pending.source, pending.report, pending.project, window, cx);
     }
 
-    /// Returns the summary line.
+    /// Notes the summary line once the keychain has answered for every
+    /// password, so it can name one that never reached it.
     fn add_imported(
         &mut self,
         source: Source,
@@ -2378,7 +2412,7 @@ impl Workspace {
         project: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> String {
+    ) {
         let had_none = self.profiles.is_empty();
         let mut ids = Vec::new();
         let mut added = import::Report {
@@ -2386,6 +2420,7 @@ impl Workspace {
             notes: report.notes,
             ..import::Report::default()
         };
+        let mut saves = Vec::new();
         for mut imported in report.imported {
             if import::already_have(
                 self.profiles.iter().map(|profile| &profile.config),
@@ -2413,6 +2448,10 @@ impl Workspace {
                 .password_mut()
                 .map(std::mem::take)
                 .filter(|password| !password.is_empty());
+            let proxy_password = config
+                .proxy_mut()
+                .and_then(|proxy| proxy.password.take())
+                .filter(|password| !password.is_empty());
             let index = self.create_profile(
                 imported.name.clone(),
                 config,
@@ -2424,13 +2463,22 @@ impl Workspace {
             );
             if let Some(password) = password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push((
+                    profile.name.clone(),
+                    store::set_password(&profile.id, &password),
+                ));
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
+                }
+            }
+            if let Some(password) = proxy_password {
+                let profile = &mut self.profiles[index];
+                saves.push((
+                    profile.name.clone(),
+                    store::set_proxy_password(&profile.id, &password),
+                ));
+                if let Some(proxy) = profile.config.proxy_mut() {
+                    proxy.password = Some(password);
                 }
             }
             added.imported.push(imported);
@@ -2452,7 +2500,56 @@ impl Workspace {
         if had_none && !added.imported.is_empty() {
             self.activate(0, cx);
         }
-        added.summary(source)
+        // Until the summary is up, so another import's notes can't come
+        // before it and be written over.
+        self.importing = true;
+        cx.spawn(async move |workspace, cx| {
+            for (name, save) in saves {
+                if let Err(message) = save.await {
+                    let message = format!("{name}: {message}");
+                    if !added.notes.contains(&message) {
+                        added.notes.push(message);
+                    }
+                }
+            }
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.importing = false;
+                workspace.note_later(None, added.summary(source), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Notes each of profile `id`'s `saves` that fails, once the keychain has
+    /// answered, which a prompt can put off for minutes: by then another
+    /// connection may be in front, so the note names this one, as it is
+    /// named now, since by then it may be gone.
+    fn note_keychain_failures(
+        &mut self,
+        id: &str,
+        saves: Vec<store::Pending<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if saves.is_empty() {
+            return;
+        }
+        let id = id.to_string();
+        let name = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
+        cx.spawn(async move |workspace, cx| {
+            for save in saves {
+                if let Err(message) = save.await {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        workspace.note_later(Some(&id), format!("{name}: {message}"), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn connect_active(&mut self, cx: &mut Context<Self>) {
@@ -2479,7 +2576,6 @@ impl Workspace {
         profile.keep_alive_task = None;
         profile.idle_task = None;
         let attempt = crate::db::ConnectAttempt::default();
-        profile.cleanup_attempt = profile.config.ssm().map(|_| attempt.clone());
         profile.state = ProfileState::Connecting {
             _attempt: attempt.guard(),
         };
@@ -2520,6 +2616,9 @@ impl Workspace {
         let script = profile.behaviour.startup_script.clone();
         let ran_script = script.clone();
         let engine_of = config.engine();
+        if config.ssm().is_some() {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         // The sidebar draws the tree whenever there are saved queries, so the
         // old catalog's rows have to leave it with the catalog.
         self.refresh_explorer(&id, cx);
@@ -2580,6 +2679,14 @@ impl Workspace {
                         Err(message) => return Err(failed("keychain", message)),
                     }
                 }
+                if let Some(proxy) = config.proxy_mut()
+                    && wants_saved_proxy_password(proxy)
+                {
+                    match store::proxy_password(&id) {
+                        Ok(password) => proxy.password = password,
+                        Err(message) => return Err(failed("keychain", message)),
+                    }
+                }
                 let connection =
                     Connection::open(config).map_err(|error| failed("open", error.message))?;
                 // Only Read-only asks the server for anything here: the
@@ -2601,7 +2708,7 @@ impl Workspace {
                 let connection = run_startup(connection, engine_of, mode, &confirmed, &script)
                     .map_err(|message| failed("startup script", message))?;
                 connection.warm();
-                attempt.finish().map_err(|error| error.message)?;
+                attempt.finish().map_err(|error| error.to_string())?;
                 let elapsed = started.elapsed();
                 tracing::info!(connection = number, engine, ?elapsed, "connected");
                 Ok(connection)
@@ -3880,6 +3987,7 @@ impl Workspace {
             profile.session.explorer_leaves = Arc::new(explorer.leaves);
             profile.session.explorer_highlights = Arc::new(explorer.highlights);
             profile.session.explorer_shortcuts = shortcuts.clone();
+            profile.session.explorer_category_sizes = Arc::new(explorer.category_sizes);
         }
         tree.update(cx, |tree, cx| {
             tree.set_items(items, cx);
@@ -4126,6 +4234,17 @@ fn restored_config(
     sslmode: SslMode,
     plugins: &[&'static Plugin],
 ) -> Result<(ConnectionConfig, Option<String>), String> {
+    if stored.proxy.is_some() {
+        if stored.ssh.is_some() || stored.ssm.is_some() {
+            return Err("Choose one of SSH, AWS SSM or a proxy, not more than one.".into());
+        }
+        if let Some(tag) = stored.engine.as_deref()
+            && !tag.starts_with(store::PLUGIN_TAG)
+            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_proxy())
+        {
+            return Err("A proxy needs a supported TCP database connection.".into());
+        }
+    }
     if stored.ssm.is_some() {
         if stored.ssh.is_some() {
             return Err("Choose either SSH or AWS SSM, not both.".into());
@@ -4154,6 +4273,7 @@ fn restored_config(
                 password: String::new(),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
+                proxy: stored.proxy.clone(),
                 ssh: stored.ssh.clone(),
             }),
             None,
@@ -4237,6 +4357,10 @@ fn stored_config(
         | Engine::MongoDb
         | Engine::Redis => {
             let (time_zone, properties, _) = stored_session_settings(stored, engine);
+            let client = |path: &Option<String>| {
+                path.clone()
+                    .filter(|_| Target::built_in(engine).takes_client_certificate())
+            };
             let server = ServerConfig {
                 host: stored.host.clone(),
                 port: stored.port,
@@ -4247,8 +4371,11 @@ fn stored_config(
                 password_command: stored_password_command(stored, engine),
                 sslmode,
                 root_certificate: stored.root_certificate.clone(),
+                client_certificate: client(&stored.client_certificate),
+                client_key: client(&stored.client_key),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
+                proxy: stored.proxy.clone(),
                 ssh: stored.ssh.clone(),
                 schema: stored.schema.clone(),
                 time_zone,
@@ -4495,6 +4622,7 @@ mod tests {
             assert_eq!(config.ssh(), server, "{id}");
         }
         assert!(configs.iter().any(|(_, config)| config.ssh().is_some()));
+        assert!(configs.iter().any(|(_, config)| config.proxy().is_some()));
         let sqlite = configs
             .iter()
             .find(|(_, config)| config.engine() == Engine::Sqlite)
@@ -4530,6 +4658,85 @@ region = 'ap-northeast-1'
         stored.ssh = None;
         stored.engine = Some("sqlite".into());
         assert!(restored_config(&stored, SslMode::VerifyFull, &[]).is_err());
+    }
+
+    #[test]
+    fn a_client_certificate_is_restored_only_where_the_target_sends_one() {
+        let text = r#"[[profiles]]
+id = 'cert'
+name = 'Certified'
+host = 'db.internal'
+port = 5432
+database = 'app'
+user = 'reader'
+client_certificate = '/c.pem'
+client_key = '/k.pem'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let client = |stored: &store::StoredProfile| {
+            let (config, _) = restored_config(stored, SslMode::Require, &[]).unwrap();
+            let server = config.server().unwrap().clone();
+            (server.client_certificate, server.client_key)
+        };
+        assert_eq!(
+            client(&stored),
+            (Some("/c.pem".into()), Some("/k.pem".into()))
+        );
+        stored.engine = Some("mysql".into());
+        assert_eq!(client(&stored), (None, None));
+    }
+
+    #[test]
+    fn proxy_restore_preserves_the_proxy_and_refuses_ambiguous_routes() {
+        let text = r#"[[profiles]]
+id = 'proxied'
+name = 'Behind a proxy'
+engine = { proxy = { engine = 'mysql' } }
+host = 'db.internal'
+port = 3306
+database = 'app'
+user = 'reader'
+[profiles.proxy]
+kind = 'http'
+host = 'proxy.example.test'
+port = 3128
+user = 'relay'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::MySql);
+        assert_eq!(config.proxy(), stored.proxy.as_ref());
+        assert_eq!(config.server().unwrap().host, "db.internal");
+        let odbc = store::tests::odbc_plugin();
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection = Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db;PORT=50000".into());
+        let (config, _) = restored_config(&external, SslMode::Prefer, &[odbc]).unwrap();
+        assert!(matches!(config, ConnectionConfig::External(_)));
+        assert_eq!(config.proxy(), stored.proxy.as_ref());
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssh = None;
+        stored.ssm = Some(crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssm = None;
+        for engine in ["sqlite", "duckdb", "snowflake"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Prefer, &[]).is_err(),
+                "{engine}"
+            );
+        }
     }
 
     #[test]
