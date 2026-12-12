@@ -601,6 +601,7 @@ impl Workspace {
                     schema: String::new(),
                     name: crate::sidebar::USERS_AND_ROLES.to_string(),
                     kind: None,
+                    export_format: Default::default(),
                     body: ObjectBody::Users {
                         view,
                         query: QueryState::Idle,

@@ -119,6 +119,8 @@ pub mod layout {
     pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
     pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
     pub const DIALOG_WIDTH: f32 = 420.0;
+    /// The export dialog's, wide enough for its three buttons in a row.
+    pub const EXPORT_CHOICE_DIALOG_WIDTH: f32 = 560.0;
     /// The least the Show Grants dialog can be dragged down to: wide enough
     /// for its title, filter and Close beside each other, tall enough for the
     /// head, a few rows and the legend.

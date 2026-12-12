@@ -1090,6 +1090,11 @@ impl Workspace {
             self.cancel_pending_run(cx);
             return;
         }
+        // The extension warning first: it is asked after the export question,
+        // so it is the one on top.
+        if self.cancel_extension_warning(cx) {
+            return;
+        }
         if self.cancel_pending_export(cx) {
             return;
         }
