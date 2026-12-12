@@ -1386,7 +1386,12 @@ impl Connection {
         update: bool,
     ) -> Result<(QueryResult, Vec<ProbedColumn>), DbError> {
         let mut result = QueryResult::default();
+        let mut rest = Vec::new();
         let mut probed = Vec::new();
+        let procedure = editable
+            && crate::sql::bare_words(self.engine, sql)
+                .and_then(|words| words.into_iter().next())
+                .is_some_and(|word| word.eq_ignore_ascii_case("CALL"));
         // How long the kept rows took, once there were as many as the limit.
         let mut filled = None;
         let mut past_limit = false;
@@ -1431,11 +1436,15 @@ impl Connection {
                     // Read first: draining the set moves the driver past its
                     // OK packet, after which the count reads as zero and the
                     // info as empty.
-                    let affected = set.affected_rows();
-                    result.rows_affected = match update {
-                        true => matched_count(affected, &set.info_str()),
-                        false => Some(affected),
-                    };
+                    // CALL's final OK packet completes the submission. Its
+                    // count does not belong to any of the result sets.
+                    if !procedure || result.columns.is_empty() {
+                        let affected = set.affected_rows();
+                        result.rows_affected = match update {
+                            true => matched_count(affected, &set.info_str()),
+                            false => Some(affected),
+                        };
+                    }
                     warned = set.warnings();
                     for row in &mut set {
                         row.map_err(|error| query_error(&error))?;
@@ -1443,11 +1452,12 @@ impl Connection {
                     continue;
                 }
 
-                // One selection can carry several statements, and the grid shows
-                // one result set, so each new description starts the kept set
-                // over and the last statement wins. The types came with the
-                // description, so the rows are shown by type from the first.
-                if let Some(feed) = fetch.feed {
+                // A CALL feeds its first set to the grid and holds the others
+                // for the result picker. Beginning the feed again would clear
+                // any first-set rows the grid had not taken yet.
+                let first = result.columns.is_empty();
+                let feed = fetch.feed.filter(|_| !procedure || first);
+                if let Some(feed) = feed {
                     feed.begin(columns.clone());
                 }
                 let mut rows = Vec::new();
@@ -1456,19 +1466,20 @@ impl Connection {
                 // `rows` to be counted.
                 let (mut returned, mut kept) = (0, 0);
                 let mut stopping = false;
+                let mut stopped = None;
                 filled = None;
                 for row in &mut set {
                     let row = match row {
                         Ok(row) => row,
                         Err(error) if stopping && interrupted(&error) => {
-                            result.stopped = Some(Stopped::AtLimit);
+                            stopped = Some(Stopped::AtLimit);
                             break;
                         }
                         Err(error) => return Err(query_error(&error)),
                     };
                     returned += 1;
                     if fetch.limit.is_some_and(|limit| kept >= limit) {
-                        if fetch.reads_only && !stopping && returned == kept + 1 {
+                        if fetch.reads_only && !procedure && !stopping && returned == kept + 1 {
                             stopping = self.stop_at_limit();
                         }
                         continue;
@@ -1476,7 +1487,7 @@ impl Connection {
                     kept += 1;
                     if fetch.limit == Some(kept) {
                         filled = Some(started.elapsed());
-                        if let Some(feed) = fetch.feed {
+                        if let Some(feed) = feed {
                             feed.fill();
                         }
                     }
@@ -1487,7 +1498,7 @@ impl Connection {
                     }
                     let cells = builder.finish()?;
                     bytes += cells.text_len();
-                    match fetch.feed {
+                    match feed {
                         Some(feed) => feed.push(cells),
                         None => rows.push(cells),
                     }
@@ -1496,16 +1507,25 @@ impl Connection {
                 // A query's count is the rows it returned, which is what
                 // Postgres reports for a select too. `affected_rows` is zero for
                 // one, and zero would read as a result set that came back empty.
-                result.rows_affected = Some(returned as u64);
-                // A stopped statement's count is only what had arrived.
-                result.capped_from =
-                    (result.stopped.is_none() && returned > kept).then_some(returned);
-                past_limit = returned > kept || result.stopped.is_some();
-                result.columns = columns;
-                result.rows = rows;
-                result.bytes = bytes;
-                probed = described;
-                if result.stopped.is_some() {
+                let set = QueryResult {
+                    columns,
+                    rows,
+                    bytes,
+                    rows_affected: Some(returned as u64),
+                    capped_from: (stopped.is_none() && returned > kept).then_some(returned),
+                    stopped,
+                    ..QueryResult::default()
+                };
+                past_limit = returned > kept || stopped.is_some();
+                if procedure && !first {
+                    rest.push(set);
+                } else {
+                    result = set;
+                    if !procedure {
+                        probed = described;
+                    }
+                }
+                if stopped.is_some() {
                     break;
                 }
             }
@@ -1531,6 +1551,10 @@ impl Connection {
         };
 
         submit()?;
+        for set in &mut rest {
+            set.elapsed = result.elapsed;
+        }
+        result.rest = rest;
         Ok((result, probed))
     }
 
@@ -5512,6 +5536,56 @@ ORDER BY 1, 2
         assert!(fed.columns[0].data_type.is_some());
     }
 
+    fn live_a_call_keeps_each_result_set_and_caps_its_rows_separately(engine: Engine) {
+        let connection = live(engine);
+        let drop = "DROP PROCEDURE IF EXISTS dbdelve_test_multiple_results";
+        connection.internal_query(drop).unwrap();
+        connection
+            .internal_query(
+                "CREATE PROCEDURE dbdelve_test_multiple_results() BEGIN
+                    SELECT 1 AS first_item UNION ALL SELECT 2 ORDER BY first_item;
+                    SELECT 'next' AS second_value, 3 AS n UNION ALL SELECT 'later', 4 ORDER BY n;
+                    SELECT 5 AS empty_value FROM DUAL WHERE FALSE;
+                END",
+            )
+            .unwrap();
+
+        let feed = crate::db::Feed::default();
+        let result = connection.query(
+            "/* keep the comment */ call dbdelve_test_multiple_results()",
+            Fetch {
+                limit: Some(1),
+                feed: Some(&feed),
+                ..Fetch::default()
+            },
+        );
+        connection.internal_query(drop).unwrap();
+        let result = result.unwrap();
+        let fed = feed.take();
+
+        assert_eq!(names(&result), ["first_item"]);
+        assert_eq!(result.rows_affected, Some(2));
+        assert_eq!(result.capped_from, Some(2));
+        assert!(result.rows.is_empty());
+        assert_eq!(fed.set, 1);
+        assert_eq!(fed.columns, result.columns);
+        assert_eq!(fed.rows, vec![vec![Some("1".into())]]);
+
+        let [second, empty] = result.rest.as_slice() else {
+            panic!("expected two more result sets");
+        };
+        assert_eq!(names(second), ["second_value", "n"]);
+        assert_eq!(
+            second.rows,
+            vec![vec![Some("next".into()), Some("3".into())]]
+        );
+        assert_eq!(second.capped_from, Some(2));
+        assert_eq!(names(empty), ["empty_value"]);
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.rows_affected, Some(0));
+        assert_eq!(empty.capped_from, None);
+    }
+
     fn live_a_read_past_the_limit_is_stopped_rather_than_drained(engine: Engine) {
         let connection = live(engine);
         let started = Instant::now();
@@ -6410,6 +6484,7 @@ ORDER BY 1, 2
         live_a_cancel_stops_every_read_run_at_once,
         live_a_row_limit_keeps_the_first_rows_and_counts_the_rest,
         live_a_fed_query_hands_its_typed_rows_to_the_feed,
+        live_a_call_keeps_each_result_set_and_caps_its_rows_separately,
         live_a_read_past_the_limit_is_stopped_rather_than_drained,
         live_a_read_inside_the_users_transaction_is_stopped_and_the_transaction_kept,
         live_a_killed_session_is_lost_and_a_failed_statement_is_not,

@@ -32,8 +32,8 @@ use crate::{
     Workspace, completion,
     db::{
         CancelToken, Catalog, Connection, ConnectionConfig, Databases, DbError, Engine,
-        ExplainMode, Include, Levels, QueryResult, Relation, RelationKind, Routine, Row, Shown,
-        Structure, Syntax, Target,
+        ExplainMode, Include, Levels, Relation, RelationKind, Routine, Row, Shown, Structure,
+        Syntax, Target,
     },
     explain::{self, Plan},
     explorer::{
@@ -3636,14 +3636,9 @@ pub(crate) struct Queue<G = Entity<TableState<ResultGrid>>> {
     /// Without this an ordinary Run, a header sort or a grid edit on such a
     /// tab would land in `done` as another of the queue's statements.
     pub(crate) awaiting: bool,
-    /// One empty grid per statement still to run, built when the run started.
-    ///
-    /// Every statement needs its own, or the result stored in `done` is
-    /// overwritten by the statement after it -- and the completion that lands
-    /// a result runs on the executor, where there is no `Window` to build one
-    /// with. ponytail: the whole queue's grids are allocated up front, which
-    /// is the same count they reach anyway; take a window into
-    /// `execute_unchecked` if one ever needs to be built later than this.
+    /// One empty grid per later statement in a sequential queue. Extra sets
+    /// get their own grids when the submission lands, so they cannot use up
+    /// the grids reserved for statements that have yet to run.
     pub(crate) spare: Vec<G>,
 }
 
@@ -3729,56 +3724,13 @@ impl<G: Clone> Queue<G> {
             .position(|finished| finished.start == start)
     }
 
-    /// A submission's result sets after its first, put into `done` at `at` as
-    /// results of their own, with the grids they will be shown in, and how
-    /// many there was no grid for. A result being read past `at` stays the
-    /// one on screen.
-    ///
-    /// The grids are the ones the run reserved, because the completion that
-    /// lands them has no `Window` to build another with.
-    ///
-    /// ponytail: the reservation is one per statement in the batch, which is
-    /// an upper bound for an ordinary batch and not for a procedure, a loop or
-    /// a trigger; a set past the last spare is dropped and said so rather than
-    /// shown. Take a window into `execute_unchecked` if a set has to be able
-    /// to arrive unreserved.
-    pub(crate) fn land_sets(
-        &mut self,
-        at: usize,
-        start: usize,
-        rest: Vec<QueryResult>,
-    ) -> (Vec<(G, QueryResult)>, usize) {
-        let mut extra = Vec::new();
-        let mut dropped = 0;
-        for (offset, set) in rest.into_iter().enumerate() {
-            let Some(grid) = self.spare.pop() else {
-                dropped += 1;
-                continue;
-            };
-            self.done.insert(
-                at + extra.len(),
-                Finished {
-                    // A set after the first has no statement of its own to be
-                    // named after: one batch produced them all, and the chip
-                    // says which of its results this is.
-                    sql: format!("Result {}", offset + 2),
-                    start,
-                    state: QueryState::Complete {
-                        rows: set.total_rows(),
-                        bytes: set.bytes,
-                        elapsed: set.elapsed,
-                        rows_affected: set.rows_affected,
-                        messages: Vec::new(),
-                    },
-                    grid: grid.clone(),
-                },
-            );
-            extra.push((grid, set));
-        }
+    /// Insert the submission's later sets beside its first. Keep the result
+    /// being read on screen even if some sets land ahead of it.
+    pub(crate) fn land_sets(&mut self, at: usize, rest: Vec<Finished<G>>) {
         if self.showing >= at {
-            self.showing += extra.len();
+            self.showing += rest.len();
         }
-        (extra, dropped)
+        self.done.splice(at..at, rest);
     }
 }
 
@@ -6251,8 +6203,13 @@ mod tests {
         // The batch at 0 finishes last of the three and answers with three
         // sets: the two after its first go right behind it.
         let at = queue.lane(0).unwrap();
-        let (extra, dropped) = queue.land_sets(at + 1, 0, vec![QueryResult::default(); 2]);
-        assert_eq!((extra.len(), dropped), (2, 0));
+        let later = |number, grid| Finished {
+            sql: format!("Result {number}"),
+            start: 0,
+            state: complete.clone(),
+            grid,
+        };
+        queue.land_sets(at + 1, vec![later(2, 102), later(3, 103)]);
         let labels: Vec<_> = queue.done.iter().map(|f| f.sql.as_str()).collect();
         assert_eq!(
             labels,
@@ -6273,9 +6230,8 @@ mod tests {
         assert_eq!(queue.lane(90), Some(5));
         // And the result being read is still the one on screen.
         assert_eq!(queue.done[queue.showing].sql, "SELECT 30");
-        // A set past the last reserved grid is counted, not shown.
-        let (extra, dropped) = queue.land_sets(5, 60, vec![QueryResult::default(); 1]);
-        assert_eq!((extra.len(), dropped), (0, 1));
+        // Additional sets must leave the next statements their own grids.
+        assert_eq!(queue.spare, [100, 101]);
     }
 
     #[test]
@@ -6308,7 +6264,7 @@ mod tests {
             spare: vec![13],
         };
         // A batch's later sets carry none: the batch's are on its first.
-        queue.land_sets(1, 0, vec![QueryResult::default()]);
+        queue.land_sets(1, vec![entry("Result 2", 0, said(&[]), 14)]);
         assert!(queue.done[1].state.messages().is_empty());
 
         let slot = said(&["done", "twice"]);
