@@ -33,8 +33,6 @@ sudo xcode-select -s /Applications/Xcode.app
 xcodebuild -downloadComponent MetalToolchain
 ```
 
-Without it the build stops at `xcrun: error: unable to find utility "metal"`.
-
 Build and run:
 
 ```sh
