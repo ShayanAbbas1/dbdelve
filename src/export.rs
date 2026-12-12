@@ -1026,6 +1026,7 @@ mod tests {
             data_type: data_type.into(),
             nullable: true,
             default: Some(default.into()),
+            comment: None,
         }
     }
 

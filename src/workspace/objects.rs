@@ -3247,6 +3247,7 @@ mod tests {
             data_type: "text".to_string(),
             nullable,
             default: default.map(str::to_string),
+            comment: None,
         }
     }
 

@@ -3806,6 +3806,9 @@ pub struct ColumnDefinition {
     pub data_type: String,
     pub nullable: bool,
     pub default: Option<String>,
+    /// As the server stores it; `None` where there is none or the engine keeps
+    /// none, never an empty string.
+    pub comment: Option<String>,
 }
 
 /// A constraint, as the name plus the server's own rendering of it. Postgres
@@ -4970,6 +4973,9 @@ pub(super) fn assemble_structure(
                 value => return Err(unexpected_catalog_value("nullability", value)),
             },
             default: (!default.is_empty()).then(|| default.to_string()),
+            // Optional, so an engine whose catalog keeps no comment need not
+            // invent the column.
+            comment: optional_cell(&columns, row, "column_comment").map(str::to_string),
         });
     }
 
@@ -7876,12 +7882,24 @@ mod tests {
     }
 
     #[test]
-    fn structure_reads_nullability_and_treats_a_blank_default_as_absent() {
+    fn structure_reads_nullability_and_treats_a_blank_default_or_comment_as_absent() {
         let columns = result(
-            &["column_name", "data_type", "nullable", "column_default"],
             &[
-                &[Some("id"), Some("bigint"), Some("no"), Some("nextval('s')")],
-                &[Some("label"), Some("text"), Some("yes"), Some("")],
+                "column_name",
+                "data_type",
+                "nullable",
+                "column_default",
+                "column_comment",
+            ],
+            &[
+                &[
+                    Some("id"),
+                    Some("bigint"),
+                    Some("no"),
+                    Some("nextval('s')"),
+                    Some("Surrogate key"),
+                ],
+                &[Some("label"), Some("text"), Some("yes"), Some(""), Some("")],
             ],
         );
         let indexes = result(
@@ -7924,12 +7942,14 @@ mod tests {
                     data_type: "bigint".into(),
                     nullable: false,
                     default: Some("nextval('s')".into()),
+                    comment: Some("Surrogate key".into()),
                 },
                 ColumnDefinition {
                     name: "label".into(),
                     data_type: "text".into(),
                     nullable: true,
                     default: None,
+                    comment: None,
                 },
             ]
         );
@@ -8008,6 +8028,7 @@ mod tests {
                     data_type: "int".into(),
                     nullable: false,
                     default: None,
+                    comment: None,
                 })
                 .to_vec(),
             indexes: Vec::new(),
@@ -8211,6 +8232,7 @@ mod tests {
                 data_type: data_type.into(),
                 nullable,
                 default: default.map(str::to_string),
+                comment: None,
             };
         let named = |name: &str, definition: &str| NamedDefinition {
             name: name.into(),

@@ -941,6 +941,7 @@ fn structure_from(wire: WireStructure) -> Structure {
                 data_type: column.data_type,
                 nullable: column.nullable,
                 default: column.default,
+                comment: None,
             })
             .collect(),
         indexes: wire

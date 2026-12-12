@@ -274,6 +274,7 @@ fn bars_fold_per_engine() {
                 data_type: data_type.to_owned(),
                 nullable: true,
                 default: None,
+                comment: None,
             })
             .to_vec();
         let raw_text = match engine {

@@ -158,7 +158,8 @@ SELECT
         default_kind = '', '',
         default_kind = 'DEFAULT', default_expression,
         trim(concat(default_kind, ' ', default_expression))
-    ) AS column_default
+    ) AS column_default,
+    comment AS column_comment
 FROM system.columns
 WHERE database = {schema} AND table = {relation}
 ORDER BY position";
@@ -5179,6 +5180,32 @@ mod live {
             .unwrap();
         ran(&connection, "DROP TABLE dbdelve_dev.fix2_keys");
         assert_eq!(structure.row_key(), ["user id", "we`ird"]);
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = live();
+        ran(
+            &connection,
+            "CREATE OR REPLACE TABLE dbdelve_dev.dbdelve_test_comments \
+             (id UInt64 COMMENT 'The row''s key', note String) ENGINE = Memory",
+        );
+        let structure = live_any(live_config()).structure("dbdelve_dev", "dbdelve_test_comments");
+        ran(&connection, "DROP TABLE dbdelve_dev.dbdelve_test_comments");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
     }
 
     #[test]

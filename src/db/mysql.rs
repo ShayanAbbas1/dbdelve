@@ -276,7 +276,8 @@ SELECT COLUMN_NAME AS column_name,
            WHEN EXTRA LIKE '%auto_increment%' THEN 'AUTO_INCREMENT'
            {generated}
            ELSE COALESCE(COLUMN_DEFAULT, '')
-       END AS column_default
+       END AS column_default,
+       COALESCE(COLUMN_COMMENT, '') AS column_comment
 FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = {schema}
   AND TABLE_NAME = {relation}
@@ -5235,6 +5236,7 @@ ORDER BY 1, 2
                 // supplies this one, and saying otherwise would tell the user they
                 // have to.
                 default: Some("AUTO_INCREMENT".into()),
+                comment: None,
             })
         );
         assert!(
@@ -5453,6 +5455,35 @@ ORDER BY 1, 2
             .expect("structure should load");
 
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none(engine: Engine) {
+        let connection = live(engine);
+        for statement in [
+            "DROP TABLE IF EXISTS dbdelve_test_comments",
+            "CREATE TABLE dbdelve_test_comments (id bigint COMMENT 'The row''s key', note text)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture table should be created");
+        }
+        let structure = connection.structure("dbdelve_dev", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
     }
 
     fn live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form(engine: Engine) {
@@ -6431,6 +6462,7 @@ ORDER BY 1, 2
         live_the_selected_database_is_listed_even_when_the_server_owns_it,
         live_an_empty_database_is_listed,
         live_structure_round_trip,
+        live_a_column_comment_reads_back_and_an_uncommented_column_has_none,
         live_a_single_table_select_is_editable_by_its_primary_key,
         live_an_aliased_or_computed_column_reports_what_the_table_calls_it,
         live_a_join_an_aggregate_or_a_missing_key_is_not_editable,

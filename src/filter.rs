@@ -1250,6 +1250,7 @@ mod tests {
             data_type: data_type.into(),
             nullable: true,
             default: None,
+            comment: None,
         });
         let sql = |column: &str, operator, value: &str| {
             bar_predicate(
