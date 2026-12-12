@@ -2563,6 +2563,11 @@ impl Workspace {
             {
                 query.last_query = None;
             }
+            // New rows open as a table. A JSON view carried over would have
+            // nothing to show while they run, and flip over once they land.
+            if let Some(Some(json)) = profile.session.json_results_mut(tab) {
+                json.visible = false;
+            }
             results.update(cx, |table, cx| {
                 *table.delegate_mut() = ResultGrid::empty();
                 // Rows dropped from the gutter's multi-row selection too, for

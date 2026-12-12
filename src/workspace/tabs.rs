@@ -237,7 +237,7 @@ impl Workspace {
         if show && !session.can_show_json_results(cx) {
             return;
         }
-        let Some(json) = session.json_results_mut() else {
+        let Some(json) = session.json_results_mut(session.active) else {
             return;
         };
         if show {

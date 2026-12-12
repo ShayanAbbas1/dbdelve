@@ -269,7 +269,7 @@ impl Workspace {
         // be left focused on nothing, with no path for the chord back.
         if let Some(session) = self.profile_mut().map(|profile| &mut profile.session) {
             session.reveal_results(session.active);
-            if let Some(Some(json)) = session.json_results_mut() {
+            if let Some(Some(json)) = session.json_results_mut(session.active) {
                 json.visible = false;
             }
         }
