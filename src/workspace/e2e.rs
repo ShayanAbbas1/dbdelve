@@ -20861,6 +20861,8 @@ fn front_file(
 fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_it(
     cx: &mut TestAppContext,
 ) {
+    // Left alone, CI's live job puts a connection from `PG*` among these.
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         let shop =
@@ -20931,6 +20933,8 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
 /// the profile the first made rather than making another.
 #[gpui::test]
 fn two_drops_of_one_new_file_at_once_make_one_profile(cx: &mut TestAppContext) {
+    // Left alone, CI's live job puts a connection from `PG*` among these.
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         let shop =
