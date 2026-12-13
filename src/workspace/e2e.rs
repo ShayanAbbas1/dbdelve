@@ -36230,14 +36230,7 @@ fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut Tes
 fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
     // The export has to run beside the test to be cancelled part way, rather
     // than as one blocking task that holds the test's own thread to its end.
-    struct Threaded;
-    impl Drop for Threaded {
-        fn drop(&mut self) {
-            THREADED_BLOCKING.set(false);
-        }
-    }
-    THREADED_BLOCKING.set(true);
-    let _threaded = Threaded;
+    let _threaded = ThreadedBlocking::new();
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         // A directory of its own, so whatever the writer staged beside the
