@@ -416,6 +416,22 @@ pub(crate) struct KeyTreeState {
 }
 
 impl KeyTreeState {
+    /// Where the ring is: the tree's own once it has been reached, else the
+    /// key on `grid_row`, the row the grid shows. One answer for drawing it
+    /// and for every key that moves or acts on it, so they cannot disagree.
+    pub(crate) fn ring(&self, grid_row: Option<usize>) -> Option<usize> {
+        self.cursor.or_else(|| {
+            let row = grid_row?;
+            let tree = self.tree.as_ref()?;
+            self.visible.iter().position(|visible| {
+                matches!(
+                    tree.node(visible.node_index),
+                    Some(KeyNode::Key { row_index, .. }) if *row_index == row
+                )
+            })
+        })
+    }
+
     pub(crate) fn new(delimiter: String) -> Self {
         Self {
             enabled: false,
@@ -792,6 +808,21 @@ mod tests {
                 },
             )
             .collect()
+    }
+
+    #[test]
+    fn ring_is_the_cursor_else_the_grid_rows_key() {
+        let mut state = KeyTreeState::new(DEFAULT_DELIMITER.to_string());
+        state.sync(1, || vec![(0, "one", None), (1, "two", None)]);
+        let at = state.ring(Some(1)).expect("row 1 is a visible key");
+        let tree = state.tree.clone().expect("synced");
+        assert!(matches!(
+            tree.node(state.visible[at].node_index),
+            Some(KeyNode::Key { row_index: 1, .. })
+        ));
+        assert_eq!(state.ring(None), None);
+        state.cursor = Some(0);
+        assert_eq!(state.ring(Some(1)), Some(0));
     }
 
     #[test]

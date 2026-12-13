@@ -1995,15 +1995,7 @@ impl Workspace {
         let len = key_tree.visible.len();
         // Where the ring is: the tree's own, else the key the grid shows, so a
         // first arrow press starts from what a click left selected.
-        let current = key_tree.cursor.or_else(|| {
-            let row = grid.selected_row()?;
-            key_tree.visible.iter().position(|visible| {
-                matches!(
-                    key_tree.tree.as_ref().and_then(|tree| tree.node(visible.node_index)),
-                    Some(crate::key_tree::KeyNode::Key { row_index, .. }) if *row_index == row
-                )
-            })
-        });
+        let current = key_tree.ring(grid.current_row());
         let next = match current {
             Some(at) => (at as isize + delta).clamp(0, len as isize - 1) as usize,
             // No ring yet: the top for a step down, the bottom for a step up.
@@ -2066,18 +2058,7 @@ impl Workspace {
             if grid.rows_id() != rows_id {
                 return;
             }
-            let at = key_tree.cursor.or_else(|| {
-                let row = grid.selected_row()?;
-                key_tree.visible.iter().position(|visible| {
-                    matches!(
-                        key_tree
-                            .tree
-                            .as_ref()
-                            .and_then(|tree| tree.node(visible.node_index)),
-                        Some(crate::key_tree::KeyNode::Key { row_index, .. }) if *row_index == row
-                    )
-                })
-            });
+            let at = key_tree.ring(grid.current_row());
             let Some(visible) = at.and_then(|at| key_tree.visible.get(at)).copied() else {
                 return;
             };

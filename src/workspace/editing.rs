@@ -193,7 +193,7 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
-        if !profile.session.may_stage_into(tab) {
+        if !profile.session.may_stage_into(tab) || profile.session.shows_key_tree(tab) {
             return;
         }
         if profile.session.running(tab) {
@@ -956,7 +956,9 @@ impl Workspace {
         // A batch already on screen was generated from the pending set as it
         // stood. Another edit behind the modal would leave the statement the
         // user is reading describing something other than what the grid holds.
-        if !profile.session.may_stage_into(profile.session.active) {
+        if !profile.session.may_stage_into(profile.session.active)
+            || profile.session.shows_key_tree(profile.session.active)
+        {
             return;
         }
         let Some(results) = profile.session.active_results().cloned() else {
@@ -1072,6 +1074,12 @@ impl Workspace {
 
     /// The grid's own gestures stage on the active cell.
     fn stage_value(&mut self, value: NewValue, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.shows_key_tree(profile.session.active))
+        {
+            return;
+        }
         let Some(cell) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
@@ -1722,7 +1730,7 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
-        if !profile.session.may_stage_into(tab) {
+        if !profile.session.may_stage_into(tab) || profile.session.shows_key_tree(tab) {
             return;
         }
         if !self.confirm_stale(StaleResume::Delete, cx) {

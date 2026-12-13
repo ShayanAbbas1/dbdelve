@@ -941,8 +941,10 @@ fn render_object(
     };
 
     let tab_id = tab.id;
-    let takes_inserts = tab.takes_inserts(target);
     let key_tree_enabled = engine.groups_keys_as_tree() && key_tree.enabled;
+    // The tree draws only fetched keys, so a row added under it would be one
+    // nobody can see.
+    let takes_inserts = tab.takes_inserts(target) && !key_tree_enabled;
     let key_tree_controls = engine
         .groups_keys_as_tree()
         .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
@@ -4275,9 +4277,7 @@ fn render_key_tree(
                     let ttl_col = grid.column_named("ttl");
                     // The ring is the tree's own once it has been reached;
                     // before that, the key the grid shows says where it is.
-                    let selected_row = grid
-                        .selected_row()
-                        .or_else(|| grid.active().map(|(row, _)| row));
+                    let selected_row = grid.current_row();
                     range
                         .map(|ix| {
                             let row = visible[ix];

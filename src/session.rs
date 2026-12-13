@@ -2041,6 +2041,19 @@ impl Session {
             )
     }
 
+    /// Tree mode draws the key list in place of the grid, which stays mounted
+    /// for its focus: a gesture aimed at the grid would land on a cell nobody
+    /// sees. The row panel stays drawn beside the tree, so it still edits.
+    pub(crate) fn shows_key_tree(&self, tab: Tab) -> bool {
+        let Tab::Object(id) = tab else {
+            return false;
+        };
+        self.objects.iter().any(|object| {
+            object.id == id
+                && matches!(&object.body, ObjectBody::Relation { key_tree, .. } if key_tree.enabled)
+        })
+    }
+
     pub(crate) fn review_slot(&self, from: Tab, replaces_own: bool) -> ReviewSlot {
         ReviewSlot::for_review_from(self.apply_review.as_ref(), from, replaces_own, |tab| {
             self.is_open(tab)
