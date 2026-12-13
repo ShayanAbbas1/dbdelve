@@ -601,6 +601,7 @@ impl Workspace {
                     schema: String::new(),
                     name: crate::sidebar::USERS_AND_ROLES.to_string(),
                     kind: None,
+                    export_format: Default::default(),
                     body: ObjectBody::Users {
                         view,
                         query: QueryState::Idle,
@@ -756,7 +757,7 @@ impl Workspace {
             connected,
             &profile.databases.names,
         );
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        views::copy_to_clipboard(ClipboardItem::new_string(text), cx);
     }
 
     /// Whether `id`'s roles are edited here, not only listed.

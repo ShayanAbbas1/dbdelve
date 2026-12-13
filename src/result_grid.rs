@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
@@ -19,7 +20,7 @@ use gpui_component::{
 use crate::{
     ShowReferences, Workspace,
     db::{self, EditTarget, QueryResult},
-    export::{self, RowsAs},
+    export::{self, ExportFormat, FixedCopy},
     icons::icon,
     sql::{Mode, SortKey},
     store::{GRID_ROW_CAP, StoredGrid, captured_at},
@@ -33,20 +34,9 @@ use crate::{
 
 pub use crate::export::COPIED_ROWS_TEXT_LIMIT;
 
-/// `text` for the clipboard, with `result`'s rows beside it for a paste back
-/// into DBDelve ([`export::CopiedRows`]).
-pub fn copied_rows(text: String, result: &QueryResult) -> ClipboardItem {
-    copied_row_slice(
-        text,
-        true,
-        &result.columns,
-        &result.rows,
-        &result.cell_types,
-    )
-}
-
-/// [`copied_rows`] over rows that are not a result of their own, under a
-/// `text` that may not start with a header.
+/// `text` for the clipboard, with `rows` beside it for a paste back into
+/// DBDelve ([`export::CopiedRows`]), under a `text` that may not start with a
+/// header.
 pub fn copied_row_slice(
     text: String,
     header: bool,
@@ -375,12 +365,21 @@ fn fitted_width(header: f32, value: f32, cap: f32, floor: f32) -> f32 {
         .max(floor)
 }
 
+/// What a copy takes from the grid, picked when the copy is asked for. A
+/// copy that waits for its table's fills renders this, and not whatever is
+/// selected by the time the fills are known.
+pub enum Picked {
+    Rows(Box<QueryResult>),
+    /// The active cell's value, as Copy Cell copies it.
+    Value(String),
+}
+
 pub struct ResultGrid {
     /// Which rows sit at which index: new with every grid and every reorder,
     /// so whatever holds a row by its index can tell it now names another.
     rows_id: u64,
-    /// Bumped whenever [`Self::replace_row`] swaps a row's cells in place,
-    /// which leaves `rows_id` as it was.
+    /// Bumped when fetched values or their types change in place, which leaves
+    /// `rows_id` as it was.
     replaced: u64,
     columns: Vec<Column>,
     /// Per column, how it came by its width.
@@ -410,7 +409,10 @@ pub struct ResultGrid {
     view: Vec<usize>,
     /// How many leading entries of `view` are pinned to the left edge.
     pinned: usize,
-    result: QueryResult,
+    /// Shared with the JSON view's background writers, which read it as it
+    /// was when they were asked; a change here copies it first while one of
+    /// them still holds it.
+    result: Arc<QueryResult>,
     /// Per column, read for every visible cell on every frame, and
     /// `db::is_numeric_type` lowercases the type name to answer.
     numeric: Vec<bool>,
@@ -562,6 +564,11 @@ pub struct ResultGrid {
     /// the ring moves: the ring is then on what the user took out, and a copy
     /// or a row action takes nothing rather than it.
     emptied: bool,
+    /// What the server fills itself of the table behind the rows: its
+    /// computed columns and its numbered ones, by their real names. Read once
+    /// by the workspace, on a session of its own, before a copy as INSERTs,
+    /// which leaves them out as a file export does. `None` until then.
+    table_fills: Option<(Vec<String>, Vec<String>)>,
     /// A row the pointer has just selected itself. Telling the library about
     /// it echoes back as `TableEvent::SelectRow`, which must not collapse the
     /// range or toggle the click just made the way a keyboard move does.
@@ -776,7 +783,7 @@ impl ResultGrid {
             sort: Vec::new(),
             sortable: false,
             fetched: Vec::new(),
-            result,
+            result: Arc::new(result),
             numeric,
             active: None,
             laid_out_width: Pixels::ZERO,
@@ -811,6 +818,7 @@ impl ResultGrid {
             cell_anchor: None,
             column_anchor: None,
             emptied: false,
+            table_fills: None,
             pointer_row: None,
             selected_row: None,
             reference_anchor: None,
@@ -901,6 +909,8 @@ impl ResultGrid {
                     })
                     .collect(),
                 rows: stored.rows.clone(),
+                empty_document_rows: stored.empty_document_rows,
+                ambiguous_json: stored.ambiguous_json,
                 capped_from: (stored.total_rows > stored.rows.len()).then_some(stored.total_rows),
                 stopped: stored.stopped,
                 // All or none: a snapshot naming a type this build does not
@@ -916,7 +926,6 @@ impl ResultGrid {
             },
             mode,
         );
-
         // The headers say what the rows are ordered by. `sortable` stays false:
         // whether a header click can do anything is a fact about the statement,
         // and a snapshot is not a statement -- the next run settles it.
@@ -975,7 +984,8 @@ impl ResultGrid {
     /// ([`db::unrendered`]).
     pub fn set_column_types(&mut self, columns: Vec<db::Column>) {
         self.numeric = numeric_columns(self.engine, &columns);
-        self.result.columns = columns;
+        Arc::make_mut(&mut self.result).columns = columns;
+        self.replaced += 1;
         self.refit_from_the_top();
     }
 
@@ -986,7 +996,7 @@ impl ResultGrid {
     pub fn apply_rendered(&mut self, mut rendered: Vec<(usize, usize, String, String)>) {
         rendered.sort_by_key(|(row, ..)| *row);
         for cells in rendered.chunk_by(|a, b| a.0 == b.0) {
-            let Some(row) = self.result.rows.get_mut(cells[0].0) else {
+            let Some(row) = self.result.rows.get(cells[0].0) else {
                 continue;
             };
             let edits: Vec<_> = cells
@@ -995,7 +1005,8 @@ impl ResultGrid {
                 .map(|(_, column, _, now)| (*column, Some(now.as_str())))
                 .collect();
             if !edits.is_empty() {
-                row.replace(&edits);
+                Arc::make_mut(&mut self.result).rows[cells[0].0].replace(&edits);
+                self.replaced += 1;
             }
         }
         self.refit_from_the_top();
@@ -1010,7 +1021,7 @@ impl ResultGrid {
     }
 
     pub fn append_rows(&mut self, rows: Vec<db::Row>) {
-        self.result.rows.extend(rows);
+        Arc::make_mut(&mut self.result).rows.extend(rows);
         self.ring_onto_picked_column();
         if self.fitted_rows < FITTED_ROWS {
             self.refit();
@@ -1019,7 +1030,7 @@ impl ResultGrid {
 
     /// The rows streamed in, for the finished result to be built around.
     pub fn take_rows(&mut self) -> Vec<db::Row> {
-        std::mem::take(&mut self.result.rows)
+        std::mem::take(&mut Arc::make_mut(&mut self.result).rows)
     }
 
     /// Whether an edit here has to be confirmed against stale rows first.
@@ -1046,6 +1057,8 @@ impl ResultGrid {
     pub fn stored(&self) -> StoredGrid {
         let view = self.column_view();
         StoredGrid {
+            empty_document_rows: self.result.empty_document_rows,
+            ambiguous_json: self.result.ambiguous_json,
             columns: self
                 .result
                 .columns
@@ -1088,6 +1101,8 @@ impl ResultGrid {
                 .collect(),
             active: self.active,
             last_query: None,
+            queued_slot: None,
+            batch_save: None,
             limit: None,
             filter: String::new(),
             // A snapshot that is written back unchanged keeps its own age: it
@@ -2234,11 +2249,30 @@ impl ResultGrid {
     /// Whether the row has no such field at all: a document store's absent
     /// field, which paints as nothing rather than as a NULL it does not hold.
     fn missing(&self, row_ix: usize, col_ix: usize) -> bool {
-        self.result
-            .cell_types
-            .get(row_ix)
-            .and_then(|types| types.get(col_ix))
-            == Some(&db::MISSING)
+        self.result.missing(row_ix, col_ix)
+    }
+
+    pub(crate) fn has_json_rows(&self) -> bool {
+        self.result.has_grid()
+    }
+
+    pub(crate) fn json_copy_warning(&self) -> Option<&'static str> {
+        self.engine.json_copy_warning(&self.result)
+    }
+
+    /// The fetched rows in the grid's current order, including hidden columns.
+    #[cfg(test)]
+    pub(crate) fn json_rows(&self) -> String {
+        self.json_snapshot().all_while(|| true).unwrap()
+    }
+
+    /// The fetched rows the JSON view writes, shared rather than copied so
+    /// the writing can happen off the main thread at no cost to the frame.
+    pub(crate) fn json_snapshot(&self) -> JsonRows {
+        JsonRows {
+            engine: self.engine,
+            result: Arc::clone(&self.result),
+        }
     }
 
     /// Every column of one row, named, typed where the type is known, and
@@ -2399,6 +2433,10 @@ impl ResultGrid {
         self.rows_id
     }
 
+    pub(crate) fn fetched_revision(&self) -> (u64, u64) {
+        (self.rows_id, self.replaced)
+    }
+
     pub fn sort_in_memory(&mut self, keys: Vec<(usize, bool)>) {
         let order = self.client_order(&keys);
         let mut moved_to = vec![0; order.len()];
@@ -2406,10 +2444,11 @@ impl ResultGrid {
             moved_to[from] = to;
         }
         self.fetched = order.iter().map(|&row| self.fetched_at(row)).collect();
-        reorder(&mut self.result.rows, &order);
+        let result = Arc::make_mut(&mut self.result);
+        reorder(&mut result.rows, &order);
         // All or none, as a snapshot restores them.
-        if self.result.cell_types.len() == order.len() {
-            reorder(&mut self.result.cell_types, &order);
+        if result.cell_types.len() == order.len() {
+            reorder(&mut result.cell_types, &order);
         }
         // Only a fetched row moves: an added row is past `moved_to`, and
         // stays where it was added.
@@ -2439,6 +2478,177 @@ impl ResultGrid {
         // A sort in memory asks nothing of the statement, so every header
         // takes a click.
         self.sortable = true;
+    }
+}
+
+/// A grid's fetched rows as the JSON view writes them, as they were when it
+/// was asked: rendered text and type tags, nothing that needs the grid or the
+/// main thread.
+pub(crate) struct JsonRows {
+    engine: db::Engine,
+    result: Arc<QueryResult>,
+}
+
+/// The leading whole rows of a result as a JSON array, and how many of how
+/// many that is.
+pub(crate) struct JsonPreview {
+    pub(crate) text: String,
+    pub(crate) shown: usize,
+    pub(crate) total: usize,
+}
+
+/// ponytail: the JSON view's editor lays out and highlights everything it
+/// holds on the main thread, so it is given at most this much of a result, in
+/// whole rows. Copy JSON writes all of it. Raise this if reading past it in
+/// the editor is ever worth a frame.
+pub(crate) const JSON_PREVIEW_BYTES: usize = 1 << 20;
+
+impl JsonRows {
+    fn columns(&self) -> Vec<(String, db::JsonType<'_>)> {
+        let columns = &self.result.columns;
+        export::json_keys(columns)
+            .into_iter()
+            .zip(
+                columns
+                    .iter()
+                    .map(|column| self.engine.json_type(column.data_type.as_deref())),
+            )
+            .collect()
+    }
+
+    /// Every row held, as one pretty-printed array.
+    pub(crate) fn all_while(&self, current: impl Fn() -> bool) -> Option<String> {
+        use serde::{Serializer, ser::SerializeSeq};
+
+        let columns = self.columns();
+        let mut json = Vec::new();
+        let mut serializer = serde_json::Serializer::pretty(&mut json);
+        let mut array = serializer
+            .serialize_seq(Some(self.result.rows.len()))
+            .unwrap();
+        for row in 0..self.result.rows.len() {
+            // A superseded copy can release its buffer and grid before the whole result is written.
+            if row.is_multiple_of(256) && !current() {
+                return None;
+            }
+            array
+                .serialize_element(&JsonRow {
+                    rows: self,
+                    columns: &columns,
+                    row,
+                })
+                .expect("writing to memory never fails");
+        }
+        array.end().expect("writing to memory never fails");
+        Some(String::from_utf8(json).expect("JSON is UTF-8"))
+    }
+
+    /// The leading rows that fit in `budget` bytes once written, each whole
+    /// and spelled as in [`JsonRows::all_while`], and the array closed after them.
+    /// `[]` when not even the first row fits.
+    ///
+    /// However many rows the result holds, this reads at most a fifth of
+    /// `budget` of them: even a row of nothing but absent fields is written
+    /// as the five bytes `\n  {}`.
+    pub(crate) fn preview(&self, budget: usize) -> JsonPreview {
+        let columns = self.columns();
+        let mut text = String::from("[");
+        let mut shown = 0;
+        for (row, held) in self.result.rows.iter().enumerate() {
+            let comma = usize::from(shown > 0);
+            // Room left for this row once its comma and the closing `\n]` are
+            // counted.
+            let Some(room) = budget.checked_sub(text.len() + comma + 2) else {
+                break;
+            };
+            // Written out, a value takes the bytes of its text or more, so a
+            // row whose text alone is over is refused before it is written. At
+            // worst a document spaced more loosely than it prints shows one
+            // row fewer than would have fit.
+            if held.text_len() > room {
+                break;
+            }
+            // Written as a one-row array, its row is indented as it is inside
+            // the whole one; the brackets either side are the three extra bytes.
+            let mut one = Bounded {
+                bytes: Vec::new(),
+                limit: room + 3,
+            };
+            let written = serde::Serializer::collect_seq(
+                &mut serde_json::Serializer::pretty(&mut one),
+                [JsonRow {
+                    rows: self,
+                    columns: &columns,
+                    row,
+                }],
+            );
+            if written.is_err() {
+                break;
+            }
+            if comma == 1 {
+                text.push(',');
+            }
+            let one = std::str::from_utf8(&one.bytes).expect("JSON is UTF-8");
+            text.push_str(&one[1..one.len() - 2]);
+            shown += 1;
+        }
+        text.push_str(if shown > 0 { "\n]" } else { "]" });
+        JsonPreview {
+            text,
+            shown,
+            total: self.result.rows.len(),
+        }
+    }
+}
+
+/// Memory that refuses to grow past `limit`, so a row too large to preview
+/// stops being written as soon as it is known not to fit.
+struct Bounded {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() + bytes.len() > self.limit {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct JsonRow<'a> {
+    rows: &'a JsonRows,
+    columns: &'a [(String, db::JsonType<'a>)],
+    row: usize,
+}
+
+impl serde::Serialize for JsonRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rows = self.rows;
+        let tags = rows.result.cell_types.get(self.row);
+        let fields = self
+            .columns
+            .iter()
+            .zip(rows.result.rows[self.row].iter())
+            .enumerate()
+            .filter_map(|(col, ((key, data_type), value))| {
+                let tag = tags.and_then(|tags| tags.get(col)).copied();
+                if tag == Some(db::MISSING) {
+                    return None;
+                }
+                let value = value.map(|text| match tag {
+                    Some(tag) => rows.engine.json_cell(text, Some(tag)),
+                    None => data_type.cell(text),
+                });
+                Some((key, value))
+            });
+        serializer.collect_map(fields)
     }
 }
 
@@ -2503,34 +2713,131 @@ impl ResultGrid {
     /// ([`Self::covered`]), but an `INSERT` takes its rows whole: one that
     /// names some of a table's columns fails on any other that takes no NULL
     /// and has no default.
-    pub fn rows_as(&self, kind: RowsAs) -> Option<ClipboardItem> {
-        let result = match self.covered() {
-            Some((rows, _)) if kind == RowsAs::InsertSql => self.rows_of(&rows)?,
-            Some((rows, cols)) => self.cells_of(&rows, &cols)?,
-            None => self.rows_of(&self.selected_row_indices())?,
+    #[cfg(test)]
+    pub fn rows_as(&self, kind: FixedCopy) -> Option<ClipboardItem> {
+        self.render_rows_as(kind, &self.pick_rows_as(kind)?, None)
+    }
+
+    /// The rows [`Self::rows_as`] copies, picked now.
+    pub fn pick_rows_as(&self, kind: FixedCopy) -> Option<QueryResult> {
+        match self.covered() {
+            Some((rows, _)) if kind.format().0 == ExportFormat::Inserts => self.rows_of(&rows),
+            Some((rows, cols)) => self.cells_of(&rows, &cols),
+            None => self.rows_of(&self.selected_row_indices()),
+        }
+    }
+
+    /// `result`, picked by [`Self::pick_rows_as`], as [`Self::rows_as`]
+    /// writes it, with what the grid knows of its table's fills by now.
+    ///
+    /// `relation` names the table of a result with no edit target of its own,
+    /// a view, as the tab in front names it.
+    pub fn render_rows_as(
+        &self,
+        kind: FixedCopy,
+        result: &QueryResult,
+        relation: Option<(String, String)>,
+    ) -> Option<ClipboardItem> {
+        let (format, header) = kind.format();
+        let text = match kind {
+            FixedCopy::Text => export::text_rows(&result.rows),
+            _ => format
+                .render_rows(
+                    self.engine,
+                    &self.export_target_of(&result.columns, relation),
+                    &result.columns,
+                    &result.rows,
+                    &result.cell_types,
+                    header,
+                )
+                .ok()?,
         };
-        let text = export::render_rows_as(kind, self.engine, self.result.edit.as_ref(), &result);
-        let header = !matches!(kind, RowsAs::Text | RowsAs::Csv);
+        // Copy Rows As → INSERT SQL has always joined its statements with a
+        // line break and ended on none; keymaps and pastes may lean on that.
+        let text = match kind {
+            FixedCopy::InsertSql => text.strip_suffix('\n').map(str::to_string).unwrap_or(text),
+            _ => text,
+        };
         Some(copied_row_slice(
             text,
-            header,
+            format.has_header(header),
             &result.columns,
             &result.rows,
             &result.cell_types,
         ))
     }
 
-    /// What `cmd+c` copies: the selected rows as TSV under a header, the way
-    /// Copy Results writes them, once the gutter has picked rows or more than
-    /// one is selected; the active cell otherwise, as Copy Cell does.
-    pub fn copy(&self) -> Option<ClipboardItem> {
+    /// Where the rows of this result are inserted back into, for a copy as
+    /// INSERTs: nowhere for a result with no table, collection or key behind it.
+    pub fn export_target(&self) -> export::InsertTarget {
+        self.export_target_of(&self.result.columns, None)
+    }
+
+    /// [`Self::export_target`] for `columns`, naming `relation` where the
+    /// result has no table of its own behind it.
+    fn export_target_of(
+        &self,
+        columns: &[db::Column],
+        relation: Option<(String, String)>,
+    ) -> export::InsertTarget {
+        let mut target = self
+            .result
+            .edit
+            .as_ref()
+            .map(|edit| export::InsertTarget::read_from(edit, columns))
+            .unwrap_or_default();
+        if target.relation.is_none() {
+            target.relation = relation;
+        }
+        self.with_table_fills(target)
+    }
+
+    /// `target`, told what the server fills of the table, once that is known.
+    pub fn with_table_fills(&self, target: export::InsertTarget) -> export::InsertTarget {
+        match &self.table_fills {
+            Some((computed, numbered)) => export::InsertTarget {
+                computed: computed.clone(),
+                numbered: numbered.clone(),
+                ..target
+            },
+            None => target,
+        }
+    }
+
+    /// Whether what the server fills of the table behind these rows is known.
+    pub fn knows_table_fills(&self) -> bool {
+        self.table_fills.is_some()
+    }
+
+    /// What the server fills of the table behind these rows, as
+    /// [`export::InsertTarget::knowing`] read it.
+    pub fn learn_table_fills(&mut self, computed: Vec<String>, numbered: Vec<String>) {
+        self.table_fills = Some((computed, numbered));
+    }
+
+    /// What `cmd+c` copies: the selected rows in `format`, under a header
+    /// where it has one, once the gutter has picked rows or more than one is
+    /// selected; the active cell's raw value otherwise, as Copy Cell does.
+    /// `Err` is a copy the clipboard cannot hold, with the reason.
+    #[cfg(test)]
+    pub fn copy_as(&self, format: ExportFormat) -> Option<Result<ClipboardItem, String>> {
+        let picked = self.pick_copy(format)?;
+        Some(self.render_copy(format, &picked, None))
+    }
+
+    /// What [`Self::copy_as`] copies, picked now.
+    pub fn pick_copy(&self, format: ExportFormat) -> Option<Picked> {
         if self.editing.is_some() || self.emptied {
             return None;
         }
+        let format = format.effective(self.engine, &self.export_target());
         if let Some((rows, cols)) = self.covered() {
-            let result = self.cells_of(&rows, &cols)?;
-            let text = export::render(export::Format::Tsv, &result);
-            return Some(copied_rows(text, &result));
+            // An INSERT takes its rows whole, as `rows_as` does.
+            let result = match format {
+                ExportFormat::Inserts => self.rows_of(&rows)?,
+                _ => self.cells_of(&rows, &cols)?,
+            };
+            return Some(Picked::Rows(Box::new(result)));
         }
         if self.copies_rows() {
             let rows: Vec<usize> = self
@@ -2539,12 +2846,41 @@ impl ResultGrid {
                 .copied()
                 .filter(|&row| row < self.fetched_rows())
                 .collect();
-            let result = self.rows_of(&rows)?;
-            let text = export::render(export::Format::Tsv, &result);
-            return Some(copied_rows(text, &result));
+            return Some(Picked::Rows(Box::new(self.rows_of(&rows)?)));
         }
         self.active_value()
-            .map(|value| ClipboardItem::new_string(value.to_string()))
+            .map(|value| Picked::Value(value.to_string()))
+    }
+
+    /// `picked`, from [`Self::pick_copy`], as [`Self::copy_as`] writes it,
+    /// with what the grid knows of its table's fills by now.
+    pub fn render_copy(
+        &self,
+        format: ExportFormat,
+        picked: &Picked,
+        relation: Option<(String, String)>,
+    ) -> Result<ClipboardItem, String> {
+        let result = match picked {
+            Picked::Rows(result) => result,
+            Picked::Value(value) => return Ok(ClipboardItem::new_string(value.clone())),
+        };
+        let format = format.effective(self.engine, &self.export_target());
+        let target = self.export_target_of(&result.columns, relation);
+        format.render(self.engine, &target, result).map(|text| {
+            copied_row_slice(
+                text,
+                format.has_header(true),
+                &result.columns,
+                &result.rows,
+                &result.cell_types,
+            )
+        })
+    }
+
+    /// [`Self::copy_as`] in TSV, which is where a tab starts.
+    #[cfg(test)]
+    pub fn copy(&self) -> Option<ClipboardItem> {
+        self.copy_as(ExportFormat::Tsv)?.ok()
     }
 
     fn copies_rows(&self) -> bool {
@@ -2971,15 +3307,7 @@ impl ResultGrid {
     /// The cell's own type where the result types each cell (a MongoDB
     /// field holds whatever each document put there), else its column's.
     fn cell_type(&self, row: usize, col: usize) -> Option<&str> {
-        match self
-            .result
-            .cell_types
-            .get(row)
-            .and_then(|types| types.get(col))
-        {
-            Some(tag) => Some(tag),
-            None => self.column_type(col),
-        }
+        self.result.cell_type(row, col)
     }
 
     fn is_numeric_column(&self, col: usize) -> bool {
@@ -3534,8 +3862,11 @@ impl ResultGrid {
             .iter()
             .map(|(col, text)| (*col, text.as_deref()))
             .collect();
-        if let Some(held) = self.result.rows.get_mut(row) {
+        if !edits.is_empty()
+            && let Some(held) = Arc::make_mut(&mut self.result).rows.get_mut(row)
+        {
             held.replace(&edits);
+            self.replaced += 1;
         }
     }
 
@@ -3635,19 +3966,41 @@ impl ResultGrid {
         }
     }
 
-    /// Swaps the cells of `row` for `fetched`, the row as the server now holds
-    /// it. `false`, with nothing changed, when there is no such row or
-    /// `fetched` has another number of cells. The ring, the scroll, the
-    /// selection, the other rows and every staged edit stay: the caller clears
-    /// the edits it sent. The `Workspace` landing of a Row send is the caller.
+    #[cfg(test)]
     pub fn replace_row(&mut self, row: usize, fetched: db::Row) -> bool {
-        let Some(held) = self.result.rows.get_mut(row) else {
-            return false;
-        };
-        if held.len() != fetched.len() {
+        self.replace_row_with_types(row, fetched, Vec::new(), None)
+    }
+
+    /// Swaps the values and per-cell types of `row` for what the server now
+    /// holds. The caller clears the edits it sent.
+    fn replace_row_with_types(
+        &mut self,
+        row: usize,
+        fetched: db::Row,
+        types: Vec<&'static str>,
+        ambiguous_json: Option<bool>,
+    ) -> bool {
+        if self
+            .result
+            .rows
+            .get(row)
+            .is_none_or(|held| held.len() != fetched.len())
+        {
             return false;
         }
-        *held = fetched;
+        let result = Arc::make_mut(&mut self.result);
+        let rows = result.rows.len();
+        result.rows[row] = fetched;
+        if !types.is_empty() {
+            result.cell_types.resize_with(rows, Vec::new);
+            result.cell_types[row] = types;
+        }
+        // One row says nothing about the types in the other rows.
+        result.ambiguous_json = match (result.ambiguous_json, ambiguous_json) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
         self.replaced += 1;
         self.forget_failure(row);
         // A value may now be longer or shorter than the width fitted to it.
@@ -3658,8 +4011,9 @@ impl ResultGrid {
     /// Puts the one row `read` holds, a read-back of `row` after `sent` was
     /// written to it, where `row` stands: the read is the table's `SELECT *`,
     /// so each of the grid's columns takes the read's column of the same real
-    /// name, never the one at its position. `false`, with nothing changed,
-    /// when the read is not one row or lacks a column the grid shows.
+    /// name, including its type tag. `false`, with nothing changed, when the
+    /// read is not one row, loses type tags, or omits a shown column except
+    /// for an unchanged, absent field of a tagged document.
     ///
     /// A row named by every value is read back by the values it was sent, and
     /// a trigger that stored others leaves that read finding another row that
@@ -3678,8 +4032,17 @@ impl ResultGrid {
         ) else {
             return false;
         };
+        if fetched.len() != read.columns.len() {
+            return false;
+        }
+        let read_types = match read.cell_types.as_slice() {
+            [] if self.result.cell_types.get(row).is_none_or(Vec::is_empty) => None,
+            [types] if types.len() == fetched.len() => Some(types),
+            _ => return false,
+        };
         let documents = self.engine.syntax() == db::Syntax::Mongo;
         let mut cells: Vec<db::Cell> = Vec::with_capacity(self.result.columns.len());
+        let mut types = Vec::new();
         for (col, column) in self.result.columns.iter().enumerate() {
             let name = match edit.columns.get(col) {
                 Some(Some(name)) => name,
@@ -3691,10 +4054,28 @@ impl ResultGrid {
                 .iter()
                 .enumerate()
                 .filter(|(_, read)| &read.name == name);
-            let (Some((at, _)), None) = (found.next(), found.next()) else {
-                return false;
-            };
-            cells.push(fetched.get(at).map(str::to_owned));
+            match (found.next(), found.next()) {
+                (Some((at, _)), None) => {
+                    if let Some(read_types) = read_types {
+                        if documents && read_types[at] == db::MISSING && edit.keys.contains(&col) {
+                            return false;
+                        }
+                        types.push(read_types[at]);
+                    }
+                    cells.push(fetched.get(at).map(str::to_owned));
+                }
+                (None, None)
+                    if documents
+                        && read_types.is_some()
+                        && self.result.missing(row, col)
+                        && !edit.keys.contains(&col)
+                        && !sent.iter().any(|(sent, _)| *sent == col) =>
+                {
+                    cells.push(None);
+                    types.push(db::MISSING);
+                }
+                _ => return false,
+            }
         }
         if matches!(edit.row_match, db::RowMatch::EveryColumn { .. }) {
             let as_sent = cells.iter().enumerate().all(|(col, cell)| {
@@ -3715,7 +4096,7 @@ impl ResultGrid {
             }
         }
         match db::Row::try_from(cells) {
-            Ok(placed) => self.replace_row(row, placed),
+            Ok(placed) => self.replace_row_with_types(row, placed, types, read.ambiguous_json),
             Err(_) => false,
         }
     }
@@ -5107,15 +5488,15 @@ impl TableDelegate for ResultGrid {
         let focus = self.focus.clone();
         let engine = self.engine;
         let rows_as = PopupMenu::build(window, cx, move |submenu, _, _| {
-            RowsAs::ALL
+            FixedCopy::ALL
                 .into_iter()
                 .filter(|kind| kind.offered_on(engine))
                 .fold(
                     submenu.when_some(focus.clone(), PopupMenu::action_context),
                     |submenu, kind| {
                         submenu
-                            .when(kind == RowsAs::Csv, PopupMenu::separator)
-                            .when(kind == RowsAs::Json, PopupMenu::separator)
+                            .when(kind == FixedCopy::Csv, PopupMenu::separator)
+                            .when(kind == FixedCopy::Json, PopupMenu::separator)
                             .menu(kind.label(), Box::new(crate::CopyRows { kind }))
                     },
                 )
@@ -5814,6 +6195,334 @@ mod tests {
             name: name.into(),
             data_type: Some(data_type.into()),
         }
+    }
+
+    #[test]
+    fn an_empty_document_cursor_still_has_a_json_result() {
+        let grid = ResultGrid::new(QueryResult::default(), Mode::ReadOnly)
+            .with_engine(db::Engine::MongoDb);
+        assert!(!grid.has_json_rows());
+        let grid = ResultGrid::new(
+            QueryResult {
+                empty_document_rows: true,
+                ..QueryResult::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        assert!(grid.has_json_rows());
+        assert_eq!(grid.json_rows(), "[]");
+    }
+
+    #[test]
+    fn a_restored_document_keeps_its_json_copy_warning_and_type_wrappers() {
+        for (checked, warn) in [(Some(true), true), (Some(false), false), (None, true)] {
+            let grid = ResultGrid::new(
+                QueryResult {
+                    columns: vec![typed("n", "object")],
+                    rows: vec![db::Row::new([Some(r#"{"a":{"$numberLong":"7"}}"#)]).unwrap()],
+                    cell_types: vec![vec!["object"]],
+                    ambiguous_json: checked,
+                    ..Default::default()
+                },
+                Mode::ReadOnly,
+            )
+            .with_engine(db::Engine::MongoDb);
+            let saved = serde_json::to_string(&grid.stored()).unwrap();
+            let restored =
+                ResultGrid::restored(&serde_json::from_str(&saved).unwrap(), Mode::ReadOnly)
+                    .with_engine(db::Engine::MongoDb);
+            assert_eq!(restored.json_copy_warning().is_some(), warn);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&restored.json_rows()).unwrap(),
+                serde_json::json!([{"n": {"a": {"$numberLong":"7"}}}])
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_read_back_keeps_json_copy_warnings_conservative() {
+        for (before, read, after, warn) in [
+            (Some(false), Some(true), Some(true), true),
+            (Some(true), Some(false), Some(true), true),
+            (None, Some(true), Some(true), true),
+            (None, Some(false), None, true),
+            (Some(false), None, None, true),
+            (Some(false), Some(false), Some(false), false),
+        ] {
+            let columns = vec![typed("_id", "int"), typed("payload", "object")];
+            let payload = |checked| {
+                if checked == Some(true) {
+                    r#"{"a":{"$numberLong":"7"}}"#
+                } else {
+                    "{}"
+                }
+            };
+            let mut grid = ResultGrid::new(
+                QueryResult {
+                    columns: columns.clone(),
+                    rows: vec![
+                        db::Row::new([Some("1"), Some("{}")]).unwrap(),
+                        db::Row::new([Some("2"), Some(payload(before))]).unwrap(),
+                    ],
+                    cell_types: vec![vec!["int", "object"]; 2],
+                    edit: Some(EditTarget {
+                        columns: vec![Some("_id".into()), Some("payload".into())],
+                        keys: vec![0],
+                        ..Default::default()
+                    }),
+                    ambiguous_json: before,
+                    ..Default::default()
+                },
+                Mode::ReadWrite,
+            )
+            .with_engine(db::Engine::MongoDb);
+            let reread = QueryResult {
+                columns,
+                rows: vec![db::Row::new([Some("1"), Some(payload(read))]).unwrap()],
+                cell_types: vec![vec!["int", "object"]],
+                ambiguous_json: read,
+                ..Default::default()
+            };
+
+            assert!(grid.place_read_back(0, &reread, &[]));
+            assert_eq!(grid.result.ambiguous_json, after, "{before:?}, {read:?}");
+            assert_eq!(grid.json_copy_warning().is_some(), warn);
+        }
+    }
+
+    #[test]
+    fn json_rows_keep_each_documents_types_and_skip_absent_fields() {
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: ["_id", "payload", "extra"].map(column).into(),
+                rows: vec![
+                    db::Row::new([
+                        Some("0123456789abcdef01234567"),
+                        Some(r#"{"a":[1,true]}"#),
+                        None,
+                    ])
+                    .unwrap(),
+                    db::Row::new([Some("7"), Some(r#"{"a":[1,true]}"#), None]).unwrap(),
+                ],
+                cell_types: vec![
+                    vec!["objectId", "object", db::MISSING],
+                    vec!["long", "string", "null"],
+                ],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([
+                {"_id": {"$oid": "0123456789abcdef01234567"}, "payload": {"a": [1, true]}},
+                {"_id": {"$numberLong":"7"}, "payload": r#"{"a":[1,true]}"#, "extra": null}
+            ])
+        );
+    }
+
+    #[test]
+    fn json_rows_keep_sql_column_order_duplicate_names_and_exact_numbers() {
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![
+                    typed("v", "numeric"),
+                    typed("v", "JSONB"),
+                    typed("v_2", "text"),
+                ],
+                rows: vec![
+                    db::Row::new([
+                        Some("123456789012345678901234567890.50"),
+                        Some(r#"{"n":1.50,"n":2}"#),
+                        Some("[1.50]"),
+                    ])
+                    .unwrap(),
+                ],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::Postgres);
+        assert_eq!(
+            grid.json_rows(),
+            "[\n  {\n    \"v\": 123456789012345678901234567890.50,\n    \"v_3\": {\"n\":1.50,\"n\":2},\n    \"v_2\": \"[1.50]\"\n  }\n]"
+        );
+    }
+
+    #[test]
+    fn json_rows_read_sql_booleans_by_column_type() {
+        for (engine, data_type, yes, no) in [
+            (db::Engine::Postgres, "bool", "t", "f"),
+            (db::Engine::Postgres, "BOOLEAN", "TrUe", "FaLsE"),
+            (db::Engine::SqlServer, "bit", "1", "0"),
+            (db::Engine::ClickHouse, "Nullable(Bool)", "1", "0"),
+        ] {
+            let grid = typed_column(
+                Some(data_type),
+                &[Some(yes), Some(no), Some("unknown"), None],
+            )
+            .with_engine(engine);
+            let json = grid.json_rows();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                serde_json::json!([{"a": true}, {"a": false}, {"a": "unknown"}, {"a": null}]),
+                "{data_type}"
+            );
+            assert_eq!(grid.json_snapshot().preview(json.len()).text, json);
+        }
+    }
+
+    #[test]
+    fn json_rows_keep_non_json_numbers_and_unrecognized_types_as_text() {
+        for (data_type, values) in [
+            ("float8", &["NaN", "Infinity", "-inf", "00012"][..]),
+            ("unknown", &["true", "12", "[1]"][..]),
+            ("bit", &["1", "0"][..]),
+        ] {
+            let cells: Vec<_> = values.iter().copied().map(Some).collect();
+            let grid = typed_column(Some(data_type), &cells).with_engine(db::Engine::Postgres);
+            let expected: Vec<_> = values
+                .iter()
+                .map(|value| serde_json::json!({"a": value}))
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Vec<serde_json::Value>>(&grid.json_rows()).unwrap(),
+                expected,
+                "{data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_rows_keep_redis_cell_types_over_column_types() {
+        use crate::redis_cmd::edit::{INTEGER, JSON, STRING};
+
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![typed("a", "string")],
+                rows: [
+                    db::Row::new([Some("12")]).unwrap(),
+                    db::Row::new([Some("12")]).unwrap(),
+                    db::Row::new([Some("[1.50]")]).unwrap(),
+                ]
+                .into(),
+                cell_types: vec![vec![INTEGER], vec![STRING], vec![JSON]],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::Redis);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([{"a": 12}, {"a": "12"}, {"a": [1.5]}])
+        );
+    }
+
+    #[test]
+    fn a_json_preview_is_the_leading_whole_rows_of_the_full_array() {
+        let grid = typed_column(
+            Some("text"),
+            &[Some("first"), Some("second"), Some("third")],
+        );
+        let all = grid.json_rows();
+        let rows = grid.json_snapshot();
+        assert_eq!(rows.preview(all.len()).text, all);
+        let preview = rows.preview(all.len() - 1);
+        assert_eq!((preview.shown, preview.total), (2, 3));
+        assert!(preview.text.len() < all.len());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&preview.text).unwrap(),
+            serde_json::json!([{"a": "first"}, {"a": "second"}])
+        );
+        assert!(all.starts_with(preview.text.trim_end_matches("\n]")));
+
+        // A first row whose text alone is over the budget is not written.
+        let large = rows.preview(4);
+        assert_eq!(
+            (large.text.as_str(), large.shown, large.total),
+            ("[]", 0, 3)
+        );
+    }
+
+    #[test]
+    fn a_superseded_copy_stops_between_batches() {
+        let grid = typed_column(Some("text"), &[Some("a"); 1024]);
+        let checks = std::cell::Cell::new(0);
+        let copy = grid.json_snapshot().all_while(|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        });
+        assert!(copy.is_none());
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn a_json_snapshot_keeps_the_rows_it_was_taken_with() {
+        let mut grid = typed_column(Some("text"), &[Some("b"), Some("a")]);
+        let before = grid.json_snapshot();
+        grid.sort_in_memory(vec![(0, true)]);
+        assert!(grid.replace_row(0, db::Row::new([Some("edited")]).unwrap()));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&before.all_while(|| true).unwrap()).unwrap(),
+            serde_json::json!([{"a": "b"}, {"a": "a"}])
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([{"a": "edited"}, {"a": "b"}])
+        );
+    }
+
+    #[test]
+    fn a_json_preview_counts_escapes_and_indentation_against_its_budget() {
+        // Eight bytes of text that escape to forty-eight.
+        let controls = "\u{1}".repeat(8);
+        let grid = typed_column(Some("text"), &[Some(controls.as_str())]);
+        let budget = 30;
+        assert!(controls.len() <= budget && grid.json_rows().len() > budget);
+        let preview = grid.json_snapshot().preview(budget);
+        assert_eq!((preview.text.as_str(), preview.shown), ("[]", 0));
+
+        // A document whose nesting each pretty-printed level indents further.
+        let nested = format!("{}1{}", "[".repeat(16), "]".repeat(16));
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![column("a")],
+                rows: rows(vec![vec![Some(nested.clone())], vec![Some("[]".into())]]),
+                cell_types: vec![vec!["array"], vec!["array"]],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let all = grid.json_rows();
+        let first_row = all.find("},").unwrap() + 1;
+        let cut = grid.json_snapshot().preview(first_row + 1);
+        assert_eq!((cut.text.as_str(), cut.shown), ("[]", 0));
+        for budget in [first_row + 2, first_row + 3, all.len() - 1] {
+            let preview = grid.json_snapshot().preview(budget);
+            assert!(preview.text.len() <= budget, "{budget}");
+            assert_eq!(preview.shown, 1, "{budget}");
+            serde_json::from_str::<serde_json::Value>(&preview.text).unwrap();
+        }
+        let short = grid.json_snapshot().preview(nested.len() + 4);
+        assert_eq!((short.text.as_str(), short.shown), ("[]", 0));
+
+        // Rows of absent fields alone still spend the budget.
+        let grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![column("a")],
+                rows: rows(vec![vec![None]; 1_000]),
+                cell_types: vec![vec![db::MISSING]; 1_000],
+                ..Default::default()
+            },
+            Mode::ReadOnly,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let empty = grid.json_snapshot().preview(53);
+        assert_eq!((empty.shown, empty.total), (8, 1_000));
+        assert!(empty.text.len() <= 53);
     }
 
     #[test]
@@ -6560,7 +7269,11 @@ mod tests {
     #[test]
     fn pending_edits_are_walked_in_reading_order_and_wrap() {
         let mut grid = editable_grid();
-        grid.result.edit.as_mut().unwrap().columns[2] = Some("total".into());
+        Arc::make_mut(&mut grid.result)
+            .edit
+            .as_mut()
+            .unwrap()
+            .columns[2] = Some("total".into());
         assert_eq!(grid.pending_beside(false), None);
 
         assert!(grid.set_pending(1, 1, value("later")));
@@ -6719,6 +7432,130 @@ mod tests {
     }
 
     #[test]
+    fn a_document_read_back_puts_an_explicit_null_in_json() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: ["_id", "a", "b", "c"].map(column).into(),
+                rows: vec![
+                    db::Row::new([Some("1"), Some("7"), None, None]).unwrap(),
+                    db::Row::new([Some("2"), Some("7"), Some("8"), Some("9")]).unwrap(),
+                ],
+                cell_types: vec![
+                    vec!["int", "long", db::MISSING, db::MISSING],
+                    vec!["int", "string", "int", "int"],
+                ],
+                edit: Some(EditTarget {
+                    columns: ["_id", "a", "b", "c"].map(|name| Some(name.into())).into(),
+                    keys: vec![0],
+                    ..Default::default()
+                }),
+                ambiguous_json: Some(false),
+                ..Default::default()
+            },
+            Mode::ReadWrite,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let json = |grid: &ResultGrid| {
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap()
+        };
+        assert!(grid.set_pending(0, 2, NewValue::Null));
+        assert!(grid.set_pending(1, 1, value("edited")));
+        grid.set_send_failure(1, "Row changed".into());
+        let revision = grid.fetched_revision();
+        let before = serde_json::json!([
+            {"_id": 1, "a": {"$numberLong": "7"}},
+            {"_id": 2, "a": "7", "b": 8, "c": 9}
+        ]);
+        assert_eq!(grid.cell_type(0, 2), Some(db::MISSING));
+        assert_eq!(grid.cell_type(0, 3), Some(db::MISSING));
+        assert_eq!(json(&grid), before);
+
+        let sent = [(2, NewValue::Null)];
+        let read = QueryResult {
+            columns: ["_id", "a", "b"].map(column).into(),
+            rows: vec![db::Row::new([Some("1"), Some("7"), None]).unwrap()],
+            cell_types: vec![vec!["int", "long", "null"]],
+            ambiguous_json: Some(false),
+            ..Default::default()
+        };
+        let tags: &[_] = &["int", "long", "null"];
+        for (names, types) in [
+            (["x", "a", "b"], Some(tags)),
+            (["_id", "x", "b"], Some(tags)),
+            (["_id", "a", "x"], Some(tags)),
+            (["_id", "a", "a"], Some(tags)),
+            (["_id", "a", "b"], Some(&[db::MISSING, "long", "null"])),
+            (["_id", "a", "b"], Some(&tags[..2])),
+            (["_id", "a", "b"], None),
+        ] {
+            let rejected = QueryResult {
+                columns: names.map(column).into(),
+                cell_types: types.into_iter().map(|tags| tags.to_vec()).collect(),
+                ambiguous_json: Some(true),
+                ..read.clone()
+            };
+            assert!(
+                !grid.place_read_back(0, &rejected, &sent),
+                "{names:?}, {types:?}"
+            );
+            assert_eq!(json(&grid), before);
+            assert_eq!(grid.fetched_revision(), revision);
+            assert_eq!(grid.result.ambiguous_json, Some(false));
+        }
+        assert!(grid.place_read_back(0, &read, &sent));
+
+        assert_eq!(
+            json(&grid),
+            serde_json::json!([
+                {"_id": 1, "a": {"$numberLong": "7"}, "b": null},
+                {"_id": 2, "a": "7", "b": 8, "c": 9}
+            ])
+        );
+        assert_eq!(grid.cell_type(0, 2), Some("null"));
+        assert_eq!(grid.cell_type(0, 3), Some(db::MISSING));
+        assert_eq!(grid.pending_value(0, 2), Some(&NewValue::Null));
+        assert_eq!(grid.pending_value(1, 1), Some(&value("edited")));
+        assert_eq!(grid.send_failure(), Some((1, "Row changed")));
+        assert_eq!(grid.fetched_revision(), (revision.0, revision.1 + 1));
+    }
+
+    #[test]
+    fn a_typed_read_back_can_land_in_a_grid_without_cell_types() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![typed("_id", "int"), typed("payload", "string")],
+                rows: vec![
+                    db::Row::new([Some("1"), Some("7")]).unwrap(),
+                    db::Row::new([Some("2"), Some("8")]).unwrap(),
+                ],
+                edit: Some(EditTarget {
+                    columns: vec![Some("_id".into()), Some("payload".into())],
+                    keys: vec![0],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Mode::ReadWrite,
+        )
+        .with_engine(db::Engine::MongoDb);
+        let read = QueryResult {
+            columns: ["_id", "payload"].map(column).into(),
+            rows: vec![db::Row::new([Some("2"), Some("9")]).unwrap()],
+            cell_types: vec![vec!["int", "long"]],
+            ..Default::default()
+        };
+        assert!(grid.place_read_back(1, &read, &[(1, value("9"))]));
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
+            serde_json::json!([
+                {"_id": 1, "payload": "7"},
+                {"_id": 2, "payload": {"$numberLong": "9"}}
+            ])
+        );
+    }
+
+    #[test]
     fn a_read_back_missing_a_shown_column_or_not_one_row_is_not_placed() {
         let mut grid = editable_grid();
         let before = grid.result.rows.clone();
@@ -6736,6 +7573,10 @@ mod tests {
         assert_eq!(grid.result.rows, before);
 
         let mut keyed = every_column_grid(db::RowMatch::EveryColumn { fixed: Vec::new() });
+        let short = read(&["a", "b"], vec![vec![Some("1".into()), Some("q".into())]]);
+        let revision = keyed.fetched_revision();
+        assert!(!keyed.place_read_back(0, &short, &[(1, value("q"))]));
+        assert_eq!(keyed.fetched_revision(), revision);
         let two = read(
             &["a", "b", "c"],
             vec![
@@ -7127,6 +7968,8 @@ mod tests {
         // from those would collapse the real size to the cap for good.
         let restored = ResultGrid::restored(
             &StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["n".into()],
                 rows: rows(
                     (0..GRID_ROW_CAP)
@@ -7145,6 +7988,8 @@ mod tests {
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 1_700_000_000,
@@ -7478,7 +8323,7 @@ mod tests {
         );
         grid.set_active(0, 1);
         assert_eq!(
-            grid.rows_as(RowsAs::Text).and_then(|item| item.text()),
+            grid.rows_as(FixedCopy::Text).and_then(|item| item.text()),
             Some(format!("2\t{hello}"))
         );
         grid.sort_in_memory(vec![(1, true)]);
@@ -7776,8 +8621,11 @@ mod tests {
             Some("This row is named by a binary value, so its binary values cannot be edited.")
         );
         let mut every = bytes_grid(db::Engine::Postgres, "bytea", &[r"\x6869"], vec![0]);
-        every.result.edit.as_mut().unwrap().row_match =
-            db::RowMatch::EveryColumn { fixed: Vec::new() };
+        Arc::make_mut(&mut every.result)
+            .edit
+            .as_mut()
+            .unwrap()
+            .row_match = db::RowMatch::EveryColumn { fixed: Vec::new() };
         assert!(!every.editable(0, 1));
 
         // Where nothing writes bytes back, they stay as they are.
@@ -9149,7 +9997,88 @@ mod tests {
     }
 
     fn copied_text(grid: &ResultGrid) -> Option<String> {
-        grid.rows_as(RowsAs::Text).and_then(|item| item.text())
+        grid.rows_as(FixedCopy::Text).and_then(|item| item.text())
+    }
+
+    /// A copy that waits for its table's fills writes the rows selected when
+    /// it was asked for, not the ones selected by the time it writes.
+    #[test]
+    fn a_waiting_copy_keeps_the_rows_it_was_asked_for() {
+        let mut grid = people_grid();
+        grid.click_row(1, false, false);
+        grid.click_row(2, true, false);
+        let rows = grid.pick_rows_as(FixedCopy::Text).unwrap();
+        let cells = grid.pick_copy(ExportFormat::Tsv).unwrap();
+        grid.click_row(3, false, false);
+        let text = grid
+            .render_rows_as(FixedCopy::Text, &rows, None)
+            .and_then(|item| item.text());
+        assert_eq!(
+            text.as_deref(),
+            Some("id1\tname1\temail1\tat1\nid2\tname2\temail2\tat2")
+        );
+        let copied = grid
+            .render_copy(ExportFormat::Tsv, &cells, None)
+            .unwrap()
+            .text();
+        let copied = copied.unwrap();
+        assert!(
+            copied.contains("name1") && copied.contains("name2"),
+            "{copied}"
+        );
+        assert!(!copied.contains("name3"), "{copied}");
+    }
+
+    /// The fixed Copy Rows As → INSERT SQL joins its statements with a line
+    /// break and ends on none, as it always has; only an export ends each one.
+    #[test]
+    fn copy_rows_as_insert_sql_ends_on_no_line_break() {
+        let mut grid = people_grid();
+        grid.click_row(1, false, false);
+        grid.click_row(2, true, false);
+        let text = grid
+            .rows_as(FixedCopy::InsertSql)
+            .and_then(|item| item.text())
+            .unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!text.ends_with('\n'), "{text:?}");
+    }
+
+    /// A result with no table of its own behind it, a view, still names the
+    /// tab's relation in a copy as INSERTs, as Copy Results does.
+    #[test]
+    fn a_copy_as_inserts_names_the_relation_the_tab_gives_a_view() {
+        let mut grid = people_grid();
+        grid.click_row(1, false, false);
+        let picked = grid.pick_rows_as(FixedCopy::InsertSql).unwrap();
+        let text = |relation| {
+            grid.render_rows_as(FixedCopy::InsertSql, &picked, relation)
+                .and_then(|item| item.text())
+                .unwrap()
+        };
+        assert!(text(None).contains("INTO table_name "));
+        let named = text(Some(("public".into(), "people_view".into())));
+        assert!(
+            named.contains("INTO \"public\".\"people_view\" "),
+            "{named}"
+        );
+    }
+
+    /// Text is what it was before the TSV writer: a NULL spelled out, so
+    /// rows that end in one are still rows on paste.
+    #[test]
+    fn a_text_copy_spells_out_its_nulls() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![column("a")],
+                rows: rows(vec![vec![Some("a".into())], vec![None], vec![None]]),
+                ..QueryResult::default()
+            },
+            Mode::ReadWrite,
+        );
+        grid.click_row(0, false, false);
+        grid.click_row(2, true, false);
+        assert_eq!(copied_text(&grid).as_deref(), Some("a\nNULL\nNULL"));
     }
 
     /// Two cells in different rows and columns copy two rows of two fields:
@@ -9173,7 +10102,7 @@ mod tests {
 
         // An INSERT takes its rows whole.
         let inserts = grid
-            .rows_as(RowsAs::InsertSql)
+            .rows_as(FixedCopy::InsertSql)
             .and_then(|item| item.text())
             .unwrap();
         assert!(
@@ -9201,7 +10130,7 @@ mod tests {
 
         grid.click_cell(0, 1, false, true);
         assert_eq!(copied(&grid), None);
-        assert!(grid.rows_as(RowsAs::Text).is_none());
+        assert!(grid.rows_as(FixedCopy::Text).is_none());
     }
 
     /// The last column toggled off copies nothing, and neither does the last
@@ -9213,7 +10142,7 @@ mod tests {
         grid.click_column(2, false, true);
         grid.click_column(2, false, true);
         assert_eq!(copied(&grid), None);
-        assert!(grid.rows_as(RowsAs::Text).is_none());
+        assert!(grid.rows_as(FixedCopy::Text).is_none());
 
         grid.click_cell(0, 1, false, false);
         grid.click_cell(0, 1, false, true);
@@ -9227,7 +10156,7 @@ mod tests {
     #[test]
     fn a_column_picked_again_before_rows_arrive_copies_them() {
         let mut grid = people_grid();
-        let rows = std::mem::take(&mut grid.result.rows);
+        let rows = grid.take_rows();
         grid.click_column(2, false, true);
         grid.click_column(2, false, true);
         grid.click_column(2, false, true);
@@ -9348,7 +10277,7 @@ mod tests {
         assert_eq!(grid.copied_row_count(), 9_999);
         assert!(!grid.cell_picked(5_000, 0) && grid.cell_picked(5_001, 0));
 
-        let mut fresh = ResultGrid::new(grid.result.clone(), Mode::ReadWrite);
+        let mut fresh = ResultGrid::new(grid.result().clone(), Mode::ReadWrite);
         assert!(fresh.select(grid.selection()));
         assert_eq!(fresh.cell_picks, grid.cell_picks);
         assert_eq!(fresh.covered(), grid.covered());
@@ -9468,7 +10397,7 @@ mod tests {
         assert_eq!(grid.covered(), Some((vec![0, 1, 2, 3], vec![1, 3])));
         assert_eq!(grid.copied_row_count(), 4);
         let json = grid
-            .rows_as(RowsAs::Json)
+            .rows_as(FixedCopy::Json)
             .and_then(|item| item.text())
             .unwrap();
         assert!(
@@ -9504,7 +10433,7 @@ mod tests {
         grid.set_active(1, 0);
         grid.click_row(1, false, true);
         assert!(grid.selected_row_indices().is_empty());
-        assert!(grid.rows_as(RowsAs::Text).is_none());
+        assert!(grid.rows_as(FixedCopy::Text).is_none());
     }
 
     #[test]
@@ -9529,7 +10458,7 @@ mod tests {
         grid.click_row(2, false, false);
         grid.click_row(0, true, false);
         assert_eq!(
-            grid.rows_as(RowsAs::Text).and_then(|item| item.text()),
+            grid.rows_as(FixedCopy::Text).and_then(|item| item.text()),
             Some("0\n1\n2".into())
         );
     }
@@ -10375,7 +11304,11 @@ mod tests {
             Some("a = 1, b IS NULL, c = 3, \u{2026}"),
             "at most three terms, then an ellipsis"
         );
-        keyless.result.edit.as_mut().unwrap().keys = vec![1];
+        Arc::make_mut(&mut keyless.result)
+            .edit
+            .as_mut()
+            .unwrap()
+            .keys = vec![1];
         assert_eq!(keyless.row_label(0).as_deref(), Some("b IS NULL"));
     }
 

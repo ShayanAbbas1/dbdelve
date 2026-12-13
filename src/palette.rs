@@ -48,7 +48,7 @@ use crate::{
     diagram_view::DiagramFile,
     explorer::ROW_LIMITS,
     explorer::{ExplorerTarget, ObjectKind},
-    export::{ClipboardFormat, FileAs, Format, RowsAs},
+    export::{ExportFormat, FixedCopy},
     fuzzy::{Fuzzy, Query},
     icons::{icon, saved_query_icon},
     import::Source,
@@ -377,17 +377,19 @@ pub enum Command {
     DiscardEdits,
     NextEdit,
     PreviousEdit,
-    /// The format here only picks the extension the save dialog suggests. What
-    /// the file is written as is read back off the path the user confirmed, so
-    /// these rows are one code path — see `export::FileAs::for_path`.
-    ExportResults(FileAs),
+    /// Write the result in front to a file, in the format its tab has selected.
+    ExportResults,
+    /// Select the format the tab in front writes its result in.
+    SetExportFormat(ExportFormat),
     /// Write the diagram in front to a file, as its toolbar's Export menu does.
     ExportDiagram(DiagramFile),
     CopyDiagramMermaid,
     /// Stop the export of every row this connection is running.
     CancelExport,
     CopyRow,
-    CopyResults(ClipboardFormat),
+    /// The result in front on the clipboard: in the tab's selected format, or
+    /// in the one named, which is what the `copy_results` binding fixes.
+    CopyResults(Option<ExportFormat>),
     SwitchProfile(usize),
     /// Narrow the palette to the Connections scope.
     SwitchConnection,
@@ -471,6 +473,9 @@ pub enum Command {
     ToggleResults,
     ToggleRowPanel,
     ToggleRowEdit,
+    /// Show the result in front as JSON (`true`) or as a table: the view
+    /// the row names, even if a chord flipped it while the palette was up.
+    ShowJsonResults(bool),
     ResetEditorZoom,
     OpenSettings,
     /// Pick data files to open in DuckDB.
@@ -513,7 +518,7 @@ pub enum Command {
     /// of [`crate::sidebar::selection_actions`], acting on the rows selected
     /// when it is confirmed.
     SelectionAction(SelectionAction),
-    CopyRows(RowsAs),
+    CopyRows(FixedCopy),
     FollowForeignKey,
     /// Add a filter bar and put the cursor in it.
     AddFilter,
@@ -4051,10 +4056,10 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     ROWS,
                 ));
             }
-            if tab.takes_inserts(profile.config.target()) {
+            if tab.takes_inserts(profile.config.target()) && !session.shows_json_results(cx) {
                 items.push(command("Insert…", icon::PLUS, Command::NewRow, ROWS));
             }
-            if tab.takes_imports(profile.config.target()) {
+            if workspace.importable_object(cx).is_some() {
                 items.push(command(
                     &format!("Import Rows into {}…", tab.name),
                     icon::PLUS,
@@ -4264,39 +4269,37 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "go_to_column",
         ));
         items.push(command(
-            "Export results as CSV…",
+            "Export results to file…",
             icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Csv)),
+            Command::ExportResults,
             RESULTS,
         ));
         items.push(command(
-            "Export results as JSON…",
-            icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Json)),
+            "Copy results to clipboard",
+            icon::COPY,
+            Command::CopyResults(None),
             RESULTS,
         ));
-        if profile.config.engine().syntax() == Syntax::Sql {
-            items.push(command(
-                "Export results as SQL…",
-                icon::SAVE,
-                Command::ExportResults(FileAs::Inserts),
-                RESULTS,
-            ));
-        }
         items.push(bound(
             command(
                 "Copy results as TSV",
                 icon::COPY,
-                Command::CopyResults(ClipboardFormat::Tsv),
+                Command::CopyResults(Some(ExportFormat::Tsv)),
                 RESULTS,
             ),
             "copy_results",
         ));
-        for format in ClipboardFormat::ALL.into_iter().skip(1) {
+        let engine = profile.config.engine();
+        let target = workspace.insert_target(cx);
+        let selected = session.export_format().effective(engine, &target);
+        for format in ExportFormat::ALL
+            .into_iter()
+            .filter(|format| format.offered_on(engine, &target) && *format != selected)
+        {
             items.push(command(
-                &format!("Copy results as {}", format.label()),
-                icon::COPY,
-                Command::CopyResults(format),
+                &format!("Export as: {}", format.label()),
+                icon::SAVE,
+                Command::SetExportFormat(format),
                 RESULTS,
             ));
         }
@@ -4362,16 +4365,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             _ => "rows",
         };
         let engine = profile.config.engine();
-        for kind in RowsAs::ALL
+        for kind in FixedCopy::ALL
             .into_iter()
             .filter(|kind| kind.offered_on(engine))
         {
             let (shape, id) = match kind {
-                RowsAs::Text => ("text", "copy_rows_text"),
-                RowsAs::Csv => ("CSV", "copy_rows_csv"),
-                RowsAs::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
-                RowsAs::Json => ("JSON", "copy_rows_json"),
-                RowsAs::InsertSql => ("INSERT SQL", "copy_rows_insert"),
+                FixedCopy::Text => ("text", "copy_rows_text"),
+                FixedCopy::Csv => ("CSV", "copy_rows_csv"),
+                FixedCopy::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
+                FixedCopy::Json => ("JSON", "copy_rows_json"),
+                FixedCopy::InsertSql => ("INSERT SQL", "copy_rows_insert"),
             };
             items.push(bound(
                 command(
@@ -4875,6 +4878,18 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ),
         "toggle_row_edit",
     ));
+    if session.offers_json_results(cx) {
+        let json = !session.shows_json_results(cx);
+        let (label, icon) = if json {
+            ("Show results as JSON", icon::QUERIES_MONGO)
+        } else {
+            ("Show results as table", icon::TABLE)
+        };
+        items.push(bound(
+            command(label, icon, Command::ShowJsonResults(json), WINDOW),
+            "toggle_json_results",
+        ));
+    }
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(
             command(

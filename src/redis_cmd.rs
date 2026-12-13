@@ -224,6 +224,12 @@ pub(crate) fn spelled(word: &[u8]) -> String {
     }
 }
 
+/// `text` as one double-quoted word whatever it holds, control bytes written
+/// `\xHH`: a value that reads as a value, never as a bare word.
+pub(crate) fn double_quoted(text: &str) -> String {
+    escaped(text.as_bytes(), false)
+}
+
 /// Bytes that are not UTF-8 as one double-quoted word, each byte outside
 /// printable ASCII written `\xHH`.
 pub(crate) fn quoted_bytes(bytes: &[u8]) -> String {
@@ -315,6 +321,27 @@ pub(crate) fn classify(text: &str) -> Verdict {
         });
     }
     verdict
+}
+
+pub(crate) fn snapshot_read(text: &str) -> bool {
+    let Ok(commands) = parse(text) else {
+        return false;
+    };
+    let [command] = commands.as_slice() else {
+        return false;
+    };
+    kind(command) == Some(Kind::Read)
+        && match command.name().as_str() {
+            "TOUCH" | "WAIT" | "WAITAOF" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" | "FT.CURSOR"
+            | "FT.AGGREGATE" | "FT.PROFILE" => false,
+            "XREAD" => !command
+                .words
+                .iter()
+                .skip(1)
+                .take_while(|word| !word.eq_ignore_ascii_case(b"STREAMS"))
+                .any(|word| word.eq_ignore_ascii_case(b"BLOCK")),
+            _ => true,
+        }
 }
 
 /// What `text` leaves on its session that a fresh connection would not have:

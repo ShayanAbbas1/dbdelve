@@ -108,7 +108,7 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style) -> String {
         y = num(frame.y),
         w = num(frame.width),
         h = num(frame.height),
-        title = escape(&graph.schema),
+        title = escape(&graph.schemas.join(", ")),
         card = hex(p.card),
         header = hex(p.header),
         edge_fill = hex(p.canvas),
@@ -556,7 +556,7 @@ pub(crate) mod tests {
     #[test]
     fn names_are_escaped_and_control_characters_never_reach_the_file() {
         let mut graph = graph(2, &[(1, 0)]);
-        graph.schema = "a&b".into();
+        graph.schemas = vec!["a&b".into()];
         graph.tables[0].name = "<script>\"x\" & 'y'".into();
         graph.tables[1].columns[1].name = "bell\u{7}tab\tnul\0".into();
         graph.types[0] = "enum<'a'>".into();
@@ -577,7 +577,7 @@ pub(crate) mod tests {
     #[test]
     fn noncharacters_xml_forbids_are_replaced_too() {
         let mut graph = graph(1, &[]);
-        graph.schema = "s\u{FFFE}".into();
+        graph.schemas = vec!["s\u{FFFE}".into()];
         graph.tables[0].name = "t\u{FFFF}".into();
         let document = svg(&graph, &schema(&graph, false), &style());
         assert!(document.contains("<title>s\u{FFFD}</title>"));
@@ -646,6 +646,7 @@ pub(crate) mod tests {
     fn a_card_cut_short_ends_with_more_and_moved_cards_are_drawn_where_they_were_left() {
         let mut graph = graph(1, &[]);
         graph.tables[0] = GraphTable {
+            schema: "public".into(),
             name: "wide".into(),
             columns: (0..10)
                 .map(|column| GraphColumn {

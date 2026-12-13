@@ -21,8 +21,8 @@ use serde::Deserialize;
 // and the two parsers are never interchangeable -- see `classify`'s doc.
 use sqlparser::ast::{
     AlterTableOperation, ConditionalStatementBlock, CopySource, CopyTarget, CreateTableOptions,
-    Delete, Expr, Insert, Merge, ObjectName, ObjectNamePart, Query, Set, SetExpr, SqlOption,
-    Statement, TableFactor, TableObject, TransactionAccessMode, TransactionMode, Update,
+    Delete, Expr, Insert, Merge, ObjectName, ObjectNamePart, Query, Select, Set, SetExpr,
+    SqlOption, Statement, TableFactor, TableObject, TransactionAccessMode, TransactionMode, Update,
     UtilityOption, Visit, Visitor, visit_statements,
 };
 use sqlparser::dialect::{
@@ -5141,6 +5141,60 @@ pub(crate) fn plain_read(engine: Engine, sql: &str) -> bool {
         None => true,
     };
     queries_only && rerunnable(engine, sql) && !touches_session(engine, sql)
+}
+
+/// A single read that can be sent again to replace a restored result.
+pub(crate) fn snapshot_read(engine: Engine, sql: &str) -> bool {
+    match engine.syntax() {
+        Syntax::Sql => {
+            dialect(engine).is_some_and(|dialect| {
+                SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
+                    matches!(statements.as_slice(), [statement @ Statement::Query(_)]
+                        if !statement.visit(&mut QueryEffects).is_break()
+                            && !calls_unknown_function(statement))
+                })
+            }) && Buffer::for_engine(engine, sql).statements().len() == 1
+                && rerunnable(engine, sql)
+                && !touches_session(engine, sql)
+        }
+        Syntax::Mongo => crate::mql::snapshot_read(sql),
+        Syntax::Redis => crate::redis_cmd::snapshot_read(sql),
+    }
+}
+
+/// Effects that a nested query or table reference can carry within a read.
+struct QueryEffects;
+
+impl Visitor for QueryEffects {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        if !matches!(statement, Statement::Query(_)) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if !query.locks.is_empty() || query.settings.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.into.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+        if matches!(table, TableFactor::Table { with_hints, .. } if !with_hints.is_empty()) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Calls whose answer or effect belongs to the session they run on: a
@@ -12520,6 +12574,55 @@ mod tests {
 
         assert!(formatted.lines().count() > 1, "{formatted}");
         assert!(formatted.contains("  "), "{formatted}");
+    }
+
+    #[test]
+    fn snapshot_refresh_only_repeats_a_single_plain_read() {
+        for (engine, sql) in [
+            (Engine::Sqlite, "SELECT name FROM birds WHERE id = 1"),
+            (Engine::Postgres, "WITH x AS (SELECT 1) SELECT * FROM x"),
+            (Engine::Postgres, "SELECT * FROM (SELECT id FROM t) AS x"),
+            (Engine::MongoDb, "db.books.find();"),
+            (Engine::MongoDb, "db.books.countDocuments()"),
+            (Engine::Redis, "HGETALL bird"),
+            (Engine::Redis, "XREAD COUNT 2 STREAMS block 0"),
+        ] {
+            assert!(snapshot_read(engine, sql), "{sql}");
+        }
+        for (engine, sql) in [
+            (Engine::Postgres, "COMMIT"),
+            (Engine::Postgres, "ROLLBACK"),
+            (Engine::Postgres, "SET search_path TO public"),
+            (Engine::Postgres, "SELECT * FROM t FOR UPDATE"),
+            (
+                Engine::Postgres,
+                "SELECT * FROM (SELECT id FROM t FOR UPDATE) AS x",
+            ),
+            (
+                Engine::Postgres,
+                "WITH x AS (SELECT id FROM t FOR SHARE) SELECT * FROM x",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT EXISTS (SELECT 1 FROM t FOR UPDATE)",
+            ),
+            (Engine::SqlServer, "SELECT * FROM t WITH (UPDLOCK)"),
+            (Engine::Postgres, "SELECT nextval('s')"),
+            (Engine::Postgres, "SELECT user_defined_function()"),
+            (Engine::Postgres, "DELETE FROM t RETURNING *"),
+            (Engine::Postgres, "EXPLAIN SELECT * FROM t"),
+            (Engine::SqlServer, "SELECT 1; SELECT 2"),
+            (Engine::MongoDb, "db.books.find().explain()"),
+            (Engine::MongoDb, "db.books.aggregate([{ $out: 'copy' }])"),
+            (Engine::MongoDb, "db.books.find(); db.books.findOne()"),
+            (Engine::Redis, "GET bird\nEXEC"),
+            (Engine::Redis, "XREAD COUNT 2 BLOCK 0 STREAMS bird 0"),
+            (Engine::Redis, "FT.CURSOR READ index 42"),
+            (Engine::Redis, "SET bird wren"),
+            (Engine::Redis, "EXEC"),
+        ] {
+            assert!(!snapshot_read(engine, sql), "{sql}");
+        }
     }
 
     #[test]
