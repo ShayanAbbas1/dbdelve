@@ -16,6 +16,7 @@ mod fuzzy;
 mod grants;
 mod import;
 mod import_rows;
+mod instance;
 // Nothing calls it until the MongoDB engine is wired in (phase 1b).
 #[cfg_attr(not(test), allow(dead_code))]
 mod mql;
@@ -229,6 +230,17 @@ fn main() {
     }
     logging::install_panic_log();
     logging::install();
+    let mut opened = workspace::paths_from_args(std::env::args_os());
+    // Ahead of anything that writes the data directory, which a launch that
+    // hands its files to the running DBDelve must leave alone.
+    let primary = match cfg!(target_os = "macos") {
+        true => None,
+        false => match instance::claim(&opened) {
+            instance::Claim::First(primary) => Some(primary),
+            instance::Claim::HandedOver => return,
+            instance::Claim::Alone => None,
+        },
+    };
     // Ahead of everything that reads the data directory: the plugins below,
     // the themes and the profiles.
     store::stable_import::settle_at_launch();
@@ -236,7 +248,6 @@ fn main() {
     // Manifests only, ahead of the profiles that name them: no plugin process
     // starts until one of its connections opens.
     let plugins = db::plugin::discover();
-    let opened = workspace::paths_from_args(std::env::args_os());
     // Registered before `run`, since macOS sends the files a launch from
     // Finder opens as soon as the app has finished launching. Linux and
     // Windows pass them on the command line instead, and never call this.
@@ -348,6 +359,7 @@ fn main() {
 
         // Root must be the window's first layer or dialog and notification
         // layers panic when they look for it.
+        opened.extend(opener.take_waiting());
         let mut opened_in = None;
         let window = cx
             .open_window(options, |window, cx| {
@@ -358,6 +370,16 @@ fn main() {
             .expect("failed to open window");
         if let Some(workspace) = opened_in {
             opener.ready(window.into(), workspace, cx);
+        }
+        if let Some(primary) = primary {
+            let mut handed = primary.serve();
+            let opener = opener.clone();
+            cx.spawn(async move |_| {
+                while let Some(paths) = handed.recv().await {
+                    opener.open(paths);
+                }
+            })
+            .detach();
         }
 
         // dbdelve has one window and no way to open a second: with it closed the

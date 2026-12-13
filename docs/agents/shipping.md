@@ -326,12 +326,13 @@ none takes the double-click from whatever already has it:
 
 - **Linux**: `assets/linux/dbdelve.desktop` declares SQLite's MIME types and
   `Exec=dbdelve %F`, so one launch gets every selected file; `%f` would start a
-  process per file. DuckDB is not declared, since it has no registered MIME
+  process per file, each handing its one over (`crate::instance`). DuckDB is not declared, since it has no registered MIME
   type, though a `.duckdb` path on the command line opens. A unit test checks
   the `%F`, and `dev/linux-channel.sh` checks Nightly's copy keeps it.
 - **Windows**: the installer writes a ProgID per channel and lists it in each
   extension's `OpenWithProgids` under `HKA`, the user's classes or the
-  machine's as the install mode picked. The extension's default is never
+  machine's as the install mode picked. Its `"%1"` starts a process per
+  selected file, and each hands its file to the first (`crate::instance`). The extension's default is never
   written. Open With lists the app by the name `build.rs` gives the exe
   per channel, never by anything the installer writes.
 - **macOS**: `assets/macos/document-types.plist`, spliced into the Info.plist by

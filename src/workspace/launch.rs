@@ -3,11 +3,9 @@
 //! to the app on macOS, or one dropped on the window. Each connects at once,
 //! in a profile of its own that the next time on the same file finds again.
 //!
-//! ponytail: every launch on Linux and Windows is a new process with a window
-//! of its own, even when DBDelve is already open. Handing the paths to the
-//! running instance instead needs a single-instance lock and a channel to it,
-//! and the paths would then come in through
-//! [`Workspace::open_database_files`] as macOS's already do.
+//! A launch while DBDelve is running hands its paths over and exits
+//! (`crate::instance` on Linux and Windows, AppKit on macOS), and they come
+//! in through [`Opener`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,10 +32,11 @@ pub(crate) enum Opening {
     Refuse(String),
 }
 
-/// What every SQLite database starts with, which is how a file named without
-/// one of the extensions is still known for one: the desktop's own type
-/// detection reads the same bytes, and hands such a file over as SQLite.
+/// What every SQLite database starts with. The desktop's own type detection
+/// reads the same bytes, and hands a file without an extension over as SQLite.
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+/// What a DuckDB database holds after its first block's 8-byte checksum.
+const DUCKDB_MAGIC: &[u8; 4] = b"DUCK";
 
 /// A path handed over, with what the file system says about it.
 pub(crate) struct Handed {
@@ -73,10 +72,7 @@ pub(crate) fn resolve(paths: Vec<PathBuf>, saved: Vec<String>) -> Resolved {
         .map(|path| {
             // Only a file's header is read: a pipe would never answer.
             let file = path.is_file().then(|| canonical(&path));
-            let engine = file.as_ref().and_then(|_| {
-                engine_by_extension(&path)
-                    .or_else(|| starts_as_sqlite(&path).then_some(Engine::Sqlite))
-            });
+            let engine = file.as_ref().and_then(|_| engine_of(&path));
             Handed { path, file, engine }
         })
         .collect();
@@ -142,11 +138,28 @@ pub(crate) fn named_as_database(path: &Path) -> bool {
     engine_by_extension(path).is_some()
 }
 
-fn starts_as_sqlite(path: &Path) -> bool {
-    let mut header = [0; SQLITE_HEADER.len()];
+/// The engine a file's first bytes say it is, since an extension is only a
+/// name: `.db` is as often DuckDB's as SQLite's, and as often neither, and a
+/// file taken for the wrong one would be saved as a profile that never opens.
+/// An empty file is a database to SQLite, which makes one in it, and to
+/// DuckDB not at all, so an empty file named as SQLite's is SQLite.
+fn engine_of(path: &Path) -> Option<Engine> {
+    let mut header = Vec::with_capacity(SQLITE_HEADER.len());
     std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok_and(|()| &header == SQLITE_HEADER)
+        .and_then(|file| {
+            file.take(SQLITE_HEADER.len() as u64)
+                .read_to_end(&mut header)
+        })
+        .ok()?;
+    if header.is_empty() {
+        engine_by_extension(path).filter(|engine| *engine == Engine::Sqlite)
+    } else if header == SQLITE_HEADER {
+        Some(Engine::Sqlite)
+    } else if header.get(8..12) == Some(DUCKDB_MAGIC) {
+        Some(Engine::DuckDb)
+    } else {
+        None
+    }
 }
 
 /// The paths on the command line, each made absolute against where DBDelve
@@ -169,9 +182,9 @@ pub(crate) fn paths_from_urls(urls: Vec<String>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Files the platform hands the app once it is running. macOS sends what
-/// Finder opens that way, at launch too, and only the window can take them,
-/// so any that come before it exists wait here for it.
+/// Files handed to the app once it is running: what Finder opens on macOS,
+/// at launch too, and elsewhere what a later launch hands over. Only the
+/// window can take them, so any that come before it exists wait here for it.
 #[derive(Clone, Default)]
 pub(crate) struct Opener(Rc<RefCell<Receiver>>);
 
@@ -205,10 +218,22 @@ impl Opener {
         cx.update(|cx| open_in(paths, window, &workspace, cx));
     }
 
+    /// What came before the window, for `Workspace::new` to take as it takes
+    /// the command line's. AppKit sends the files a launch from Finder opens
+    /// before it has finished launching, so these are those, and taking them
+    /// there means the profile the last session was left on never connects
+    /// first.
+    pub(crate) fn take_waiting(&self) -> Vec<PathBuf> {
+        match &mut *self.0.borrow_mut() {
+            Receiver::Waiting(waiting) => std::mem::take(waiting),
+            Receiver::Ready { .. } => Vec::new(),
+        }
+    }
+
     /// Called with the app `cx` borrowed, as `Application::run`'s closure
     /// has it, so what waited is opened through it: `AsyncApp` would borrow
-    /// the app again, and panic. macOS sends what a launch from Finder opens
-    /// before it has finished launching.
+    /// the app again, and panic. Anything [`Opener::take_waiting`] left is
+    /// what came between it and the window.
     pub(crate) fn ready(
         &self,
         window: AnyWindowHandle,
@@ -239,9 +264,15 @@ fn open_in(
 ) {
     window
         .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.open_database_files(paths, window, cx);
-            })
+            // A launch with no files is asking for the window it already has.
+            window.activate_window();
+            if !paths.is_empty() {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.open_database_files(paths, window, cx);
+                    })
+                    .ok();
+            }
         })
         .ok();
 }
@@ -338,8 +369,10 @@ mod tests {
         let dir = scratch("create");
         let lite = dir.join("app.sqlite3");
         let duck = dir.join("warehouse.duckdb");
+        let empty_duck = dir.join("new.duckdb");
         std::fs::write(&lite, "").unwrap();
-        std::fs::write(&duck, "").unwrap();
+        duckdb::Connection::open(&duck).unwrap();
+        std::fs::write(&empty_duck, "").unwrap();
 
         assert_eq!(opening_of(&lite, &[]), Opening::Create(sqlite(&lite)));
         assert_eq!(
@@ -348,6 +381,30 @@ mod tests {
                 duck.to_str().unwrap().to_string(),
                 0
             ))
+        );
+        // DuckDB will not open an empty file as one of its own.
+        assert!(matches!(opening_of(&empty_duck, &[]), Opening::Refuse(_)));
+    }
+
+    /// `.db` is SQLite's extension, and DuckDB's by habit: the bytes decide.
+    #[test]
+    fn a_file_is_the_engine_its_header_says_whatever_its_extension() {
+        let dir = scratch("bytes");
+        let duck = dir.join("warehouse.db");
+        duckdb::Connection::open(&duck).unwrap();
+        let thumbs = dir.join("Thumbs.db");
+        std::fs::write(&thumbs, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).unwrap();
+
+        assert_eq!(
+            opening_of(&duck, &[]),
+            Opening::Create(ConnectionConfig::duckdb(
+                duck.to_str().unwrap().to_string(),
+                0
+            ))
+        );
+        assert_eq!(
+            opening_of(&thumbs, &[]),
+            Opening::Refuse("Thumbs.db is not a database file DBDelve can open.".to_string())
         );
     }
 
@@ -401,7 +458,7 @@ mod tests {
     fn a_saved_profile_is_matched_on_the_file_its_driver_opens() {
         let dir = scratch("trimmed");
         let duck = dir.join("shop.duckdb");
-        std::fs::write(&duck, "").unwrap();
+        duckdb::Connection::open(&duck).unwrap();
         let padded = format!(" {} ", duck.display());
 
         assert_eq!(
