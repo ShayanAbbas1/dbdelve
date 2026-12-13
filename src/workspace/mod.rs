@@ -1883,9 +1883,16 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            // A run can remove the switch from either Table or JSON.
-            let json_unmounted = profile.session.json_focus.contains_focused(window, cx)
-                && !profile.session.offers_json_results(cx);
+            // A run can remove the switch from either Table or JSON, and
+            // a new result hides the JSON editor even where it lands before
+            // a frame could see the switch go.
+            let session = &profile.session;
+            let json_unmounted = (session.json_focus.contains_focused(window, cx)
+                && !session.offers_json_results(cx))
+                || (session
+                    .json_results()
+                    .is_some_and(|json| json.editor.focus_handle(cx).contains_focused(window, cx))
+                    && !session.shows_json_results(cx));
             if !profile.session.editor_needs_focus && !json_unmounted {
                 return None;
             }

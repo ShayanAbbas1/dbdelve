@@ -7127,6 +7127,82 @@ fn a_new_result_opens_as_a_table_after_json(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_batch_moving_on_leaves_an_earlier_result_in_json(cx: &mut TestAppContext) {
+    use crate::session::{Finished, Queue};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        // As `send_next_statement` leaves a reader parked on the first result:
+        // the queue's next statement runs into a spare grid, not that one.
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            let first = tab.results.clone();
+            tab.queue = Some(Queue {
+                sql: "select 'wren' as bird; select 'tit' as bird".into(),
+                remaining: Vec::new(),
+                showing: 0,
+                done: vec![Finished {
+                    start: 0,
+                    sql: "select 'wren' as bird".into(),
+                    state: tab.query.clone(),
+                    grid: first,
+                }],
+                awaiting: true,
+                spare: Vec::new(),
+            });
+            tab.results = crate::result_grid::new_grid(window, cx);
+        });
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_json_results(true, window, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.execute_own("select 'tit' as bird".into(), Tab::Query(id), None, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_hidden_json_editor_does_not_keep_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        click_selector(cx, "json-results");
+        let json = query_tab(&workspace, cx, |tab, _, _| {
+            tab.json_results.as_ref().unwrap().editor.clone()
+        });
+        cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        // A result that lands before the next frame: no frame sees the run,
+        // only a finished result in Table with the JSON editor still focused.
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update(cx, |workspace, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.json_results.as_mut().unwrap().visible = false;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_chord_toggles_between_table_and_json(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");

@@ -262,6 +262,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let json = self
+            .profile()
+            .is_some_and(|profile| !profile.session.shows_json_results(cx));
+        self.set_json_results(json, window, cx);
+    }
+
+    /// The palette's row names the view it shows, so a chord that flipped it
+    /// while the palette was up does not turn the row into its opposite.
+    pub(crate) fn set_json_results(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.profile().map(|profile| &profile.session) else {
             return;
         };
@@ -269,7 +283,6 @@ impl Workspace {
             self.note("There is no result to show as JSON.".into(), cx);
             return;
         }
-        let show = !session.shows_json_results(cx);
         if show && let Some(why) = session.json_blocked(cx) {
             self.note(why.into(), cx);
             return;

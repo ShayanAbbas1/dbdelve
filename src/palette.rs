@@ -472,7 +472,9 @@ pub enum Command {
     ToggleResults,
     ToggleRowPanel,
     ToggleRowEdit,
-    ToggleJsonResults,
+    /// Show the result in front as JSON (`true`) or as a table: the view
+    /// the row names, even if a chord flipped it while the palette was up.
+    ShowJsonResults(bool),
     ResetEditorZoom,
     OpenSettings,
     /// Pick data files to open in DuckDB.
@@ -4876,13 +4878,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         "toggle_row_edit",
     ));
     if session.offers_json_results(cx) {
-        let (label, icon) = if session.shows_json_results(cx) {
-            ("Show results as table", icon::TABLE)
-        } else {
+        let json = !session.shows_json_results(cx);
+        let (label, icon) = if json {
             ("Show results as JSON", icon::QUERIES_MONGO)
+        } else {
+            ("Show results as table", icon::TABLE)
         };
         items.push(bound(
-            command(label, icon, Command::ToggleJsonResults, WINDOW),
+            command(label, icon, Command::ShowJsonResults(json), WINDOW),
             "toggle_json_results",
         ));
     }
