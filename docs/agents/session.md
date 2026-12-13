@@ -1573,6 +1573,66 @@ one waiting on a column ignores whatever is typed into it.
   As has no default chord, since `secondary-shift-s` is Toggle Sidebar's;
   Open SQL File is `secondary-o`.
 
+## Opening a database file from the desktop
+
+A SQLite or DuckDB file handed over by the desktop (a double-click, Open With,
+a path on the command line, Finder sending one on macOS, or one dropped on the
+window) connects at once (`workspace::launch`). Each path is decided by
+`launch::opening` and nowhere else:
+
+- **A saved profile on the same file is reused**, matched by canonical path
+  (`sql_file::canonical`, with `~/` expanded), whatever its engine. It keeps
+  its own mode and settings, so one the user put in Full opens in Full.
+- **Otherwise a profile is made and saved**, named after the file's stem, in
+  Read-only like every new connection, holding the absolute path the desktop
+  gave. The engine comes from the file's first bytes (SQLite's 16-byte header,
+  DuckDB's `DUCK` after its checksum), never from the extension alone: `.db`
+  is DuckDB's as often as SQLite's, and `Thumbs.db` is neither. An empty file
+  is SQLite's only when named as one, since SQLite makes a database in it and
+  DuckDB refuses it. A DuckDB path with spaces at either end is refused too,
+  since DuckDB trims what it opens and would open another file.
+- **Anything else is refused** with "`name` is not a database file DBDelve
+  can open." and makes no profile: a missing file, a directory, or a file of
+  any other kind. A file that is a database and then fails to open is a
+  connection failure, shown as any other is.
+
+A drop is sorted by extension alone (`launch::named_as_database`), since it is
+sorted on the window's thread: a dropped database without one of the
+extensions goes to the data files and is refused there, and a dropped `.db`
+that is no database is refused by its bytes as above. What `opening` needs
+from the disk, the paths and every saved profile's file resolved, is read by
+`launch::resolve` on the blocking pool (`Workspace::open_sorted`), so a stalled
+mount never holds the window, and apart from the drop's SQL files, so a stalled
+one of those holds no database back; only at launch, with nothing on screen
+yet, is it read in place. A profile made since that read began, by a drop that
+overlapped it, is matched by the path as written (the `ponytail:` on
+`launch::opening`). The databases are
+opened before the drop's SQL and data files, which then open in front of them,
+and what any of them refused is said once, after all have opened, since each
+new tab clears the notice.
+
+Several paths at once are each found or made, and the last comes to the front.
+At launch it replaces the profile the last session was left on, after the
+`PG*` environment's, before anything connects, and the tabs restored for every
+profile stay as they were. On macOS that takes the files Finder sends before
+the window exists (`Opener::take_waiting`), since AppKit sends them before
+launch finishes; opened later, they would connect after the restored profile
+already had.
+
+**One DBDelve per variant.** Two processes on one support directory each save
+`profiles.toml` and their tabs' buffers whole, and the last to save drops the
+other's. On Linux and Windows, where the desktop starts a process per Open
+With (on Windows per selected file), `crate::instance` makes the first launch
+hold `<support directory>.instance.lock` and listen on a loopback port it
+writes, with a random token, to `<support directory>.instance`, both beside
+the directory a Nightly import moves aside; a later launch hands it the paths (none brings the
+window forward, and a path that is not Unicode goes as the OS spells it) and
+exits before touching the data directory. If no answer
+comes within five seconds it runs alone, as before. macOS needs none of it:
+AppKit keeps one app per bundle and sends a running one the files.
+`launch::Opener` takes both and holds anything that comes before the window
+exists.
+
 ## The connection form
 
 Pick the engine first, from the searchable picker the engine pill in the form's header opens; it decides which fields exist.

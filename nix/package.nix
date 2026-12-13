@@ -168,6 +168,7 @@ rustPlatform.buildRustPackage {
         	<key>LSMinimumSystemVersion</key><string>12.0</string>
         	<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
         	<key>NSHighResolutionCapable</key><true/>
+        $(cat assets/macos/document-types.plist)
         </dict>
         </plist>
         EOF
