@@ -7191,6 +7191,7 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
         session::{Explained, Finished, OpenedObject, Queue, restored_state},
     };
 
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let directory = store::dbdelve_directory().unwrap();
         std::fs::create_dir_all(&directory).unwrap();
@@ -8014,6 +8015,7 @@ fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut Te
     let url = std::env::var("dbdelve_MONGO_URL").expect("dbdelve_MONGO_URL is required");
     let config = ConnectionConfig::from_url(&url).unwrap();
     let connection = crate::db::Connection::open(config).unwrap();
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let directory = store::dbdelve_directory().unwrap();
         std::fs::create_dir_all(&directory).unwrap();
