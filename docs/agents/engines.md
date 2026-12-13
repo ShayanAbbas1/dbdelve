@@ -913,7 +913,12 @@ Decided, and not to be re-litigated:
   `USING fts` index. Turso Cloud and remote libSQL are not supported. The
   catalog, structure, DDL and references run through `sqlite::Schema`, the same
   pragmas as SQLite minus the schema argument, which Turso's pragma functions
-  refuse; its `__turso_internal_` tables are hidden. `multiprocess_wal` is
+  refuse; its `__turso_internal_` tables are hidden. The ER diagram's graph
+  cannot take those: without a schema they resolve a name `temp` first, so it
+  reads each table through schema-qualified `PRAGMA` statements, and takes
+  foreign keys from the stored `CREATE TABLE` through `turso_core`'s own schema
+  parser, because `foreign_key_list` gives the same empty `to` for a key naming
+  no column and one naming `""`. `multiprocess_wal` is
   switched on only when a `-tshm` sidecar already exists, since the library
   refuses a mixed open against a live process. Where the IO backend has no
   shared WAL (Windows), the open falls back to a plain one, which the library

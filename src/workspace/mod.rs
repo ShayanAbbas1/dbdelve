@@ -4,6 +4,7 @@
 //! grouped by concern in the sibling modules, which are parts of this same
 //! inherent impl rather than types of their own.
 
+mod about;
 mod cleanup;
 mod commands;
 mod diagrams;
@@ -11,7 +12,7 @@ mod diagrams;
 mod e2e;
 mod editing;
 mod exports;
-use exports::ExportMenu;
+use exports::{ExportFormatMenu, ExportMenu};
 use transactions::Leaving;
 pub(crate) use transactions::answer_quit_from_app;
 mod files;
@@ -45,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 /// replace arrives as create, rename and remove) for no gain at this size.
 const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-use crate::export::ClipboardFormat;
+use crate::export::{ExportFormat, InsertTarget};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
@@ -325,6 +326,9 @@ pub(crate) struct Workspace {
     /// Profiles on an engine this build cannot open, held as they were read
     /// and written back by `remember_profiles`; never restored.
     pub(crate) unavailable: Vec<store::UnavailableProfile>,
+    /// Counts the grid's copies as they are asked for, so a copy that waits
+    /// for its table's fills does not overwrite one asked for after it.
+    pub(crate) copies: u64,
     /// Discovered once in `main`, before the profiles that name them load.
     pub(crate) plugins: Vec<&'static crate::db::Plugin>,
     pub(crate) settings: Settings,
@@ -526,6 +530,9 @@ pub(crate) struct Workspace {
     pub(crate) update: Option<update::Update>,
     /// The launch check and the ones after it; dropped, they stop.
     update_checks: Option<gpui::Task<()>>,
+    /// A Check for Updates still out.
+    pub(crate) manual_check: Option<gpui::Task<()>>,
+    pub(crate) about: Option<about::AboutDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
     /// The [`theme::user::revision`] this window last wore.
@@ -631,6 +638,7 @@ impl Workspace {
         let mut workspace = Self {
             profiles: Vec::new(),
             unavailable: Vec::new(),
+            copies: 0,
             plugins,
             settings: Settings::default(),
             active: None,
@@ -736,6 +744,8 @@ impl Workspace {
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
+            manual_check: None,
+            about: None,
             theme_reloads: None,
             themes_revision: 0,
             profiles_unsaved: false,
@@ -1007,8 +1017,9 @@ impl Workspace {
         })
         .detach();
 
-        // Finish writes synchronously: the process is going, and nothing
-        // would wait for background work to finish. The profiles only when a
+        // Finish the buffers and profiles synchronously: the process is going,
+        // and nothing would wait for background work to finish (the keychain's
+        // queue alone is waited for, by `main`). The profiles only when a
         // write is pending: written unasked, they would put this session's
         // copy over one another instance saved since.
         // Closing the one window quits, so it asks as Quit does.
@@ -1124,6 +1135,21 @@ impl Workspace {
             Some(profile) => profile.session.editor_needs_focus = true,
             None => self.welcome_needs_focus = true,
         }
+    }
+
+    /// A note that may come long after it was asked for, about profile `id`
+    /// or about none. On a form only when the form edits that profile: on
+    /// another it would read as that one's error.
+    pub(crate) fn note_later(&mut self, id: Option<&str>, message: String, cx: &mut Context<Self>) {
+        if self.profile().is_none()
+            && let Some(form) = &self.form
+            && (id.is_none() || form.editing.as_deref() != id)
+        {
+            self.welcome_notice = Some(message);
+            cx.notify();
+            return;
+        }
+        self.note(message, cx);
     }
 
     pub(crate) fn note(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1335,20 +1361,10 @@ impl Workspace {
     fn check_for_updates(cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             loop {
-                let found = spawn_blocking(cx.background_executor(), update::newer_release).await;
+                let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
                 let open = workspace.update(cx, |workspace, cx| {
-                    // A check that comes back while an update is being
-                    // installed must not take its progress away.
-                    let running = workspace
-                        .update
-                        .as_ref()
-                        .is_some_and(|update| matches!(update.state, update::State::Running(_)));
-                    if let Some(found) = found.filter(|_| !running) {
-                        workspace.update = Some(found);
-                        cx.notify();
-                        if update::installs_unattended() {
-                            workspace.install_update(cx);
-                        }
+                    if let update::Check::Newer(found) = check {
+                        workspace.offer_update(found, cx);
                     }
                 });
                 if open.is_err() {
@@ -1357,6 +1373,28 @@ impl Workspace {
                 cx.background_executor().timer(update::RECHECK).await;
             }
         })
+    }
+
+    /// A newer release a check found, for the titlebar's pill.
+    pub(crate) fn offer_update(&mut self, found: update::Update, cx: &mut Context<Self>) {
+        // A check that comes back while an update is being installed must not
+        // take its progress away, and one after another DBDelve has replaced
+        // this install must not trade the restart into it for an install that
+        // can only fail the same way.
+        let settled = self.update.as_ref().is_some_and(|update| {
+            matches!(
+                update.state,
+                update::State::Running(_) | update::State::Superseded(_)
+            )
+        });
+        if settled {
+            return;
+        }
+        self.update = Some(found);
+        cx.notify();
+        if update::installs_unattended() {
+            self.install_update(cx);
+        }
     }
 
     /// Every [`THEME_RECHECK`], so a theme file another app or the user writes
@@ -1460,92 +1498,65 @@ impl Workspace {
         let version = update.release.version.clone();
         let channel = Channel::current();
         let name = channel.display_name();
-        // A nightly's version is mostly a date stamp, too long for the
-        // titlebar beside the name, which already says nightly.
-        let available = match channel {
-            Channel::Stable => format!("{name} {version} available"),
-            Channel::Nightly => "New nightly available".to_string(),
-        };
+        let label = update_label(update);
         let url = update.release.url.clone();
-        let (label, menu): (String, Rc<dyn Fn(PopupMenu) -> PopupMenu>) = match &update.state {
-            update::State::Link => (
-                available,
-                Rc::new(move |menu| {
-                    menu.label("Update it with your package manager,")
-                        .label("or download it from GitHub.")
-                        .separator()
-                        .link(format!("Download {version}"), url.clone())
-                }),
-            ),
+        let menu: Rc<dyn Fn(PopupMenu) -> PopupMenu> = match &update.state {
+            update::State::Link => Rc::new(move |menu| {
+                menu.label("Update it with your package manager,")
+                    .label("or download it from GitHub.")
+                    .separator()
+                    .link(format!("Download {version}"), url.clone())
+            }),
             update::State::Ready(_) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.item(PopupMenuItem::new("Update and restart").on_click(
-                            move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            },
-                        ))
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.item(
+                        PopupMenuItem::new("Update and restart").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }),
+                    )
+                    .separator()
+                    .link("Release notes", url.clone())
+                })
+            }
+            update::State::Running(_) => {
+                let status = installing_note(&version);
+                Rc::new(move |menu| {
+                    menu.label(status.clone())
                         .separator()
                         .link("Release notes", url.clone())
-                    }),
-                )
-            }
-            update::State::Running(progress) => {
-                let status = match channel {
-                    Channel::Stable => {
-                        format!("{name} {version} opens once it is installed.")
-                    }
-                    Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
-                };
-                (
-                    progress.label(),
-                    Rc::new(move |menu| {
-                        menu.label(status.clone())
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                })
             }
             &update::State::Failed(reason, _) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.label(reason)
-                            .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            }))
-                            .separator()
-                            .link(format!("Download {version}"), url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.label(reason)
+                        .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }))
+                        .separator()
+                        .link(format!("Download {version}"), url.clone())
+                })
             }
             update::State::Superseded(installed) => {
                 let installed = installed.clone();
                 let workspace = cx.weak_entity();
-                (
-                    "Restart to update".into(),
-                    Rc::new(move |menu| {
-                        let installed = installed.clone();
-                        let workspace = workspace.clone();
-                        menu.label(format!("{name} was updated since it started."))
-                            .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
-                                move |_, _, cx| {
-                                    let leaving = Leaving::Restart(Some(installed.clone()));
-                                    _ = workspace
-                                        .update(cx, |workspace, cx| workspace.leave(leaving, cx));
-                                },
-                            ))
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let installed = installed.clone();
+                    let workspace = workspace.clone();
+                    menu.label(format!("{name} was updated since it started."))
+                        .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
+                            move |_, _, cx| {
+                                let leaving = Leaving::Restart(Some(installed.clone()));
+                                _ = workspace
+                                    .update(cx, |workspace, cx| workspace.leave(leaving, cx));
+                            },
+                        ))
+                        .separator()
+                        .link("Release notes", url.clone())
+                })
             }
         };
         // On a wrapper: `dropdown_menu` wraps the button, so a margin on the
@@ -2028,6 +2039,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::previous_profile))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 // Every surface, or Quit reaches the app's own and quits
                 // unasked over an open transaction.
                 .on_action(cx.listener(Self::quit))
@@ -2043,6 +2056,7 @@ impl Render for Workspace {
                 )
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2072,6 +2086,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::open_settings))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 .on_action(cx.listener(Self::fuzzy_open))
                 .on_action(cx.listener(Self::command_palette))
                 .on_action(cx.listener(Self::search_everything))
@@ -2094,6 +2110,7 @@ impl Render for Workspace {
                 .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2262,41 +2279,34 @@ impl Render for Workspace {
             });
         // Read off the writer's counter, on the half-second tick its start set
         // going: the rows go to the file, never through anything that redraws.
-        let export_status =
-            profile.session.exporting.as_ref().map(|exporting| {
-                let cancelling = exporting
-                    .progress
-                    .cancelled
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let rows = exporting
-                    .progress
-                    .rows
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let workspace = cx.entity().downgrade();
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .child(div().whitespace_nowrap().text_color(t.text_faint).child(
-                        match cancelling {
-                            true => format!("Cancelling the export to {}…", exporting.file),
-                            false => format!(
-                                "Exporting to {}… {} {}",
-                                exporting.file,
-                                group_thousands(rows as u64),
-                                if rows == 1 { "row" } else { "rows" }
-                            ),
-                        },
-                    ))
-                    .children((!cancelling).then(|| {
-                        button("cancel-export", "Cancel", Tone::Quiet, Control::Compact, t)
-                            .on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.cancel_export(cx));
-                            })
-                    }))
-            });
+        // One button, so a click anywhere on the label cancels. It stands on
+        // the notice line, where the export's outcome replaces it, at the
+        // right end above the Export buttons that started it.
+        let export_status = profile.session.exporting.as_ref().map(|exporting| {
+            let cancelling = exporting
+                .progress
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let rows = exporting
+                .progress
+                .rows
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let workspace = cx.entity().downgrade();
+            let label = export_status_label(exporting.format, rows, cancelling);
+            div()
+                .debug_selector(|| "export-status".to_string())
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(
+                    button("cancel-export", label, Tone::Primary, Control::Compact, t)
+                        .debug_selector(|| "cancel-export".to_string())
+                        .tooltip("Click to cancel")
+                        .disabled(cancelling)
+                        .on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
+                        }),
+                )
+        });
         let query_status = match profile.session.active_query() {
             Some(QueryState::Complete {
                 rows,
@@ -2398,6 +2408,20 @@ impl Render for Workspace {
         let has_pending = pending_count > 0;
         let has_results = self.has_results(cx);
         let show_result_actions = has_results && !has_pending;
+        // What the selector beside Export offers of this result, and which of
+        // its formats the tab writes it in. Read only where the buttons show:
+        // the target copies every column name of the result.
+        let export_selector = show_result_actions.then(|| {
+            let target = self.insert_target(cx);
+            let offered: Vec<(ExportFormat, bool)> = ExportFormat::ALL
+                .into_iter()
+                .map(|format| (format, format.offered_on(engine, &target)))
+                .collect();
+            (
+                offered,
+                profile.session.export_format().effective(engine, &target),
+            )
+        });
         // Its menu dispatches into the grid, the context `cmd-v` is bound in.
         let import_menu = self
             .importable_object(cx)
@@ -2429,6 +2453,7 @@ impl Render for Workspace {
         let previous_workspace = apply_workspace.clone();
         let next_workspace = apply_workspace.clone();
         let copy_menu_workspace = apply_workspace.clone();
+        let format_workspace = apply_workspace.clone();
         let refresh_workspace = apply_workspace.clone();
         let ddl_workspace = apply_workspace.clone();
         let insert_workspace = apply_workspace.clone();
@@ -2439,7 +2464,6 @@ impl Render for Workspace {
         let bar_has_content = inline_status.is_some()
             || left_stats.is_some()
             || count_control.is_some()
-            || export_status.is_some()
             || paging.is_some()
             || view_sorting.is_some()
             || edit_mode.is_some()
@@ -2454,7 +2478,8 @@ impl Render for Workspace {
         // The status bar owns the content's bottom edge when it is there; a
         // notice line below the body does too. Only when nothing sits below
         // the body do its corners meet the frame.
-        let content_corners = if bar_has_content || notice.is_some() {
+        let has_strip = export_status.is_some() || notice.is_some();
+        let content_corners = if bar_has_content || has_strip {
             gpui::Corners::default()
         } else {
             edge_corners
@@ -2468,8 +2493,11 @@ impl Render for Workspace {
         };
 
         // On a line of its own above the bar, free to wrap, so no width cuts it
-        // and the bar keeps its room for what a keystroke will do.
-        let notice_line = notice.map(|notice| {
+        // and the bar keeps its room for what a keystroke will do. A running
+        // export's status sits at its right end beside any notice, so neither
+        // hides the other: a refusal or a confirmation made while the export
+        // runs is read at once, not after it.
+        let notice_strip = || {
             div()
                 .id("status-notice")
                 .debug_selector(|| "status-notice".into())
@@ -2484,7 +2512,19 @@ impl Render for Workspace {
                 .rounded_bl(notice_corners.bottom_left)
                 .rounded_br(notice_corners.bottom_right)
                 .text_color(t.text_muted)
-                .child(one_line(&notice))
+        };
+        let notice_line = has_strip.then(|| {
+            notice_strip()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(notice.as_deref().map(one_line)),
+                )
+                .children(export_status)
         });
 
         let status_bar = bar_has_content.then(|| {
@@ -2528,8 +2568,7 @@ impl Render for Workspace {
                                 .text_color(t.text_faint)
                                 .child(stats)
                         }))
-                        .children(count_control)
-                        .children(export_status),
+                        .children(count_control),
                 )
                 // Between two sides that share the free space equally, so
                 // it sits at the middle of the bar whatever either holds.
@@ -2590,21 +2629,53 @@ impl Render for Workspace {
                         // Not beside pending edits: these write the rows as
                         // fetched, not the values on screen, and the review
                         // controls need the room.
-                        .children(show_result_actions.then(|| {
+                        .children(export_selector.map(|(export_offered, export_shown_as)| {
                             let export = ExportMenu {
                                 workspace: copy_menu_workspace.clone(),
-                                sql: engine.syntax() == db::Syntax::Sql,
                             };
-                            button("export-results", "Export", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "export-results".into())
+                            let formats = ExportFormatMenu {
+                                workspace: format_workspace.clone(),
+                                offered: export_offered,
+                                shown: export_shown_as,
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_SM))
                                 .child(
-                                    icon(icon::CHEVRON_DOWN)
-                                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                                        .text_color(t.text_faint),
+                                    button(
+                                        "export-format",
+                                        format!("Export as: {}", export_shown_as.label()),
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(|| "export-format".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(move |menu, _, _| formats.build(menu)),
                                 )
-                                .dropdown_menu(move |menu, window, cx| {
-                                    export.build(menu, window, cx)
-                                })
+                                .child(
+                                    button(
+                                        "export-results",
+                                        "Export",
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(|| "export-results".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(
+                                        move |menu, window, cx| export.build(menu, window, cx),
+                                    ),
+                                )
                         }))
                         .children(structure_copies.map(|(ddl, insert)| {
                             div()
@@ -2887,6 +2958,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_logs_folder))
             .on_action(cx.listener(Self::copy_diagnostics))
+            .on_action(cx.listener(Self::check_now))
+            .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
             // Unregistered under the import dialog, which stops only the
             // mouse: these act on the tab it covers, out of sight, and their
@@ -3052,12 +3125,14 @@ impl Render for Workspace {
                             ("forget-file", self.render_forget_file(cx)),
                             ("schema-export", self.render_schema_export(cx)),
                             ("end-transaction", self.render_end_transaction(cx)),
+                            ("about", self.render_about(cx)),
                             ("import-choice", self.render_import_choice(cx)),
                             // Below the quit question, which its Restart can raise:
                             // the question has to be the dialog in front then.
                             ("stable-import", self.render_stable_import(cx)),
                             ("quit", self.render_quit(cx)),
                             ("pending-export", self.render_pending_export(cx)),
+                            ("extension-mismatch", self.render_extension_warning(cx)),
                             ("pending-run", self.render_pending_run(cx)),
                             ("queue-failure", self.render_queue_failure(cx)),
                             ("stale-edit", self.render_stale_edit(cx)),
@@ -3145,6 +3220,35 @@ pub(crate) const EDITOR_FONT_SIZE_MIN: f32 = 11.0;
 pub(crate) const EDITOR_FONT_SIZE_MAX: f32 = 24.0;
 
 pub(crate) const FONT_SIZE_STEP: f32 = 1.0;
+
+/// What the titlebar's pill says of `update`, and the About dialog under the
+/// version.
+pub(crate) fn update_label(update: &update::Update) -> String {
+    let channel = Channel::current();
+    let name = channel.display_name();
+    // A nightly's version is mostly a date stamp, too long for the titlebar
+    // beside the name, which already says nightly.
+    let available = || match channel {
+        Channel::Stable => format!("{name} {} available", update.release.version),
+        Channel::Nightly => "New nightly available".to_string(),
+    };
+    match &update.state {
+        update::State::Running(progress) => progress.label(),
+        update::State::Superseded(_) => "Restart to update".into(),
+        update::State::Link | update::State::Ready(_) | update::State::Failed(..) => available(),
+    }
+}
+
+/// What the pill's menu says while the update to `version` installs.
+pub(crate) fn installing_note(version: &str) -> String {
+    match Channel::current() {
+        Channel::Stable => format!(
+            "{} {version} opens once it is installed.",
+            Channel::current().display_name()
+        ),
+        Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
+    }
+}
 
 /// Blocking work -- anything that talks to a connection, the network, the
 /// disk or the Keychain -- on `blocking`'s pool, for the background executor
@@ -3636,5 +3740,39 @@ mod tests {
             zoom = stepped_zoom(zoom, true);
             assert_eq!(zoom, level);
         }
+    }
+}
+
+/// What the notice line says while an export of every row runs.
+fn export_status_label(format: ExportFormat, rows: usize, cancelling: bool) -> String {
+    match cancelling {
+        true => format!("Cancelling the export as {}\u{2026}", format.label()),
+        false => format!(
+            "Exporting as {}\u{2026} {} {}",
+            format.label(),
+            group_thousands(rows as u64),
+            if rows == 1 { "row" } else { "rows" }
+        ),
+    }
+}
+
+#[cfg(test)]
+mod export_status_tests {
+    use super::*;
+
+    #[test]
+    fn the_status_names_the_format_and_counts_rows() {
+        assert_eq!(
+            export_status_label(ExportFormat::Json, 12_345, false),
+            "Exporting as JSON\u{2026} 12,345 rows"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 1, false),
+            "Exporting as CSV\u{2026} 1 row"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 9, true),
+            "Cancelling the export as CSV\u{2026}"
+        );
     }
 }

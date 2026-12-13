@@ -48,7 +48,7 @@ use crate::{
     diagram_view::DiagramFile,
     explorer::ROW_LIMITS,
     explorer::{ExplorerTarget, ObjectKind},
-    export::{ClipboardFormat, FileAs, Format, RowsAs},
+    export::{ExportFormat, FixedCopy},
     fuzzy::{Fuzzy, Query},
     icons::{icon, saved_query_icon},
     import::Source,
@@ -376,17 +376,19 @@ pub enum Command {
     DiscardEdits,
     NextEdit,
     PreviousEdit,
-    /// The format here only picks the extension the save dialog suggests. What
-    /// the file is written as is read back off the path the user confirmed, so
-    /// these rows are one code path — see `export::FileAs::for_path`.
-    ExportResults(FileAs),
+    /// Write the result in front to a file, in the format its tab has selected.
+    ExportResults,
+    /// Select the format the tab in front writes its result in.
+    SetExportFormat(ExportFormat),
     /// Write the diagram in front to a file, as its toolbar's Export menu does.
     ExportDiagram(DiagramFile),
     CopyDiagramMermaid,
     /// Stop the export of every row this connection is running.
     CancelExport,
     CopyRow,
-    CopyResults(ClipboardFormat),
+    /// The result in front on the clipboard: in the tab's selected format, or
+    /// in the one named, which is what the `copy_results` binding fixes.
+    CopyResults(Option<ExportFormat>),
     SwitchProfile(usize),
     /// Narrow the palette to the Connections scope.
     SwitchConnection,
@@ -487,6 +489,8 @@ pub enum Command {
     ResetConfirmations,
     OpenLogsFolder,
     CopyDiagnostics,
+    CheckForUpdates,
+    About,
     /// The cell menu's column verbs, on the active cell's column.
     HideColumn,
     TogglePinColumn,
@@ -510,7 +514,7 @@ pub enum Command {
     /// of [`crate::sidebar::selection_actions`], acting on the rows selected
     /// when it is confirmed.
     SelectionAction(SelectionAction),
-    CopyRows(RowsAs),
+    CopyRows(FixedCopy),
     FollowForeignKey,
     /// Add a filter bar and put the cursor in it.
     AddFilter,
@@ -3659,7 +3663,7 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     .collect()
 }
 
-/// The theme and font lists, Settings, and the Help menu's two.
+/// The theme and font lists, Settings, and the Help menu's commands.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     let mut items = vec![with_chord(
         command(
@@ -3735,6 +3739,32 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
             )
             .also(words()),
             "open_logs_folder",
+            overrides,
+        ),
+        with_chord(
+            command(
+                "Check for updates",
+                icon::REFRESH,
+                Command::CheckForUpdates,
+                HELP,
+            )
+            .also(
+                ["help", "update", "upgrade", "release", "version"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            "check_for_updates",
+            overrides,
+        ),
+        with_chord(
+            command(
+                &format!("About {}", Channel::current().display_name()),
+                icon::INFO,
+                Command::About,
+                HELP,
+            )
+            .also(["help", "version", "info"].map(String::from).to_vec()),
+            "about",
             overrides,
         ),
     ]
@@ -4235,39 +4265,37 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "go_to_column",
         ));
         items.push(command(
-            "Export results as CSV…",
+            "Export results to file…",
             icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Csv)),
+            Command::ExportResults,
             RESULTS,
         ));
         items.push(command(
-            "Export results as JSON…",
-            icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Json)),
+            "Copy results to clipboard",
+            icon::COPY,
+            Command::CopyResults(None),
             RESULTS,
         ));
-        if profile.config.engine().syntax() == Syntax::Sql {
-            items.push(command(
-                "Export results as SQL…",
-                icon::SAVE,
-                Command::ExportResults(FileAs::Inserts),
-                RESULTS,
-            ));
-        }
         items.push(bound(
             command(
                 "Copy results as TSV",
                 icon::COPY,
-                Command::CopyResults(ClipboardFormat::Tsv),
+                Command::CopyResults(Some(ExportFormat::Tsv)),
                 RESULTS,
             ),
             "copy_results",
         ));
-        for format in ClipboardFormat::ALL.into_iter().skip(1) {
+        let engine = profile.config.engine();
+        let target = workspace.insert_target(cx);
+        let selected = session.export_format().effective(engine, &target);
+        for format in ExportFormat::ALL
+            .into_iter()
+            .filter(|format| format.offered_on(engine, &target) && *format != selected)
+        {
             items.push(command(
-                &format!("Copy results as {}", format.label()),
-                icon::COPY,
-                Command::CopyResults(format),
+                &format!("Export as: {}", format.label()),
+                icon::SAVE,
+                Command::SetExportFormat(format),
                 RESULTS,
             ));
         }
@@ -4333,16 +4361,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             _ => "rows",
         };
         let engine = profile.config.engine();
-        for kind in RowsAs::ALL
+        for kind in FixedCopy::ALL
             .into_iter()
             .filter(|kind| kind.offered_on(engine))
         {
             let (shape, id) = match kind {
-                RowsAs::Text => ("text", "copy_rows_text"),
-                RowsAs::Csv => ("CSV", "copy_rows_csv"),
-                RowsAs::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
-                RowsAs::Json => ("JSON", "copy_rows_json"),
-                RowsAs::InsertSql => ("INSERT SQL", "copy_rows_insert"),
+                FixedCopy::Text => ("text", "copy_rows_text"),
+                FixedCopy::Csv => ("CSV", "copy_rows_csv"),
+                FixedCopy::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
+                FixedCopy::Json => ("JSON", "copy_rows_json"),
+                FixedCopy::InsertSql => ("INSERT SQL", "copy_rows_insert"),
             };
             items.push(bound(
                 command(
@@ -4896,6 +4924,8 @@ fn beside_import(command: &Command) -> bool {
             | Command::ResetConfirmations
             | Command::OpenLogsFolder
             | Command::CopyDiagnostics
+            | Command::CheckForUpdates
+            | Command::About
             | Command::DownloadUpdate(_)
             | Command::InstallUpdate
             | Command::RestartIntoUpdate(_)
@@ -4991,6 +5021,16 @@ mod tests {
             assert!(found.contains(&"Copy diagnostics".to_string()), "{query}");
             assert!(found.contains(&"Open logs folder".to_string()), "{query}");
         }
+        let about = format!(
+            "About {}",
+            crate::channel::Channel::current().display_name()
+        );
+        for query in ["update", "version"] {
+            let found = arranged(&items, None, query, &[]);
+            assert!(found.contains(&"Check for updates".to_string()), "{query}");
+        }
+        assert!(arranged(&items, None, "version", &[]).contains(&about));
+        assert!(arranged(&items, None, "about", &[]).contains(&about));
     }
 
     fn arranged(

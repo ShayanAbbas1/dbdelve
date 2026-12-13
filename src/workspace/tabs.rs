@@ -1074,6 +1074,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Only while in front: the quit question and the run prompts go up
+        // over it, and are backed out of first.
+        if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
+            return;
+        }
         if self.project_name.is_some() {
             self.drop_project_name();
             cx.notify();
@@ -1123,6 +1128,11 @@ impl Workspace {
         }
         if self.render_pending_run(cx).is_some() {
             self.cancel_pending_run(cx);
+            return;
+        }
+        // The extension warning first: it is asked after the export question,
+        // so it is the one on top.
+        if self.cancel_extension_warning(cx) {
             return;
         }
         if self.cancel_pending_export(cx) {
