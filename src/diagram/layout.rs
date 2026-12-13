@@ -51,6 +51,8 @@ pub struct Layout {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     pub label: String,
+    /// The mixed frame owns no schema, even if a schema has the same label.
+    pub across_schemas: bool,
     /// Around its cards and their edges, with its title above
     /// ([`Layout::frame_around`]), kept so as a card is dragged.
     pub rect: Rect,
@@ -296,6 +298,7 @@ fn frame(
                 .copied()
                 .unwrap_or(ACROSS_SCHEMAS)
                 .to_string(),
+            across_schemas: at == across,
             rect: layout.frame_around(&cards),
             cards,
         });

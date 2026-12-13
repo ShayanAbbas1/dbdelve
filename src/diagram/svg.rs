@@ -13,6 +13,7 @@ use super::geometry::{
     Detail, FRAME_TITLE, HEADER_HEIGHT, ROW_HEIGHT, Rect, Segment, Stroke, type_room,
 };
 use super::layout::{Layout, Subject};
+use super::schema_color::{FRAME_OPACITY, HEADER_ACCENT_HEIGHT, HEADER_OPACITY, SchemaColors};
 
 /// Room around the drawn diagram, in pixels at 100%.
 pub const MARGIN: f32 = 32.0;
@@ -83,6 +84,7 @@ pub fn card_name(graph: &SchemaGraph, subject: Subject) -> Cow<'_, str> {
 /// is titled with `database`, the one its schemas are in, where it is known.
 pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style, database: Option<&str>) -> String {
     let detail = detail(layout);
+    let schema_colors = SchemaColors::new(graph);
     let heading = database.filter(|_| !layout.groups.is_empty());
     let mut frame = frame(layout);
     if heading.is_some() {
@@ -178,9 +180,18 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style, database: Option
         out.push_str("<g class=\"frames\">\n");
         for group in &layout.groups {
             let rect = group.rect;
+            let outline = schema_colors
+                .for_frame(group)
+                .map_or_else(String::new, |accent| {
+                    format!(
+                        r#" style="stroke:{};stroke-opacity:{}""#,
+                        hex(accent),
+                        num(FRAME_OPACITY),
+                    )
+                });
             _ = writeln!(
                 out,
-                r#"<rect class="frame" x="{}" y="{}" width="{}" height="{}" rx="14"/>"#,
+                r#"<rect class="frame" x="{}" y="{}" width="{}" height="{}" rx="14"{outline}/>"#,
                 num(rect.x),
                 num(rect.y),
                 num(rect.width),
@@ -273,6 +284,18 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style, database: Option
             r#"<path class="head" d="{}"/>"#,
             header_path(rect, head, radius, bottom_radius)
         );
+        if let Some(accent) = schema_colors.for_card(graph, shown.subject) {
+            _ = writeln!(
+                out,
+                r#"<rect class="schema-accent" x="{}" y="{}" width="{}" height="{}" fill="{}" opacity="{}"/>"#,
+                num(x + radius),
+                num(y + head - HEADER_ACCENT_HEIGHT),
+                num(w - 2.0 * radius),
+                num(HEADER_ACCENT_HEIGHT),
+                hex(accent),
+                num(HEADER_OPACITY),
+            );
+        }
         _ = writeln!(
             out,
             r#"<rect class="outline" x="{}" y="{}" width="{}" height="{}" rx="{}"/>"#,
@@ -835,6 +858,18 @@ pub(crate) mod tests {
         );
         assert_eq!(count(&document, r#"<text class="heading""#), 1);
         assert_eq!(count(&document, r#"<rect class="frame""#), 4);
+        let frames: Vec<_> = document
+            .lines()
+            .filter(|line| line.starts_with(r#"<rect class="frame""#))
+            .collect();
+        for frame in &frames[..3] {
+            assert!(frame.contains("stroke-opacity:0.55"));
+        }
+        assert!(!frames[3].contains("stroke-opacity"));
+        assert_eq!(
+            count(&document, r#"class="schema-accent""#),
+            graph.tables.len()
+        );
         for label in ["a", "b&amp;", "c", "Across schemas"] {
             assert!(document.contains(&format!(">{label}</text>")), "{label}");
         }
@@ -856,5 +891,6 @@ pub(crate) mod tests {
         let plain = svg(&one, &layout, &style(), None);
         assert_eq!(svg(&one, &layout, &style(), Some("shop")), plain);
         assert_eq!(count(&plain, "frame"), 0);
+        assert_eq!(count(&plain, "schema-accent"), 0);
     }
 }

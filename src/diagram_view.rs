@@ -39,6 +39,7 @@ use crate::diagram::geometry::{
 };
 use crate::diagram::index::{Placement, Scene};
 use crate::diagram::layout::{Layout, Subject};
+use crate::diagram::schema_color::{self, SchemaColors};
 use crate::diagram::{mermaid, svg};
 use crate::fuzzy::{Fuzzy, Query};
 use crate::icons::icon;
@@ -158,6 +159,7 @@ pub struct Ready {
     /// Each table's name as its card shows it ([`svg::card_name`]): qualified
     /// in a graph of more than one schema, so two `users` tell apart.
     table_names: Vec<SharedString>,
+    schema_colors: SchemaColors,
     /// Where the user dragged cards in the schema view and the sizes they
     /// gave them, by table, so a layout made again (keys only, or a new read)
     /// puts them back.
@@ -188,6 +190,7 @@ impl Ready {
             )
             .collect();
         Self {
+            schema_colors: SchemaColors::new(&graph),
             graph: Arc::new(graph),
             bounds: scene.layout().bounds(),
             scene,
@@ -2291,7 +2294,10 @@ impl DiagramView {
                         px(14.0 * zoom),
                         Hsla::from(t.element_hover).opacity(0.35),
                         px(1.0),
-                        Hsla::from(t.border),
+                        ready
+                            .schema_colors
+                            .for_frame(group)
+                            .map_or(t.border, |accent| accent.alpha(schema_color::FRAME_OPACITY)),
                         BorderStyle::Solid,
                     ));
                     // Under its band's height the title would spill onto the
@@ -2424,6 +2430,28 @@ impl DiagramView {
                         BorderStyle::Solid,
                     ));
 
+                    let subject = layout.cards[card as usize].subject;
+                    if let Some(accent) = ready.schema_colors.for_card(&ready.graph, subject) {
+                        let height = px(schema_color::HEADER_ACCENT_HEIGHT * zoom);
+                        let width = header.size.width - radius * 2.0;
+                        if width > px(0.0) {
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(
+                                        header.origin.x + radius,
+                                        header.origin.y + header.size.height - height,
+                                    ),
+                                    size: size(width, height),
+                                },
+                                px(0.0),
+                                Hsla::from(accent.alpha(schema_color::HEADER_OPACITY)),
+                                px(0.0),
+                                Hsla::from(t.border),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+
                     let pad = CARD_PAD * zoom;
                     let name_size = geometry::text_size(zoom, layout::chrome(layout::TEXT_MD));
                     let (title, title_ellipsis) = label(
@@ -2454,7 +2482,7 @@ impl DiagramView {
                         unnamed = Some((card, card_bounds));
                     }
 
-                    let Subject::Table(table) = layout.cards[card as usize].subject else {
+                    let Subject::Table(table) = subject else {
                         return;
                     };
                     let columns = &ready.graph.tables[table as usize].columns;

@@ -8,6 +8,7 @@ pub mod index;
 pub mod layout;
 pub mod mermaid;
 pub mod png;
+pub mod schema_color;
 pub mod svg;
 
 #[cfg(test)]

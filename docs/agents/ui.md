@@ -229,7 +229,10 @@ the model for any other that must.
   two cells rather than scanning. Dragging or resizing refiles the one card.
   Schema frames (`Layout::groups`, a graph of several schemas only) are few
   and never hit-tested, so they are not filed: `Scene::reshape` refits the
-  moved card's frame, and the paint skips frames off screen.
+  moved card's frame, and the paint skips frames off screen. Schema frames
+  and table headers share an accent in multi-schema diagrams, including the
+  tables in Across schemas. The mixed frame and external stubs keep their
+  neutral tones. SVG and PNG use the same swatches.
 - **Shape text once.** `ShapedLine`s are cached by text, size step and ink
   role, and the whole cache is dropped when the theme, opacity or font
   changes (`Stamp`), since each line holds its colour and family. Sizes are
