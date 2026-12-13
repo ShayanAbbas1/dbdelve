@@ -7212,12 +7212,16 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
         let (workspace, cx) = launch(cx);
         // Bring the profile forward without connecting. The fixtures below are
         // the grid and plan left by completion, before the normal disk save.
-        workspace.update(cx, |workspace, _| {
+        workspace.update(cx, |workspace, cx| {
             workspace.active = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == "mongo");
+            cx.notify();
         });
+        // Let the headless window mount the selected profile before changing
+        // what its results pane holds.
+        settle(cx);
         let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
         let key = store::query_grid_key(id);
         let columns = vec!["answer".into()];
@@ -7334,7 +7338,7 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
 
         // Identical text can be a typed long or a literal subdocument.
         for ambiguous in [true, false] {
-            workspace.update(cx, |workspace, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
                 let target = workspace.target();
                 let tab = workspace
                     .profile_mut()
@@ -7358,6 +7362,17 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
                 tab.query = restored_state(&grid.stored());
                 tab.results
                     .update(cx, |table, _| *table.delegate_mut() = grid);
+                assert!(
+                    workspace
+                        .profile()
+                        .unwrap()
+                        .session
+                        .can_show_json_results(cx),
+                    "the restored query offers JSON (ambiguous={ambiguous})"
+                );
+                // The fixture bypasses the result-arrival path which
+                // normally invalidates the editor and results view.
+                window.refresh();
                 cx.notify();
             });
             settle(cx);
