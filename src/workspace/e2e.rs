@@ -390,6 +390,105 @@ fn startup_honors_a_saved_system_appearance_opt_in(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn system_colors_picker_preserves_the_saved_theme_and_tracks_live_colors(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        store::write_file(
+            &path,
+            "[settings]\ncheck_for_updates = false\ntheme = \"DBDelve Dark Glass\"\n\
+             match_system_appearance = false\n[settings.theme_opacity]\n\"DBDelve Dark Glass\" = 0.65\n",
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        let shown = |cx: &mut VisualTestContext| cx.update(|_, cx| *theme::theme(cx));
+        let saved = || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let doc: toml::Table = toml::from_str(&text).unwrap();
+            doc["settings"]
+                .clone()
+                .try_into::<store::StoredSettings>()
+                .unwrap()
+        };
+        let wear = |cx: &mut VisualTestContext, colors| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.wear_system_colors(colors, window, cx);
+            });
+        };
+        let open = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.select_theme(&crate::actions::SelectTheme, window, cx);
+            });
+            settle(cx);
+        };
+        settle(cx);
+        let base = shown(cx);
+        assert!(base.is_glass);
+        assert!((base.opacity - 0.65).abs() < f32::EPSILON);
+        open(cx);
+        cx.simulate_input("match system colors");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(shown(cx), base);
+        assert_eq!(saved().match_system_colors, Some(true));
+        assert_eq!(saved().match_system_appearance, Some(false));
+
+        wear(cx, theme::system::Colors::accent(0.6, 0.85, 0.2));
+        let first = shown(cx);
+        assert_ne!(first.accent, base.accent);
+        assert_eq!(first.opacity, base.opacity);
+        wear(cx, None);
+        assert_eq!(shown(cx), first);
+        assert_eq!(saved().theme.as_deref(), Some(base.name));
+
+        open(cx);
+        cx.simulate_input("dracula");
+        settle(cx);
+        let preview = shown(cx);
+        assert_eq!(preview.name, "Dracula");
+        wear(cx, theme::system::Colors::accent(0.9, 0.5, 0.9));
+        assert_eq!(shown(cx), preview);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        let second = shown(cx);
+        assert_ne!(second.accent, first.accent);
+        assert_eq!(second.opacity, base.opacity);
+
+        open(cx);
+        cx.simulate_input("dbdelve dark glass");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let manual = shown(cx);
+        assert_eq!(manual, base);
+        assert_eq!(saved().match_system_colors, None);
+        wear(cx, theme::system::Colors::accent(0.2, 0.75, 0.99));
+        assert_eq!(shown(cx), manual);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn startup_restores_system_colors_with_the_saved_theme_as_fallback(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        store::write_file(
+            &path,
+            "[settings]\ncheck_for_updates = false\ntheme = \"Dracula\"\n\
+             match_system_appearance = false\nmatch_system_colors = true\n",
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        settle(cx);
+        cx.update(|_, cx| {
+            assert!(workspace.read(cx).matches_system_colors());
+            assert_eq!(*theme::theme(cx), theme::Theme::dracula());
+        });
+        quit(workspace, cx);
+    });
+}
+
 /// A theme file in the test home's theme directory, written whole.
 fn write_user_theme(file: &str, name: &str, appearance: &str, surface: &str) {
     let path = store::dbdelve_directory()

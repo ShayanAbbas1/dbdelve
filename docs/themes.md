@@ -19,6 +19,18 @@ While it is on, Select Theme lists the themes of the side the system is on now
 and changes that side's theme. Turning it off keeps whichever theme is
 showing.
 
+Choose **Match system colors** in the Theme picker to follow your desktop
+colors. DBDelve uses the accent color when the system provides one, for example
+on Windows, macOS, and Linux desktops that expose an accent through the
+Settings portal. A desktop palette can also supply background and text colors.
+For example, DBDelve reads the active palette on Omarchy 4. Glass themes keep
+their surfaces.
+
+Your chosen theme supplies the remaining colors and serves as the fallback
+when desktop colors are unavailable. **Match system colors** is off by
+default and keeps your **Match system appearance** preference. Pick a regular
+theme in the Theme picker to stop following desktop colors.
+
 ## Importing
 
 Open the theme picker and choose **Import from Zed…** or **Import from VS
@@ -127,4 +139,6 @@ The colours from `bg` to `syntax_operator` are solid. If you give one an alpha,
 it is flattened over `surface`. The last six are washes painted over whatever
 sits under them, so give them a low alpha, as above.
 
-Restart DBDelve to pick up a file you changed by hand.
+DBDelve reloads changes to theme files while it is open, usually within a
+second. If an edit makes a theme file invalid, DBDelve keeps its last valid
+version until the file can be read again.

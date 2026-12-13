@@ -532,6 +532,9 @@ pub(crate) struct Workspace {
     pub(crate) about: Option<about::AboutDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
+    system_color_watch: Option<gpui::Task<()>>,
+    system_colors: Option<theme::system::Colors>,
+    system_color_base: Option<Theme>,
     /// The [`theme::user::revision`] this window last wore.
     themes_revision: u64,
     /// Something `profiles.toml` holds changed and is waiting on
@@ -743,6 +746,9 @@ impl Workspace {
             manual_check: None,
             about: None,
             theme_reloads: None,
+            system_color_watch: None,
+            system_colors: None,
+            system_color_base: None,
             themes_revision: 0,
             profiles_unsaved: false,
             quit_prompt: false,
@@ -802,6 +808,10 @@ impl Workspace {
                     .settings
                     .system_theme(system)
                     .unwrap_or_else(|| restored_theme(stored_settings.theme.as_deref(), system));
+                workspace.system_color_base = stored_settings
+                    .match_system_colors
+                    .unwrap_or(false)
+                    .then_some(restored);
                 install_theme(
                     restored.with_opacity(workspace.settings.opacity_for(&restored)),
                     window,
@@ -948,6 +958,7 @@ impl Workspace {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
         workspace.theme_reloads = Some(Self::reload_themes(window, cx));
+        workspace.refresh_system_color_watch(window, cx);
 
         // A rebind capture takes the next keystroke whatever it is, and an
         // interceptor is the only place that can give it one: GPUI matches a

@@ -463,7 +463,15 @@ impl Workspace {
         let first = match mode {
             PaletteMode::Theme(side) => {
                 let picked = crate::palette::picked_theme(self, side, cx);
-                crate::palette::listed_themes(side).position(|candidate| candidate.name == picked)
+                if side.is_none() && self.matches_system_colors() {
+                    Some(0)
+                } else {
+                    crate::palette::listed_themes(crate::palette::theme_picker_side(
+                        self, side, window,
+                    ))
+                    .position(|candidate| candidate.name == picked)
+                    .map(|index| index + usize::from(side.is_none()))
+                }
             }
             PaletteMode::ImportTheme(source, side) => {
                 let picked = crate::palette::picked_theme(self, side, cx);
@@ -512,6 +520,7 @@ impl Workspace {
         cx.subscribe_in(&palette, window, Self::on_palette_event)
             .detach();
         self.palette = Some(palette);
+        self.refresh_system_color_watch(window, cx);
         cx.notify();
     }
 
@@ -647,6 +656,7 @@ impl Workspace {
         let Some(palette) = self.palette.take() else {
             return false;
         };
+        self.refresh_system_color_watch(window, cx);
         let picks_setting = matches!(
             palette.read(cx).mode(),
             PaletteMode::Theme(_) | PaletteMode::ImportTheme(..) | PaletteMode::Font(_)
@@ -972,6 +982,7 @@ impl Workspace {
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
             Command::ExportSchema(database, name) => self.open_schema_export(database, name, cx),
+            Command::MatchSystemColors => self.match_system_colors(window, cx),
             // The row holds the theme as the list opened on it; a file
             // rewritten since must not be put back on screen and kept there.
             Command::SetTheme(side, theme) => {

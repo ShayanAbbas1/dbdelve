@@ -386,7 +386,7 @@ fn setting_rows() -> Vec<SettingRow> {
             "Theme",
             "Theme",
             "Moving through the list previews each theme.",
-            &["color", "colour", "dark", "light"],
+            &["color", "colour", "dark", "light", "match system colors"],
         ),
         row(
             SettingId::SystemTheme(Appearance::Light),
@@ -574,11 +574,9 @@ fn keybinding(id: &str) -> Option<&'static KeybindingSpec> {
     keybindings::available_registry().find(|spec| spec.id == id)
 }
 
-/// Whether a row is on offer as things are set: the one theme while the
-/// theme does not follow the system, and its two sides while it does.
+/// The per-side choices appear while the theme follows system appearance.
 fn applies(id: SettingId, settings: &Settings) -> bool {
     match id {
-        SettingId::Theme => !settings.match_system_appearance,
         SettingId::SystemTheme(_) => settings.match_system_appearance,
         SettingId::ImportFromStable => Channel::current() == Channel::Nightly,
         _ => true,
@@ -1130,11 +1128,19 @@ fn render_control(
         .into_any_element(),
         // The palette lists the themes, and moving through it previews each
         // one on the window this panel sits in.
-        SettingId::Theme => picker("theme", t.name, t)
-            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
-                workspace.open_palette(PaletteMode::Theme(None), window, cx);
-            }))
-            .into_any_element(),
+        SettingId::Theme => picker(
+            "theme",
+            if workspace.matches_system_colors() {
+                crate::theme::system::LABEL
+            } else {
+                t.name
+            },
+            t,
+        )
+        .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+            workspace.open_palette(PaletteMode::Theme(None), window, cx);
+        }))
+        .into_any_element(),
         // A side's list previews too, whichever side the system is on.
         SettingId::SystemTheme(side) => picker(
             ("system-theme", side as usize),
@@ -1510,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_the_system_trades_the_theme_row_for_its_two_sides() {
+    fn matching_system_appearance_adds_the_two_theme_sides() {
         let mut settings = Settings {
             match_system_appearance: false,
             ..Settings::default()
@@ -1535,6 +1541,7 @@ mod tests {
             offered(&settings),
             [
                 SettingId::MatchSystemAppearance,
+                SettingId::Theme,
                 SettingId::SystemTheme(Appearance::Light),
                 SettingId::SystemTheme(Appearance::Dark),
                 SettingId::Opacity

@@ -820,12 +820,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // While the theme matches the system, the list is the side the system
-        // is on, so a light theme is never filed as the dark one.
-        let side = self
-            .settings
-            .list_side(None, theme::Appearance::of_system(window.appearance()));
-        self.open_palette(PaletteMode::Theme(side), window, cx);
+        self.open_palette(PaletteMode::Theme(None), window, cx);
     }
 
     /// Put back the theme the picker opened over. Every way out of the palette
@@ -856,7 +851,7 @@ impl Workspace {
         let system = theme::Appearance::of_system(window.appearance());
         let (slot, shows) = self.settings.pick_target(side, system);
         let unchanged = slot.is_none_or(|slot| self.settings.theme_for(slot) == theme.name)
-            && (!shows || theme::theme(cx).name == theme.name);
+            && (!shows || !self.matches_system_colors() && theme::theme(cx).name == theme.name);
         if unchanged {
             return;
         }
@@ -864,6 +859,8 @@ impl Workspace {
             self.settings.set_theme_for(slot, theme.name);
         }
         if shows {
+            self.system_color_base = None;
+            self.refresh_system_color_watch(window, cx);
             self.switch_theme(theme, window, cx);
         }
         // The titlebar deliberately no longer names the theme -- permanent
@@ -883,6 +880,82 @@ impl Workspace {
         let percent = opacity_percent(theme.opacity).to_string();
         self.opacity_input
             .update(cx, |input, cx| input.set_value(percent, window, cx));
+    }
+
+    pub(crate) fn matches_system_colors(&self) -> bool {
+        self.system_color_base.is_some()
+    }
+
+    pub(crate) fn system_colors_preview(&self, base: Theme) -> Theme {
+        let base = self.system_color_base.unwrap_or(base);
+        self.system_colors.map_or(base, |colors| colors.apply(base))
+    }
+
+    pub(crate) fn match_system_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.matches_system_colors() {
+            return;
+        }
+        let base = *theme::theme(cx);
+        self.system_color_base = Some(base);
+        self.install_refreshed_theme(self.system_colors_preview(base), window, cx);
+        self.refresh_system_color_watch(window, cx);
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_system_color_watch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picking = self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.read(cx).mode() == PaletteMode::Theme(None));
+        if !self.matches_system_colors() && !picking {
+            self.system_color_watch = None;
+        } else if self.system_color_watch.is_none() && !cx.background_executor().is_test() {
+            // ponytail: reuse the theme reload cadence for native snapshots.
+            // One task serves the picker and the active theme, and dropping it
+            // ends the reads. Native notifications would avoid idle polling.
+            let mut previous = self.system_colors;
+            self.system_color_watch = Some(cx.spawn_in(window, async move |workspace, cx| {
+                loop {
+                    let executor = cx.background_executor().clone();
+                    let colors = theme::system::read(&executor, previous).await;
+                    previous = colors.or(previous);
+                    if workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.wear_system_colors(colors, window, cx);
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    executor.timer(super::THEME_RECHECK).await;
+                }
+            }));
+        }
+    }
+
+    pub(crate) fn wear_system_colors(
+        &mut self,
+        colors: Option<theme::system::Colors>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if colors.is_none() || colors == self.system_colors {
+            return;
+        }
+        self.system_colors = colors;
+        let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
+        let fresh = if self.matches_system_colors() {
+            self.system_colors_preview(shown)
+                .with_opacity(shown.opacity)
+        } else {
+            shown
+        };
+        self.install_refreshed_theme(fresh, window, cx);
     }
 
     /// Turned on, the theme on screen becomes the one for its own side, so
@@ -909,19 +982,18 @@ impl Workspace {
     /// theme list it is what the list hands back to, and the preview stays.
     pub(crate) fn follow_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let system = theme::Appearance::of_system(window.appearance());
-        let Some(theme) = self.settings.system_theme(system) else {
+        let Some(mut theme) = self.settings.system_theme(system) else {
             return;
         };
         let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
-        if theme.name == shown.name {
+        if theme.name == shown.name && theme.appearance == shown.appearance {
             return;
         }
-        if let Some(before) = &mut self.theme_before_preview {
-            *before = theme;
-            if let Some(palette) = self.palette.clone() {
-                palette.update(cx, |palette, cx| palette.set_unpreviewed(theme, window, cx));
-            }
-        } else {
+        if self.matches_system_colors() {
+            self.system_color_base = Some(theme);
+            theme = self.system_colors_preview(theme);
+        }
+        if !self.update_theme_previews(theme, window, cx) {
             // A percent half-typed into Settings for the theme going away is
             // dropped: committing it could save the `5` of a `50` onto that
             // theme, and leaving it would let the next blur save it onto this.
@@ -937,13 +1009,41 @@ impl Workspace {
     /// be the theme that changed.
     pub(crate) fn reinstall_user_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
-        let fresh = theme::user::current(shown).with_opacity(shown.opacity);
-        if let Some(before) = &mut self.theme_before_preview {
-            *before = fresh;
-            if let Some(palette) = self.palette.clone() {
-                palette.update(cx, |palette, cx| palette.set_unpreviewed(fresh, window, cx));
-            }
-        } else if fresh != shown {
+        let fresh = if let Some(base) = self.system_color_base {
+            self.system_color_base = Some(theme::user::current(base));
+            self.system_colors_preview(base)
+        } else {
+            theme::user::current(shown)
+        };
+        self.install_refreshed_theme(fresh.with_opacity(shown.opacity), window, cx);
+    }
+
+    fn update_theme_previews(
+        &mut self,
+        fresh: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.theme_before_preview.is_none() {
+            return false;
+        }
+        let system_preview = self.system_colors_preview(fresh);
+        self.theme_before_preview = Some(fresh);
+        if let Some(palette) = self.palette.clone() {
+            palette.update(cx, |palette, cx| {
+                palette.set_theme_previews(fresh, system_preview, window, cx);
+            });
+        }
+        true
+    }
+
+    fn install_refreshed_theme(
+        &mut self,
+        fresh: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.update_theme_previews(fresh, window, cx) && fresh != *theme::theme(cx) {
             // Installed rather than switched to, as a re-import is: switching
             // would drop an opacity percent half-typed into Settings.
             install_theme(fresh, window, cx);

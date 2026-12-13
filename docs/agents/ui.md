@@ -181,8 +181,9 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   screen; the two names say what to put on next (`Settings::system_theme`).
   Select Theme opens the list for the side the system is on now, so a side is
   only offered themes of its own appearance and the theme picked is the theme
-  shown. A change that lands while a theme list is previewing goes into
-  `theme_before_preview` and the palette's fallback, never over the preview.
+  shown. The general picker also previews Match system colors, which layers
+  desktop colors over the chosen theme. A change that lands during a preview
+  updates `theme_before_preview` and the palette's fallback.
 - **User themes reload**: `Workspace::reload_themes` polls
   `store::theme_directory` every second (`theme::user::reload`): a read and a
   hash per file, and a parse only for a file whose bytes moved; metadata is

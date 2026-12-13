@@ -804,6 +804,8 @@ pub struct StoredFonts {
 pub struct StoredSettings {
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_system_colors: Option<bool>,
     /// Whether the theme follows the system between `light_theme` and
     /// `dark_theme`. `theme` is still written while it does, as the one on
     /// screen at the save, so an older build opens on that; the system
@@ -5581,6 +5583,7 @@ open_objects = []
             }),
             settings: Some(StoredSettings {
                 theme: Some("Dark".into()),
+                match_system_colors: Some(true),
                 match_system_appearance: Some(true),
                 light_theme: Some("GitHub Light".into()),
                 dark_theme: Some("Dark".into()),

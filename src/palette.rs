@@ -439,6 +439,7 @@ pub enum Command {
     SelectTheme,
     /// For the side a light or dark theme list was opened for, if any.
     SetTheme(Option<Appearance>, Box<Theme>),
+    MatchSystemColors,
     /// Put the palette back up over the themes an app has, to import one.
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
@@ -1236,6 +1237,7 @@ pub struct Palette {
     /// The theme in force when a theme list opened, for a filter that
     /// matches nothing, or a row that is not a theme, to fall back to.
     unpreviewed: Option<Theme>,
+    system_colors_preview: Theme,
     /// Opacity per theme as of opening, so a previewed theme paints at its own.
     theme_opacity: HashMap<String, f32>,
     fallback_opacity: f32,
@@ -1259,7 +1261,11 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut items = match (mode, workspace.profile()) {
-            (Mode::Theme(side), _) => theme_items(side, picked_theme(workspace, side, cx)),
+            (Mode::Theme(side), _) => theme_items(
+                theme_picker_side(workspace, side, window),
+                picked_theme(workspace, side, cx),
+                side.is_none().then(|| workspace.matches_system_colors()),
+            ),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
             (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
             (Mode::ProjectActions(at), _) => workspace
@@ -1349,6 +1355,7 @@ impl Palette {
             input,
             scroll: VirtualListScrollHandle::new(),
             unpreviewed: matches!(mode, Mode::Theme(_) | Mode::ImportTheme(..)).then(|| *theme(cx)),
+            system_colors_preview: workspace.system_colors_preview(*theme(cx)),
             theme_opacity: workspace.settings.theme_opacity.clone(),
             fallback_opacity: workspace.settings.opacity,
             _input_events: input_events,
@@ -1680,11 +1687,17 @@ impl Palette {
         }
     }
 
-    /// The system changed side under an open theme list, so a row that is not
-    /// a theme falls back to the theme for the side it is on now.
-    pub fn set_unpreviewed(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
+    /// Refresh the themes the picker previews and restores after live changes.
+    pub fn set_theme_previews(
+        &mut self,
+        theme: Theme,
+        system_colors: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.unpreviewed.is_some() {
             self.unpreviewed = Some(theme);
+            self.system_colors_preview = system_colors;
             self.preview(window, cx);
         }
     }
@@ -1704,6 +1717,7 @@ impl Palette {
                 .filter(|candidate| on_side(*side, candidate))
                 .or(Some(unpreviewed)),
             Some(Command::ImportTheme(source, index, _)) => source.theme(*index),
+            Some(Command::MatchSystemColors) => Some(self.system_colors_preview),
             _ => Some(unpreviewed),
         };
         if let Some(previewed) = previewed {
@@ -3262,6 +3276,18 @@ fn on_side(side: Option<Appearance>, candidate: &Theme) -> bool {
     side.is_none_or(|side| candidate.appearance == side)
 }
 
+pub(crate) fn theme_picker_side(
+    workspace: &Workspace,
+    side: Option<Appearance>,
+    window: &Window,
+) -> Option<Appearance> {
+    side.or_else(|| {
+        workspace
+            .settings
+            .list_side(None, Appearance::of_system(window.appearance()))
+    })
+}
+
 pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Theme> {
     Theme::all()
         .into_iter()
@@ -3271,9 +3297,22 @@ pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Th
 /// Every theme [`listed_themes`] lists, the one picked marked the way the
 /// font list marks its family. The ways to import one follow under their own
 /// header, so the list opens on a theme and reads as themes first.
-fn theme_items(side: Option<Appearance>, picked: &str) -> Vec<Item> {
+fn theme_items(side: Option<Appearance>, picked: &str, system_colors: Option<bool>) -> Vec<Item> {
+    let automatic = system_colors.map(|active| {
+        Item::new(
+            crate::theme::system::LABEL,
+            icon::THEME,
+            Command::MatchSystemColors,
+        )
+        .hint(if active {
+            "current"
+        } else {
+            "Use desktop colors"
+        })
+        .group(Group::Named("Themes"))
+    });
     let themes = listed_themes(side).map(|candidate| {
-        let hint = if candidate.name == picked {
+        let hint = if system_colors != Some(true) && candidate.name == picked {
             "current"
         } else {
             ""
@@ -3294,7 +3333,7 @@ fn theme_items(side: Option<Appearance>, picked: &str) -> Vec<Item> {
         )
         .group(Group::Named("Import"))
     });
-    themes.chain(imports).collect()
+    automatic.into_iter().chain(themes).chain(imports).collect()
 }
 
 pub(crate) fn listed_imports(
@@ -5236,7 +5275,7 @@ mod tests {
     #[test]
     fn a_side_list_holds_that_side_and_imports_for_it() {
         let light = Some(Appearance::Light);
-        let items = theme_items(light, "GitHub Light");
+        let items = theme_items(light, "GitHub Light", None);
         for item in &items {
             match &item.command {
                 Command::SetTheme(side, candidate) => {
