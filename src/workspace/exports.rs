@@ -1669,6 +1669,36 @@ mod tests {
     }
 
     #[test]
+    fn a_delimited_export_with_a_nul_leaves_the_previous_file_intact() {
+        let directory = scratch("delimited-nul");
+        let result = QueryResult {
+            columns: vec![Column {
+                name: "note".into(),
+                data_type: None,
+            }],
+            rows: crate::db::rows(vec![vec![Some("first".into())], vec![Some("a\0bc".into())]]),
+            ..QueryResult::default()
+        };
+        for format in [ExportFormat::Csv, ExportFormat::Tsv] {
+            let path = directory.join(format!("out.{}", format.extension()));
+            std::fs::write(&path, "kept").unwrap();
+
+            let error = write_shown(
+                &result,
+                format,
+                &InsertTarget::default(),
+                Engine::Sqlite,
+                &path,
+            )
+            .unwrap_err();
+            assert!(error.notice(&path).contains("Choose JSON or INSERTs"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+            assert!(staged(&directory).is_empty());
+        }
+        _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_failed_write_leaves_neither_the_file_nor_its_partial() {
         let directory = scratch("replace");
         let path = directory.join("out.csv");

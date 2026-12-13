@@ -965,6 +965,13 @@ fn write_char(out: &mut impl Write, value: char) -> io::Result<()> {
 
 /// [`csv_field`], written out rather than built.
 fn write_field(out: &mut impl Write, delimiter: char, value: &str) -> io::Result<()> {
+    // Import Rows treats NUL as an encoding error, even in a quoted field.
+    if value.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CSV and TSV cannot round-trip a NUL character. Choose JSON or INSERTs to preserve the value.",
+        ));
+    }
     if !value.contains(['"', delimiter, '\n', '\r']) {
         return out.write_all(value.as_bytes());
     }
