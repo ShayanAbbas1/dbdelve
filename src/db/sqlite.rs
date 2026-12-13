@@ -2664,6 +2664,39 @@ SELECT count(*) FROM counting
         graph_fixture::assert_graph_fixture(&graph);
     }
 
+    #[test]
+    fn a_diagram_counts_the_whole_composite_unique_key() {
+        use crate::diagram::{geometry::ChildMark, layout::schema};
+
+        let graph = memory(
+            "CREATE TABLE parent (tenant_id INTEGER, code INTEGER, PRIMARY KEY (tenant_id, code));
+             CREATE TABLE child (
+                id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, code INTEGER NOT NULL,
+                UNIQUE (code, tenant_id),
+                FOREIGN KEY (tenant_id, code) REFERENCES parent (tenant_id, code)
+             );
+             CREATE TABLE many_child (
+                id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, code INTEGER NOT NULL,
+                local_id INTEGER NOT NULL, UNIQUE (tenant_id, local_id),
+                FOREIGN KEY (tenant_id, code) REFERENCES parent (tenant_id, code)
+             );",
+        )
+        .schema_graph(&["main".into()])
+        .unwrap();
+        let layout = schema(&graph, false);
+        let child_mark = |name| {
+            let table = crate::db::graph::seed::table_index(&graph, name);
+            layout
+                .edges
+                .iter()
+                .find(|edge| graph.keys[edge.key as usize].table == table)
+                .unwrap()
+                .child_mark
+        };
+        assert_eq!(child_mark("child"), ChildMark::One);
+        assert_eq!(child_mark("many_child"), ChildMark::Many);
+    }
+
     /// An attached database is read on its own and its rows put beside
     /// `main`'s, so like-named tables stay apart and keep their own keys.
     #[test]

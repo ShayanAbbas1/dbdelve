@@ -894,6 +894,7 @@ mod tests {
             schema: "public".into(),
             name: name.to_string().into(),
             columns,
+            composite_unique_keys: Vec::new(),
         };
         let key = |name: &str, table: u32, referenced: KeyTarget| GraphKey {
             name: name.to_string().into(),

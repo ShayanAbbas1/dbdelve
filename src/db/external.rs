@@ -822,7 +822,7 @@ fn graph_from(schemas: &[String], wires: &[WireGraph]) -> Result<SchemaGraph, Db
     let mut foreign_keys = Vec::new();
     // Grouped by position, not name: a driver may name a constraint and an
     // index alike (Db2 names a primary key after another column's unique
-    // index), and only the flags a key sets are kept.
+    // index). The diagram uses the columns of each key without its name.
     let most = wires.iter().map(|wire| wire.unique_keys.len()).max();
     let positions: Vec<String> = (0..most.unwrap_or(0)).map(|at| at.to_string()).collect();
     for (schema, wire) in schemas.iter().zip(wires) {

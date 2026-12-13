@@ -658,6 +658,7 @@ pub(crate) mod tests {
                     unique: column == 0,
                 })
                 .collect(),
+            composite_unique_keys: Vec::new(),
         };
         let mut scene = Scene::new(schema(&graph, false));
         scene.place(

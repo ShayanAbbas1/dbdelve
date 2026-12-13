@@ -7,7 +7,7 @@
 //! edge show. Names are [`SharedString`] because that is what shaping text
 //! takes, so painting a frame bumps a reference count instead of copying.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui::SharedString;
 
@@ -33,6 +33,8 @@ pub struct GraphTable {
     pub name: SharedString,
     /// In the table's own column order.
     pub columns: Vec<GraphColumn>,
+    /// The column indexes of each complete multi-column unique key.
+    pub(crate) composite_unique_keys: Vec<Vec<u32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,9 +48,8 @@ pub struct GraphColumn {
     /// Part of a foreign key in [`SchemaGraph::keys`].
     pub foreign: bool,
     /// Unique on its own: the whole of a primary key, unique constraint or
-    /// unique index. A column in a composite unique key is not, because only a
-    /// key holding a whole unique key makes a reference one-to-one, and a
-    /// single column is the case a flag can say.
+    /// unique index. Composite keys are kept on the table so an individual
+    /// column from one does not get marked unique.
     pub unique: bool,
 }
 
@@ -118,6 +119,7 @@ pub(super) fn assemble_schema_graph(
                 schema: table_schema.to_string().into(),
                 name: table_name.to_string().into(),
                 columns: Vec::new(),
+                composite_unique_keys: Vec::new(),
             });
             graph.tables.len() as u32 - 1
         });
@@ -145,7 +147,7 @@ pub(super) fn assemble_schema_graph(
         });
     }
 
-    let mut unique: HashMap<(&str, &str, &str), Vec<&str>> = HashMap::new();
+    let mut unique: BTreeMap<(&str, &str, &str), Vec<&str>> = BTreeMap::new();
     for row in &unique_keys.rows {
         let table = (
             required_cell(unique_keys, row, "table_schema")?,
@@ -169,11 +171,23 @@ pub(super) fn assemble_schema_graph(
             .or_default()
             .push(column_name);
     }
-    for ((schema, table, _), columns) in unique {
-        if let [column_name] = columns[..]
-            && let Some(column) = column_mut(&mut graph, &tables, (schema, table), column_name)
+    for ((schema, table, _), names) in unique {
+        let Some(&index) = tables.get(&(schema, table)) else {
+            continue;
+        };
+        let table = &mut graph.tables[index as usize];
+        if let [name] = names.as_slice() {
+            if let Some(column) = column_index(table, name) {
+                table.columns[column as usize].unique = true;
+            }
+        } else if let Some(columns) = names
+            .iter()
+            .map(|name| column_index(table, name))
+            .collect::<Option<Vec<_>>>()
         {
-            column.unique = true;
+            // A missing column can come from a schema change between reads.
+            // Keeping only the columns still present would overstate uniqueness.
+            table.composite_unique_keys.push(columns);
         }
     }
 

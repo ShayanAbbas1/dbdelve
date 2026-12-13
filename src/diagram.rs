@@ -38,6 +38,7 @@ pub(crate) mod tests {
                     schema: "public".into(),
                     name: format!("t{table}").into(),
                     columns: vec![column("id", true)],
+                    composite_unique_keys: Vec::new(),
                 })
                 .collect(),
             types: vec!["bigint".into()],
