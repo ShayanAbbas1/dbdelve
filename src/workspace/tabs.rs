@@ -237,7 +237,7 @@ impl Workspace {
         if show && !session.can_show_json_results(cx) {
             return;
         }
-        let Some(json) = session.json_results_mut() else {
+        let Some(json) = session.json_results_mut(session.active) else {
             return;
         };
         if show {
@@ -252,6 +252,42 @@ impl Workspace {
         }
         session.editor_needs_focus = false;
         cx.notify();
+    }
+
+    /// Table ↔ JSON on the result in front, from the keyboard. Said rather
+    /// than ignored when JSON cannot show, as the disabled switch's tooltip says.
+    pub(crate) fn toggle_json_results(
+        &mut self,
+        _: &crate::actions::ToggleJsonResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let json = self
+            .profile()
+            .is_some_and(|profile| !profile.session.shows_json_results(cx));
+        self.set_json_results(json, window, cx);
+    }
+
+    /// The palette's row names the view it shows, so a chord that flipped it
+    /// while the palette was up does not turn the row into its opposite.
+    pub(crate) fn set_json_results(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.profile().map(|profile| &profile.session) else {
+            return;
+        };
+        if !session.offers_json_results(cx) {
+            self.note("There is no result to show as JSON.".into(), cx);
+            return;
+        }
+        if show && let Some(why) = session.json_blocked(cx) {
+            self.note(why.into(), cx);
+            return;
+        }
+        self.show_json_results(show, window, cx);
     }
 
     pub(crate) fn toggle_row_panel(

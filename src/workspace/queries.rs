@@ -2563,6 +2563,20 @@ impl Workspace {
             {
                 query.last_query = None;
             }
+            // New rows open as a table. A JSON view carried over would have
+            // nothing to show while they run, and flip over once they land.
+            // Only over the result on screen: a batch's next statement runs
+            // into another grid while the reader stays on an earlier one.
+            let replaces_shown = match tab {
+                Tab::Query(id) => profile
+                    .session
+                    .query_tab(id)
+                    .is_some_and(|query| *query.shown().1 == results),
+                Tab::Object(_) => true,
+            };
+            if replaces_shown && let Some(Some(json)) = profile.session.json_results_mut(tab) {
+                json.visible = false;
+            }
             results.update(cx, |table, cx| {
                 *table.delegate_mut() = ResultGrid::empty();
                 // Rows dropped from the gutter's multi-row selection too, for

@@ -2350,8 +2350,11 @@ impl Session {
         }
     }
 
-    pub(crate) fn json_results_mut(&mut self) -> Option<&mut Option<crate::views::JsonResults>> {
-        match self.active {
+    pub(crate) fn json_results_mut(
+        &mut self,
+        tab: Tab,
+    ) -> Option<&mut Option<crate::views::JsonResults>> {
+        match tab {
             Tab::Query(id) => Some(&mut self.query_tab_mut(id)?.json_results),
             Tab::Object(id) => match &mut self.objects.iter_mut().find(|tab| tab.id == id)?.body {
                 ObjectBody::Relation { json_results, .. } => Some(json_results),
