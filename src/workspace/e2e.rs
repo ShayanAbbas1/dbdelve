@@ -7127,6 +7127,36 @@ fn a_new_result_opens_as_a_table_after_json(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_chord_toggles_between_table_and_json(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        cx.simulate_keystrokes("secondary-shift-j");
+        settle(cx);
+        let notice = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.notice.clone()
+        });
+        assert_eq!(
+            notice.as_deref(),
+            Some("There is no result to show as JSON.")
+        );
+
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        // From the buffer, from the JSON editor it hands focus to, and back.
+        for json in [true, false] {
+            cx.simulate_keystrokes("secondary-shift-j");
+            settle(cx);
+            assert_eq!(cx.debug_bounds("json-result-pane").is_some(), json);
+        }
+        // The table took the keyboard back, so the window still answers.
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn explain_keeps_json_available_on_data(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

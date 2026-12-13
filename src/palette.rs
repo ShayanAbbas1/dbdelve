@@ -472,6 +472,7 @@ pub enum Command {
     ToggleResults,
     ToggleRowPanel,
     ToggleRowEdit,
+    ToggleJsonResults,
     ResetEditorZoom,
     OpenSettings,
     /// Pick data files to open in DuckDB.
@@ -4874,6 +4875,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ),
         "toggle_row_edit",
     ));
+    if session.offers_json_results(cx) {
+        let (label, icon) = if session.shows_json_results(cx) {
+            ("Show results as table", icon::TABLE)
+        } else {
+            ("Show results as JSON", icon::QUERIES_MONGO)
+        };
+        items.push(bound(
+            command(label, icon, Command::ToggleJsonResults, WINDOW),
+            "toggle_json_results",
+        ));
+    }
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(
             command(

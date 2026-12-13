@@ -254,6 +254,29 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Table ↔ JSON on the result in front, from the keyboard. Said rather
+    /// than ignored when JSON cannot show, as the disabled switch's tooltip says.
+    pub(crate) fn toggle_json_results(
+        &mut self,
+        _: &crate::actions::ToggleJsonResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.profile().map(|profile| &profile.session) else {
+            return;
+        };
+        if !session.offers_json_results(cx) {
+            self.note("There is no result to show as JSON.".into(), cx);
+            return;
+        }
+        let show = !session.shows_json_results(cx);
+        if show && let Some(why) = session.json_blocked(cx) {
+            self.note(why.into(), cx);
+            return;
+        }
+        self.show_json_results(show, window, cx);
+    }
+
     pub(crate) fn toggle_row_panel(
         &mut self,
         _: &ToggleRowPanel,
