@@ -1563,6 +1563,7 @@ impl Workspace {
             Some("extension-mismatch") => 2,
             Some("stable-import") => self.stable_import_buttons(),
             Some("unsaved") => 3,
+            Some("about") => 4,
             // Forms with fields and a list of their own, which Tab moves the
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
@@ -1719,6 +1720,7 @@ impl Workspace {
                 cx.notify();
             }
             ("stable-import", choice) => self.answer_stable_import(choice, cx),
+            ("about", choice) => self.answer_about(choice, window, cx),
             ("stale-edit", 3) if editing => self.toggle_stale_dont_ask(cx),
             ("stale-edit", 0) if editing => self.edit_stale_anyway(window, cx),
             ("stale-edit", 0) => self.refresh_stale(window, cx),
@@ -3060,7 +3062,8 @@ impl Workspace {
         let refresh_sql = profile
             .session
             .active_query_tab()
-            .and_then(|tab| tab.last_query.as_deref())
+            .and_then(|tab| tab.snapshot_refresh(profile.config.engine(), cx))
+            .map(|(_, sql)| sql)
             .map(|sql| {
                 code_lines(
                     sql,
@@ -4277,7 +4280,7 @@ pub(super) fn explorer_menu(
     let engine = target.engine;
     let copy = |label: &'static str, text: String| {
         PopupMenuItem::new(label).on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            views::copy_to_clipboard(ClipboardItem::new_string(text.clone()), cx);
         })
     };
     let ddl_names = (schema.clone(), relation.clone());

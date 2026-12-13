@@ -5712,7 +5712,10 @@ mod live {
         let name = format!("dbdelve_dev.{table}");
         ran(
             &connection,
-            &format!("CREATE TABLE {name} (id UInt32) ENGINE = MergeTree ORDER BY id"),
+            &format!(
+                "CREATE TABLE {name} (id UInt32) ENGINE = MergeTree ORDER BY id \
+                 SETTINGS enable_block_number_column = 1, enable_block_offset_column = 1"
+            ),
         );
         let update = |connection: &Connection| {
             connection
@@ -5721,15 +5724,17 @@ mod live {
                 .unwrap()
                 .update
         };
-        assert_eq!(update(&connection), AlterUpdate);
+        assert_eq!(update(&connection), Update);
+        // Turning both off is the one change newer servers still allow: turning
+        // them on after creation is refused, as rows could share a block offset.
         ran(
             &connection,
             &format!(
-                "ALTER TABLE {name} MODIFY SETTING enable_block_number_column = 1, \
-                 enable_block_offset_column = 1"
+                "ALTER TABLE {name} MODIFY SETTING enable_block_number_column = 0, \
+                 enable_block_offset_column = 0"
             ),
         );
-        assert_eq!(update(&connection), Update);
+        assert_eq!(update(&connection), AlterUpdate);
         ran(&connection, &format!("DROP TABLE {name}"));
     }
 

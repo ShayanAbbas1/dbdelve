@@ -11,6 +11,7 @@ use crate::db::{
     DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind, Row, SshTunnel,
     Stopped, odbc_string,
 };
+pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
@@ -669,6 +670,11 @@ pub struct StoredFilter {
 pub struct StoredGrid {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,
+    /// Whether a result without columns came from a document row set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_document_rows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguous_json: Option<bool>,
     /// The row count before [`GRID_ROW_CAP`] trimmed it, so the UI can say
     /// "5000 of N" for a result that did not fit whole.
     pub total_rows: usize,
@@ -712,6 +718,14 @@ pub struct StoredGrid {
     pub active: Option<(usize, usize)>,
     #[serde(default)]
     pub last_query: Option<String>,
+    /// The batch chip that shared this grid, or the batch length for a
+    /// separate primary slot. Absent on standalone grids and older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_slot: Option<usize>,
+    /// One save of a batch may replace its chips while leaving the primary
+    /// snapshot on disk. Only files from the same save can share a grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_save: Option<[u8; 16]>,
     /// A relation tab's row limit, `0` for none: absent already means a
     /// snapshot from before it was kept, which takes the Settings default.
     #[serde(default)]
@@ -739,9 +753,7 @@ pub struct StoredGrid {
     /// written before plans were kept, which restores with none.
     #[serde(default)]
     pub plan: Option<StoredPlan>,
-    /// What the server said running the statement behind these rows -- or
-    /// behind no rows at all, which is the one reason a snapshot is written
-    /// with no columns.
+    /// What the server said running the statement, even if it returned no rows.
     #[serde(default)]
     pub messages: Vec<String>,
 }
@@ -1514,11 +1526,16 @@ pub fn profile_id(name: &str, existing: &[String]) -> String {
 /// prompt, a locked keychain and a secret that is not text are failures: a
 /// blank password is valid, so none of them can be inferred from the connect
 /// attempt that would follow.
+///
+/// Waits for every change to the keychain asked for before it, and for a
+/// prompt: never call it on the UI thread.
 pub fn password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::Password, profile_id)
 }
 
-pub fn set_password(profile_id: &str, password: &str) -> Result<(), String> {
+/// Queued behind every keychain read and change asked for before it,
+/// returning at once.
+pub fn set_password(profile_id: &str, password: &str) -> Pending<()> {
     set_secret(Secret::Password, profile_id, password)
 }
 
@@ -1528,7 +1545,7 @@ pub fn ssh_passphrase(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::SshPassphrase, profile_id)
 }
 
-pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Result<(), String> {
+pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
@@ -1538,41 +1555,72 @@ pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::ProxyPassword, profile_id)
 }
 
-pub fn set_proxy_password(profile_id: &str, password: &str) -> Result<(), String> {
+pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending<()> {
     set_secret(Secret::ProxyPassword, profile_id, password)
 }
 
 /// A profile that no longer has a proxy login keeps no proxy password: on the
 /// macOS vault one left behind holds the vault at a version older builds
-/// cannot read.
-pub fn delete_proxy_password(profile_id: &str) -> Result<(), String> {
-    let variant = variant_name()?;
-    let failed = |error: String| format!("Could not delete the proxy password: {error}");
-    if secrets::ONE_ITEM {
-        return secrets::VAULTS
-            .delete(&SystemKeychain, &variant, Secret::ProxyPassword, profile_id)
-            .map_err(failed);
-    }
-    match keychain_entry(Secret::ProxyPassword, &variant, profile_id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(failed(error.to_string())),
-    }
+/// cannot read. Queued as [`set_password`] is.
+pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
+    let profile_id = profile_id.to_string();
+    queued(move || {
+        let variant = variant_name()?;
+        let failed = |error: String| format!("Could not delete the proxy password: {error}");
+        if secrets::ONE_ITEM {
+            return secrets::VAULTS
+                .delete(
+                    &SystemKeychain,
+                    &variant,
+                    Secret::ProxyPassword,
+                    &profile_id,
+                )
+                .map_err(failed);
+        }
+        match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(failed(error.to_string())),
+        }
+    })
 }
 
-/// Every one of a profile's secrets.
+/// Every one of a profile's secrets, queued as [`set_password`] is.
 pub fn delete_secrets(profile_id: &str) {
-    let Ok(variant) = variant_name() else {
-        return;
-    };
-    if secrets::ONE_ITEM {
-        secrets::VAULTS.forget(&SystemKeychain, &variant, profile_id);
-        return;
-    }
-    for kind in Secret::ALL {
-        if let Ok(entry) = keychain_entry(kind, &variant, profile_id) {
-            let _ = entry.delete_credential();
+    let profile_id = profile_id.to_string();
+    drop(queued(move || {
+        let variant = variant_name()?;
+        if secrets::ONE_ITEM {
+            secrets::VAULTS.forget(&SystemKeychain, &variant, &profile_id);
+            return Ok(());
         }
-    }
+        for kind in Secret::ALL {
+            if let Ok(entry) = keychain_entry(kind, &variant, &profile_id) {
+                let _ = entry.delete_credential();
+            }
+        }
+        Ok(())
+    }));
+}
+
+/// Resolves once every keychain change asked for before it has run.
+pub fn keychain_settled() -> Pending<()> {
+    queued(|| Ok(()))
+}
+
+/// `job` on the keychain worker, behind every read and change before it.
+pub(crate) fn queued<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Pending<T> {
+    let pending = secrets::WORKER.queue(job);
+    // A job finds its lock file under HOME, which a test sets to its own only
+    // until it returns, so a test waits for the job, behind it in the queue.
+    // That also has the reply there before GPUI's test scheduler polls for
+    // it, as a wake from the worker's thread would fail the test. The cost:
+    // no test sees a change still running once its caller goes on, which
+    // only the worker's own tests in `secrets` show.
+    #[cfg(test)]
+    let _ = secrets::WORKER.queue(|| Ok(())).block();
+    pending
 }
 
 /// A service apart from the passwords', so no profile id, however
@@ -1589,6 +1637,11 @@ fn proxy_password_service(variant: &str) -> String {
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
+    let profile_id = profile_id.to_string();
+    secrets::WORKER.wait(move || read_secret(kind, &profile_id))
+}
+
+fn read_secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     let what = kind.what();
     let variant = variant_name()?;
     if secrets::ONE_ITEM {
@@ -1608,7 +1661,12 @@ fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
+fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Pending<()> {
+    let (profile_id, secret) = (profile_id.to_string(), secret.to_string());
+    queued(move || save_secret(kind, &profile_id, &secret))
+}
+
+fn save_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
     let variant = variant_name()?;
     let saved = if secrets::ONE_ITEM {
         secrets::VAULTS.write(&SystemKeychain, &variant, kind, profile_id, secret)
@@ -2008,6 +2066,8 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
         capped = StoredGrid {
             columns: grid.columns.clone(),
             rows: grid.rows[..GRID_ROW_CAP].to_vec(),
+            empty_document_rows: grid.empty_document_rows,
+            ambiguous_json: grid.ambiguous_json,
             total_rows: grid.total_rows,
             stopped: grid.stopped,
             sort: grid.sort.clone(),
@@ -2020,6 +2080,8 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
             parsed: grid.parsed.clone(),
             active: grid.active,
             last_query: grid.last_query.clone(),
+            queued_slot: grid.queued_slot,
+            batch_save: grid.batch_save,
             limit: grid.limit,
             filter: grid.filter.clone(),
             captured: grid.captured,
@@ -6650,6 +6712,8 @@ active = true
     fn pruning_takes_the_snapshots_no_tab_claims_and_leaves_the_rest() {
         with_home(|| {
             let grid = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["n".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,
@@ -6664,6 +6728,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 0,
@@ -6704,6 +6770,8 @@ active = true
     fn a_grid_round_trips_caps_its_rows_and_keys_do_not_collide() {
         with_home(|| {
             let small = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["id".into(), "name".into()],
                 rows: rows(vec![vec![Some("1".into()), None]]),
                 total_rows: 1,
@@ -6718,6 +6786,8 @@ active = true
                 parsed: Vec::new(),
                 active: Some((0, 1)),
                 last_query: Some("select * from accounts".into()),
+                queued_slot: None,
+                batch_save: None,
                 limit: Some(1_000),
                 filter: String::new(),
                 captured: 1_700_000_000,
@@ -6744,6 +6814,8 @@ active = true
             // first `GRID_ROW_CAP` rows are on disk -- `total_rows` is what
             // says the rest existed.
             let oversized = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: Some(true),
                 columns: vec!["n".into()],
                 rows: rows(
                     (0..GRID_ROW_CAP + 10)
@@ -6762,6 +6834,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 0,
@@ -6776,6 +6850,7 @@ active = true
             let read_back = read_grid("dev", &big_key).expect("the capped grid must read back");
             assert_eq!(read_back.rows.len(), GRID_ROW_CAP);
             assert_eq!(read_back.total_rows, GRID_ROW_CAP + 10);
+            assert_eq!(read_back.ambiguous_json, Some(true));
             assert_eq!(read_back.client_sort, Some(Vec::new()));
             assert_eq!(
                 oversized.rows.len(),
@@ -6803,6 +6878,8 @@ active = true
     fn a_snapshot_keeps_the_filter_its_rows_were_read_under() {
         with_home(|| {
             let filtered = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["id".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,
@@ -6817,6 +6894,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: Some(1_000),
                 filter: r#""state" = 'ok'"#.into(),
                 captured: 1_700_000_000,

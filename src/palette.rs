@@ -489,6 +489,8 @@ pub enum Command {
     ResetConfirmations,
     OpenLogsFolder,
     CopyDiagnostics,
+    CheckForUpdates,
+    About,
     /// The cell menu's column verbs, on the active cell's column.
     HideColumn,
     TogglePinColumn,
@@ -3661,7 +3663,7 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     .collect()
 }
 
-/// The theme and font lists, Settings, and the Help menu's two.
+/// The theme and font lists, Settings, and the Help menu's commands.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     let mut items = vec![with_chord(
         command(
@@ -3737,6 +3739,32 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
             )
             .also(words()),
             "open_logs_folder",
+            overrides,
+        ),
+        with_chord(
+            command(
+                "Check for updates",
+                icon::REFRESH,
+                Command::CheckForUpdates,
+                HELP,
+            )
+            .also(
+                ["help", "update", "upgrade", "release", "version"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            "check_for_updates",
+            overrides,
+        ),
+        with_chord(
+            command(
+                &format!("About {}", Channel::current().display_name()),
+                icon::INFO,
+                Command::About,
+                HELP,
+            )
+            .also(["help", "version", "info"].map(String::from).to_vec()),
+            "about",
             overrides,
         ),
     ]
@@ -4024,10 +4052,10 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     ROWS,
                 ));
             }
-            if tab.takes_inserts(profile.config.target()) {
+            if tab.takes_inserts(profile.config.target()) && !session.shows_json_results(cx) {
                 items.push(command("Insert…", icon::PLUS, Command::NewRow, ROWS));
             }
-            if tab.takes_imports(profile.config.target()) {
+            if workspace.importable_object(cx).is_some() {
                 items.push(command(
                     &format!("Import Rows into {}…", tab.name),
                     icon::PLUS,
@@ -4896,6 +4924,8 @@ fn beside_import(command: &Command) -> bool {
             | Command::ResetConfirmations
             | Command::OpenLogsFolder
             | Command::CopyDiagnostics
+            | Command::CheckForUpdates
+            | Command::About
             | Command::DownloadUpdate(_)
             | Command::InstallUpdate
             | Command::RestartIntoUpdate(_)
@@ -4991,6 +5021,16 @@ mod tests {
             assert!(found.contains(&"Copy diagnostics".to_string()), "{query}");
             assert!(found.contains(&"Open logs folder".to_string()), "{query}");
         }
+        let about = format!(
+            "About {}",
+            crate::channel::Channel::current().display_name()
+        );
+        for query in ["update", "version"] {
+            let found = arranged(&items, None, query, &[]);
+            assert!(found.contains(&"Check for updates".to_string()), "{query}");
+        }
+        assert!(arranged(&items, None, "version", &[]).contains(&about));
+        assert!(arranged(&items, None, "about", &[]).contains(&about));
     }
 
     fn arranged(

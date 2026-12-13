@@ -4,6 +4,7 @@
 //! grouped by concern in the sibling modules, which are parts of this same
 //! inherent impl rather than types of their own.
 
+mod about;
 mod cleanup;
 mod commands;
 mod diagrams;
@@ -529,6 +530,9 @@ pub(crate) struct Workspace {
     pub(crate) update: Option<update::Update>,
     /// The launch check and the ones after it; dropped, they stop.
     update_checks: Option<gpui::Task<()>>,
+    /// A Check for Updates still out.
+    pub(crate) manual_check: Option<gpui::Task<()>>,
+    pub(crate) about: Option<about::AboutDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
     /// The [`theme::user::revision`] this window last wore.
@@ -740,6 +744,8 @@ impl Workspace {
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
+            manual_check: None,
+            about: None,
             theme_reloads: None,
             themes_revision: 0,
             profiles_unsaved: false,
@@ -1011,8 +1017,9 @@ impl Workspace {
         })
         .detach();
 
-        // Finish writes synchronously: the process is going, and nothing
-        // would wait for background work to finish. The profiles only when a
+        // Finish the buffers and profiles synchronously: the process is going,
+        // and nothing would wait for background work to finish (the keychain's
+        // queue alone is waited for, by `main`). The profiles only when a
         // write is pending: written unasked, they would put this session's
         // copy over one another instance saved since.
         // Closing the one window quits, so it asks as Quit does.
@@ -1033,6 +1040,7 @@ impl Workspace {
         // Another editor may have written the front tab's file while the
         // window was behind it.
         cx.observe_window_activation(window, |workspace, window, cx| {
+            views::cancel_json_copy_on_deactivation(window, cx);
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
@@ -1127,6 +1135,21 @@ impl Workspace {
             Some(profile) => profile.session.editor_needs_focus = true,
             None => self.welcome_needs_focus = true,
         }
+    }
+
+    /// A note that may come long after it was asked for, about profile `id`
+    /// or about none. On a form only when the form edits that profile: on
+    /// another it would read as that one's error.
+    pub(crate) fn note_later(&mut self, id: Option<&str>, message: String, cx: &mut Context<Self>) {
+        if self.profile().is_none()
+            && let Some(form) = &self.form
+            && (id.is_none() || form.editing.as_deref() != id)
+        {
+            self.welcome_notice = Some(message);
+            cx.notify();
+            return;
+        }
+        self.note(message, cx);
     }
 
     pub(crate) fn note(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1338,20 +1361,10 @@ impl Workspace {
     fn check_for_updates(cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             loop {
-                let found = spawn_blocking(cx.background_executor(), update::newer_release).await;
+                let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
                 let open = workspace.update(cx, |workspace, cx| {
-                    // A check that comes back while an update is being
-                    // installed must not take its progress away.
-                    let running = workspace
-                        .update
-                        .as_ref()
-                        .is_some_and(|update| matches!(update.state, update::State::Running(_)));
-                    if let Some(found) = found.filter(|_| !running) {
-                        workspace.update = Some(found);
-                        cx.notify();
-                        if update::installs_unattended() {
-                            workspace.install_update(cx);
-                        }
+                    if let update::Check::Newer(found) = check {
+                        workspace.offer_update(found, cx);
                     }
                 });
                 if open.is_err() {
@@ -1360,6 +1373,28 @@ impl Workspace {
                 cx.background_executor().timer(update::RECHECK).await;
             }
         })
+    }
+
+    /// A newer release a check found, for the titlebar's pill.
+    pub(crate) fn offer_update(&mut self, found: update::Update, cx: &mut Context<Self>) {
+        // A check that comes back while an update is being installed must not
+        // take its progress away, and one after another DBDelve has replaced
+        // this install must not trade the restart into it for an install that
+        // can only fail the same way.
+        let settled = self.update.as_ref().is_some_and(|update| {
+            matches!(
+                update.state,
+                update::State::Running(_) | update::State::Superseded(_)
+            )
+        });
+        if settled {
+            return;
+        }
+        self.update = Some(found);
+        cx.notify();
+        if update::installs_unattended() {
+            self.install_update(cx);
+        }
     }
 
     /// Every [`THEME_RECHECK`], so a theme file another app or the user writes
@@ -1463,92 +1498,65 @@ impl Workspace {
         let version = update.release.version.clone();
         let channel = Channel::current();
         let name = channel.display_name();
-        // A nightly's version is mostly a date stamp, too long for the
-        // titlebar beside the name, which already says nightly.
-        let available = match channel {
-            Channel::Stable => format!("{name} {version} available"),
-            Channel::Nightly => "New nightly available".to_string(),
-        };
+        let label = update_label(update);
         let url = update.release.url.clone();
-        let (label, menu): (String, Rc<dyn Fn(PopupMenu) -> PopupMenu>) = match &update.state {
-            update::State::Link => (
-                available,
-                Rc::new(move |menu| {
-                    menu.label("Update it with your package manager,")
-                        .label("or download it from GitHub.")
-                        .separator()
-                        .link(format!("Download {version}"), url.clone())
-                }),
-            ),
+        let menu: Rc<dyn Fn(PopupMenu) -> PopupMenu> = match &update.state {
+            update::State::Link => Rc::new(move |menu| {
+                menu.label("Update it with your package manager,")
+                    .label("or download it from GitHub.")
+                    .separator()
+                    .link(format!("Download {version}"), url.clone())
+            }),
             update::State::Ready(_) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.item(PopupMenuItem::new("Update and restart").on_click(
-                            move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            },
-                        ))
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.item(
+                        PopupMenuItem::new("Update and restart").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }),
+                    )
+                    .separator()
+                    .link("Release notes", url.clone())
+                })
+            }
+            update::State::Running(_) => {
+                let status = installing_note(&version);
+                Rc::new(move |menu| {
+                    menu.label(status.clone())
                         .separator()
                         .link("Release notes", url.clone())
-                    }),
-                )
-            }
-            update::State::Running(progress) => {
-                let status = match channel {
-                    Channel::Stable => {
-                        format!("{name} {version} opens once it is installed.")
-                    }
-                    Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
-                };
-                (
-                    progress.label(),
-                    Rc::new(move |menu| {
-                        menu.label(status.clone())
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                })
             }
             &update::State::Failed(reason, _) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.label(reason)
-                            .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            }))
-                            .separator()
-                            .link(format!("Download {version}"), url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.label(reason)
+                        .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
+                        }))
+                        .separator()
+                        .link(format!("Download {version}"), url.clone())
+                })
             }
             update::State::Superseded(installed) => {
                 let installed = installed.clone();
                 let workspace = cx.weak_entity();
-                (
-                    "Restart to update".into(),
-                    Rc::new(move |menu| {
-                        let installed = installed.clone();
-                        let workspace = workspace.clone();
-                        menu.label(format!("{name} was updated since it started."))
-                            .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
-                                move |_, _, cx| {
-                                    let leaving = Leaving::Restart(Some(installed.clone()));
-                                    _ = workspace
-                                        .update(cx, |workspace, cx| workspace.leave(leaving, cx));
-                                },
-                            ))
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let installed = installed.clone();
+                    let workspace = workspace.clone();
+                    menu.label(format!("{name} was updated since it started."))
+                        .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
+                            move |_, _, cx| {
+                                let leaving = Leaving::Restart(Some(installed.clone()));
+                                _ = workspace
+                                    .update(cx, |workspace, cx| workspace.leave(leaving, cx));
+                            },
+                        ))
+                        .separator()
+                        .link("Release notes", url.clone())
+                })
             }
         };
         // On a wrapper: `dropdown_menu` wraps the button, so a margin on the
@@ -1782,12 +1790,7 @@ impl Render for Workspace {
                 window_radii.bottom_right
             },
         };
-        let imports_rows = self.profile().is_some_and(|profile| {
-            profile
-                .session
-                .active_object()
-                .is_some_and(|tab| tab.takes_imports(profile.config.target()))
-        });
+        let imports_rows = self.importable_object(cx).is_some();
         if imports_rows != self.menu_imports_rows {
             self.menu_imports_rows = imports_rows;
             cx.set_menus(crate::app_menus(imports_rows));
@@ -1880,7 +1883,10 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            if !profile.session.editor_needs_focus {
+            // A run can remove the switch from either Table or JSON.
+            let json_unmounted = profile.session.json_focus.contains_focused(window, cx)
+                && !profile.session.offers_json_results(cx);
+            if !profile.session.editor_needs_focus && !json_unmounted {
                 return None;
             }
             // The chip for whatever just took focus glides into view beside
@@ -1904,6 +1910,9 @@ impl Render for Workspace {
                     Some(tab) => Focus::Buffer(tab.editor.clone()),
                     None => Focus::Window,
                 },
+                Tab::Object(_) if let Some(json) = profile.session.shown_json_results(cx) => {
+                    Focus::Json(json.editor.clone())
+                }
                 Tab::Object(id) => match profile
                     .session
                     .objects
@@ -1963,7 +1972,9 @@ impl Render for Workspace {
         }
 
         match take_focus {
-            Some(Focus::Buffer(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Buffer(editor) | Focus::Json(editor)) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Diagram(handle) | Focus::Users(handle)) => handle.focus(window, cx),
@@ -2028,6 +2039,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::previous_profile))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 // Every surface, or Quit reaches the app's own and quits
                 // unasked over an open transaction.
                 .on_action(cx.listener(Self::quit))
@@ -2043,6 +2056,7 @@ impl Render for Workspace {
                 )
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2072,6 +2086,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::open_settings))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 .on_action(cx.listener(Self::fuzzy_open))
                 .on_action(cx.listener(Self::command_palette))
                 .on_action(cx.listener(Self::search_everything))
@@ -2094,6 +2110,7 @@ impl Render for Workspace {
                 .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
                 .children(self.dialog_layer(
                     [
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
@@ -2147,16 +2164,12 @@ impl Render for Workspace {
             .map(|captured| relative_age(store::captured_at().saturating_sub(captured)));
         let stale_buffer =
             snapshot_age.is_some() && matches!(profile.session.active, Tab::Query(_));
-        // Only with the statement to show: a snapshot older than `last_query`
-        // would have the prompt's Refresh run whatever the cursor is on. And
-        // only a read, since a write restored from the last session would
-        // write again.
+        // Only when the result in front has a read of its own to run again.
         let refreshable_snapshot = stale_buffer
-            && profile.session.active_query_tab().is_some_and(|tab| {
-                tab.last_query
-                    .as_deref()
-                    .is_some_and(|sql| sql::rerunnable(profile.config.engine(), sql))
-            });
+            && profile
+                .session
+                .active_query_tab()
+                .is_some_and(|tab| tab.snapshot_refresh(profile.config.engine(), cx).is_some());
         // A query tab's own slot rather than the result in front: a queue run
         // in turn can be showing a statement that finished while the next one
         // runs. Run at once, the slot only holds the run open, and each
@@ -2410,10 +2423,9 @@ impl Render for Workspace {
             )
         });
         // Its menu dispatches into the grid, the context `cmd-v` is bound in.
-        let import_menu = profile
-            .session
-            .active_object()
-            .filter(|tab| !has_pending && tab.takes_imports(profile.config.target()))
+        let import_menu = self
+            .importable_object(cx)
+            .filter(|_| !has_pending)
             .and_then(|tab| match &tab.body {
                 ObjectBody::Relation { results, .. } => Some(results.focus_handle(cx)),
                 _ => None,
@@ -2828,6 +2840,7 @@ impl Render for Workspace {
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
                 content_corners,
+                window,
                 cx,
             )))
             .children(results_status);
@@ -2945,6 +2958,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_logs_folder))
             .on_action(cx.listener(Self::copy_diagnostics))
+            .on_action(cx.listener(Self::check_now))
+            .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
             // Unregistered under the import dialog, which stops only the
             // mouse: these act on the tab it covers, out of sight, and their
@@ -3110,6 +3125,7 @@ impl Render for Workspace {
                             ("forget-file", self.render_forget_file(cx)),
                             ("schema-export", self.render_schema_export(cx)),
                             ("end-transaction", self.render_end_transaction(cx)),
+                            ("about", self.render_about(cx)),
                             ("import-choice", self.render_import_choice(cx)),
                             // Below the quit question, which its Restart can raise:
                             // the question has to be the dialog in front then.
@@ -3204,6 +3220,35 @@ pub(crate) const EDITOR_FONT_SIZE_MIN: f32 = 11.0;
 pub(crate) const EDITOR_FONT_SIZE_MAX: f32 = 24.0;
 
 pub(crate) const FONT_SIZE_STEP: f32 = 1.0;
+
+/// What the titlebar's pill says of `update`, and the About dialog under the
+/// version.
+pub(crate) fn update_label(update: &update::Update) -> String {
+    let channel = Channel::current();
+    let name = channel.display_name();
+    // A nightly's version is mostly a date stamp, too long for the titlebar
+    // beside the name, which already says nightly.
+    let available = || match channel {
+        Channel::Stable => format!("{name} {} available", update.release.version),
+        Channel::Nightly => "New nightly available".to_string(),
+    };
+    match &update.state {
+        update::State::Running(progress) => progress.label(),
+        update::State::Superseded(_) => "Restart to update".into(),
+        update::State::Link | update::State::Ready(_) | update::State::Failed(..) => available(),
+    }
+}
+
+/// What the pill's menu says while the update to `version` installs.
+pub(crate) fn installing_note(version: &str) -> String {
+    match Channel::current() {
+        Channel::Stable => format!(
+            "{} {version} opens once it is installed.",
+            Channel::current().display_name()
+        ),
+        Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
+    }
+}
 
 /// Blocking work -- anything that talks to a connection, the network, the
 /// disk or the Keychain -- on `blocking`'s pool, for the background executor

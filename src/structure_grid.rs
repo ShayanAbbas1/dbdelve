@@ -509,7 +509,7 @@ impl TableDelegate for StructureGrid {
                             .upgrade()
                             .and_then(|grid| grid.read(cx).delegate().text(row_ix, col));
                         if let Some(text) = text {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            crate::views::copy_to_clipboard(ClipboardItem::new_string(text), cx);
                         }
                     })
                 };

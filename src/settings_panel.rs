@@ -17,7 +17,7 @@ use gpui_component::{Disableable, Sizable, input::Input, tooltip::Tooltip};
 
 use crate::{
     Workspace,
-    actions::LimitTarget,
+    actions::{CheckForUpdates, LimitTarget},
     channel::Channel,
     fuzzy::{Fuzzy, Query},
     icons::icon,
@@ -117,6 +117,8 @@ enum SettingId {
     AliasCompletions,
     RunUnreadable,
     CheckForUpdates,
+    /// This build's, with a check run now.
+    Version,
     VerboseLogging,
     ImportFromStable,
     MatchSystemAppearance,
@@ -323,6 +325,15 @@ fn setting_rows() -> Vec<SettingRow> {
              exists. Nothing is sent about you or your databases.",
             &["update", "release", "version", "github"],
         ),
+        // Described by the build it is on, which no `&'static str` can say.
+        SettingRow {
+            id: SettingId::Version,
+            tab: SettingsTab::General,
+            group: "Updates",
+            title: "Version",
+            description: None,
+            keywords: &["update", "release", "about", "check", "build"],
+        },
         row(
             SettingId::VerboseLogging,
             SettingsTab::General,
@@ -885,16 +896,25 @@ fn render_row(
     let glass_only = row.id == SettingId::Opacity && !t.is_glass;
     let nothing_to_import =
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
-    let description = row.description.map(|description| {
-        if glass_only {
-            SharedString::from(format!("{description} Glass themes only."))
-        } else if nothing_to_import {
-            SharedString::from(format!(
-                "{description} DBDelve has no connections on this computer."
-            ))
-        } else {
-            SharedString::from(description)
-        }
+    let version = (row.id == SettingId::Version).then(|| {
+        SharedString::from(format!(
+            "{} {}",
+            Channel::current().display_name(),
+            crate::channel::VERSION
+        ))
+    });
+    let description = version.or_else(|| {
+        row.description.map(|description| {
+            if glass_only {
+                SharedString::from(format!("{description} Glass themes only."))
+            } else if nothing_to_import {
+                SharedString::from(format!(
+                    "{description} DBDelve has no connections on this computer."
+                ))
+            } else {
+                SharedString::from(description)
+            }
+        })
     });
     let title = highlighted(row.title, matched, t);
     let control = render_control(workspace, row.id, t, cx);
@@ -987,6 +1007,12 @@ fn render_control(
             workspace.import_from_stable(cx);
         }))
         .into_any_element(),
+        SettingId::Version => button("check-now", "Check now", Tone::Quiet, Control::Compact, t)
+            .disabled(workspace.manual_check.is_some())
+            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                workspace.check_now(&CheckForUpdates, window, cx);
+            }))
+            .into_any_element(),
         SettingId::QualifyCompletions => {
             switch("qualify-completions", settings.qualify_completions, t)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
@@ -1390,6 +1416,8 @@ mod tests {
         assert!(found("unparseable").contains(&SettingId::RunUnreadable));
         assert!(found("transparency").contains(&SettingId::Opacity));
         assert!(found("updates").contains(&SettingId::CheckForUpdates));
+        assert!(found("version").contains(&SettingId::Version));
+        assert!(found("about").contains(&SettingId::Version));
         assert!(found("auto").contains(&SettingId::MatchSystemAppearance));
     }
 
@@ -1446,7 +1474,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 25);
+        assert_eq!(found("!keyboard").len(), 26);
     }
 
     #[test]

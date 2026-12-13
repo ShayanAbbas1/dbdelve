@@ -424,7 +424,7 @@ fn live_psqlodbc_a_schema_graph_reads_the_seeds_keys_back() {
         "the plugin's target never draws"
     );
     let graph = connection
-        .schema_graph("public")
+        .schema_graph(&["public".into()])
         .expect("the graph should read");
     assert!(
         graph
@@ -435,9 +435,13 @@ fn live_psqlodbc_a_schema_graph_reads_the_seeds_keys_back() {
     );
     seed::assert_keys_read_back(&graph);
     let archive = connection
-        .schema_graph("archive")
+        .schema_graph(&["archive".into()])
         .expect("the graph should read");
     seed::assert_archive_points_at_accounts(&archive, "public");
+    let both = connection
+        .schema_graph(&["public".into(), "archive".into()])
+        .expect("the graph should read");
+    seed::assert_archive_resolves_to_accounts(&both, "public", "archive");
 }
 
 /// A lock on the catalog psqlODBC reads keys from holds the read until a
@@ -465,7 +469,7 @@ fn live_psqlodbc_a_cancel_on_its_own_connection_ends_a_schema_graph_read() {
     });
     let started = Instant::now();
     let error = side
-        .schema_graph("public")
+        .schema_graph(&["public".into()])
         .expect_err("the read should be ended");
     let took = started.elapsed();
     run(&locker, "ROLLBACK");

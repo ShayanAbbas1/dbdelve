@@ -633,21 +633,12 @@ impl Workspace {
             recent_generation: 0,
             session,
         });
-        if let Some(password) = password
-            && let Err(message) = store::set_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(&id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        if let Some(password) = proxy_password
-            && let Err(message) = store::set_proxy_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
+        let saves = [
+            password.map(|password| store::set_password(&id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(&id, &password)),
+        ];
+        self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         self.profiles.len() - 1
@@ -1462,21 +1453,14 @@ impl Workspace {
 
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
-        if let Some(password) = password
-            && let Err(message) = store::set_password(id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        if let Some(password) = proxy_password
-            && let Err(message) = store::set_proxy_password(id, &password)
-        {
-            self.note(message, cx);
-        }
+        let mut saves: Vec<_> = [
+            password.map(|password| store::set_password(id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(id, &password)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         // After the write: a delete cannot be undone, and a profiles.toml that
         // failed to save, or was skipped as unreadable, still names the proxy
         // user the password was for.
@@ -1484,10 +1468,10 @@ impl Workspace {
             && !self.store_unreadable
             && orphaned_proxy_password
             && !held_by_unavailable(id, &self.unavailable)
-            && let Err(message) = store::delete_proxy_password(id)
         {
-            self.note(message, cx);
+            saves.push(store::delete_proxy_password(id));
         }
+        self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
         self.rebuild_connections(cx);
 
@@ -1946,6 +1930,7 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         profile.session_changed = false;
         profile.session.clear_prompts();
         mark_objects_stale(profile);
@@ -2393,8 +2378,7 @@ impl Workspace {
                 // Nothing new to place, so nothing to ask: the summary says
                 // what was skipped and why.
                 if fresh == 0 {
-                    let summary = workspace.add_imported(source, report, None, window, cx);
-                    return workspace.note(summary, cx);
+                    return workspace.add_imported(source, report, None, window, cx);
                 }
                 // The question takes the reading line's place, as a summary
                 // would.
@@ -2417,12 +2401,11 @@ impl Workspace {
         let Some(pending) = self.pending_import.take() else {
             return;
         };
-        let summary =
-            self.add_imported(pending.source, pending.report, pending.project, window, cx);
-        self.note(summary, cx);
+        self.add_imported(pending.source, pending.report, pending.project, window, cx);
     }
 
-    /// Returns the summary line.
+    /// Notes the summary line once the keychain has answered for every
+    /// password, so it can name one that never reached it.
     fn add_imported(
         &mut self,
         source: Source,
@@ -2430,7 +2413,7 @@ impl Workspace {
         project: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> String {
+    ) {
         let had_none = self.profiles.is_empty();
         let mut ids = Vec::new();
         let mut added = import::Report {
@@ -2438,6 +2421,7 @@ impl Workspace {
             notes: report.notes,
             ..import::Report::default()
         };
+        let mut saves = Vec::new();
         for mut imported in report.imported {
             if import::already_have(
                 self.profiles.iter().map(|profile| &profile.config),
@@ -2480,22 +2464,20 @@ impl Workspace {
             );
             if let Some(password) = password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push((
+                    profile.name.clone(),
+                    store::set_password(&profile.id, &password),
+                ));
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
                 }
             }
             if let Some(password) = proxy_password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_proxy_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push((
+                    profile.name.clone(),
+                    store::set_proxy_password(&profile.id, &password),
+                ));
                 if let Some(proxy) = profile.config.proxy_mut() {
                     proxy.password = Some(password);
                 }
@@ -2519,7 +2501,56 @@ impl Workspace {
         if had_none && !added.imported.is_empty() {
             self.activate(0, cx);
         }
-        added.summary(source)
+        // Until the summary is up, so another import's notes can't come
+        // before it and be written over.
+        self.importing = true;
+        cx.spawn(async move |workspace, cx| {
+            for (name, save) in saves {
+                if let Err(message) = save.await {
+                    let message = format!("{name}: {message}");
+                    if !added.notes.contains(&message) {
+                        added.notes.push(message);
+                    }
+                }
+            }
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.importing = false;
+                workspace.note_later(None, added.summary(source), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Notes each of profile `id`'s `saves` that fails, once the keychain has
+    /// answered, which a prompt can put off for minutes: by then another
+    /// connection may be in front, so the note names this one, as it is
+    /// named now, since by then it may be gone.
+    fn note_keychain_failures(
+        &mut self,
+        id: &str,
+        saves: Vec<store::Pending<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if saves.is_empty() {
+            return;
+        }
+        let id = id.to_string();
+        let name = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
+        cx.spawn(async move |workspace, cx| {
+            for save in saves {
+                if let Err(message) = save.await {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        workspace.note_later(Some(&id), format!("{name}: {message}"), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn connect_active(&mut self, cx: &mut Context<Self>) {
@@ -2555,6 +2586,7 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         // The transaction it was holding died with the session, and silently
         // opening another on a connection the user has just watched drop is
         // the kind of surprise this feature exists to avoid.
@@ -2706,15 +2738,24 @@ impl Workspace {
                     // before the edit lands -- was not the one this ran.
                     let regate = profile.mode < mode && script_refused(profile, profile.mode);
                     let script_moved = profile.behaviour.startup_script != ran_script;
+                    let refresh = profile.session.refresh_on_connect.take();
                     if ((held_otherwise || regate) && result.is_ok()) || script_moved {
                         if let Some(index) = workspace.profiles.iter().position(|p| p.id == id) {
                             workspace.begin_connect(index, cx);
+                            if !script_moved {
+                                workspace.profiles[index].session.refresh_on_connect = refresh;
+                            } else if refresh.is_some() {
+                                workspace.profiles[index].session.notice = Some(
+                                    "Refresh cancelled because the startup script changed.".into(),
+                                );
+                            }
                         }
                         return;
                     }
                     // A picked database or schema that is gone opens where
                     // nothing is picked, and the profile follows it there.
                     let unpicked = result.as_ref().ok().and_then(Connection::unpicked).cloned();
+                    let refresh = refresh.filter(|_| result.is_ok() && unpicked.is_none());
                     if let Some(unpicked) = &unpicked {
                         match unpicked.database {
                             true => {
@@ -2768,6 +2809,9 @@ impl Workspace {
                     workspace.load_import_columns(&id, cx);
                     workspace.reload_front_object(&id, cx);
                     workspace.run_waiting_files(&id, cx);
+                    if let Some(refresh) = refresh {
+                        workspace.resume_snapshot_refresh(&id, refresh, cx);
+                    }
                     cx.notify();
                 })
                 .ok();

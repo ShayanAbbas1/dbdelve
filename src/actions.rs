@@ -267,6 +267,8 @@ actions!(
         ResetConfirmations,
         OpenLogsFolder,
         CopyDiagnostics,
+        CheckForUpdates,
+        About,
         SubmitConnection,
         Quit,
         Minimize,
