@@ -913,7 +913,12 @@ Decided, and not to be re-litigated:
   `USING fts` index. Turso Cloud and remote libSQL are not supported. The
   catalog, structure, DDL and references run through `sqlite::Schema`, the same
   pragmas as SQLite minus the schema argument, which Turso's pragma functions
-  refuse; its `__turso_internal_` tables are hidden. `multiprocess_wal` is
+  refuse; its `__turso_internal_` tables are hidden. The ER diagram's graph
+  cannot take those: without a schema they resolve a name `temp` first, so it
+  reads each table through schema-qualified `PRAGMA` statements, and takes
+  foreign keys from the stored `CREATE TABLE` through `turso_core`'s own schema
+  parser, because `foreign_key_list` gives the same empty `to` for a key naming
+  no column and one naming `""`. `multiprocess_wal` is
   switched on only when a `-tshm` sidecar already exists, since the library
   refuses a mixed open against a live process. Where the IO backend has no
   shared WAL (Windows), the open falls back to a plain one, which the library
@@ -1039,10 +1044,11 @@ Decided, and not to be re-litigated:
   there by dropping it**, which the driver kills on the server and which
   undoes nothing; an aggregate with `$out` or `$merge` runs to its end. The
   first batch is sized to limit+1 (capped at 10,000) unless the statement set
-  its own `batchSize`. A
-  command's reply is one document of at most 16MB and is not capped. Rows
-  are not streamed into the grid: a later document can bring a field no
-  earlier one had, so the columns are not known until the last one is in.
+  its own `batchSize`. A command returns one document of at most 16MB.
+  For `distinct` the full reply gives the count, but only values within the
+  row limit become rows. A later document can bring a field no earlier one
+  had, so the columns are not known until the last one is in and rows are
+  not streamed into the grid.
 - **Cancel goes by session, not by comment.** Every run is sent in a driver
   session of its own with the statement untouched (a user's `comment` is theirs
   and is never rewritten to carry a tag). `cancel` takes `&self`, finds the run's

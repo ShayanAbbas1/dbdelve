@@ -41,7 +41,7 @@ use super::{
     QueryResult, Reference, RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure,
     Unpicked, VerifiedStep, assemble_catalog, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_structure, plain_error, required_cell,
-    terminated,
+    schema_literals, terminated,
 };
 
 // Workaround for duckdb-rs#920, fixed upstream by #923 but unreleased past
@@ -772,12 +772,12 @@ impl Connection {
         Ok(structure)
     }
 
-    /// The tables of one schema of the picked database. A DuckDB foreign key
+    /// The tables of schemas of the picked database. A DuckDB foreign key
     /// cannot leave its schema, so no key here is ever a stub.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
-        let schema_literal = Engine::DuckDb.quote_literal(schema);
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let schema_literals = schema_literals(Engine::DuckDb, schemas);
         let columns = self.internal_query(&format!(
-            "SELECT tables.table_name, columns.column_name,
+            "SELECT tables.schema_name AS table_schema, tables.table_name, columns.column_name,
                     lower(columns.data_type) AS data_type,
                     CASE WHEN columns.is_nullable THEN 'yes' ELSE 'no' END AS nullable
              FROM duckdb_tables() AS tables
@@ -787,8 +787,8 @@ impl Connection {
                    AND columns.table_name = tables.table_name
              WHERE NOT tables.internal
                AND tables.database_name = current_database()
-               AND tables.schema_name = {schema_literal}
-             ORDER BY tables.table_name, columns.column_index"
+               AND tables.schema_name IN ({schema_literals})
+             ORDER BY tables.schema_name, tables.table_name, columns.column_index"
         ))?;
         // A constraint row carries its columns as a list, so each is unnested
         // by position rather than by two `unnest`s that only happen to stay
@@ -797,9 +797,9 @@ impl Connection {
         // the table's columns, and an index with an element that is none (an
         // expression) makes nothing unique.
         let unique_keys = self.internal_query(&format!(
-            "SELECT table_name, constraint_name, column_name, key_kind
+            "SELECT table_schema, table_name, constraint_name, column_name, key_kind
              FROM (
-                 SELECT table_name, constraint_name,
+                 SELECT schema_name AS table_schema, table_name, constraint_name,
                         constraint_column_names[position] AS column_name,
                         CASE WHEN constraint_type = 'PRIMARY KEY'
                              THEN 'primary' ELSE 'unique' END AS key_kind,
@@ -808,17 +808,17 @@ impl Connection {
                      SELECT *, unnest(range(1, len(constraint_column_names) + 1)) AS position
                      FROM duckdb_constraints()
                      WHERE database_name = current_database()
-                       AND schema_name = {schema_literal}
+                       AND schema_name IN ({schema_literals})
                        AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
                  )
                  UNION ALL
-                 SELECT chosen.table_name, chosen.index_name, columns.column_name, 'unique',
-                        chosen.position
+                 SELECT chosen.schema_name, chosen.table_name, chosen.index_name,
+                        columns.column_name, 'unique', chosen.position
                  FROM (
-                     SELECT table_name, index_name, len(names) AS size, names,
+                     SELECT schema_name, table_name, index_name, len(names) AS size, names,
                             unnest(range(1, len(names) + 1)) AS position
                      FROM (
-                         SELECT table_name, index_name,
+                         SELECT schema_name, table_name, index_name,
                                 list_transform(
                                     expressions::VARCHAR[],
                                     lambda element: CASE
@@ -829,21 +829,23 @@ impl Connection {
                                 ) AS names
                          FROM duckdb_indexes()
                          WHERE database_name = current_database()
-                           AND schema_name = {schema_literal}
+                           AND schema_name IN ({schema_literals})
                            AND is_unique
                      )
                  ) AS chosen
                  JOIN duckdb_columns() AS columns
                    ON columns.database_name = current_database()
-                  AND columns.schema_name = {schema_literal}
+                  AND columns.schema_name = chosen.schema_name
                   AND columns.table_name = chosen.table_name
                   AND lower(columns.column_name) = lower(chosen.names[chosen.position])
-                 QUALIFY count(*) OVER (PARTITION BY chosen.table_name, chosen.index_name) = chosen.size
+                 QUALIFY count(*) OVER (
+                     PARTITION BY chosen.schema_name, chosen.table_name, chosen.index_name
+                 ) = chosen.size
              )
-             ORDER BY table_name, constraint_name, position"
+             ORDER BY table_schema, table_name, constraint_name, position"
         ))?;
         let foreign_keys = self.internal_query(&format!(
-            "SELECT table_name, constraint_name,
+            "SELECT schema_name AS table_schema, table_name, constraint_name,
                     constraint_column_names[position] AS column_name,
                     schema_name AS referenced_schema,
                     referenced_table,
@@ -852,12 +854,12 @@ impl Connection {
                  SELECT *, unnest(range(1, len(constraint_column_names) + 1)) AS position
                  FROM duckdb_constraints()
                  WHERE database_name = current_database()
-                   AND schema_name = {schema_literal}
+                   AND schema_name IN ({schema_literals})
                    AND constraint_type = 'FOREIGN KEY'
              )
-             ORDER BY table_name, constraint_name, position"
+             ORDER BY table_schema, table_name, constraint_name, position"
         ))?;
-        assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+        assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
     }
 
     /// Who points at this relation. A DuckDB foreign key names its parent by
@@ -2551,7 +2553,7 @@ mod tests {
         use crate::db::graph::seed;
 
         let graph = seeded()
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
 
         assert!(
@@ -2569,11 +2571,56 @@ mod tests {
         assert!(seed::column(&graph, "contacts", "email").unique);
         assert!(
             seeded()
-                .schema_graph("analytics")
+                .schema_graph(&["analytics".into()])
                 .expect("the graph should read")
                 .keys
                 .is_empty()
         );
+    }
+
+    /// Two schemas with a table, an index and a key named alike: each table's
+    /// unique index stays its own, and each key resolves inside its schema.
+    #[test]
+    fn a_graph_of_two_schemas_keeps_their_like_named_tables_apart() {
+        let graph = memory(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);
+             CREATE UNIQUE INDEX t_key ON t (a);
+             CREATE TABLE c (t_id INT REFERENCES t (id));
+             CREATE SCHEMA other;
+             CREATE TABLE other.t (id INT PRIMARY KEY, a INT, b INT);
+             CREATE UNIQUE INDEX t_key ON other.t (b);
+             CREATE TABLE other.c (t_id INT REFERENCES other.t (id));",
+        )
+        .schema_graph(&["main".into(), "other".into()])
+        .expect("the graph should read");
+        let at = |schema: &str, name: &str| {
+            (graph.tables.iter())
+                .position(|t| t.schema.as_ref() == schema && t.name.as_ref() == name)
+                .unwrap() as u32
+        };
+        let unique = |schema, column| {
+            let table = &graph.tables[at(schema, "t") as usize];
+            table
+                .columns
+                .iter()
+                .find(|c| c.name.as_ref() == column)
+                .unwrap()
+                .unique
+        };
+        assert!(unique("main", "a") && !unique("main", "b"));
+        assert!(unique("other", "b") && !unique("other", "a"));
+        for schema in ["main", "other"] {
+            let key = (graph.keys.iter())
+                .find(|key| key.table == at(schema, "c"))
+                .unwrap();
+            assert_eq!(
+                key.referenced,
+                crate::db::KeyTarget::Table {
+                    table: at(schema, "t"),
+                    columns: vec![0]
+                }
+            );
+        }
     }
 
     #[test]
@@ -2591,7 +2638,7 @@ mod tests {
              CREATE UNIQUE INDEX q_d ON q (D);
              CREATE UNIQUE INDEX q_glued ON q (\"d\" || \"e\");",
         )
-        .schema_graph("main")
+        .schema_graph(&["main".into()])
         .expect("the graph should read");
         assert!(seed::column(&graph, "t", "a").unique);
         assert!(!seed::column(&graph, "t", "b").unique);

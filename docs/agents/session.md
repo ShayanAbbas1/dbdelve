@@ -416,8 +416,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   gate judges it when it runs; a connect that fails drops it and the text stays
   in its tab. A relation tab visited on it (`load_relation`) and a tree expand
   connect it too, and the status bar offers Reconnect as it does for a failed
-  connection. An explain, a refresh or an edit's read-back is not parked: on an
-  idle profile it fails with `The connection is not open.`.
+  connection. A confirmed Refresh of restored rows parks the saved read and
+  its result slot on `refresh_on_connect`. A different chip may be in front
+  by the time it lands, so it rechecks the original grid, statement, binding
+  and pending edits before going through the mode gate. Other refreshes,
+  Explain and an edit's read-back still need an open connection.
 - **A dialog's keyboard is its ring** (`Workspace::dialog_layer`): the layer
   holds focus, and `left`/`right`/`tab` step a ring across its buttons and
   then its one other control, the "Don't ask again" box (`enter` or `space`
@@ -631,10 +634,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   starts, not per statement, and is read through `messages_shown`, so a flag
   left on over a run that said nothing falls back to the result. While shown it
   stands in for the result, so `query_insert_target` yields nothing.
-- **`write_grids` saves a column-less statement when it has messages**
-  (`StoredGrid::messages`, `serde(default)` for older snapshots), so what the
-  server said survives a restart; otherwise a statement with no columns writes
-  no snapshot.
+- **An empty MongoDB result survives a restart.** `StoredGrid::empty_document_rows`
+  identifies a document result even when it has no fields to infer columns
+  from. Explain can save a plan before the first read, and server messages
+  can survive on their own. Neither supplies a query for Refresh. A fresh command
+  with no results or messages removes the previous result's snapshot.
 - **`Queue::awaiting` is load-bearing.** A finished queue stays on the tab so
   its results can still be switched between, and every completion on that tab
   reaches `advance_queue`. Without the flag an ordinary Run, a header sort or
@@ -1242,13 +1246,20 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   a restored grid asks first, because its rows may be stale. A queue's results
   are snapshotted too, one key each (`store::queued_grid_key`), each carrying
   its own statement as the snapshot's `last_query` -- which is what a restored
-  chip is labelled from, so there is no second metadata file. How many there
+  chip is labelled from. Refresh requires a grid result and a single plain
+  read, and keeps the saved rows if that read fails. An unfinished entry
+  removes the old snapshot at its position unless its grid still holds
+  restored rows. How many there
   are is `StoredQueryTab::queued_results`, without which a tab that ran five
   statements and later two would restore three results it no longer has:
   the later run overwrites the first two files and leaves the rest. The count
   is also what keeps the startup prune off them. `hydrate_tab` rebuilds the
   strip, which is why it takes a `&mut Window`: a grid per result cannot be
-  built without one. A query tab's plan rides in its own snapshot
+  built without one. The final result's chip and the tab's primary slot share
+  their grid, so a refresh there is also visible after switching Plan to Data.
+  A save while another batch is running can leave the old primary snapshot
+  in place. A shared grid requires the same saved batch and result.
+  A query tab's plan rides in its own snapshot
   (`StoredGrid::plan`) as the rows it was parsed from, never the parsed tree,
   and is parsed again on restore: a typed `EXPLAIN`'s are the snapshot's own
   rows, the Explain command's are kept beside the grid's, which still hold the
@@ -1312,7 +1323,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   under its columns, never an entry per cell, so a rectangle down half a
   million rows is one entry.
 
-  A copy (`cmd+c`, Copy Rows As) takes the values where the covered rows and
+  A copy (`cmd+c`, in the tab's export format; Copy Rows As, in its own) takes the values where the covered rows and
   columns cross (`ResultGrid::covered`). The rows are each row with a picked
   cell, or every row once a column is picked. The columns are each shown
   column with a picked cell or picked whole. INSERT SQL keeps its rows
@@ -1331,6 +1342,64 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`result_grid::ring_to_library`) and step from it. `left`, `right` and
   `tab` drop the picks and leave the ring's row selected, as `up` and `down`
   do; rows the gutter picked stay picked.
+- **One export format per tab, and one serializer behind every copy and
+  export.** `ExportFormat` (`src/export/format.rs`) is the only list of
+  formats. The status bar's "Export as" selector sets it on the tab
+  (`QueryTab::export_format`, and the object tab's), not persisted, and kept
+  across runs in that tab like its sorting. The Export menu's Copy to
+  Clipboard and Export to File, the explorer's Export submenu, `cmd+c` and the
+  palette all write it, so a new format is one variant, never a new menu entry
+  per action. TSV is the default because a spreadsheet splits it into cells on
+  paste.
+
+  INSERTs are the engine's own: `INSERT` on SQL, `insertOne`/`insertMany` on
+  MongoDB, and the command that adds a row on a browsed Redis key. A result
+  with nowhere to insert (a Redis `KEYS *`) greys it out and is written as
+  TSV (`ExportFormat::effective`), without changing the tab's choice. One-Row
+  spells each value as an INSERT would (`insert_literal`) on one line, so it
+  pastes into `WHERE … IN (…)`. Values are joined as the engine joins
+  arguments: with commas on SQL and with spaces on Redis. A line break in a
+  value never ends the line. It is spelled as an escape where the literal has
+  one, and otherwise pieced together with the engine's function
+  (`BreakText`), as `chr(10)` is on Postgres and on a plugin's generic dialect.
+
+  Of the fixed keybindings, `copy_rows_*` keep one format each (`FixedCopy`),
+  because the ids are a contract in users' keymaps, so what they write is
+  byte-identical to what it was before the selector. Text stays literal, where
+  TSV escapes, and INSERT SQL ends on no line break, where an export ends each
+  statement on one. `copy` follows the selector, and a single cell still
+  copies its raw value without waiting on anything.
+
+  A copy as INSERTs of a table needs what the server fills of it, which one
+  read on a session of its own tells (`knowing_the_table_then`). Three things
+  about that wait are easy to break:
+  - The selection is taken before the wait, and the copy is dropped if its
+    grid is replaced meanwhile. A rerun or a sort changes what an index in the
+    selection names, so a copy written after it would hold other rows.
+  - The copy is also dropped if anything else was put on the clipboard while
+    it waited. Not every writer counts copies, and a slow lookup landing last
+    would overwrite the newer text.
+  - A failed read is remembered as knowing nothing, so one table the server
+    will not describe costs one lookup. On ODBC each lookup starts a process.
+
+  A file is written in the selected format whatever its name says. An
+  extension that names another known format asks first
+  (`ExportFormat::extension_conflict`), and "Go back" asks for a path again in
+  the folder the user had picked. The warning lives on the profile that
+  asked (`pending_extension`), because the save panel is modeless and another
+  profile can be in front by the time it closes. An unknown extension is the
+  user's choice. Markdown streams without padding. The Unicode and ASCII
+  tables pad each column to its widest cell, unknown until the last row, so
+  an export of every row spools the rows beside the file while measuring and
+  writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
+  the clipboard's only. A cancelled or failed export leaves no `.partial` file
+  and no spool, and nothing under the name the user chose.
+
+  An export of every row shows its progress at the right end of the notice
+  line, above the Export buttons, and a click on it cancels the export. A
+  notice shows beside it, so a refusal made while the export runs is read at
+  once. The outcome then takes the line, so the start, the count and the
+  result are read in one place.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's
