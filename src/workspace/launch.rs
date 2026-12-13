@@ -120,7 +120,11 @@ pub(crate) fn opening<'a>(
             path: spelled.to_string(),
             statement_timeout: 0,
         }),
-        Some(Engine::DuckDb) => Opening::Create(ConnectionConfig::duckdb(spelled.to_string(), 0)),
+        // DuckDB trims the path it opens, so this name would open another
+        // file, or none.
+        Some(Engine::DuckDb) if spelled.trim() == spelled => {
+            Opening::Create(ConnectionConfig::duckdb(spelled.to_string(), 0))
+        }
         _ => refused(),
     }
 }
@@ -384,6 +388,19 @@ mod tests {
         );
         // DuckDB will not open an empty file as one of its own.
         assert!(matches!(opening_of(&empty_duck, &[]), Opening::Refuse(_)));
+    }
+
+    /// A trailing space is part of the name, and DuckDB would trim it off and
+    /// open `shop.duckdb` instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_duckdb_file_whose_name_ends_in_a_space_is_refused() {
+        let dir = scratch("spaced");
+        let spaced = dir.join("shop.duckdb ");
+        duckdb::Connection::open(dir.join("shop.duckdb")).unwrap();
+        std::fs::copy(dir.join("shop.duckdb"), &spaced).unwrap();
+
+        assert!(matches!(opening_of(&spaced, &[]), Opening::Refuse(_)));
     }
 
     /// `.db` is SQLite's extension, and DuckDB's by habit: the bytes decide.

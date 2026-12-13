@@ -1589,7 +1589,8 @@ window) connects at once (`workspace::launch`). Each path is decided by
   DuckDB's `DUCK` after its checksum), never from the extension alone: `.db`
   is DuckDB's as often as SQLite's, and `Thumbs.db` is neither. An empty file
   is SQLite's only when named as one, since SQLite makes a database in it and
-  DuckDB refuses it.
+  DuckDB refuses it. A DuckDB path with spaces at either end is refused too,
+  since DuckDB trims what it opens and would open another file.
 - **Anything else is refused** with "`name` is not a database file DBDelve
   can open." and makes no profile: a missing file, a directory, or a file of
   any other kind. A file that is a database and then fails to open is a
@@ -1622,9 +1623,11 @@ already had.
 `profiles.toml` and their tabs' buffers whole, and the last to save drops the
 other's. On Linux and Windows, where the desktop starts a process per Open
 With (on Windows per selected file), `crate::instance` makes the first launch
-hold `instance.lock` and listen on a loopback port it writes, with a random
-token, to `instance`; a later launch hands it the paths (none brings the
-window forward) and exits before touching the data directory. If no answer
+hold `<support directory>.instance.lock` and listen on a loopback port it
+writes, with a random token, to `<support directory>.instance`, both beside
+the directory a Nightly import moves aside; a later launch hands it the paths (none brings the
+window forward, and a path that is not Unicode goes as the OS spells it) and
+exits before touching the data directory. If no answer
 comes within five seconds it runs alone, as before. macOS needs none of it:
 AppKit keeps one app per bundle and sends a running one the files.
 `launch::Opener` takes both and holds anything that comes before the window

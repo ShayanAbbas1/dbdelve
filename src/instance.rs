@@ -6,10 +6,13 @@
 //! bundle itself and sends a running one the files through
 //! `workspace::Opener`.
 //!
-//! The running one holds `instance.lock` and listens on a loopback port,
-//! written with a token to `instance` beside it. Only someone who can read
-//! the support directory can hand it a file, and all it does with one is
-//! what Open With would.
+//! The running one holds `<support directory>.instance.lock` and listens on a
+//! loopback port, written with a token to `<support directory>.instance`.
+//! Both sit beside the support directory rather than in it, since a Nightly
+//! launch that settles an import moves the directory aside, and a lock moved
+//! with it would leave the next launch none to find. Only someone who can
+//! read beside the support directory can hand it a file, and all it does
+//! with one is what Open With would.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
@@ -19,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
-const LOCK: &str = "instance.lock";
-const ADDRESS: &str = "instance";
+const LOCK: &str = ".instance.lock";
+const ADDRESS: &str = ".instance";
 /// How long a launch waits for the running one, which may still be writing
 /// its address or finishing a quit, before it runs alone.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -48,18 +51,26 @@ pub(crate) struct Primary {
 
 pub(crate) fn claim(paths: &[PathBuf]) -> Claim {
     match crate::store::dbdelve_directory() {
-        Ok(dir) => claim_in(&dir, paths, PATIENCE),
+        Ok(data) => claim_in(&data, paths, PATIENCE),
         Err(_) => Claim::Alone,
     }
 }
 
-fn claim_in(dir: &Path, paths: &[PathBuf], patience: Duration) -> Claim {
-    let lock = std::fs::create_dir_all(dir).and_then(|()| {
+/// `data`'s sibling named after it with `suffix`.
+fn beside(data: &Path, suffix: &str) -> PathBuf {
+    let mut name = data.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    data.with_file_name(name)
+}
+
+fn claim_in(data: &Path, paths: &[PathBuf], patience: Duration) -> Claim {
+    let parent = data.parent().unwrap_or(data);
+    let lock = std::fs::create_dir_all(parent).and_then(|()| {
         OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(LOCK))
+            .open(beside(data, LOCK))
     });
     let Ok(lock) = lock else {
         tracing::warn!("single instance: the lock file could not be opened");
@@ -69,7 +80,7 @@ fn claim_in(dir: &Path, paths: &[PathBuf], patience: Duration) -> Claim {
     loop {
         match lock.try_lock() {
             Ok(()) => {
-                return match listen(dir) {
+                return match listen(data) {
                     Ok((listener, token)) => Claim::First(Primary {
                         listener,
                         token,
@@ -82,7 +93,7 @@ fn claim_in(dir: &Path, paths: &[PathBuf], patience: Duration) -> Claim {
                 };
             }
             Err(TryLockError::WouldBlock) => {
-                if hand_over(dir, paths) {
+                if hand_over(data, paths) {
                     return Claim::HandedOver;
                 }
             }
@@ -99,7 +110,7 @@ fn claim_in(dir: &Path, paths: &[PathBuf], patience: Duration) -> Claim {
     }
 }
 
-fn listen(dir: &Path) -> std::io::Result<(TcpListener, String)> {
+fn listen(data: &Path) -> std::io::Result<(TcpListener, String)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut secret = [0; 16];
     SystemRandom::new()
@@ -108,7 +119,8 @@ fn listen(dir: &Path) -> std::io::Result<(TcpListener, String)> {
     let token = hex::encode(secret);
     let port = listener.local_addr()?.port();
     // Renamed into place, so a launch never reads half of it.
-    let staged = dir.join(format!("{ADDRESS}.{}", std::process::id()));
+    let address = beside(data, ADDRESS);
+    let staged = beside(data, &format!("{ADDRESS}.{}", std::process::id()));
     let mut options = OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)]
@@ -116,22 +128,20 @@ fn listen(dir: &Path) -> std::io::Result<(TcpListener, String)> {
     options
         .open(&staged)?
         .write_all(format!("{port}\n{token}\n").as_bytes())?;
-    std::fs::rename(&staged, dir.join(ADDRESS))?;
+    std::fs::rename(&staged, address)?;
     Ok((listener, token))
 }
 
 /// Whether the running one took `paths`.
-fn hand_over(dir: &Path, paths: &[PathBuf]) -> bool {
-    let Ok(address) = std::fs::read_to_string(dir.join(ADDRESS)) else {
+fn hand_over(data: &Path, paths: &[PathBuf]) -> bool {
+    let Ok(address) = std::fs::read_to_string(beside(data, ADDRESS)) else {
         return false;
     };
     let mut lines = address.lines();
     let (Some(Ok(port)), Some(token)) = (lines.next().map(str::parse::<u16>), lines.next()) else {
         return false;
     };
-    // A path that is not Unicode cannot be a profile's, and is refused as
-    // a file that is not there.
-    let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
+    let paths: Vec<_> = paths.iter().map(|path| encode(path)).collect();
     let Ok(request) = serde_json::to_vec(&(token, paths)) else {
         return false;
     };
@@ -183,8 +193,31 @@ fn read_request(stream: &mut TcpStream, token: &str) -> Option<Vec<PathBuf>> {
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut request = Vec::new();
     stream.take(MOST_READ).read_to_end(&mut request).ok()?;
-    let (sent, paths): (String, Vec<PathBuf>) = serde_json::from_slice(&request).ok()?;
-    (sent == token).then_some(paths)
+    let (sent, paths): (String, Vec<Vec<Unit>>) = serde_json::from_slice(&request).ok()?;
+    (sent == token).then(|| paths.into_iter().map(decode).collect())
+}
+
+/// A path as the OS spells it, so one that is not Unicode reaches the
+/// running instance as itself, to be refused there as a direct launch
+/// refuses it, rather than as some other name a lossy conversion made.
+#[cfg(unix)]
+type Unit = u8;
+#[cfg(windows)]
+type Unit = u16;
+
+fn encode(path: &Path) -> Vec<Unit> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(windows)]
+    return std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).collect();
+}
+
+fn decode(units: Vec<Unit>) -> PathBuf {
+    #[cfg(unix)]
+    let name = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(units);
+    #[cfg(windows)]
+    let name = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&units);
+    name.into()
 }
 
 #[cfg(test)]
@@ -193,27 +226,48 @@ mod tests {
 
     #[test]
     fn a_second_launch_hands_its_paths_to_the_first() {
-        let dir = std::env::temp_dir().join(format!("dbdelve-instance-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let Claim::First(primary) = claim_in(&dir, &[], Duration::ZERO) else {
+        let root = std::env::temp_dir().join(format!("dbdelve-instance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("dbdelve");
+        let Claim::First(primary) = claim_in(&data, &[], Duration::ZERO) else {
             panic!("the first launch should hold the lock");
         };
         let mut handed = primary.serve();
 
+        // A Nightly import moves the support directory aside at launch: the
+        // lock has to stay where the next launch looks.
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::rename(&data, root.join("dbdelve.before-import")).unwrap();
+
         let paths = [PathBuf::from("/data/shop.sqlite")];
         assert!(matches!(
-            claim_in(&dir, &paths, PATIENCE),
+            claim_in(&data, &paths, PATIENCE),
             Claim::HandedOver
         ));
         assert_eq!(handed.blocking_recv(), Some(paths.to_vec()));
 
         // Without the token, nothing is taken.
-        std::fs::write(dir.join(ADDRESS), {
-            let address = std::fs::read_to_string(dir.join(ADDRESS)).unwrap();
-            address.replace(address.lines().nth(1).unwrap(), "guess")
+        let address = beside(&data, ADDRESS);
+        std::fs::write(&address, {
+            let written = std::fs::read_to_string(&address).unwrap();
+            written.replace(written.lines().nth(1).unwrap(), "guess")
         })
         .unwrap();
-        assert!(!hand_over(&dir, &paths));
+        assert!(!hand_over(&data, &paths));
         assert!(handed.try_recv().is_err());
+    }
+
+    /// `to_string_lossy` would hand over `caf\u{fffd}.db`, a different
+    /// name that may be a different file.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_unicode_is_handed_over_as_itself() {
+        let path = PathBuf::from(
+            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+                b"/data/caf\xff.db".to_vec(),
+            ),
+        );
+        assert!(path.to_str().is_none());
+        assert_eq!(decode(encode(&path)), path);
     }
 }
