@@ -1816,39 +1816,55 @@ fn client_rows(list: &str) -> Grid {
 /// `XRANGE`'s entries: the id, then every field any entry holds. A field
 /// list is a flat run of names and values, or a map.
 fn stream_rows(entries: &[Value]) -> Option<Grid> {
-    let entries = entries
-        .iter()
-        .map(|entry| {
-            let Value::Array(parts) = entry else {
-                return None;
-            };
-            let [id, fields] = parts.as_slice() else {
-                return None;
-            };
-            let fields: Vec<(String, Cell)> = match fields {
-                Value::Map(pairs) => pairs
-                    .iter()
-                    .map(|(field, value)| (text(field).unwrap_or_default(), cell(value)))
-                    .collect(),
-                Value::Array(flat) => flat
-                    .chunks(2)
-                    .map(|pair| {
-                        (
-                            pair.first().and_then(text).unwrap_or_default(),
-                            pair.get(1).and_then(cell),
-                        )
-                    })
-                    .collect(),
-                _ => return None,
-            };
-            Some(
-                std::iter::once(("id".to_string(), cell(id)))
-                    .chain(fields)
-                    .collect(),
-            )
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(union(entries))
+    if entries.is_empty() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let mut ids = Vec::with_capacity(entries.len());
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Value::Array(parts) = entry else {
+            return None;
+        };
+        let [id, fields] = parts.as_slice() else {
+            return None;
+        };
+        let fields = match fields {
+            Value::Map(pairs) => pairs
+                .iter()
+                .map(|(field, value)| (text(field).unwrap_or_default(), cell(value)))
+                .collect(),
+            Value::Array(flat) => flat
+                .chunks(2)
+                .map(|pair| {
+                    (
+                        pair.first().and_then(text).unwrap_or_default(),
+                        pair.get(1).and_then(cell),
+                    )
+                })
+                .collect(),
+            _ => return None,
+        };
+        ids.push(cell(id));
+        records.push(fields);
+    }
+
+    // Choose the entry ID's header after seeing every payload field, so a
+    // field named "id" (or "entry_id") can keep its own name and value.
+    let (mut columns, mut rows) = union(records);
+    let mut id_column = "id".to_string();
+    if columns.contains(&id_column) {
+        id_column = "entry_id".to_string();
+        let mut suffix = 2;
+        while columns.contains(&id_column) {
+            id_column = format!("entry_id_{suffix}");
+            suffix += 1;
+        }
+    }
+    columns.insert(0, id_column);
+    for (row, id) in rows.iter_mut().zip(ids) {
+        row.insert(0, id);
+    }
+    Some((columns, rows))
 }
 
 /// Records of named cells as one grid, under every name any of them has, in
@@ -2184,6 +2200,39 @@ mod tests {
                 some(&["2-0", "2", "ada"])
             ]
         );
+    }
+
+    #[test]
+    fn a_stream_keeps_payload_fields_that_share_an_entry_id_header() {
+        let reply = Value::Array(vec![
+            Value::Array(vec![
+                bulk("1-0"),
+                Value::Array(vec![bulk("id"), bulk("order-42")]),
+            ]),
+            Value::Array(vec![
+                bulk("2-0"),
+                Value::Map(vec![
+                    (bulk("entry_id"), bulk("source-2")),
+                    (bulk("entry_id_2"), bulk("other-2")),
+                ]),
+            ]),
+        ]);
+        for command in ["XRANGE s - +", "XREVRANGE s + -"] {
+            let (columns, rows) = grid(command, reply.clone());
+            assert_eq!(columns, ["entry_id_3", "id", "entry_id", "entry_id_2"]);
+            assert_eq!(
+                rows,
+                [
+                    vec![Some("1-0".into()), Some("order-42".into()), None, None],
+                    vec![
+                        Some("2-0".into()),
+                        None,
+                        Some("source-2".into()),
+                        Some("other-2".into())
+                    ],
+                ]
+            );
+        }
     }
 
     #[test]
