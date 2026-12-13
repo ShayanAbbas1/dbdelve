@@ -2164,6 +2164,7 @@ dependencies = [
  "sqlparser",
  "ssm-tunnel",
  "tar",
+ "tempfile",
  "tiberius",
  "time",
  "tokio",

@@ -128,6 +128,7 @@ impl Throwaway {
             &self.connection,
             &refetch,
             &self.target(),
+            ExportFormat::Inserts,
             false,
             self.engine,
             &path,
@@ -139,8 +140,9 @@ impl Throwaway {
     /// The file exporting the rows of a relation tab's grid would write.
     fn exported_as_shown(&self, result: &QueryResult, target: &InsertTarget) -> String {
         let path = self.directory.join("shown.sql");
-        let target = knowing_the_table(&self.connection, target, FileAs::Inserts, self.engine);
-        write_shown(result, FileAs::Inserts, &target, self.engine, &path)
+        let target =
+            knowing_the_table(&self.connection, target, ExportFormat::Inserts, self.engine);
+        write_shown(result, ExportFormat::Inserts, &target, self.engine, &path)
             .expect("the export finishes");
         std::fs::read_to_string(&path).unwrap()
     }
@@ -286,7 +288,11 @@ fn assert_nul_in_text_runs_back(table: &Throwaway) {
     let long = format!("{}\0{}", "x".repeat(3_000), "y".repeat(3_000));
     let texts = ["a\0b", "\0leads", "trails\0", "\0", "two\0\0nuls", &long];
     for (index, text) in texts.iter().enumerate() {
-        let literal = table.engine.spec().text_around_nul(text, None).unwrap();
+        let literal = table
+            .engine
+            .spec()
+            .text_around_breaks(text, None, false)
+            .unwrap();
         table.run(&format!(
             "INSERT INTO {{table}} (id, body) VALUES ({index}, {literal})"
         ));
@@ -1896,6 +1902,7 @@ fn live_a_cancel_stops_an_export_waiting_on_a_schema_lock() {
         &table.connection,
         &refetch,
         &table.target(),
+        ExportFormat::Inserts,
         false,
         Engine::SqlServer,
         &table.directory.join("rows.sql"),
