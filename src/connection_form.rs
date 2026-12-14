@@ -43,6 +43,7 @@ pub(crate) type K8sResourceKey = (String, String, String, String, K8sResourceKin
 pub(crate) struct K8sCache<K, T> {
     pub(crate) key: K,
     pub(crate) state: K8sDiscovery<T>,
+    pub(crate) pending: Option<std::rc::Rc<()>>,
 }
 
 pub(crate) struct ConnectionForm {
@@ -114,6 +115,7 @@ pub(crate) struct ConnectionForm {
     pub(crate) proxy_password: Entity<InputState>,
     pub(crate) k8s_context: Entity<InputState>,
     pub(crate) k8s_namespace: Entity<InputState>,
+    k8s_namespace_hint: String,
     pub(crate) k8s_resource_kind: K8sResourceKind,
     pub(crate) k8s_resource: Entity<InputState>,
     pub(crate) k8s_port: Entity<InputState>,
@@ -392,6 +394,7 @@ impl ConnectionForm {
                 .default_value(value(external.map(|external| external.connection.as_str())))
         });
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
+        let command = server.and_then(|server| server.password_command.as_ref());
         let auto_host = config
             .is_none()
             .then(|| prefilled_host(Target::built_in(engine), false, false));
@@ -400,6 +403,11 @@ impl ConnectionForm {
                 || {
                     value(
                         server
+                            .filter(|s| {
+                                s.kubernetes.is_none()
+                                    || s.host != "localhost"
+                                    || command.is_some_and(|c| c.command.contains("%HOSTNAME%"))
+                            })
                             .map(|server| server.host.as_str())
                             .or_else(|| account.and_then(|account| account.host.as_deref())),
                     )
@@ -441,7 +449,6 @@ impl ConnectionForm {
                 .masked(true)
         });
 
-        let command = server.and_then(|server| server.password_command.as_ref());
         let password_command = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("May use %HOSTNAME% %PORT% %USERNAME%")
@@ -761,6 +768,7 @@ impl ConnectionForm {
             proxy_password,
             k8s_context,
             k8s_namespace,
+            k8s_namespace_hint: "default".into(),
             k8s_resource_kind,
             k8s_resource,
             k8s_port,
@@ -1119,10 +1127,7 @@ impl ConnectionForm {
 
     pub(crate) fn k8s_resource_key(&self, cx: &App) -> Option<K8sResourceKey> {
         let (kubeconfig, kubectl, context) = self.k8s_namespace_key(cx)?;
-        let namespace = self.k8s_namespace.read(cx).value().trim().to_string();
-        if namespace.is_empty() {
-            return None;
-        }
+        let namespace = self.effective_k8s_namespace(cx);
         Some((
             kubeconfig,
             kubectl,
@@ -1162,15 +1167,27 @@ impl ConnectionForm {
             .map(|cache| &cache.state)
     }
 
-    pub(crate) fn k8s_default_namespace(&self, context: &str, cx: &App) -> Option<String> {
+    // Only explicit overrides belong in the input. A blank follows the current context.
+    pub(crate) fn k8s_default_namespace(&self, cx: &App) -> &str {
+        let context = self.k8s_context.read(cx).value();
         let Some(K8sDiscovery::Loaded(summary)) = self.k8s_contexts_state(cx) else {
-            return None;
+            return "default";
         };
         summary
             .contexts
             .iter()
-            .find(|ctx| ctx.name == context)
-            .and_then(|ctx| ctx.namespace.clone())
+            .find(|ctx| ctx.name == context.trim())
+            .and_then(|ctx| ctx.namespace.as_deref())
+            .unwrap_or("default")
+    }
+
+    pub(crate) fn effective_k8s_namespace(&self, cx: &App) -> String {
+        let namespace = self.k8s_namespace.read(cx).value();
+        if namespace.trim().is_empty() {
+            self.k8s_default_namespace(cx).to_owned()
+        } else {
+            namespace.trim().to_owned()
+        }
     }
 
     pub(crate) fn k8s_exposed_ports(&self, cx: &App) -> Vec<k8s::K8sPort> {
@@ -1207,7 +1224,7 @@ impl ConnectionForm {
             .ok_or_else(|| "Container port is required.".to_string())?;
         let config = K8sTunnel {
             context: read(&self.k8s_context),
-            namespace: read(&self.k8s_namespace),
+            namespace: self.effective_k8s_namespace(cx),
             resource_kind: self.k8s_resource_kind,
             resource: read(&self.k8s_resource),
             remote_port,
@@ -1251,6 +1268,15 @@ impl ConnectionForm {
         {
             self.auto_host = None;
         }
+        if self.transport == Transport::Kubernetes {
+            let hint = self.k8s_default_namespace(cx);
+            if hint != self.k8s_namespace_hint {
+                self.k8s_namespace_hint = hint.to_owned();
+                self.k8s_namespace.update(cx, |input, cx| {
+                    input.set_placeholder(self.k8s_namespace_hint.clone(), window, cx)
+                });
+            }
+        }
         let beside_a_service = self.typed_service(cx).is_some();
         let root_certificate = root_certificate_placeholder(self.sslmode, beside_a_service);
         let password = password_placeholder(
@@ -1265,11 +1291,11 @@ impl ConnectionForm {
             password,
             srv_name,
         );
-        if self.placeholders_for == Some(written) {
-            return;
-        }
-        self.placeholders_for = Some(written);
-        let host = prefilled_host(self.target(), beside_a_service, srv_name);
+        let host = prefilled_host(
+            self.target(),
+            beside_a_service || self.k8s_needs_host(cx),
+            srv_name,
+        );
         if let Some(written_host) = self.auto_host
             && written_host != host
             && self.host.read(cx).value().trim() == written_host
@@ -1278,6 +1304,10 @@ impl ConnectionForm {
             self.host
                 .update(cx, |input, cx| input.set_value(host, window, cx));
         }
+        if self.placeholders_for == Some(written) {
+            return;
+        }
+        self.placeholders_for = Some(written);
         let blank = if beside_a_service {
             from_the_service(placeholders(self.target()))
         } else if self.target().fields() == Fields::Server {
@@ -1294,11 +1324,6 @@ impl ConnectionForm {
         } else {
             "None"
         };
-        let k8s_port_hint = self
-            .engine
-            .default_port()
-            .map(|port| port.to_string())
-            .unwrap_or_else(|| "Required".to_string());
         for (input, placeholder) in [
             (&self.root_certificate, SharedString::from(root_certificate)),
             (&self.client_certificate, client.into()),
@@ -1312,7 +1337,6 @@ impl ConnectionForm {
             (&self.database, blank.database.into()),
             (&self.user, blank.user.into()),
             (&self.path, blank.path.into()),
-            (&self.k8s_port, SharedString::from(k8s_port_hint)),
         ] {
             input.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx)
@@ -1363,7 +1387,7 @@ impl ConnectionForm {
         };
         let k8s_place = k8s_active.then(|| {
             k8s::format_endpoint(
-                &read(&self.k8s_namespace),
+                &self.effective_k8s_namespace(cx),
                 &read(&self.k8s_resource),
                 &read(&self.k8s_port),
             )
@@ -1446,6 +1470,16 @@ impl ConnectionForm {
         self.srv && self.engine.resolves_srv()
     }
 
+    pub(crate) fn k8s_needs_host(&self, cx: &App) -> bool {
+        self.transport == Transport::Kubernetes
+            && self.target().takes_password_command()
+            && self
+                .password_command
+                .read(cx)
+                .value()
+                .contains("%HOSTNAME%")
+    }
+
     pub(crate) fn server(&self, cx: &App) -> Result<ServerConfig, String> {
         self.server_requiring(&["Username"], cx)
     }
@@ -1457,7 +1491,19 @@ impl ConnectionForm {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let kubernetes = self.k8s_tunnel(cx)?;
         let (host, port) = if let Some(k8s) = &kubernetes {
-            ("localhost".to_string(), Some(k8s.remote_port))
+            // The tunnel owns the dial address. A host-bound token still names the database.
+            let host = if self.k8s_needs_host(cx) {
+                let host = read(&self.host);
+                if host.is_empty() || self.auto_host == Some(host.as_str()) {
+                    return Err(
+                        "Enter the database host for %HOSTNAME% in the password command.".into(),
+                    );
+                }
+                host
+            } else {
+                "localhost".to_string()
+            };
+            (host, Some(k8s.remote_port))
         } else {
             (read(&self.host), parse_port("Port", &read(&self.port))?)
         };
@@ -1731,6 +1777,9 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
     };
     match target.fields() {
         Fields::ConnectionString => {
+            if let Some(place) = typed.k8s_place {
+                return (!place.is_empty()).then(|| tunnelled(signed_in(place.to_string())));
+            }
             let place = match typed.connection {
                 "" => return None,
                 dsn if !dsn.contains('=') => dsn.to_string(),
@@ -3354,6 +3403,23 @@ mod tests {
             kubernetes: Some(k8s),
             ..odbc_config("DRIVER=Db2;HOSTNAME=localhost;PORT=50000", None)
         };
+        assert_eq!(
+            summary(
+                Target {
+                    engine: k8s_odbc.speaks,
+                    driver: Driver::Plugin(k8s_odbc.plugin)
+                },
+                false,
+                &Typed {
+                    connection: &k8s_odbc.connection,
+                    tunnel: Some("prod"),
+                    k8s_place: Some("db/db2:50001"),
+                    ..Typed::default()
+                },
+            )
+            .as_deref(),
+            Some("db/db2:50001 via prod")
+        );
         assert!(checked_external(k8s_odbc).is_ok());
         assert!(
             checked_external(ExternalConfig {

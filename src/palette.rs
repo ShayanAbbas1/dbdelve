@@ -1424,10 +1424,12 @@ impl Palette {
         self.items = k8s_items(picker, workspace, cx);
         self.k8s_status = k8s_status_for(self.mode, workspace, cx);
         self.rearrange();
-        if let Some(label) = selected
-            && let Some(row) = self.rows.iter().position(
-                |row| matches!(row, Row::Item(index) if self.items[*index].label == label),
-            )
+        let index = match selected {
+            Some(label) => self.items.iter().position(|item| item.label == label),
+            None => configured_k8s_item(workspace, picker, &self.items, cx),
+        };
+        if let Some(index) = index
+            && let Some(row) = self.rows.iter().position(|row| *row == Row::Item(index))
         {
             self.selected = Some(row);
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
@@ -3454,6 +3456,12 @@ fn k8s_status_for(mode: Mode, workspace: &Workspace, cx: &App) -> Option<(String
         return None;
     };
     let form = workspace.form.as_ref()?;
+    if picker != K8sPicker::Context && form.k8s_namespace_key(cx).is_none() {
+        return Some((
+            "Cluster Required".into(),
+            "Select or type a kube context in Cluster.".into(),
+        ));
+    }
     match picker {
         K8sPicker::Context => k8s_empty_status(
             form.k8s_contexts_state(cx),
@@ -3543,12 +3551,11 @@ fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
             let Some(K8sDiscovery::Loaded(namespaces)) = form.k8s_namespaces_state(cx) else {
                 return Vec::new();
             };
-            let context = form.k8s_context.read(cx).value();
-            let context_ns = form.k8s_default_namespace(context.trim(), cx);
+            let context_ns = form.k8s_default_namespace(cx);
             namespaces
                 .iter()
                 .map(|ns| {
-                    let hint = if context_ns.as_deref() == Some(ns.as_str()) {
+                    let hint = if context_ns == ns {
                         "context default"
                     } else {
                         ""
@@ -3607,31 +3614,44 @@ fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
 }
 
 pub(crate) fn active_k8s_row(workspace: &Workspace, picker: K8sPicker, cx: &App) -> Option<usize> {
+    configured_k8s_item(workspace, picker, &k8s_items(picker, workspace, cx), cx)
+}
+
+fn configured_k8s_item(
+    workspace: &Workspace,
+    picker: K8sPicker,
+    items: &[Item],
+    cx: &App,
+) -> Option<usize> {
     let form = workspace.form.as_ref()?;
-    let items = k8s_items(picker, workspace, cx);
     match picker {
         K8sPicker::Context => {
             let current = form.k8s_context.read(cx).value();
             items.iter().position(|item| item.label == current.trim())
         }
         K8sPicker::Namespace => {
-            let current = form.k8s_namespace.read(cx).value();
-            items.iter().position(|item| item.label == current.trim())
+            let current = form.effective_k8s_namespace(cx);
+            items.iter().position(|item| item.label == current)
         }
         K8sPicker::Resource => {
             let resource = form.k8s_resource.read(cx).value();
             let resource = resource.trim();
-            let port = form.k8s_port.read(cx).value();
-            let port = port.trim();
-            if !port.is_empty() {
-                let exact = format!("{resource} : {port}");
-                if let Some(idx) = items.iter().position(|item| item.label == exact) {
-                    return Some(idx);
+            let port = form.k8s_port.read(cx).value().trim().parse::<u16>().ok();
+            let mut first = None;
+            for (index, item) in items.iter().enumerate() {
+                if let Command::SetK8s(K8sChoice::Resource {
+                    name,
+                    port: exposed,
+                }) = &item.command
+                    && name == resource
+                {
+                    if *exposed == port {
+                        return Some(index);
+                    }
+                    first.get_or_insert(index);
                 }
             }
-            items.iter().position(|item| {
-                item.label == resource || item.label.starts_with(&format!("{resource} : "))
-            })
+            first
         }
     }
 }

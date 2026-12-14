@@ -13882,6 +13882,8 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut TestAppContext) {
+    use crate::connection_form::{K8sCache, K8sDiscovery};
+
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         cx.update(|window, cx| {
@@ -13908,25 +13910,47 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
         };
 
         assert!(cx.debug_bounds("host").is_some());
+        // Never consult the machine's kubeconfig. A failed lookup proves a fetch ran.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_kubectl.update(cx, |i, cx| {
+                i.set_value(
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                    window,
+                    cx,
+                )
+            });
+        });
+        select(cx, "tunnel-kind-4");
+        select(cx, "tunnel-kind-0");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        select(cx, "tunnel-kind-4");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
         workspace.update(cx, |workspace, cx| {
             let form = workspace.form.as_mut().unwrap();
+            assert!(matches!(
+                form.k8s_contexts_state(cx),
+                Some(K8sDiscovery::Failed(_))
+            ));
             let tools_key = form.k8s_tools_key(cx);
-            form.k8s_contexts = Some(crate::connection_form::K8sCache {
+            form.k8s_contexts = Some(K8sCache {
+                pending: None,
                 key: tools_key,
-                state: crate::connection_form::K8sDiscovery::Loaded(
-                    crate::db::k8s::KubeConfigSummary {
-                        current_context: Some("prod".into()),
-                        contexts: vec![crate::db::k8s::KubeContext {
-                            name: "prod".into(),
-                            cluster: "cluster".into(),
-                            namespace: Some("db".into()),
-                        }],
-                    },
-                ),
+                state: K8sDiscovery::Loaded(crate::db::k8s::KubeConfigSummary {
+                    current_context: Some("prod".into()),
+                    contexts: vec![crate::db::k8s::KubeContext {
+                        name: "prod".into(),
+                        cluster: "cluster".into(),
+                        namespace: Some("db".into()),
+                    }],
+                }),
             });
             cx.notify();
         });
-        select(cx, "tunnel-kind-4");
+        settle(cx);
         assert!(cx.debug_bounds("host").is_none());
         let k8s_context = cx.update(|_, cx| {
             workspace
@@ -13943,45 +13967,40 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
             let form = workspace.form.as_mut().unwrap();
             form.k8s_context
                 .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "db");
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("other", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "default");
             form.k8s_namespace
-                .update(cx, |i, cx| i.set_value("db", window, cx));
-            let tools_key = form.k8s_tools_key(cx);
+                .update(cx, |i, cx| i.set_value("custom", window, cx));
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "custom");
+            form.k8s_namespace
+                .update(cx, |i, cx| i.set_value("", window, cx));
             let ns_key = form.k8s_namespace_key(cx).unwrap();
             let res_key = form.k8s_resource_key(cx).unwrap();
-            form.k8s_contexts = Some(crate::connection_form::K8sCache {
-                key: tools_key,
-                state: crate::connection_form::K8sDiscovery::Loaded(
-                    crate::db::k8s::KubeConfigSummary {
-                        current_context: Some("prod".into()),
-                        contexts: vec![crate::db::k8s::KubeContext {
-                            name: "prod".into(),
-                            cluster: "cluster".into(),
-                            namespace: Some("db".into()),
-                        }],
-                    },
-                ),
-            });
-            form.k8s_namespaces = Some(crate::connection_form::K8sCache {
+            form.k8s_namespaces = Some(K8sCache {
+                pending: None,
                 key: ns_key,
-                state: crate::connection_form::K8sDiscovery::Loaded(vec!["db".into()]),
+                state: K8sDiscovery::Loaded(vec!["db".into()]),
             });
-            form.k8s_resources = Some(crate::connection_form::K8sCache {
+            form.k8s_resources = Some(K8sCache {
+                pending: None,
                 key: res_key,
-                state: crate::connection_form::K8sDiscovery::Loaded(vec![
-                    crate::db::k8s::K8sResource {
-                        name: "pg-rw".into(),
-                        ports: vec![
-                            crate::db::k8s::K8sPort {
-                                port: 5432,
-                                name: Some("postgresql".into()),
-                            },
-                            crate::db::k8s::K8sPort {
-                                port: 9187,
-                                name: Some("metrics".into()),
-                            },
-                        ],
-                    },
-                ]),
+                state: K8sDiscovery::Loaded(vec![crate::db::k8s::K8sResource {
+                    name: "pg-rw".into(),
+                    ports: vec![
+                        crate::db::k8s::K8sPort {
+                            port: 5432,
+                            name: Some("postgresql".into()),
+                        },
+                        crate::db::k8s::K8sPort {
+                            port: 9187,
+                            name: Some("metrics".into()),
+                        },
+                    ],
+                }]),
             });
             form.k8s_resource
                 .update(cx, |i, cx| i.set_value("pg-rw", window, cx));
@@ -14021,6 +14040,43 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
             "9187"
         );
 
+        let (loaded, port, resource) = workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("09187", window, cx));
+            let loaded = form.k8s_resources.take();
+            cx.notify();
+            (loaded, form.k8s_port.clone(), form.k8s_resource.clone())
+        });
+        settle(cx);
+        select(cx, "k8s-explore-resources");
+        workspace.update(cx, |workspace, cx| {
+            workspace.form.as_mut().unwrap().k8s_resources = loaded;
+            workspace.refresh_k8s_palette(cx);
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(cx.update(|window, cx| port.focus_handle(cx).is_focused(window)));
+        assert_eq!(cx.update(|_, cx| port.read(cx).value().to_string()), "9187");
+
+        // A superseded debounce for the same key cannot replace the loaded list.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Loaded(_))
+        )));
+        select(cx, "k8s-explore-resources");
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Failed(_))
+        )));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.update(|window, cx| resource.focus_handle(cx).is_focused(window)));
+
         workspace.update_in(cx, |workspace, window, cx| {
             let form = workspace.form.as_mut().unwrap();
             form.k8s_port
@@ -14034,9 +14090,10 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
             let form = workspace.form.as_mut().unwrap();
             if let Some(mut key) = form.k8s_resource_key(cx) {
                 key.4 = crate::db::K8sResourceKind::Pod;
-                form.k8s_resources = Some(crate::connection_form::K8sCache {
+                form.k8s_resources = Some(K8sCache {
+                    pending: None,
                     key,
-                    state: crate::connection_form::K8sDiscovery::Loaded(Vec::new()),
+                    state: K8sDiscovery::Loaded(Vec::new()),
                 });
             }
         });
@@ -14053,6 +14110,19 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
         assert_eq!(k8s.resource_kind, crate::db::K8sResourceKind::Pod);
         assert_eq!(k8s.resource, "pg-rw");
         assert_eq!(k8s.remote_port, 15432);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.password_command
+                .update(cx, |i, cx| i.set_value("token %HOSTNAME%", window, cx));
+            form.host.update(cx, |i, cx| i.set_value("", window, cx));
+            assert!(form.server(cx).is_err());
+            form.host
+                .update(cx, |i, cx| i.set_value("db.example.test", window, cx));
+            assert_eq!(form.server(cx).unwrap().host, "db.example.test");
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("host").is_some());
 
         scroll(cx, "k8s-kind-1", 320.0);
         select(cx, "tunnel-kind-0");
@@ -14075,7 +14145,11 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
         };
         let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
             server: crate::db::ServerConfig {
-                host: "localhost".into(),
+                host: "db.example.test".into(),
+                password_command: Some(crate::db::PasswordCommand {
+                    command: "token %HOSTNAME%".into(),
+                    expires: 0,
+                }),
                 port: Some(5432),
                 user: "reader".into(),
                 kubernetes: Some(saved_k8s.clone()),
@@ -14096,7 +14170,9 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
             let profile = workspace.profiles.last().unwrap();
             let form = ConnectionForm::editing(profile, window, cx);
             assert_eq!(form.transport, Transport::Kubernetes);
-            assert_eq!(form.config(cx).unwrap().1.kubernetes(), Some(&saved_k8s));
+            let (_, restored) = form.config(cx).unwrap();
+            assert_eq!(restored.kubernetes(), Some(&saved_k8s));
+            assert_eq!(restored.server().unwrap().host, "db.example.test");
         });
 
         quit(workspace, cx);

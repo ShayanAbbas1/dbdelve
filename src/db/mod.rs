@@ -1874,8 +1874,13 @@ impl ConnectionConfig {
                 .map(|proxy| format!("proxy {}:{}", proxy.host, proxy.port)),
             self.kubernetes().map(|k8s| {
                 format!(
-                    "k8s {} {} {:?} {} {}",
-                    k8s.context, k8s.namespace, k8s.resource_kind, k8s.resource, k8s.remote_port
+                    "k8s {:?} {} {} {:?} {} {}",
+                    k8s.kubeconfig,
+                    k8s.context,
+                    k8s.namespace,
+                    k8s.resource_kind,
+                    k8s.resource,
+                    k8s.remote_port
                 )
             }),
         ];
@@ -6736,7 +6741,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kubernetes_tunnel_retargets_on_destination_not_tool_paths() {
+    fn a_kubernetes_tunnel_retargets_on_kubeconfig_but_not_kubectl() {
         let k8s = |change: fn(&mut K8sTunnel)| {
             let mut tunnel = k8s::test_tunnel();
             change(&mut tunnel);
@@ -6749,7 +6754,7 @@ mod tests {
         };
         let base = k8s(|_| {});
         assert_eq!(base.endpoint(), "db/pg-rw:5432");
-        assert!(!base.retargets(&k8s(|k| k.kubeconfig = Some("/tmp/kc".into()))));
+        assert!(base.retargets(&k8s(|k| k.kubeconfig = Some("/tmp/kc".into()))));
         assert!(!base.retargets(&k8s(|k| k.kubectl = Some("/usr/local/bin/kubectl".into()))));
         assert!(base.needs_reconnect(&k8s(|k| k.kubeconfig = Some("/tmp/kc".into()))));
         assert!(base.retargets(&k8s(|k| k.context = "staging".into())));

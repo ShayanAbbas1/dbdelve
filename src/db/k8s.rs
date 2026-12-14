@@ -505,7 +505,11 @@ fn run_kubectl_capture(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
-    super::ssh::unmask_signals(&mut command);
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+        super::ssh::unmask_signals(&mut command);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -518,6 +522,13 @@ fn run_kubectl_capture(
         } else {
             format!("Could not start kubectl: {error}")
         }
+    })?;
+
+    #[cfg(windows)]
+    let _job = super::ssh::kill_on_close_job(&child).map_err(|error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        format!("Could not start kubectl: {error}")
     })?;
 
     let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
@@ -536,31 +547,33 @@ fn run_kubectl_capture(
     });
 
     let deadline = Instant::now() + timeout;
+    // A credential helper can inherit stderr and outlive kubectl. Keep the group
+    // leader unreaped until both pipes close so its ID cannot be reused.
+    let stop = |child: &mut Child| {
+        #[cfg(unix)]
+        if let Ok(group) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: the negative ID names the private process group above.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!("Could not wait for kubectl: {error}"));
+        if stdout_handle.is_finished() && stderr_handle.is_finished() {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => {
+                    stop(&mut child);
+                    return Err(format!("Could not wait for kubectl: {error}"));
+                }
             }
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break Err("kubectl did not answer in time.".into());
+            stop(&mut child);
+            return Err("kubectl did not answer in time.".into());
         }
         thread::sleep(Duration::from_millis(15));
-    };
-
-    let status = match status {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            return Err(error);
-        }
     };
 
     let stdout_bytes = stdout_handle
@@ -1159,6 +1172,10 @@ mod tests {
             "#!/bin/sh
 for arg in \"$@\"; do
   case \"$arg\" in
+    orphan)
+      sleep 2 >&2 &
+      exit 0
+      ;;
     config)
       echo '{{\"current-context\":\"ctx-a\",\"contexts\":[{{\"name\":\"ctx-a\",\"context\":{{\"cluster\":\"c1\",\"namespace\":\"ns1\"}}}}]}}'
       exit 0
@@ -1187,6 +1204,16 @@ exit 1
         let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let started = Instant::now();
+        let result = run_kubectl_capture(
+            Some(&script_path),
+            None,
+            &["orphan".into()],
+            Duration::from_millis(300),
+        );
+        assert_eq!(result.unwrap_err(), "kubectl did not answer in time.");
+        assert!(started.elapsed() < Duration::from_secs(2));
 
         let summary = list_contexts(Some(&script_path), None).unwrap();
         assert_eq!(summary.current_context.as_deref(), Some("ctx-a"));

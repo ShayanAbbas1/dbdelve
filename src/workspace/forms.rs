@@ -38,7 +38,7 @@ use crate::ui::{Status, code_lines, dot, raised_card, row_icon_tinted};
 
 struct K8sLoad<K, T> {
     key_now: fn(&crate::connection_form::ConnectionForm, &App) -> Option<K>,
-    set_cache: fn(&mut crate::connection_form::ConnectionForm, K8sCache<K, T>),
+    cache: fn(&mut crate::connection_form::ConnectionForm) -> &mut Option<K8sCache<K, T>>,
     fetch: fn(&K) -> Result<T, String>,
     on_loaded: fn(&mut Workspace, &mut Window, &mut Context<Workspace>),
 }
@@ -322,10 +322,12 @@ impl Workspace {
                 // An SRV name takes no port: its records name each server's
                 // own.
                 let srv = form.srv && form.engine.resolves_srv();
-                if !k8s_hidden {
+                if !k8s_hidden || form.k8s_needs_host(cx) {
                     connection.push(
                         field_row("host", "Host", &form.host, bare(&form.host), t)
-                            .when(!srv, |row| row.child(port_field(&form.port, t)))
+                            .when(!srv && !k8s_hidden, |row| {
+                                row.child(port_field(&form.port, t))
+                            })
                             .into_any_element(),
                     );
                 }
@@ -875,7 +877,7 @@ impl Workspace {
                     form.k8s_resource_key(cx).is_some() && form.k8s_resources_state(cx).is_none();
                 if need_contexts || need_namespaces || need_resources {
                     cx.defer_in(window, |workspace, window, cx| {
-                        workspace.sync_k8s_discovery(true, false, window, cx);
+                        workspace.sync_k8s_discovery(true, None, window, cx);
                     });
                 }
 
@@ -904,7 +906,7 @@ impl Workspace {
                     .ml(px(layout::SPACE_SM))
                     .tooltip("Choose kube context")
                     .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.sync_k8s_discovery(false, true, window, cx);
+                        workspace.sync_k8s_discovery(false, Some(K8sPicker::Context), window, cx);
                         workspace.open_palette(PaletteMode::K8s(K8sPicker::Context), window, cx);
                     })),
                 );
@@ -926,7 +928,7 @@ impl Workspace {
                     .ml(px(layout::SPACE_SM))
                     .tooltip("Choose namespace")
                     .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.sync_k8s_discovery(false, true, window, cx);
+                        workspace.sync_k8s_discovery(false, Some(K8sPicker::Namespace), window, cx);
                         workspace.open_palette(PaletteMode::K8s(K8sPicker::Namespace), window, cx);
                     })),
                 );
@@ -956,7 +958,7 @@ impl Workspace {
                                     false
                                 };
                                 if changed {
-                                    workspace.sync_k8s_discovery(false, false, window, cx);
+                                    workspace.sync_k8s_discovery(false, None, window, cx);
                                 }
                                 cx.notify();
                             },
@@ -1000,7 +1002,12 @@ impl Workspace {
                             .debug_selector(|| "k8s-explore-resources".into())
                             .on_click(cx.listener(
                                 |workspace, _, window, cx| {
-                                    workspace.sync_k8s_discovery(false, true, window, cx);
+                                    workspace.sync_k8s_discovery(
+                                        false,
+                                        Some(K8sPicker::Resource),
+                                        window,
+                                        cx,
+                                    );
                                     workspace.open_palette(
                                         PaletteMode::K8s(K8sPicker::Resource),
                                         window,
@@ -1637,54 +1644,78 @@ impl Workspace {
     {
         let K8sLoad {
             key_now,
-            set_cache,
+            cache,
             fetch,
             on_loaded,
         } = spec;
         let Some(form) = &mut self.form else {
             return;
         };
-        let guard = form.k8s_context.clone();
-        set_cache(
-            form,
-            K8sCache {
+        // A key can recur (Pod → Service → Pod) while its first fetch is still in flight.
+        let request = Rc::new(());
+        let slot = cache(form);
+        if let Some(entry) = slot
+            && entry.key == key
+        {
+            entry.pending = Some(request.clone());
+            if matches!(entry.state, K8sDiscovery::Failed(_)) {
+                entry.state = K8sDiscovery::Loading;
+            }
+        } else {
+            *slot = Some(K8sCache {
                 key: key.clone(),
                 state: K8sDiscovery::Loading,
-            },
-        );
+                pending: Some(request.clone()),
+            });
+        }
         let executor = cx.background_executor().clone();
         let task_key = key.clone();
         cx.spawn_in(window, async move |workspace, cx| {
+            let current = |workspace: &mut Workspace, cx: &mut Context<Workspace>| {
+                let Some(form) = &mut workspace.form else {
+                    return false;
+                };
+                if !cache(form)
+                    .as_ref()
+                    .and_then(|entry| entry.pending.as_ref())
+                    .is_some_and(|id| Rc::ptr_eq(id, &request))
+                {
+                    return false;
+                }
+                if form.transport != Transport::Kubernetes
+                    || !form.target().takes_k8s_tunnel()
+                    || key_now(form, cx).as_ref() != Some(&key)
+                {
+                    *cache(form) = None;
+                    cx.notify();
+                    return false;
+                }
+                true
+            };
             if debounce {
                 executor.timer(Duration::from_millis(400)).await;
-                let current = workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.form.as_ref().is_some_and(|form| {
-                            form.k8s_context == guard
-                                && form.transport == Transport::Kubernetes
-                                && form.target().takes_k8s_tunnel()
-                                && key_now(form, cx).as_ref() == Some(&key)
-                        })
-                    })
-                    .unwrap_or(false);
-                if !current {
+                if !workspace.update(cx, current).unwrap_or(false) {
                     return;
                 }
             }
             let result = spawn_blocking(&executor, move || fetch(&task_key)).await;
             _ = workspace.update_in(cx, |workspace, window, cx| {
+                if !current(workspace, cx) {
+                    return;
+                }
                 let Some(form) = &mut workspace.form else {
                     return;
                 };
-                if form.k8s_context != guard || key_now(form, cx).as_ref() != Some(&key) {
-                    return;
-                }
                 let ok = result.is_ok();
                 let state = match result {
                     Ok(value) => K8sDiscovery::Loaded(value),
                     Err(error) => K8sDiscovery::Failed(error),
                 };
-                set_cache(form, K8sCache { key, state });
+                *cache(form) = Some(K8sCache {
+                    key: key.clone(),
+                    state,
+                    pending: None,
+                });
                 if ok {
                     on_loaded(workspace, window, cx);
                 }
@@ -1698,7 +1729,7 @@ impl Workspace {
     pub(crate) fn sync_k8s_discovery(
         &mut self,
         debounce: bool,
-        retry_failed: bool,
+        refresh: Option<K8sPicker>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1708,28 +1739,33 @@ impl Workspace {
         if form.transport != Transport::Kubernetes || !form.target().takes_k8s_tunnel() {
             return;
         }
-        fn stale<K: PartialEq, T>(
-            cache: &Option<K8sCache<K, T>>,
-            key: &K,
-            retry_failed: bool,
-        ) -> bool {
-            match cache {
-                Some(cached) if cached.key == *key => {
-                    retry_failed && matches!(cached.state, K8sDiscovery::Failed(_))
-                }
-                _ => true,
-            }
+        fn stale<K: PartialEq, T>(cache: &Option<K8sCache<K, T>>, key: &K, refresh: bool) -> bool {
+            cache
+                .as_ref()
+                .is_none_or(|entry| entry.key != *key || (refresh && entry.pending.is_none()))
         }
         let tools_key = form.k8s_tools_key(cx);
         let ns_key = form.k8s_namespace_key(cx);
         let res_key = form.k8s_resource_key(cx);
-        let load_contexts = stale(&form.k8s_contexts, &tools_key, retry_failed);
-        let load_namespaces = ns_key
-            .as_ref()
-            .is_some_and(|key| stale(&form.k8s_namespaces, key, retry_failed));
-        let load_resources = res_key
-            .as_ref()
-            .is_some_and(|key| stale(&form.k8s_resources, key, retry_failed));
+        let load_contexts = stale(
+            &form.k8s_contexts,
+            &tools_key,
+            refresh == Some(K8sPicker::Context),
+        );
+        let load_namespaces = ns_key.as_ref().is_some_and(|key| {
+            stale(
+                &form.k8s_namespaces,
+                key,
+                refresh == Some(K8sPicker::Namespace),
+            )
+        });
+        let load_resources = res_key.as_ref().is_some_and(|key| {
+            stale(
+                &form.k8s_resources,
+                key,
+                refresh == Some(K8sPicker::Resource),
+            )
+        });
 
         if load_contexts {
             self.spawn_k8s_load(
@@ -1739,7 +1775,7 @@ impl Workspace {
                     key_now: |form: &crate::connection_form::ConnectionForm, cx: &App| {
                         Some(form.k8s_tools_key(cx))
                     },
-                    set_cache: |form, cache| form.k8s_contexts = Some(cache),
+                    cache: |form| &mut form.k8s_contexts,
                     fetch: |(kubeconfig, kubectl)| {
                         crate::db::k8s::list_contexts(
                             (!kubectl.is_empty()).then(|| Path::new(kubectl)),
@@ -1766,16 +1802,9 @@ impl Workspace {
                         else {
                             return;
                         };
-                        let default_ns = form
-                            .k8s_default_namespace(&picked, cx)
-                            .unwrap_or_else(|| "default".to_string());
                         form.k8s_context
                             .update(cx, |input, cx| input.set_value(picked, window, cx));
-                        if form.k8s_namespace.read(cx).value().trim().is_empty() {
-                            form.k8s_namespace
-                                .update(cx, |input, cx| input.set_value(default_ns, window, cx));
-                        }
-                        workspace.sync_k8s_discovery(false, false, window, cx);
+                        workspace.sync_k8s_discovery(false, None, window, cx);
                     },
                 },
                 window,
@@ -1788,7 +1817,7 @@ impl Workspace {
                 debounce,
                 K8sLoad {
                     key_now: crate::connection_form::ConnectionForm::k8s_namespace_key,
-                    set_cache: |form, cache| form.k8s_namespaces = Some(cache),
+                    cache: |form| &mut form.k8s_namespaces,
                     fetch: |(kubeconfig, kubectl, context)| {
                         crate::db::k8s::list_namespaces(
                             (!kubectl.is_empty()).then(|| Path::new(kubectl)),
@@ -1808,7 +1837,7 @@ impl Workspace {
                 debounce,
                 K8sLoad {
                     key_now: crate::connection_form::ConnectionForm::k8s_resource_key,
-                    set_cache: |form, cache| form.k8s_resources = Some(cache),
+                    cache: |form| &mut form.k8s_resources,
                     fetch: |(kubeconfig, kubectl, context, namespace, kind)| {
                         crate::db::k8s::list_resources(
                             (!kubectl.is_empty()).then(|| Path::new(kubectl)),
@@ -1836,19 +1865,11 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        let default_ns = form.k8s_default_namespace(&context, cx);
         form.k8s_context
             .update(cx, |input, cx| input.set_value(context, window, cx));
-        if let Some(ns) = default_ns {
-            form.k8s_namespace
-                .update(cx, |input, cx| input.set_value(ns, window, cx));
-        } else if form.k8s_namespace.read(cx).value().trim().is_empty() {
-            form.k8s_namespace
-                .update(cx, |input, cx| input.set_value("default", window, cx));
-        }
         form.error = None;
         form.test = None;
-        self.sync_k8s_discovery(false, false, window, cx);
+        self.sync_k8s_discovery(false, None, window, cx);
     }
 
     pub(crate) fn pick_k8s_namespace(
@@ -1864,7 +1885,7 @@ impl Workspace {
             .update(cx, |input, cx| input.set_value(namespace, window, cx));
         form.error = None;
         form.test = None;
-        self.sync_k8s_discovery(false, false, window, cx);
+        self.sync_k8s_discovery(false, None, window, cx);
     }
 
     pub(crate) fn pick_k8s_resource(
