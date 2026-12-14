@@ -904,6 +904,12 @@ impl Engine {
         }
     }
 
+    /// Whether a relation's rows can be grouped into a delimiter-separated
+    /// folder tree (e.g. Redis keys separated by `:`).
+    pub fn groups_keys_as_tree(self) -> bool {
+        matches!(self.syntax(), Syntax::Redis)
+    }
+
     /// Whether a header click can ask the server for an order. A Redis reply's
     /// order is the command's own, so a view of one sorts the rows it holds.
     pub fn sorts_on_server(self) -> bool {

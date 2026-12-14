@@ -2084,6 +2084,19 @@ impl Session {
             )
     }
 
+    /// Tree mode draws the key list in place of the grid, which stays mounted
+    /// for its focus: a gesture aimed at the grid would land on a cell nobody
+    /// sees. The row panel stays drawn beside the tree, so it still edits.
+    pub(crate) fn shows_key_tree(&self, tab: Tab) -> bool {
+        let Tab::Object(id) = tab else {
+            return false;
+        };
+        self.objects.iter().any(|object| {
+            object.id == id
+                && matches!(&object.body, ObjectBody::Relation { key_tree, .. } if key_tree.enabled)
+        })
+    }
+
     pub(crate) fn review_slot(&self, from: Tab, replaces_own: bool) -> ReviewSlot {
         ReviewSlot::for_review_from(self.apply_review.as_ref(), from, replaces_own, |tab| {
             self.is_open(tab)
@@ -2364,6 +2377,13 @@ impl Session {
     }
 
     pub(crate) fn offers_json_results(&self, cx: &App) -> bool {
+        // The tree is its own view of the same keys, drawn with its own
+        // Flat/Tree switch; a Table/JSON bar over it would offer to change a
+        // grid nobody sees, and a JSON array would stand in for a folder list
+        // that has no such rendering.
+        if self.shows_key_tree(self.active) {
+            return false;
+        }
         if self.active_query_tab().is_some_and(|tab| {
             tab.results_hidden || tab.plan_shown().is_some() || tab.messages_shown()
         }) {
@@ -2886,6 +2906,9 @@ pub(crate) enum Focus {
     Buffer(Entity<EditorState>),
     Json(Entity<EditorState>),
     Grid(Entity<TableState<ResultGrid>>),
+    /// The key tree of a relation whose view is grouped: the grid is not
+    /// mounted there, so the tree holds the keyboard itself.
+    KeyTree(gpui::FocusHandle),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),
     /// The Users and roles list, which takes its own keys.
@@ -4824,6 +4847,16 @@ pub(crate) enum ObjectBody {
         /// that pages by key writes the key's `ORDER BY` into the first, which
         /// the headers must not show as a sort the user chose.
         sent_from: Option<(String, String)>,
+        /// Delimiter-grouped folder tree state for key-value results.
+        key_tree: crate::key_tree::KeyTreeState,
+        /// The key tree's own keyboard route. Tree mode unmounts the grid, so
+        /// the tree cannot borrow the grid's handle: a handle whose element is
+        /// gone takes every binding with it, and the grid's own handlers are
+        /// what the keyboard would find while it is still mapped.
+        key_tree_focus: gpui::FocusHandle,
+        /// Inline delimiter input for the key tree toolbar, present when the
+        /// engine supports key tree grouping.
+        key_delimiter_input: Option<Entity<InputState>>,
     },
     /// A relation's definition, opened only when asked for. It runs no query:
     /// the structure is all it loads.

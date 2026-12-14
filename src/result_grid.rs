@@ -2684,6 +2684,12 @@ impl ResultGrid {
         self.selected_row
     }
 
+    /// The row the user is on: the selected one, else the active cell's.
+    pub fn current_row(&self) -> Option<usize> {
+        self.selected_row
+            .or_else(|| self.active.map(|(row, _)| row))
+    }
+
     /// The cell `Enter` acts on, if the user has reached one. `None` on a
     /// result set nobody has touched yet, and on every new one.
     pub fn active(&self) -> Option<(usize, usize)> {

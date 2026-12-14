@@ -1925,6 +1925,7 @@ impl Render for Workspace {
             // Whatever the surface in front is: a keystroke reaches the
             // workspace along the focused element's dispatch path, so a
             // surface with nothing focused makes every keybinding dead.
+            let engine = profile.config.engine();
             let focus = match profile.session.active {
                 // Under the import dialog, which only stops the mouse: a
                 // buffer or grid holding focus there would take keys for a
@@ -1946,6 +1947,15 @@ impl Render for Workspace {
                     .find(|tab| tab.id == id)
                     .map(|tab| &tab.body)
                 {
+                    // Tree mode draws the list in the grid's place, so the
+                    // list, not the grid nobody sees, is what takes the keys.
+                    Some(ObjectBody::Relation {
+                        key_tree,
+                        key_tree_focus,
+                        ..
+                    }) if engine.groups_keys_as_tree() && key_tree.enabled => {
+                        Focus::KeyTree(key_tree_focus.clone())
+                    }
                     Some(ObjectBody::Relation { results, .. }) => Focus::Grid(results.clone()),
                     Some(ObjectBody::Structure { grid, .. }) => Focus::Structure(grid.clone()),
                     Some(ObjectBody::Diagram { view, .. }) => {
@@ -2003,7 +2013,9 @@ impl Render for Workspace {
             }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
-            Some(Focus::Diagram(handle) | Focus::Users(handle)) => handle.focus(window, cx),
+            Some(Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle)) => {
+                handle.focus(window, cx)
+            }
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}
         }
