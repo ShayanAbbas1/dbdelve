@@ -635,7 +635,9 @@ impl DirectWriteState {
             // dbdelve patch: DirectWrite draws the runs in text order; gpui's
             // hit testing walks them left to right.
             runs.sort_by(|a, b| {
-                f32::from(a.glyphs[0].position.x).total_cmp(&f32::from(b.glyphs[0].position.x))
+                let x =
+                    |run: &ShapedRun| run.glyphs.first().map_or(0., |g| f32::from(g.position.x));
+                x(a).total_cmp(&x(b))
             });
 
             Ok(LineLayout {
@@ -1635,9 +1637,15 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     index: context.index_converter.utf8_ix,
                     is_emoji,
                 });
-                context.width += advance;
             }
             glyph_idx += cluster_glyph_count;
+        }
+        // dbdelve patch: the line is as wide as its furthest run reaches, which
+        // the glyph positions above are measured against.
+        let run_right = if right_to_left { baselineoriginx } else { pen };
+        context.width = context.width.max(run_right);
+        if glyphs.is_empty() {
+            return Ok(());
         }
         if right_to_left {
             glyphs.reverse();
@@ -2085,6 +2093,23 @@ mod tests {
         assert!(x_of(index_of("1")) < x_of(index_of("2")));
         assert!(x_of(index_of("2")) < x_of(index_of("مرحبا")));
         assert!(x_of(index_of("عليكم")) < x_of(index_of("1")));
+
+        // The caret before each letter of "مرحبا" sits on its right edge, so it
+        // moves left as the byte index rises, and a click there finds it again.
+        let word = index_of("مرحبا");
+        let carets: Vec<_> = "مرحبا"
+            .char_indices()
+            .map(|(offset, _)| layout.x_for_index(word + offset))
+            .collect();
+        assert!(
+            carets[0] > x_of(word),
+            "the first caret is the word's right edge"
+        );
+        assert!(carets.is_sorted_by(|a, b| a > b), "carets: {carets:?}");
+        for (offset, _) in "مرحبا".char_indices().skip(1) {
+            let x = layout.x_for_index(word + offset);
+            assert_eq!(layout.closest_index_for_x(x - px(1.)), word + offset);
+        }
         Ok(())
     }
 

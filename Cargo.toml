@@ -514,7 +514,10 @@ winresource = "=0.1.31"
 # right edge (`DrawGlyphRun` in direct_write.rs). Upstream lays every run out
 # left to right, so Arabic and Hebrew came out mirrored; cosmic-text (Linux)
 # and Core Text (macOS) order the runs themselves. Drop it once upstream
-# honours the run's bidi level.
+# honours the run's bidi level. Glyphs in visual order put byte indices out of
+# order, which gpui-pre's caret, hit test, split and style-run painting assumed
+# they never were (line_layout.rs, line.rs); those take another path when they
+# are, on every platform, and keep upstream's for any other line.
 # The vendored wgpu renderer is a member only so CI can run its tests, and the
 # plugin crates so they share this lockfile and target directory;
 # default-members stays the root package, so plain cargo commands are unchanged.
