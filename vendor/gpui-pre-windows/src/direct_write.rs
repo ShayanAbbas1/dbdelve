@@ -632,6 +632,11 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            // dbdelve patch: DirectWrite draws the runs in text order; gpui's
+            // hit testing walks them left to right.
+            runs.sort_by(|a, b| {
+                f32::from(a.glyphs[0].position.x).total_cmp(&f32::from(b.glyphs[0].position.x))
+            });
 
             Ok(LineLayout {
                 font_size,
@@ -1505,7 +1510,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1590,6 +1595,15 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             )?
         };
 
+        // dbdelve patch: upstream laid every run out left to right from the
+        // running width, so a right-to-left run (odd bidi level) came out
+        // mirrored. DirectWrite has already run the bidi algorithm: each run
+        // comes with its own origin, and a right-to-left run's glyphs in text
+        // order, advancing leftwards from the run's right edge. They are pushed
+        // in visual order, as cosmic-text gives them on Linux, so their text
+        // indices descend.
+        let right_to_left = glyphrun.bidiLevel % 2 == 1;
+        let mut pen = baselineoriginx;
         let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
         let mut utf16_idx = desc.textPosition as usize;
         let mut glyph_idx = 0;
@@ -1606,18 +1620,27 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 let is_emoji =
                     color_font && is_color_glyph(font_face, id, &context.components.factory);
                 let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                let advance = glyph_advances[this_glyph_idx];
+                let offset = glyph_offsets[this_glyph_idx];
+                let x = if right_to_left {
+                    pen -= advance;
+                    pen - offset.advanceOffset
+                } else {
+                    pen += advance;
+                    pen - advance + offset.advanceOffset
+                };
                 glyphs.push(ShapedGlyph {
                     id,
-                    position: point(
-                        px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                        px(-glyph_offsets[this_glyph_idx].ascenderOffset),
-                    ),
+                    position: point(px(x), px(-offset.ascenderOffset)),
                     index: context.index_converter.utf8_ix,
                     is_emoji,
                 });
-                context.width += glyph_advances[this_glyph_idx];
+                context.width += advance;
             }
             glyph_idx += cluster_glyph_count;
+        }
+        if right_to_left {
+            glyphs.reverse();
         }
         context.runs.push(ShapedRun { font_id, glyphs });
         Ok(())
@@ -1719,6 +1742,12 @@ impl<'a> StringIndexConverter<'a> {
     }
 
     fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
+        // dbdelve patch: nothing promises the runs arrive in text order, and
+        // moving only forwards would pin every later index to the end.
+        if utf16_target < self.utf16_ix {
+            self.utf8_ix = 0;
+            self.utf16_ix = 0;
+        }
         for (ix, c) in self.text[self.utf8_ix..].char_indices() {
             if self.utf16_ix >= utf16_target {
                 self.utf8_ix += ix;
@@ -1967,7 +1996,8 @@ mod tests {
     use crate::directx_devices::DirectXDevices;
     use anyhow::Result;
     use gpui::{
-        DevicePixels, Font, PlatformTextSystem, RenderGlyphParams, Rgba, bounds, point, px, size,
+        DevicePixels, Font, FontRun, PlatformTextSystem, RenderGlyphParams, Rgba, bounds, point,
+        px, size,
     };
     use std::ffi::c_void;
     use windows::Win32::Graphics::Direct3D11::{
@@ -2012,6 +2042,50 @@ mod tests {
         assert_eq!(next, Some((5, 1)));
         let next = analyzer.next();
         assert_eq!(next, None);
+    }
+
+    // dbdelve patch: right-to-left runs keep their visual order.
+    #[test]
+    fn right_to_left_runs_are_laid_out_right_to_left() -> Result<()> {
+        let text_system = DirectWriteTextSystem::new(None)?;
+        let font_id = text_system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        // The digits are a left-to-right run inside the Arabic one, so text
+        // order and visual order disagree: "12" sits left of "مرحبا".
+        let text = "ab مرحبا 12 عليكم";
+        let layout = text_system.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+        let xs: Vec<_> = glyphs.iter().map(|glyph| glyph.position.x).collect();
+        assert!(xs.is_sorted(), "glyphs out of visual order: {xs:?}");
+        let x_of = |index: usize| {
+            glyphs
+                .iter()
+                .find(|glyph| glyph.index == index)
+                .unwrap_or_else(|| panic!("no glyph at {index}"))
+                .position
+                .x
+        };
+        let index_of = |needle: &str| text.find(needle).unwrap();
+        assert!(x_of(0) < x_of(1), "the Latin run reads left to right");
+        assert!(x_of(1) < x_of(index_of("ع")), "the Arabic follows it");
+        // Right to left: each word's first letter is right of its last, the
+        // first word is the rightmost, and the digits still read 1, 2.
+        assert!(x_of(index_of("م")) > x_of(index_of("ا")));
+        assert!(x_of(index_of("ع")) > x_of(index_of("ك")));
+        assert!(x_of(index_of("مرحبا")) > x_of(index_of("1")));
+        assert!(x_of(index_of("1")) < x_of(index_of("2")));
+        assert!(x_of(index_of("2")) < x_of(index_of("مرحبا")));
+        assert!(x_of(index_of("عليكم")) < x_of(index_of("1")));
+        Ok(())
     }
 
     #[test]
