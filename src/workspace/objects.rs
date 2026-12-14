@@ -245,6 +245,7 @@ impl Workspace {
                     count: RowCount::Unasked,
                     sent_from: None,
                     key_tree: crate::key_tree::KeyTreeState::new(delimiter),
+                    key_tree_focus: cx.focus_handle(),
                     key_delimiter_input,
                 }
             }
@@ -1776,20 +1777,32 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn toggle_key_tree(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_key_tree(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.engine().groups_keys_as_tree() {
             return;
         }
         let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) else {
             return;
         };
+        let mut focus = None;
         let Some(profile) = self.profile_mut() else {
             return;
         };
         let Some(tab) = profile.session.objects.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        if let ObjectBody::Relation { key_tree, .. } = &mut tab.body {
+        if let ObjectBody::Relation {
+            key_tree,
+            key_tree_focus,
+            results,
+            ..
+        } = &mut tab.body
+        {
             key_tree.enabled = enabled;
             // Back in Tree, the ring follows the grid's current selection
             // rather than a row position left over from the last visit, which
@@ -1797,9 +1810,19 @@ impl Workspace {
             if enabled {
                 key_tree.cursor = None;
             }
+            // Each view hands the keyboard to the surface it just mounted:
+            // Tree unmounts the grid, so leaving focus on the grid's handle
+            // would leave every binding dead until something was clicked.
+            focus = Some(match enabled {
+                true => key_tree_focus.clone(),
+                false => results.focus_handle(cx),
+            });
         }
         if enabled {
             self.sync_key_tree(id, cx);
+        }
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -1908,7 +1931,10 @@ impl Workspace {
         else {
             return;
         };
-        if let ObjectBody::Relation { key_tree, .. } = &mut tab.body {
+        if let ObjectBody::Relation {
+            results, key_tree, ..
+        } = &mut tab.body
+        {
             key_tree.toggle_folder(&prefix);
             // The ring stays on the folder that was opened or closed, rather
             // than on whichever row its old position now names.
@@ -1921,6 +1947,10 @@ impl Workspace {
                     Some(crate::key_tree::KeyNode::Folder { prefix: at, .. }) if *at == prefix
                 )
             });
+            // The ring is on a folder, which names no row: a key left selected
+            // would put the inspector on one the ring is not on -- and, folded
+            // away, one that is no longer even drawn.
+            results.update(cx, |table, cx| table.clear_selection(cx));
             cx.notify();
         }
     }
@@ -2023,10 +2053,13 @@ impl Workspace {
                 crate::key_tree::KeyNode::Folder { .. } => None,
             });
         let selected = selected.filter(|row| *row < grid.fetched_rows());
-        if let Some(row) = selected {
-            results.update(cx, |table, cx| {
+        match selected {
+            Some(row) => results.update(cx, |table, cx| {
                 table.set_selected_row(row, cx);
-            });
+            }),
+            // A folder names no row, so no row stays selected: the inspector
+            // and the tree must not disagree about where the ring is.
+            None => results.update(cx, |table, cx| table.clear_selection(cx)),
         }
         cx.notify();
     }

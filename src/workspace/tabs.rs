@@ -280,7 +280,16 @@ impl Workspace {
             return;
         };
         if !session.offers_json_results(cx) {
-            self.note("There is no result to show as JSON.".into(), cx);
+            // Tree mode is a view of the same rows, not a result without
+            // JSON: the switch is there the moment Flat shows again.
+            self.note(
+                match session.shows_key_tree(session.active) {
+                    true => "Switch to Flat to show the result as JSON.",
+                    false => "There is no result to show as JSON.",
+                }
+                .into(),
+                cx,
+            );
             return;
         }
         if show && let Some(why) = session.json_blocked(cx) {
@@ -1306,7 +1315,15 @@ impl Workspace {
         let editor = session.editor(session.active);
         let in_rows = session
             .active_results()
-            .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx));
+            .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx))
+            || session.active_object().is_some_and(|tab| match &tab.body {
+                ObjectBody::Relation {
+                    key_tree,
+                    key_tree_focus,
+                    ..
+                } => key_tree.enabled && key_tree_focus.contains_focused(window, cx),
+                _ => false,
+            });
         let target = match (in_rows, editor) {
             (true, Some(editor)) => Focus::Buffer(editor),
             (_, editor) => match (self.front_grid(cx), editor) {
@@ -1320,7 +1337,9 @@ impl Workspace {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
-            Focus::Diagram(handle) | Focus::Users(handle) => handle.focus(window, cx),
+            Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle) => {
+                handle.focus(window, cx)
+            }
             Focus::Buffer(editor) | Focus::Json(editor) => {
                 editor.focus_handle(cx).focus(window, cx)
             }
@@ -1339,6 +1358,7 @@ impl Workspace {
             Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
                 result_grid::take_keyboard(table, window, cx)
             }),
+            Some(Focus::KeyTree(handle)) => handle.focus(window, cx),
             _ => {
                 self.refocus_front();
                 return;
@@ -1353,6 +1373,7 @@ impl Workspace {
     /// The result in front that can take the keyboard. A table needs a row
     /// for the ring to sit on, while the JSON editor can also show an empty array.
     pub(super) fn front_grid(&self, cx: &App) -> Option<Focus> {
+        let groups_keys = self.engine().groups_keys_as_tree();
         let session = &self.profile()?.session;
         if let Some(json) = session.shown_json_results(cx) {
             return Some(Focus::Json(json.editor.clone()));
@@ -1373,6 +1394,13 @@ impl Workspace {
             return (drawn && has_rows(grid)).then(|| Focus::Grid(grid.clone()));
         };
         match &tab.body {
+            // The list is the rows' whole surface in Tree mode; a grid that
+            // is not drawn cannot hold the keyboard for it.
+            ObjectBody::Relation {
+                key_tree,
+                key_tree_focus,
+                ..
+            } if groups_keys && key_tree.enabled => Some(Focus::KeyTree(key_tree_focus.clone())),
             ObjectBody::Relation { query, results, .. } => {
                 (!matches!(query, QueryState::Failed(_)) && has_rows(results))
                     .then(|| Focus::Grid(results.clone()))

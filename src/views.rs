@@ -950,6 +950,7 @@ fn render_object(
         row_panel_editing,
         row_panel_split,
         key_tree,
+        key_tree_focus,
         key_delimiter_input,
         ..
     } = &tab.body
@@ -993,7 +994,7 @@ fn render_object(
             row_panel,
             form,
             import_invite,
-            key_tree_enabled.then_some((tab_id, key_tree)),
+            key_tree_enabled.then_some((tab_id, key_tree, key_tree_focus)),
             &scope,
             bottom_corners,
             window,
@@ -1537,7 +1538,7 @@ fn render_results(
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
     import_invite: Option<String>,
-    key_tree: Option<(u64, &crate::key_tree::KeyTreeState)>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
@@ -1938,7 +1939,7 @@ fn render_result_body(
     row_panel: &RowPanel,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
-    key_tree: Option<(u64, &crate::key_tree::KeyTreeState)>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
@@ -2288,7 +2289,9 @@ fn render_result_body(
                 )
                 .into_any_element(),
             None => match key_tree {
-                Some((tab_id, kt)) => render_key_tree(tab_id, results, query, kt, scope, cx),
+                Some((tab_id, kt, focus)) => {
+                    render_key_tree(tab_id, results, query, kt, focus, scope, cx)
+                }
                 None => grid,
             },
         },
@@ -4575,6 +4578,7 @@ fn render_key_tree(
     results: &Entity<TableState<ResultGrid>>,
     query: &QueryState,
     key_tree: &crate::key_tree::KeyTreeState,
+    focus: &gpui::FocusHandle,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
@@ -4587,7 +4591,7 @@ fn render_key_tree(
             .items_center()
             .justify_center()
             .key_context("DataTable")
-            .track_focus(&results.focus_handle(cx))
+            .track_focus(focus)
             .child(
                 div()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
@@ -4607,7 +4611,7 @@ fn render_key_tree(
             .items_center()
             .justify_center()
             .key_context("DataTable")
-            .track_focus(&results.focus_handle(cx))
+            .track_focus(focus)
             .child(
                 div()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
@@ -4620,7 +4624,11 @@ fn render_key_tree(
     let visible = key_tree.visible.clone();
     let tree = tree.clone();
     let rows_id = key_tree.rows_id;
-    let cursor = key_tree.cursor;
+    // One answer for drawing the ring and for every key that moves or acts on
+    // it: the tree's own cursor once it has been reached, else the key the
+    // grid shows. A folder has no row of its own, so the fallback never names
+    // one.
+    let ring = key_tree.ring(results.read(cx).delegate().current_row());
     let scroll = key_tree.scroll.clone();
     let results_entity = results.clone();
     let workspace = cx.entity().clone();
@@ -4628,11 +4636,11 @@ fn render_key_tree(
 
     div()
         .size_full()
-        // The grid that took the keyboard when the tab opened is not drawn
-        // here, so its handle must stay tracked or the window is left with no
-        // dispatch path at all.
+        // The tree's own handle: Tree mode unmounts the grid, and borrowing
+        // its handle would leave the grid's own actions on the dispatch path
+        // for keys meant for the list.
         .key_context("DataTable")
-        .track_focus(&results.focus_handle(cx))
+        .track_focus(focus)
         .on_action({
             let workspace = workspace.clone();
             move |_: &SelectDown, _, cx: &mut gpui::App| {
@@ -4683,13 +4691,10 @@ fn render_key_tree(
                     let grid = results_entity.read(cx).delegate();
                     let type_col = grid.column_named("type");
                     let ttl_col = grid.column_named("ttl");
-                    // The ring is the tree's own once it has been reached;
-                    // before that, the key the grid shows says where it is.
-                    let selected_row = grid.current_row();
                     range
                         .map(|ix| {
                             let row = visible[ix];
-                            let ring = cursor == Some(ix);
+                            let is_ringed = ring == Some(ix);
                             let indent = px((row.depth as f32) * 16.0 + 8.0);
                             match tree.node(row.node_index) {
                                 Some(crate::key_tree::KeyNode::Folder {
@@ -4714,7 +4719,7 @@ fn render_key_tree(
                                         .flex()
                                         .items_center()
                                         .gap(px(layout::SPACE_XS))
-                                        .when(ring, |el| el.bg(t.selection))
+                                        .when(is_ringed, |el| el.bg(t.selection))
                                         .hover(|el| el.bg(t.element_hover))
                                         .cursor_pointer()
                                         .on_click({
@@ -4764,10 +4769,6 @@ fn render_key_tree(
                                     segment, row_index, ..
                                 }) => {
                                     let row_index = *row_index;
-                                    let is_selected = match cursor {
-                                        Some(_) => ring,
-                                        None => selected_row == Some(row_index),
-                                    };
                                     let placeholder = segment.is_empty();
                                     let label = crate::key_tree::segment_label(segment);
                                     let kind = type_col
@@ -4786,7 +4787,7 @@ fn render_key_tree(
                                         .flex()
                                         .items_center()
                                         .gap(px(layout::SPACE_XS))
-                                        .when(is_selected, |el| el.bg(t.selection))
+                                        .when(is_ringed, |el| el.bg(t.selection))
                                         .hover(|el| el.bg(t.element_hover))
                                         .cursor_pointer()
                                         .on_click({

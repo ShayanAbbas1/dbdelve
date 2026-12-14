@@ -36969,12 +36969,13 @@ fn key_tree_tab(
             key_tree: crate::key_tree::KeyTreeState::new(
                 crate::key_tree::DEFAULT_DELIMITER.to_string(),
             ),
+            key_tree_focus: cx.focus_handle(),
             key_delimiter_input: None,
         },
         export_format: Default::default(),
     });
     profile.session.active = Tab::Object(id);
-    workspace.toggle_key_tree(true, cx);
+    workspace.toggle_key_tree(true, window, cx);
     id
 }
 
@@ -37016,9 +37017,13 @@ fn key_tree_state(
     (labels, key_tree.cursor, results.clone())
 }
 
-/// A Redis profile in front with one key-tree tab, its grid focused so keys
+/// A Redis profile in front with one key-tree tab, its list focused so keys
 /// reach the tree. Redis needs no server: the rows are the test's own.
 fn launch_key_tree(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext, u64) {
+    // This fixture brings its own Redis profile. CI's live job exports `PG*`,
+    // and a connection from those would otherwise be put in front of it and
+    // take the tab, which is on a connection with no key tree at all.
+    crate::IGNORE_ENVIRONMENT.set(true);
     let (workspace, cx) = launch_with_profiles(
         cx,
         "[[profiles]]\nid = \"cache\"\nname = \"Cache\"\nhost = \"127.0.0.1\"\nport = 1\n\
@@ -37031,8 +37036,10 @@ fn launch_key_tree(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTe
     });
     settle(cx);
     workspace.update_in(cx, |workspace, window, cx| {
-        let (_, _, results) = key_tree_state(workspace, id);
-        window.focus(&results.focus_handle(cx), cx);
+        let ObjectBody::Relation { key_tree_focus, .. } = key_tree_relation(workspace, id) else {
+            panic!("the tab is a relation");
+        };
+        key_tree_focus.focus(window, cx);
     });
     settle(cx);
     (workspace, cx, id)
@@ -37052,6 +37059,16 @@ fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
         assert_eq!(state(cx).0, vec!["app"]);
         assert_eq!(state(cx).1, None);
         assert_eq!(selected(cx), None);
+        // The Table/JSON switch is about the grid Tree mode replaces, so it is
+        // not offered over the list.
+        assert!(
+            !workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .expect("a connection is in front")
+                .session
+                .offers_json_results(cx)),
+            "Tree offers no Table/JSON switch"
+        );
 
         cx.simulate_keystrokes("down");
         settle(cx);
@@ -37078,11 +37095,39 @@ fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
             "the inspector shows the key the ring is on"
         );
 
+        // Back up to the folder: it names no row, so the key is no longer
+        // selected either, and the inspector cannot keep showing one the ring
+        // has left.
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(
+            state(cx).1,
+            Some(1),
+            "the ring is on the folder above the key"
+        );
+        assert_eq!(selected(cx), None, "a folder selects no row");
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2));
+        assert_eq!(selected(cx), Some(2), "the key is selected again");
+
         // Flat and back to Tree: the ring is dropped so it follows the grid's
         // selection (row 2, left by the tree) rather than a stale position.
-        workspace.update(cx, |workspace, cx| workspace.toggle_key_tree(false, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_key_tree(false, window, cx)
+        });
         settle(cx);
-        workspace.update(cx, |workspace, cx| workspace.toggle_key_tree(true, cx));
+        assert!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .expect("a connection is in front")
+                .session
+                .offers_json_results(cx)),
+            "Flat offers the grid's Table/JSON switch again"
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_key_tree(true, window, cx)
+        });
         settle(cx);
         assert_eq!(state(cx).1, None, "the ring follows the grid again");
         assert_eq!(selected(cx), Some(2), "the selection is kept");
