@@ -4,7 +4,7 @@
 //! this file has to do work that one does not. There is no server, so there are
 //! no credentials and no TLS. There is no wire protocol formatting values on
 //! the way out, so every cell is rendered here rather than arriving as text.
-//! And there is no catalog, so every question about a table's shape is a
+//! And there is no catalog, so most questions about a table's shape use a
 //! `PRAGMA` — reached through SQLite's table-valued pragma functions, which is
 //! what lets the answers come back as ordinary result sets the shared
 //! assemblers in `mod.rs` already know how to read.
@@ -29,8 +29,8 @@ use sqlparser::parser::Parser;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, ColumnDefinition, DbError, EditTarget, Engine,
-    Fetch, ForeignKey, Index, IndexKind, NamedDefinition, QueryResult, Reference, Row, RowBuilder,
-    RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
+    Fetch, ForeignKey, Index, IndexKind, KeyTarget, NamedDefinition, QueryResult, Reference, Row,
+    RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
     assemble_references, assemble_schema_graph, assemble_structure, named, non_utf8_error,
     optional_cell, percent_decoded, plain_error, required_cell,
 };
@@ -346,7 +346,23 @@ impl Connection {
     }
 
     pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
-        self.schema().schema_graph(schemas)
+        let [columns, unique_keys, foreign_keys] = self.schema().graph_results(schemas)?;
+        let mut graph = assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)?;
+        if graph.keys.is_empty() {
+            return Ok(graph);
+        }
+
+        let connection = self.connection.lock().map_err(|_| {
+            plain_error("The connection is unavailable after an earlier internal failure.".into())
+        })?;
+        apply_graph_uniqueness(
+            &connection,
+            &mut graph,
+            &columns,
+            &unique_keys,
+            &foreign_keys,
+        )?;
+        Ok(graph)
     }
 }
 
@@ -515,6 +531,11 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         assemble_references(&result)
     }
 
+    pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let [columns, unique_keys, foreign_keys] = self.graph_results(schemas)?;
+        assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
+    }
+
     /// On SQLite, three statements over `sqlite_master` joined to the pragma
     /// functions, each one call however many tables there are. Turso reads
     /// each table through schema-qualified `PRAGMA` statements instead
@@ -526,7 +547,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     ///
     /// The three are read once per schema and their rows put together, since
     /// a schema is a database file of its own to the pragma functions.
-    pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+    fn graph_results(&self, schemas: &[String]) -> Result<[QueryResult; 3], DbError> {
         let mut read: [QueryResult; 3] = Default::default();
         for schema in schemas {
             let rows = match self.pragma_functions_take_a_schema() {
@@ -538,8 +559,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                 all.rows.extend(more.rows);
             }
         }
-        let [columns, unique_keys, foreign_keys] = &read;
-        assemble_schema_graph(schemas, columns, unique_keys, foreign_keys)
+        Ok(read)
     }
 
     fn graph_rows(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
@@ -553,6 +573,10 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                     tables.name AS table_name,
                     columns.name AS column_name,
                     columns.type AS data_type,
+                    CASE WHEN upper(columns.type) = 'ANY' THEN (
+                        SELECT strict FROM pragma_table_list
+                        WHERE schema = {schema_literal} AND name = tables.name
+                    ) ELSE 0 END AS strict_any,
                     CASE
                         WHEN columns.\"notnull\" THEN 'no'
                         -- The rowid alias cannot hold a null, which the pragma
@@ -583,10 +607,11 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         // The primary key from the table's own columns, because a rowid alias
         // has no index to list; every other unique key from the indexes, so a
         // `WITHOUT ROWID` primary key is not read twice. A partial index or
-        // one over an expression does not make its columns unique.
+        // one over an expression does not make its columns unique. Read each
+        // index's collation, since it can override the column's declaration.
         let unique_keys = (self.run)(&format!(
             "SELECT {schema_literal} AS table_schema,
-                    table_name, constraint_name, column_name, key_kind
+                    table_name, constraint_name, column_name, key_kind, collation
              FROM (
                  SELECT tables.name AS table_name,
                         -- Index names are the user's, so the two kinds are
@@ -594,16 +619,21 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         'p' AS constraint_name,
                         columns.name AS column_name,
                         'primary' AS key_kind,
-                        columns.pk AS key_position
-                 FROM {master}.sqlite_master AS tables,
-                      pragma_table_info(tables.name{argument}) AS columns
+                        columns.pk AS key_position,
+                        COALESCE(part.coll, 'BINARY') AS collation
+                 FROM {master}.sqlite_master AS tables
+                 JOIN pragma_table_info(tables.name{argument}) AS columns
+                 LEFT JOIN pragma_index_list(tables.name{argument}) AS pk ON pk.origin = 'pk'
+                 LEFT JOIN pragma_index_xinfo(pk.name{argument}) AS part
+                        ON part.key = 1 AND part.cid = columns.cid
                  WHERE {filter} AND columns.pk > 0
                  UNION ALL
                  SELECT tables.name,
                         'i' || index_list.name,
                         key_column.name,
                         'unique',
-                        key_column.seqno
+                        key_column.seqno,
+                        key_column.coll
                  FROM {master}.sqlite_master AS tables,
                       pragma_index_list(tables.name{argument}) AS index_list,
                       pragma_index_xinfo(index_list.name{argument}) AS key_column
@@ -648,7 +678,13 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                                   WHEN keys.\"to\" IS NULL THEN pk = keys.seq + 1
                                   ELSE name = keys.\"to\" COLLATE NOCASE
                               END
-                    ), keys.\"to\") AS referenced_column
+                    ), keys.\"to\") AS referenced_column,
+                    CASE WHEN keys.\"to\" IS NULL THEN (
+                        SELECT part.coll
+                        FROM pragma_index_list(keys.\"table\"{argument}) AS pk,
+                             pragma_index_xinfo(pk.name{argument}) AS part
+                        WHERE pk.origin = 'pk' AND part.key = 1 AND part.seqno = keys.seq
+                    ) END AS referenced_index_collation
              FROM {master}.sqlite_master AS tables,
                   pragma_foreign_key_list(tables.name{argument}) AS keys
              WHERE {filter}
@@ -1472,6 +1508,156 @@ fn resolve_keyless_target(
         ..Default::default()
     };
     (Some(target), None)
+}
+
+/// An FK can match child values that their own unique index treats as distinct.
+fn apply_graph_uniqueness(
+    connection: &rusqlite::Connection,
+    graph: &mut SchemaGraph,
+    columns: &QueryResult,
+    unique_keys: &QueryResult,
+    foreign_keys: &QueryResult,
+) -> Result<(), DbError> {
+    let mut strict_any = HashSet::new();
+    for row in &columns.rows {
+        if optional_cell(columns, row, "strict_any") == Some("1") {
+            strict_any.insert((
+                required_cell(columns, row, "table_schema")?,
+                required_cell(columns, row, "table_name")?,
+                required_cell(columns, row, "column_name")?,
+            ));
+        }
+    }
+
+    let mut indexes: HashMap<_, HashMap<_, Vec<_>>> = HashMap::new();
+    for row in &unique_keys.rows {
+        let table = (
+            required_cell(unique_keys, row, "table_schema")?,
+            required_cell(unique_keys, row, "table_name")?,
+        );
+        indexes
+            .entry(table)
+            .or_default()
+            .entry(required_cell(unique_keys, row, "constraint_name")?)
+            .or_default()
+            .push((
+                required_cell(unique_keys, row, "column_name")?,
+                required_cell(unique_keys, row, "collation")?,
+            ));
+    }
+
+    let mut referenced_indexes: HashMap<_, Vec<_>> = HashMap::new();
+    for row in &foreign_keys.rows {
+        let key = (
+            required_cell(foreign_keys, row, "table_schema")?,
+            required_cell(foreign_keys, row, "table_name")?,
+            required_cell(foreign_keys, row, "constraint_name")?,
+        );
+        referenced_indexes
+            .entry(key)
+            .or_default()
+            .push(optional_cell(
+                foreign_keys,
+                row,
+                "referenced_index_collation",
+            ));
+    }
+
+    for key in &mut graph.keys {
+        key.child_unique = Some(false);
+        let child = &graph.tables[key.table as usize];
+        let child_table = (child.schema.as_ref(), child.name.as_ref());
+        let Some(indexes) = indexes.get(&child_table) else {
+            continue;
+        };
+        let KeyTarget::Table { table, columns } = &key.referenced else {
+            continue;
+        };
+        let parent = &graph.tables[*table as usize];
+        let implicit_collations = referenced_indexes
+            .get(&(child_table.0, child_table.1, key.name.as_ref()))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let comparisons: Vec<_> = key
+            .columns
+            .iter()
+            .zip(columns.iter().zip(implicit_collations))
+            .filter_map(|(&from, (&to, &index_collation))| {
+                let from = &child.columns[from as usize];
+                let to = &parent.columns[to as usize];
+                let child_affinity = comparison_affinity(
+                    &graph.types[from.type_label as usize],
+                    strict_any.contains(&(child_table.0, child_table.1, from.name.as_ref())),
+                );
+                let parent_affinity = comparison_affinity(
+                    &graph.types[to.type_label as usize],
+                    strict_any.contains(&(
+                        parent.schema.as_ref(),
+                        parent.name.as_ref(),
+                        to.name.as_ref(),
+                    )),
+                );
+                if parent_affinity != ComparisonAffinity::None && parent_affinity != child_affinity
+                {
+                    return None;
+                }
+
+                // REFERENCES parent without a column list uses the parent's
+                // primary-key index, including any collation on the index.
+                let collation = if let Some(collation) = index_collation {
+                    Cow::Borrowed(collation)
+                } else {
+                    let (_, collation, _, _, _) = connection
+                        .column_metadata(
+                            Some(parent.schema.as_ref()),
+                            parent.name.as_ref(),
+                            to.name.as_ref(),
+                        )
+                        .ok()?;
+                    Cow::Owned(collation?.to_str().ok()?.to_owned())
+                };
+                Some((from.name.as_ref(), collation))
+            })
+            .collect();
+
+        key.child_unique = Some(indexes.values().any(|index| {
+            index.iter().all(|(column, collation)| {
+                comparisons.iter().any(|(from, parent_collation)| {
+                    column == from
+                        && (collation.eq_ignore_ascii_case(parent_collation)
+                            || (parent_collation.eq_ignore_ascii_case("BINARY")
+                                && (collation.eq_ignore_ascii_case("NOCASE")
+                                    || collation.eq_ignore_ascii_case("RTRIM"))))
+                })
+            })
+        }));
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum ComparisonAffinity {
+    None,
+    Text,
+    Numeric,
+}
+
+fn comparison_affinity(declared: &str, strict_any: bool) -> ComparisonAffinity {
+    // SQLite tests the substrings in this order. INTEGER, REAL and NUMERIC
+    // all coerce numeric text before an FK lookup.
+    let declared = declared.to_ascii_uppercase();
+    if declared.contains("INT") {
+        ComparisonAffinity::Numeric
+    } else if ["CHAR", "CLOB", "TEXT"]
+        .iter()
+        .any(|part| declared.contains(part))
+    {
+        ComparisonAffinity::Text
+    } else if declared.is_empty() || declared.contains("BLOB") || strict_any {
+        ComparisonAffinity::None
+    } else {
+        ComparisonAffinity::Numeric
+    }
 }
 
 /// One `sqlite_master` scan per schema, aliased to the column names
@@ -2662,6 +2848,99 @@ SELECT count(*) FROM counting
             .schema_graph(&["main".into()])
             .expect("the graph should read");
         graph_fixture::assert_graph_fixture(&graph);
+    }
+
+    #[test]
+    fn a_diagram_counts_the_whole_composite_unique_key() {
+        use crate::diagram::{geometry::ChildMark, layout::schema};
+
+        let graph = memory(
+            "CREATE TABLE parent (tenant_id INTEGER, code INTEGER, PRIMARY KEY (tenant_id, code));
+             CREATE TABLE child (
+                id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, code INTEGER NOT NULL,
+                UNIQUE (code, tenant_id),
+                FOREIGN KEY (tenant_id, code) REFERENCES parent (tenant_id, code)
+             );
+             CREATE TABLE many_child (
+                id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, code INTEGER NOT NULL,
+                local_id INTEGER NOT NULL, UNIQUE (tenant_id, local_id),
+                FOREIGN KEY (tenant_id, code) REFERENCES parent (tenant_id, code)
+             );",
+        )
+        .schema_graph(&["main".into()])
+        .unwrap();
+        let layout = schema(&graph, false);
+        let child_mark = |name| {
+            let table = crate::db::graph::seed::table_index(&graph, name);
+            layout
+                .edges
+                .iter()
+                .find(|edge| graph.keys[edge.key as usize].table == table)
+                .unwrap()
+                .child_mark
+        };
+        assert_eq!(child_mark("child"), ChildMark::One);
+        assert_eq!(child_mark("many_child"), ChildMark::Many);
+    }
+
+    #[test]
+    fn a_diagram_compares_foreign_keys_like_sqlite() {
+        use crate::diagram::{geometry::ChildMark, layout::schema};
+
+        let graph = memory(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent (tenant INTEGER, code TEXT COLLATE NOCASE,
+                                  PRIMARY KEY (tenant, code));
+             CREATE TABLE binary_child (
+                tenant INTEGER, code TEXT COLLATE NOCASE,
+                FOREIGN KEY (tenant, code) REFERENCES parent (tenant, code)
+             );
+             CREATE UNIQUE INDEX binary_key ON binary_child (tenant, code COLLATE BINARY);
+             CREATE TABLE nocase_child (
+                tenant INTEGER, code TEXT,
+                FOREIGN KEY (tenant, code) REFERENCES parent (tenant, code)
+             );
+             CREATE UNIQUE INDEX nocase_key ON nocase_child (code COLLATE NOCASE, tenant);
+             CREATE TABLE implicit_parent (tenant INTEGER, code TEXT,
+                                           PRIMARY KEY (tenant, code COLLATE NOCASE));
+             CREATE TABLE implicit_child (
+                tenant INTEGER, code TEXT, UNIQUE (tenant, code),
+                FOREIGN KEY (tenant, code) REFERENCES implicit_parent
+             );
+             CREATE TABLE number_parent (tenant INTEGER, code INTEGER, PRIMARY KEY (tenant, code));
+             CREATE TABLE text_child (
+                tenant INTEGER, code TEXT, UNIQUE (tenant, code),
+                FOREIGN KEY (tenant, code) REFERENCES number_parent
+             );
+             CREATE TABLE any_child (
+                tenant INTEGER, code ANY, UNIQUE (tenant, code),
+                FOREIGN KEY (tenant, code) REFERENCES number_parent
+             ) STRICT;
+             INSERT INTO parent VALUES (1, 'a');
+             INSERT INTO binary_child VALUES (1, 'a'), (1, 'A');
+             INSERT INTO implicit_parent VALUES (1, 'a');
+             INSERT INTO implicit_child VALUES (1, 'a'), (1, 'A');
+             INSERT INTO number_parent VALUES (1, 1);
+             INSERT INTO text_child VALUES (1, '1'), (1, '01');
+             INSERT INTO any_child VALUES (1, 1), (1, '01');",
+        )
+        .schema_graph(&["main".into()])
+        .unwrap();
+        let layout = schema(&graph, false);
+        let mark = |name| {
+            let table = crate::db::graph::seed::table_index(&graph, name);
+            layout
+                .edges
+                .iter()
+                .find(|edge| graph.keys[edge.key as usize].table == table)
+                .unwrap()
+                .child_mark
+        };
+        assert_eq!(mark("binary_child"), ChildMark::Many);
+        assert_eq!(mark("nocase_child"), ChildMark::One);
+        assert_eq!(mark("implicit_child"), ChildMark::Many);
+        assert_eq!(mark("text_child"), ChildMark::Many);
+        assert_eq!(mark("any_child"), ChildMark::Many);
     }
 
     /// An attached database is read on its own and its rows put beside
