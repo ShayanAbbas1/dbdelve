@@ -48,6 +48,7 @@ pub(crate) mod tests {
             let columns = &mut graph.tables[child as usize].columns;
             columns.push(column(&format!("t{parent}_id"), false));
             graph.keys.push(GraphKey {
+                child_unique: None,
                 name: format!("fk_{index}").into(),
                 table: child,
                 columns: vec![columns.len() as u32 - 1],
@@ -120,6 +121,7 @@ pub(crate) mod tests {
                 });
             }
             generated.keys.push(GraphKey {
+                child_unique: None,
                 name: format!("fk_{index}").into(),
                 table: child as u32,
                 columns: (first..first + width).collect(),

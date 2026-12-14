@@ -62,6 +62,9 @@ pub struct GraphKey {
     /// Indexes into that table's columns, in key order.
     pub columns: Vec<u32>,
     pub referenced: KeyTarget,
+    /// An engine's answer when foreign key equality can differ from the
+    /// child's unique index equality.
+    pub(crate) child_unique: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +282,7 @@ fn resolve(
         },
     };
     Some(GraphKey {
+        child_unique: None,
         name: key.name.to_string().into(),
         table,
         columns,
@@ -712,6 +716,7 @@ mod tests {
             graph.keys,
             [
                 GraphKey {
+                    child_unique: None,
                     name: "orders_account_fkey".into(),
                     table: 1,
                     columns: vec![0],
@@ -721,6 +726,7 @@ mod tests {
                     },
                 },
                 GraphKey {
+                    child_unique: None,
                     name: "orders_account_fkey".into(),
                     table: 3,
                     columns: vec![1, 0],

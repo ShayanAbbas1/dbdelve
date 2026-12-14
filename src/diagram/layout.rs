@@ -348,11 +348,13 @@ impl<'a> Builder<'a> {
         };
         let table = &graph.tables[key.table as usize];
         let in_key = |column: &u32| &table.columns[*column as usize];
-        let one_to_one = key.columns.iter().any(|column| in_key(column).unique)
-            || table
-                .composite_unique_keys
-                .iter()
-                .any(|columns| columns.iter().all(|column| key.columns.contains(column)));
+        let one_to_one = key.child_unique.unwrap_or_else(|| {
+            key.columns.iter().any(|column| in_key(column).unique)
+                || table
+                    .composite_unique_keys
+                    .iter()
+                    .any(|columns| columns.iter().all(|column| key.columns.contains(column)))
+        });
         self.layout.edges.push(Edge {
             key: index,
             child,
@@ -994,6 +996,7 @@ mod tests {
                 unique: false,
             });
             graph.keys.push(GraphKey {
+                child_unique: None,
                 name: format!("fk_{child}").into(),
                 table: child as u32,
                 columns: vec![1],
@@ -1071,6 +1074,7 @@ mod tests {
             table.composite_unique_keys = vec![vec![0, 1]];
         }
         let key = |table: u32, columns: Vec<u32>| GraphKey {
+            child_unique: None,
             name: format!("fk_{table}").into(),
             table,
             referenced: KeyTarget::Table {

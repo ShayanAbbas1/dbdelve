@@ -621,6 +621,7 @@ pub(crate) mod tests {
             unique: false,
         });
         graph.keys.push(GraphKey {
+            child_unique: None,
             name: "fk_owner".into(),
             table: 0,
             columns: vec![1],
