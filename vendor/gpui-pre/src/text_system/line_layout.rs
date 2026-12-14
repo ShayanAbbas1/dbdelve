@@ -347,9 +347,25 @@ impl LineLayout {
 
     /// dbdelve patch: [`Self::split_at`] for glyphs out of byte order. A half
     /// is the glyphs on its side of the byte index, wherever they sit, not a
-    /// contiguous slice.
+    /// contiguous slice. Each half spans its own clusters: the prefix keeps its
+    /// positions, the suffix is moved to start at zero, and an empty half is
+    /// zero wide.
     fn bidi_split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
-        let x_offset = self.x_for_index(byte_index);
+        let clusters = self.bidi_clusters();
+        let span = |prefix: bool| {
+            let (left, right) = clusters
+                .iter()
+                .filter(|cluster| (cluster.index < byte_index) == prefix)
+                .fold((None::<Pixels>, Pixels::ZERO), |(left, right), cluster| {
+                    (
+                        Some(left.map_or(cluster.left, |left| left.min(cluster.left))),
+                        right.max(cluster.right),
+                    )
+                });
+            left.map_or((Pixels::ZERO, Pixels::ZERO), |left| (left, right))
+        };
+        let (_, left_right) = span(true);
+        let (right_left, right_right) = span(false);
         let mut left_runs = Vec::new();
         let mut right_runs = Vec::new();
         for run in &self.runs {
@@ -370,7 +386,7 @@ impl LineLayout {
                     glyphs: right
                         .into_iter()
                         .map(|g| ShapedGlyph {
-                            position: point(g.position.x - x_offset, g.position.y),
+                            position: point(g.position.x - right_left, g.position.y),
                             index: g.index - byte_index,
                             ..g
                         })
@@ -387,8 +403,8 @@ impl LineLayout {
             len,
         };
         (
-            half(left_runs, x_offset, byte_index),
-            half(right_runs, self.width - x_offset, self.len - byte_index),
+            half(left_runs, left_right, byte_index),
+            half(right_runs, right_right - right_left, self.len - byte_index),
         )
     }
 
@@ -629,25 +645,29 @@ impl WrappedLineLayout {
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
         let mut line_start_ix = 0;
+        // dbdelve patch: a row is measured from its left edge, where its first
+        // glyph sits. Upstream took the caret before the row's first byte,
+        // which is the right edge when the row opens with right-to-left text.
+        let mut line_start_x = Pixels::ZERO;
         let mut line_end_indices = self
             .wrap_boundaries
             .iter()
             .map(|wrap_boundary| {
                 let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
                 let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                glyph.index
+                (glyph.index, glyph.position.x)
             })
-            .chain([self.len()])
+            .chain([(self.len(), self.unwrapped_layout.width)])
             .enumerate();
-        for (ix, line_end_ix) in line_end_indices {
+        for (ix, (line_end_ix, line_end_x)) in line_end_indices {
             let line_y = ix as f32 * line_height;
             if index < line_start_ix {
                 break;
             } else if index > line_end_ix {
                 line_start_ix = line_end_ix;
+                line_start_x = line_end_x;
                 continue;
             } else {
-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
                 let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
                 return Some(point(x, line_y));
             }
