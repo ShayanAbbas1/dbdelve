@@ -353,7 +353,7 @@ impl Connection {
         }
 
         let connection = self.connection.lock().map_err(|_| {
-            plain_error("The connection is unavailable after an earlier internal failure.")
+            plain_error("The connection is unavailable after an earlier internal failure.".into())
         })?;
         apply_graph_uniqueness(
             &connection,
