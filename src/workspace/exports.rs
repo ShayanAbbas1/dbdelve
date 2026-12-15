@@ -1196,7 +1196,8 @@ fn file_writer<W: io::Write>(
         .unwrap_or(Path::new("."));
     Ok(format
         .writer(out, engine, target, columns, true)?
-        .spooling_in(directory))
+        .spooling_in(directory)
+        .refusing_nul())
 }
 
 /// `target`, for a file of `INSERT`s into a real table, told what the server
@@ -1669,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delimited_export_with_a_nul_leaves_the_previous_file_intact() {
+    fn a_nul_is_refused_by_a_delimited_file_and_kept_by_the_clipboard() {
         let directory = scratch("delimited-nul");
         let result = QueryResult {
             columns: vec![Column {
@@ -1694,6 +1695,11 @@ mod tests {
             assert!(error.notice(&path).contains("Choose JSON or INSERTs"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
             assert!(staged(&directory).is_empty());
+
+            let copied = format
+                .render(Engine::Sqlite, &InsertTarget::default(), &result)
+                .unwrap();
+            assert!(copied.contains("a\0bc"));
         }
         _ = std::fs::remove_dir_all(&directory);
     }

@@ -386,6 +386,7 @@ pub struct Writer<W: Write> {
     out: W,
     shape: Shape,
     written: usize,
+    refuse_nul: bool,
 }
 
 enum Shape {
@@ -697,6 +698,14 @@ impl<W: Write> Writer<W> {
         self
     }
 
+    /// A TSV or CSV file refuses a value holding a NUL, which Import Rows
+    /// reads as an encoding error even quoted. The clipboard takes it: what
+    /// it is pasted into reads it as it is.
+    pub fn refusing_nul(mut self) -> Self {
+        self.refuse_nul = true;
+        self
+    }
+
     fn with_shape(mut out: W, shape: Shape, columns: &[Column]) -> io::Result<Self> {
         if let Shape::Delimited(delimiter, true) = shape {
             for (index, column) in columns.iter().enumerate() {
@@ -711,6 +720,7 @@ impl<W: Write> Writer<W> {
             out,
             shape,
             written: 0,
+            refuse_nul: false,
         })
     }
 
@@ -740,6 +750,12 @@ impl<W: Write> Writer<W> {
                             // quoting rule would otherwise leave it bare.
                             None => {}
                             Some("") => out.write_all(b"\"\"")?,
+                            Some(value) if self.refuse_nul && value.contains('\0') => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "CSV and TSV cannot round-trip a NUL character. Choose JSON or INSERTs to preserve the value.",
+                                ));
+                            }
                             Some(value) => write_field(out, *delimiter, value)?,
                         }
                     }
@@ -965,13 +981,6 @@ fn write_char(out: &mut impl Write, value: char) -> io::Result<()> {
 
 /// [`csv_field`], written out rather than built.
 fn write_field(out: &mut impl Write, delimiter: char, value: &str) -> io::Result<()> {
-    // Import Rows treats NUL as an encoding error, even in a quoted field.
-    if value.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "CSV and TSV cannot round-trip a NUL character. Choose JSON or INSERTs to preserve the value.",
-        ));
-    }
     if !value.contains(['"', delimiter, '\n', '\r']) {
         return out.write_all(value.as_bytes());
     }
