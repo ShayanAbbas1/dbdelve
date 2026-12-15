@@ -18911,7 +18911,11 @@ fn an_agent_walks_a_catalog_through_the_shim(cx: &mut TestAppContext) {
         );
         assert!(!failed, "{tables}");
         assert!(
-            tables.starts_with("status: executed\ntruncated: none\ntables: "),
+            tables.starts_with(
+                "status: executed\ntruncated: none\n\
+                 note: rows is null where the server keeps no estimate, which does not mean empty.\n\
+                 tables: "
+            ),
             "{tables}"
         );
         assert!(

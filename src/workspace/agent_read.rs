@@ -1928,12 +1928,29 @@ fn tables_text(
     let mut tables = table_of_names(&heads, rows);
     tables.label = "tables";
     let held: Vec<&Routine> = routines.unwrap_or_default().iter().collect();
-    let unread = "The schema's routines could not be read.";
-    let note = match (note, routines) {
-        (note, Some(_)) => note.map(str::to_string),
-        (Some(note), None) => Some(format!("{note} {unread}")),
-        (None, None) => Some(unread.to_string()),
-    };
+    // A null estimate is not an empty table: Postgres has none until a table
+    // is first analyzed, and a view never has one.
+    let unestimated = schema.relations.iter().any(|relation| {
+        relation.rows.is_none()
+            && matches!(
+                relation.kind,
+                RelationKind::Table | RelationKind::PartitionedTable
+            )
+    });
+    let note = [
+        note,
+        unestimated.then_some(
+            "rows is null where the server keeps no estimate, which does not mean empty.",
+        ),
+        routines
+            .is_none()
+            .then_some("The schema's routines could not be read."),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let note = (!note.is_empty()).then_some(note);
     let (text, kept) = result::text_kept(&[tables, signatures(&held)], 0, note.as_deref());
     Some((text, kept[0]))
 }
@@ -2485,6 +2502,7 @@ mod tests {
         assert_eq!(
             text,
             "truncated: none\n\
+             note: rows is null where the server keeps no estimate, which does not mean empty.\n\
              tables: [\"name\",\"kind\",\"partition_of\",\"rows\",\"bytes\"]\n\
              [\"orders\",\"table\",null,\"42\",null]\n\
              [\"orders_2024\",\"table\",\"orders\",null,null]\n\
@@ -2500,7 +2518,7 @@ mod tests {
         );
         let (text, _) = tables_text(&catalog, "public", None, None).unwrap();
         assert!(
-            text.contains("note: The schema's routines could not be read."),
+            text.contains(" The schema's routines could not be read.\n"),
             "{text}"
         );
     }
