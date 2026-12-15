@@ -235,10 +235,10 @@ impl LineLayout {
     }
 
     /// dbdelve patch: the line's clusters in visual order. A cluster is right
-    /// to left when its run's byte indices fall from it to its neighbour.
-    /// Each platform hands a run over in one direction (on Linux cosmic-text
-    /// can join a font's runs across a direction change, which this reads as
-    /// best it can), and a run of one cluster reads as left to right.
+    /// to left when the cluster after it in the text sits on its left, or the
+    /// one before it sits on its right. Runs can't tell: on Linux cosmic-text
+    /// joins a font's glyphs into one run across a direction change. A cluster
+    /// with neither neighbour beside it reads as left to right.
     fn bidi_clusters(&self) -> Vec<BidiCluster> {
         let mut clusters: Vec<BidiCluster> = Vec::new();
         for (run_ix, run) in self.runs.iter().enumerate() {
@@ -261,19 +261,13 @@ impl LineLayout {
                 });
             }
         }
-        for ix in 0..clusters.len() {
-            let run_ix = clusters[ix].run_ix;
-            let index = clusters[ix].index;
-            let next = clusters.get(ix + 1).filter(|next| next.run_ix == run_ix);
-            let previous = ix
-                .checked_sub(1)
-                .map(|previous| &clusters[previous])
-                .filter(|previous| previous.run_ix == run_ix);
-            clusters[ix].right_to_left = match (previous, next) {
-                (_, Some(next)) => next.index < index,
-                (Some(previous), None) => previous.index > index,
-                (None, None) => false,
-            };
+        let mut text_order: Vec<usize> = (0..clusters.len()).collect();
+        text_order.sort_by_key(|&ix| clusters[ix].index);
+        for (rank, &ix) in text_order.iter().enumerate() {
+            let previous = rank.checked_sub(1).map(|rank| text_order[rank]);
+            let next = text_order.get(rank + 1).copied();
+            clusters[ix].right_to_left =
+                next.is_some_and(|next| next + 1 == ix) || previous == Some(ix + 1);
         }
         clusters
     }
@@ -644,36 +638,58 @@ impl WrappedLineLayout {
 
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if !self.unwrapped_layout.is_byte_ordered() {
+            return self.bidi_position_for_index(index, line_height);
+        }
         let mut line_start_ix = 0;
-        // dbdelve patch: a row is measured from its left edge, where its first
-        // glyph sits. Upstream took the caret before the row's first byte,
-        // which is the right edge when the row opens with right-to-left text.
-        let mut line_start_x = Pixels::ZERO;
         let mut line_end_indices = self
             .wrap_boundaries
             .iter()
             .map(|wrap_boundary| {
                 let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
                 let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                (glyph.index, glyph.position.x)
+                glyph.index
             })
-            .chain([(self.len(), self.unwrapped_layout.width)])
+            .chain([self.len()])
             .enumerate();
-        for (ix, (line_end_ix, line_end_x)) in line_end_indices {
+        for (ix, line_end_ix) in line_end_indices {
             let line_y = ix as f32 * line_height;
             if index < line_start_ix {
                 break;
             } else if index > line_end_ix {
                 line_start_ix = line_end_ix;
-                line_start_x = line_end_x;
                 continue;
             } else {
+                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
                 let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
                 return Some(point(x, line_y));
             }
         }
 
         None
+    }
+
+    /// dbdelve patch: [`Self::position_for_index`] for glyphs out of byte
+    /// order. Rows are cut along the line's visual order, so a byte's row is
+    /// found from its caret's x, not by comparing byte indices. A caret on a
+    /// cut belongs to the row that ends there.
+    fn bidi_position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if index > self.len() {
+            return None;
+        }
+        let x = self.unwrapped_layout.x_for_index(index);
+        let mut row = 0;
+        let mut row_start_x = Pixels::ZERO;
+        for wrap_boundary in &self.wrap_boundaries {
+            let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
+            let boundary_x = run.glyphs[wrap_boundary.glyph_ix].position.x;
+            if boundary_x >= x {
+                break;
+            }
+            row += 1;
+            row_start_x = boundary_x;
+        }
+        Some(point(x - row_start_x, row as f32 * line_height))
     }
 }
 
