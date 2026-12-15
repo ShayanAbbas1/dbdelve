@@ -28,7 +28,7 @@ mod conformance;
 mod duckdb;
 mod external;
 mod graph;
-use graph::assemble_schema_graph;
+use graph::{assemble_schema_graph, schema_literals};
 mod include;
 mod mongo;
 mod mssql;
@@ -39,6 +39,7 @@ mod password_command;
 pub(crate) mod plugin;
 mod postgres;
 mod properties;
+pub(crate) mod proxy;
 mod redis;
 mod rewrites;
 pub mod roles;
@@ -980,6 +981,12 @@ impl Engine {
         }
     }
 
+    /// Whether a relation's rows can be grouped into a delimiter-separated
+    /// folder tree (e.g. Redis keys separated by `:`).
+    pub fn groups_keys_as_tree(self) -> bool {
+        matches!(self.syntax(), Syntax::Redis)
+    }
+
     /// Whether a header click can ask the server for an order. A Redis reply's
     /// order is the command's own, so a view of one sorts the rows it holds.
     pub fn sorts_on_server(self) -> bool {
@@ -1136,6 +1143,57 @@ impl Engine {
 
     pub fn syntax(self) -> Syntax {
         self.spec().syntax
+    }
+
+    pub(crate) fn json_cell<'a>(self, text: &'a str, tag: Option<&str>) -> JsonCell<'a> {
+        self.json_type(tag).cell(text)
+    }
+
+    pub(crate) fn json_copy_warning(self, result: &QueryResult) -> Option<&'static str> {
+        if self != Self::MongoDb {
+            return None;
+        }
+        // Older snapshots kept the rendered text without the BSON round-trip check.
+        let ambiguous = result.ambiguous_json.unwrap_or_else(|| {
+            result.columns.iter().any(|column| {
+                matches!(
+                    column.data_type.as_deref(),
+                    Some("object" | "array" | "javascriptWithScope" | "mixed")
+                )
+            })
+        });
+        ambiguous
+            .then_some("Copy JSON may change BSON types for fields that look like Extended JSON.")
+    }
+
+    /// Only a reported type can turn cell text into JSON.
+    pub(crate) fn json_type(self, tag: Option<&str>) -> JsonType<'_> {
+        let Some(tag) = tag else {
+            return JsonType::Text;
+        };
+        if self == Self::MongoDb {
+            return JsonType::Mongo(tag);
+        }
+        // Redis also reports per-cell types, with canonical spellings.
+        if self == Self::Redis
+            && let Some(tag) = crate::redis_cmd::edit::cell_type(tag)
+        {
+            use crate::redis_cmd::edit::{DOUBLE, INTEGER, JSON};
+
+            return match tag {
+                DOUBLE | INTEGER => JsonType::Number,
+                JSON => JsonType::Raw,
+                _ => JsonType::Text,
+            };
+        }
+        let name = self.spec().unwrapped_type(tag);
+        match name.as_str() {
+            "bool" | "boolean" => JsonType::Boolean,
+            "bit" if self == Self::SqlServer => JsonType::Boolean,
+            "json" | "jsonb" => JsonType::Raw,
+            _ if self.is_numeric_type(&name) => JsonType::Number,
+            _ => JsonType::Text,
+        }
     }
 
     /// A database the server keeps for itself, listed after the user's own.
@@ -1413,10 +1471,13 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         password_command: None,
         sslmode,
         root_certificate,
+        client_certificate: None,
+        client_key: None,
         // A URL has nowhere to say it; the form is where it is set.
         statement_timeout: 0,
         // Same reason: a URL has nowhere to say it either.
         ssm: None,
+        proxy: None,
         ssh: None,
         schema: None,
         time_zone: None,
@@ -1492,6 +1553,12 @@ pub struct ServerConfig {
     /// libpq's `sslrootcert`. Replaces the platform's trust store rather than
     /// adding to it, and only consulted by the two verifying modes.
     pub root_certificate: Option<String>,
+    /// libpq's `sslcert` and `sslkey`: the PEM files of the certificate a
+    /// client presents and its unencrypted private key, both or neither. Only
+    /// where [`Target::takes_client_certificate`]; every other engine leaves
+    /// both None.
+    pub client_certificate: Option<String>,
+    pub client_key: Option<String>,
     /// How long a statement may run, in seconds, or 0 for no limit.
     ///
     /// A number here and nothing else: how it is expressed is a question each
@@ -1522,6 +1589,7 @@ pub struct ServerConfig {
     /// directly. None is the ordinary direct connection.
     pub ssh: Option<SshTunnel>,
     pub ssm: Option<SsmTunnel>,
+    pub proxy: Option<proxy::Proxy>,
     /// The schema unqualified names resolve in first, where
     /// [`Target::picks_schema`]. None leaves the server's
     /// `search_path` alone.
@@ -1571,7 +1639,18 @@ pub fn check_time_zone(zone: &str) -> Result<(), String> {
 
 impl ServerConfig {
     pub fn has_tunnel(&self) -> bool {
-        self.ssh.is_some() || self.ssm.is_some()
+        self.ssh.is_some() || self.ssm.is_some() || self.proxy.is_some()
+    }
+
+    /// What a refusal calls the way in, where [`Self::has_tunnel`].
+    pub(super) fn transport(&self) -> &'static str {
+        if self.proxy.is_some() {
+            "a proxy"
+        } else if self.ssm.is_some() {
+            "an SSM tunnel"
+        } else {
+            "an SSH tunnel"
+        }
     }
 
     pub fn endpoint(&self) -> String {
@@ -1795,6 +1874,20 @@ impl ConnectionConfig {
         match self {
             Self::External(c) => c.ssm.as_ref(),
             _ => self.server()?.ssm.as_ref(),
+        }
+    }
+
+    pub fn proxy(&self) -> Option<&proxy::Proxy> {
+        match self {
+            Self::External(external) => external.proxy.as_ref(),
+            _ => self.server()?.proxy.as_ref(),
+        }
+    }
+
+    pub fn proxy_mut(&mut self) -> Option<&mut proxy::Proxy> {
+        match self {
+            Self::External(external) => external.proxy.as_mut(),
+            _ => self.server_mut()?.proxy.as_mut(),
         }
     }
 
@@ -2110,7 +2203,8 @@ impl ConnectionConfig {
     /// what the Keychain holds, so blank there means "leave it alone" -- taken
     /// literally it would drop and reopen the connection every time a colour
     /// was saved. A password that was typed does count, since applying it is
-    /// the only reason to type one. The same goes for the key passphrase.
+    /// the only reason to type one. The same goes for the key passphrase and
+    /// the proxy's password.
     pub fn needs_reconnect(&self, edited: &Self) -> bool {
         let mut current = self.clone();
         if let Some(password) = current.password_mut()
@@ -2122,6 +2216,12 @@ impl ConnectionConfig {
             && edited.ssh().is_some_and(|ssh| ssh.passphrase.is_empty())
         {
             ssh.passphrase.clear();
+        }
+        if let Some(proxy) = current.proxy_mut()
+            && let Some(edited) = edited.proxy()
+            && edited.password.as_deref().is_none_or(str::is_empty)
+        {
+            proxy.password.clone_from(&edited.password);
         }
         current != *edited
     }
@@ -2148,6 +2248,8 @@ impl ConnectionConfig {
                 .map(|ssh| format!("ssh {}:{:?}", ssh.host, ssh.port)),
             self.ssm()
                 .map(|ssm| format!("ssm {} {:?} {:?}", ssm.target, ssm.region, ssm.profile)),
+            self.proxy()
+                .map(|proxy| format!("proxy {}:{}", proxy.host, proxy.port)),
         ];
         let place: Vec<String> = match self {
             Self::Postgres(PostgresConfig { server, service }) => vec![
@@ -2195,6 +2297,17 @@ impl ConnectionConfig {
     /// throw away every table in it.
     pub fn lives_with_its_connection(&self) -> bool {
         matches!(self, Self::DuckDb { path, .. } if duckdb::is_in_memory(path))
+    }
+
+    /// The database file the profile opens, as its driver reads what is
+    /// written: none for a server, or for DuckDB in memory.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::Sqlite { path, .. } | Self::Turso { path, .. } => Some(path),
+            // DuckDB trims what it opens; SQLite opens a name with spaces.
+            Self::DuckDb { path, .. } if !duckdb::is_in_memory(path) => Some(path.trim()),
+            _ => None,
+        }
     }
 
     /// What was being talked to, for an error or a title to name.
@@ -2359,7 +2472,7 @@ pub enum Connection {
 
 impl Connection {
     pub fn open(config: ConnectionConfig) -> Result<Self, DbError> {
-        tunnel::selected(config.ssh(), config.ssm())?;
+        tunnel::selected(config.ssh(), config.ssm(), config.proxy())?;
         match config {
             ConnectionConfig::Postgres(postgres) => postgres
                 .resolved()
@@ -3492,27 +3605,43 @@ impl Connection {
         }
     }
 
-    /// One schema's tables and foreign keys in bulk, for the ER diagram: a
-    /// few catalog statements for the whole schema rather than
+    /// The tables and foreign keys of `schemas` in bulk, for the ER diagram:
+    /// a few catalog statements for whole schemas rather than
     /// [`Connection::structure`]'s several per relation. Run it on a
     /// connection from [`Connection::apart`], so it never queues behind the
     /// profile's statements, and so a [`Connection::cancel`] on that
     /// connection stops nothing but this read.
     ///
+    /// A schema named more than once is read once, where it was first named,
+    /// and [`SchemaGraph::schemas`] is that list: read twice, its columns and
+    /// key pairs would arrive twice and no single-column key would be unique.
+    ///
     /// Asked only where [`Target::draws_diagrams`].
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let mut distinct: Vec<String> = Vec::with_capacity(schemas.len());
+        for schema in schemas {
+            if !distinct.contains(schema) {
+                distinct.push(schema.clone());
+            }
+        }
+        // Most engines would send `IN ()`, a syntax error, and a plugin would
+        // spend a pending Cancel on a read that sends nothing.
+        if distinct.is_empty() {
+            return Ok(SchemaGraph::default());
+        }
+        let schemas = distinct.as_slice();
         match self {
-            Self::Postgres(connection) => connection.schema_graph(schema),
-            Self::MySql(connection) => connection.schema_graph(schema),
-            Self::SqlServer(connection) => connection.schema_graph(schema),
-            Self::Sqlite(connection) => connection.schema_graph(schema),
-            Self::Turso(connection) => connection.schema_graph(schema),
-            Self::DuckDb(connection) => connection.schema_graph(schema),
-            Self::Snowflake(connection) => connection.schema_graph(schema),
+            Self::Postgres(connection) => connection.schema_graph(schemas),
+            Self::MySql(connection) => connection.schema_graph(schemas),
+            Self::SqlServer(connection) => connection.schema_graph(schemas),
+            Self::Sqlite(connection) => connection.schema_graph(schemas),
+            Self::Turso(connection) => connection.schema_graph(schemas),
+            Self::DuckDb(connection) => connection.schema_graph(schemas),
+            Self::Snowflake(connection) => connection.schema_graph(schemas),
             Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
                 "This engine declares no foreign keys to draw.".into(),
             )),
-            Self::External(connection) => connection.schema_graph(schema),
+            Self::External(connection) => connection.schema_graph(schemas),
         }
     }
 
@@ -4024,6 +4153,60 @@ pub fn cell_type(name: &str) -> Option<&'static str> {
 /// A cell value, already formatted by the server. `None` is SQL NULL, which is
 /// distinct from an empty string and must stay distinguishable in the grid.
 pub type Cell = Option<String>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum JsonType<'a> {
+    Text,
+    Boolean,
+    Number,
+    Raw,
+    Mongo(&'a str),
+}
+
+impl JsonType<'_> {
+    pub(crate) fn cell<'a>(self, text: &'a str) -> JsonCell<'a> {
+        match self {
+            Self::Mongo(tag) => {
+                return mongo::json_cell(text, tag).map_or(JsonCell::Text(text), JsonCell::Value);
+            }
+            Self::Boolean => {
+                if text == "1"
+                    || text.eq_ignore_ascii_case("t")
+                    || text.eq_ignore_ascii_case("true")
+                {
+                    return JsonCell::Value(true.into());
+                }
+                if text == "0"
+                    || text.eq_ignore_ascii_case("f")
+                    || text.eq_ignore_ascii_case("false")
+                {
+                    return JsonCell::Value(false.into());
+                }
+            }
+            Self::Number
+                if !text
+                    .trim_start()
+                    .starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {}
+            // Keep SQL JSON and numbers verbatim, including repeated keys and
+            // decimals beyond the range of a JSON number read through f64.
+            Self::Raw | Self::Number => {
+                if let Ok(raw) = serde_json::from_str(text) {
+                    return JsonCell::Raw(raw);
+                }
+            }
+            Self::Text => {}
+        }
+        JsonCell::Text(text)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum JsonCell<'a> {
+    Text(&'a str),
+    Raw(&'a serde_json::value::RawValue),
+    Value(serde_json::Value),
+}
 
 /// A row's cells, packed: every value's text in one buffer, and where each
 /// ends. A `Vec<Cell>` spends a 24-byte header and a heap block of its own on
@@ -4570,6 +4753,9 @@ pub struct ColumnDefinition {
     pub data_type: String,
     pub nullable: bool,
     pub default: Option<String>,
+    /// As the server stores it; `None` where there is none or the engine keeps
+    /// none, never an empty string.
+    pub comment: Option<String>,
 }
 
 /// A constraint, as the name plus the server's own rendering of it. Postgres
@@ -4642,6 +4828,11 @@ pub struct Reference {
 pub struct QueryResult {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
+    /// A document read can have a row set without inferred columns.
+    pub empty_document_rows: bool,
+    /// Whether a literal document and a typed value share the same JSON spelling.
+    /// Only a driver holding the original values can tell.
+    pub ambiguous_json: Option<bool>,
     /// Total bytes of returned cell text. Shown in the status bar so the cost
     /// of a wide or geometry-heavy result is visible rather than mysterious.
     pub bytes: usize,
@@ -4994,6 +5185,22 @@ pub fn render(cells: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String, 
 }
 
 impl QueryResult {
+    pub(crate) fn missing(&self, row: usize, col: usize) -> bool {
+        self.cell_types.get(row).and_then(|types| types.get(col)) == Some(&MISSING)
+    }
+
+    pub(crate) fn cell_type(&self, row: usize, col: usize) -> Option<&str> {
+        match self.cell_types.get(row).and_then(|types| types.get(col)) {
+            Some(tag) => Some(tag),
+            None => self.columns.get(col)?.data_type.as_deref(),
+        }
+    }
+
+    /// An empty document result has no fields from which to infer columns.
+    pub(crate) fn has_grid(&self) -> bool {
+        !self.columns.is_empty() || !self.rows.is_empty() || self.empty_document_rows
+    }
+
     /// The rows the statement returned, held or not.
     pub fn total_rows(&self) -> usize {
         self.capped_from.unwrap_or(self.rows.len())
@@ -5737,6 +5944,9 @@ pub(super) fn assemble_structure(
                 value => return Err(unexpected_catalog_value("nullability", value)),
             },
             default: (!default.is_empty()).then(|| default.to_string()),
+            // Optional, so an engine whose catalog keeps no comment need not
+            // invent the column.
+            comment: optional_cell(&columns, row, "column_comment").map(str::to_string),
         });
     }
 
@@ -5974,19 +6184,52 @@ pub(super) fn assemble_databases(result: &QueryResult) -> Result<Databases, DbEr
     Ok(databases)
 }
 
+/// A result with columns named `names`, for a catalog read assembled from
+/// several answers rather than taken from one statement.
+pub(super) fn named<S: AsRef<str>>(
+    names: &[&str],
+    rows: impl IntoIterator<Item = Vec<Option<S>>>,
+) -> Result<QueryResult, DbError> {
+    Ok(QueryResult {
+        columns: names
+            .iter()
+            .map(|name| Column {
+                name: (*name).to_owned(),
+                ..Column::default()
+            })
+            .collect(),
+        rows: rows.into_iter().map(Row::new).collect::<Result<_, _>>()?,
+        ..QueryResult::default()
+    })
+}
+
 pub(super) fn required_cell<'a>(
     result: &'a QueryResult,
     row: &'a Row,
     column_name: &str,
 ) -> Result<&'a str, DbError> {
+    nullable_cell(result, row, column_name)?
+        .ok_or_else(|| plain_error(format!("Catalog query returned no {column_name}.")))
+}
+
+/// [`required_cell`] where a NULL is an answer, `None`, and only a column the
+/// query did not select or a row too short to hold it is an error.
+pub(super) fn nullable_cell<'a>(
+    result: &'a QueryResult,
+    row: &'a Row,
+    column_name: &str,
+) -> Result<Option<&'a str>, DbError> {
     let index = result
         .columns
         .iter()
         .position(|column| column.name == column_name)
         .ok_or_else(|| plain_error(format!("Catalog query omitted column {column_name}.")))?;
-
-    row.get(index)
-        .ok_or_else(|| plain_error(format!("Catalog query returned no {column_name}.")))
+    if index >= row.len() {
+        return Err(plain_error(format!(
+            "Catalog query returned no {column_name}."
+        )));
+    }
+    Ok(row.get(index))
 }
 
 /// A catalog column an engine may have nothing to say about. A missing column
@@ -6005,14 +6248,18 @@ pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
     plain_error(format!("Catalog query returned unknown {label} {value}."))
 }
 
-pub(super) fn non_utf8_error(columns: &[Column], index: usize) -> DbError {
+/// `row` counts from 1 in the order the rows arrived, kept or not: a table's
+/// value is found again with the same statement, which a rowid would not be
+/// for a view or a join.
+pub(super) fn non_utf8_error(columns: &[Column], index: usize, row: usize) -> DbError {
     let column = columns
         .get(index)
         .map(|column| format!("column {}", column.name))
         .unwrap_or_else(|| format!("column {index}"));
 
     plain_error(format!(
-        "A value in {column} is not valid UTF-8 text and cannot be displayed."
+        "The value in {column}, row {row} of the rows this statement returned, is not \
+         valid UTF-8 text and cannot be displayed."
     ))
 }
 
@@ -6392,12 +6639,11 @@ pub(super) mod at_once {
 /// The lock cannot reach a spawn inside a dependency, so it narrows the race
 /// rather than closing it: the defence is that a plugin's death is read from
 /// its exit, not from its stdout closing (`external::host`).
+///
+/// The lock itself is `ssm_tunnel::spawn`'s, so the SSM watchdog's spawns and
+/// DBDelve's take turns under one lock rather than racing under two.
 pub(crate) fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-    static SPAWNING: Mutex<()> = Mutex::new(());
-    let _alone = SPAWNING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    command.spawn()
+    ssm_tunnel::spawn(command)
 }
 
 /// What an agent's connection to a file database does while the user's own
@@ -6472,6 +6718,7 @@ pub(crate) fn every_shape() -> Vec<ConnectionConfig> {
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
         }),
     ]
 }
@@ -7306,6 +7553,7 @@ mod tests {
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
         });
         let found = config.identifying_text();
         for string in [
@@ -7802,6 +8050,43 @@ mod tests {
             path: "/tmp/dbdelve.db".into(),
             statement_timeout: 0
         }));
+    }
+
+    #[test]
+    fn a_proxy_retargets_but_its_blank_password_does_not_reconnect() {
+        let proxied = |password: Option<&str>| {
+            ConnectionConfig::postgres(ServerConfig {
+                host: "db.example.test".into(),
+                proxy: Some(proxy::Proxy {
+                    host: "proxy.example.test".into(),
+                    port: 1080,
+                    user: "ada".into(),
+                    password: password.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let stored = proxied(Some("secret"));
+        assert!(!stored.needs_reconnect(&proxied(None)));
+        assert!(!stored.needs_reconnect(&proxied(Some(""))));
+        assert!(stored.needs_reconnect(&proxied(Some("typed"))));
+        assert!(!stored.retargets(&proxied(Some("typed"))));
+        let mut other_login = stored.clone();
+        other_login.proxy_mut().unwrap().user = "grace".into();
+        assert!(!stored.retargets(&other_login));
+        let mut other_kind = stored.clone();
+        other_kind.proxy_mut().unwrap().kind = proxy::ProxyKind::HttpConnect;
+        assert!(!stored.retargets(&other_kind));
+        let mut elsewhere = stored.clone();
+        elsewhere.proxy_mut().unwrap().port = 3128;
+        assert!(stored.retargets(&elsewhere));
+        assert!(
+            proxied(None).retargets(&ConnectionConfig::postgres(ServerConfig {
+                host: "db.example.test".into(),
+                ..ServerConfig::default()
+            }))
+        );
     }
 
     #[test]
@@ -8991,12 +9276,24 @@ mod tests {
     }
 
     #[test]
-    fn structure_reads_nullability_and_treats_a_blank_default_as_absent() {
+    fn structure_reads_nullability_and_treats_a_blank_default_or_comment_as_absent() {
         let columns = result(
-            &["column_name", "data_type", "nullable", "column_default"],
             &[
-                &[Some("id"), Some("bigint"), Some("no"), Some("nextval('s')")],
-                &[Some("label"), Some("text"), Some("yes"), Some("")],
+                "column_name",
+                "data_type",
+                "nullable",
+                "column_default",
+                "column_comment",
+            ],
+            &[
+                &[
+                    Some("id"),
+                    Some("bigint"),
+                    Some("no"),
+                    Some("nextval('s')"),
+                    Some("Surrogate key"),
+                ],
+                &[Some("label"), Some("text"), Some("yes"), Some(""), Some("")],
             ],
         );
         let indexes = result(
@@ -9039,12 +9336,14 @@ mod tests {
                     data_type: "bigint".into(),
                     nullable: false,
                     default: Some("nextval('s')".into()),
+                    comment: Some("Surrogate key".into()),
                 },
                 ColumnDefinition {
                     name: "label".into(),
                     data_type: "text".into(),
                     nullable: true,
                     default: None,
+                    comment: None,
                 },
             ]
         );
@@ -9123,6 +9422,7 @@ mod tests {
                     data_type: "int".into(),
                     nullable: false,
                     default: None,
+                    comment: None,
                 })
                 .to_vec(),
             indexes: Vec::new(),
@@ -9476,6 +9776,7 @@ mod tests {
                 data_type: data_type.into(),
                 nullable,
                 default: default.map(str::to_string),
+                comment: None,
             };
         let named = |name: &str, definition: &str| NamedDefinition {
             name: name.into(),

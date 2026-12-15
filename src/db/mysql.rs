@@ -297,13 +297,14 @@ fn schema_relations_query(engine: Engine, version: (u16, u16, u16), schema: &str
 fn structure_columns_query(
     engine: Engine,
     version: (u16, u16, u16),
+    has_generation: bool,
     schema: &str,
     relation: &str,
 ) -> String {
     if uses_show_metadata(engine, version) {
         show_columns_sql(schema, relation)
     } else {
-        structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation)
+        structure_sql(&structure_columns_sql(has_generation), schema, relation)
     }
 }
 
@@ -374,7 +375,10 @@ fn sequences_sql(engine: Engine, names: Option<&[String]>) -> String {
 }
 
 // The four structure queries name one relation, so they carry `{schema}` and
-// `{relation}` placeholders substituted by `structure_sql`.
+// `{relation}` placeholders substituted by `structure_sql`. `{generated}` is
+// filled by `structure_columns_sql`: `GENERATION_EXPRESSION` arrived in MySQL
+// 5.7.6 and MariaDB 10.2.5, and naming it on an older server fails the whole
+// tab.
 const STRUCTURE_COLUMNS_SQL: &str = "
 SELECT COLUMN_NAME AS column_name,
        COLUMN_TYPE AS data_type,
@@ -384,10 +388,10 @@ SELECT COLUMN_NAME AS column_name,
        -- provide one.
        CASE
            WHEN EXTRA LIKE '%auto_increment%' THEN 'AUTO_INCREMENT'
-           WHEN COALESCE(GENERATION_EXPRESSION, '') <> ''
-               THEN CONCAT('GENERATED ALWAYS AS (', GENERATION_EXPRESSION, ')')
+           {generated}
            ELSE COALESCE(COLUMN_DEFAULT, '')
-       END AS column_default
+       END AS column_default,
+       COALESCE(COLUMN_COMMENT, '') AS column_comment
 FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = {schema}
   AND TABLE_NAME = {relation}
@@ -417,19 +421,20 @@ WHERE TABLE_SCHEMA = {schema}
 ORDER BY INDEX_NAME, SEQ_IN_INDEX
 ";
 
-// Asks the table the index query reads, not the catalog's description of it:
-// servers that emulate `information_schema` disagree on how they report
+// Each asks the table a structure query reads, not the catalog's description
+// of it: servers that emulate `information_schema` disagree on how they report
 // either. An empty result still describes its columns.
 const STATISTICS_COLUMNS_SQL: &str = "SELECT * FROM information_schema.STATISTICS LIMIT 0";
+const COLUMNS_COLUMNS_SQL: &str = "SELECT * FROM information_schema.COLUMNS LIMIT 0";
 
 /// `None` when the probe failed, which says nothing about the column.
-fn expression_probe(described: Result<QueryResult, DbError>) -> Option<bool> {
+fn column_probe(described: Result<QueryResult, DbError>, name: &str) -> Option<bool> {
     let described = described.ok()?;
     Some(
         described
             .columns
             .iter()
-            .any(|column| column.name.eq_ignore_ascii_case("EXPRESSION")),
+            .any(|column| column.name.eq_ignore_ascii_case(name)),
     )
 }
 
@@ -445,6 +450,19 @@ fn cached_probe(cell: &OnceLock<bool>, probe: impl FnOnce() -> Option<bool>) -> 
         let _ = cell.set(known);
     }
     probed.unwrap_or(false)
+}
+
+/// A server without the column has no generated columns to describe.
+fn structure_columns_sql(has_generation: bool) -> String {
+    STRUCTURE_COLUMNS_SQL.replace(
+        "{generated}",
+        if has_generation {
+            "WHEN COALESCE(GENERATION_EXPRESSION, '') <> ''
+               THEN CONCAT('GENERATED ALWAYS AS (', GENERATION_EXPRESSION, ')')"
+        } else {
+            ""
+        },
+    )
 }
 
 fn structure_indexes_sql(has_expression: bool) -> String {
@@ -543,7 +561,8 @@ const CONSTRAINT_COLUMNS_SQL: &str = "COALESCE((
 // The ER diagram's three reads, each over a whole database. A table with no
 // columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
-SELECT base_table.TABLE_NAME AS table_name,
+SELECT base_table.TABLE_SCHEMA AS table_schema,
+       base_table.TABLE_NAME AS table_name,
        column_entry.COLUMN_NAME AS column_name,
        column_entry.COLUMN_TYPE AS data_type,
        CASE column_entry.IS_NULLABLE WHEN 'YES' THEN 'yes' ELSE 'no' END AS nullable
@@ -553,14 +572,15 @@ LEFT JOIN information_schema.COLUMNS AS column_entry
     AND column_entry.TABLE_NAME = base_table.TABLE_NAME
 WHERE base_table.TABLE_SCHEMA = {schema}
   AND base_table.TABLE_TYPE IN {stored}
-ORDER BY base_table.TABLE_NAME, column_entry.ORDINAL_POSITION
+ORDER BY base_table.TABLE_SCHEMA, base_table.TABLE_NAME, column_entry.ORDINAL_POSITION
 ";
 
 // A functional part (no `COLUMN_NAME`) leaves the columns not unique in
 // themselves. A prefix part (`SUB_PART`) does not: equal values have equal
 // prefixes, so the full columns are unique too.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
-SELECT statistic.TABLE_NAME AS table_name,
+SELECT statistic.TABLE_SCHEMA AS table_schema,
+       statistic.TABLE_NAME AS table_name,
        statistic.INDEX_NAME AS constraint_name,
        statistic.COLUMN_NAME AS column_name,
        CASE WHEN statistic.INDEX_NAME = 'PRIMARY' THEN 'primary' ELSE 'unique' END AS key_kind
@@ -575,11 +595,12 @@ WHERE statistic.TABLE_SCHEMA = {schema}
         AND part.INDEX_NAME = statistic.INDEX_NAME
         AND part.COLUMN_NAME IS NULL
   )
-ORDER BY statistic.TABLE_NAME, statistic.INDEX_NAME, statistic.SEQ_IN_INDEX
+ORDER BY statistic.TABLE_SCHEMA, statistic.TABLE_NAME, statistic.INDEX_NAME, statistic.SEQ_IN_INDEX
 ";
 
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
-SELECT TABLE_NAME AS table_name,
+SELECT TABLE_SCHEMA AS table_schema,
+       TABLE_NAME AS table_name,
        CONSTRAINT_NAME AS constraint_name,
        COLUMN_NAME AS column_name,
        REFERENCED_TABLE_SCHEMA AS referenced_schema,
@@ -588,7 +609,7 @@ SELECT TABLE_NAME AS table_name,
 FROM information_schema.KEY_COLUMN_USAGE
 WHERE TABLE_SCHEMA = {schema}
   AND REFERENCED_TABLE_NAME IS NOT NULL
-ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
+ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
 ";
 
 /// The storage engine of a table whose engine cannot roll back: no row when
@@ -790,6 +811,9 @@ fn assemble_show_columns(result: &QueryResult) -> Result<Vec<ColumnDefinition>, 
             data_type: data_type.to_string(),
             nullable,
             default,
+            comment: cell_ci(result, row, "Comment")
+                .filter(|comment| !comment.is_empty())
+                .map(str::to_string),
         });
     }
     Ok(columns)
@@ -1391,6 +1415,9 @@ pub struct Connection {
     /// asked once per session: Structure would otherwise pay a round trip for
     /// it on every open.
     statistics_expression: Arc<OnceLock<bool>>,
+    /// Whether `information_schema.COLUMNS` has a `GENERATION_EXPRESSION`
+    /// column, asked once per session as the one above is.
+    columns_generation: Arc<OnceLock<bool>>,
     /// The statements the profile's gated startup script came to, replayed by
     /// [`Self::alongside`] and [`Self::on_database`] on every session opened
     /// for the user. Empty until [`Self::with_startup`] sets it.
@@ -1468,6 +1495,7 @@ impl Connection {
                 side: Arc::default(),
                 graph: GraphCancel::default(),
                 statistics_expression: Arc::default(),
+                columns_generation: Arc::default(),
                 startup: Arc::default(),
                 held: Arc::default(),
             })
@@ -1544,6 +1572,7 @@ impl Connection {
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
             sizes_cancel: Arc::default(),
+            columns_generation: Arc::default(),
             ..self.clone()
         })
     }
@@ -1574,6 +1603,7 @@ impl Connection {
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
             sizes_cancel: Arc::default(),
+            columns_generation: Arc::default(),
             ..self.clone()
         })
     }
@@ -2074,7 +2104,7 @@ impl Connection {
                     }
                     for (index, column) in described.iter().enumerate() {
                         let value = row.as_ref(index).unwrap_or(&Value::NULL);
-                        let cell = render(value, column.binary, &columns, index)?;
+                        let cell = render(value, column.binary, &columns, index, returned)?;
                         builder.push(cell.as_deref());
                     }
                     let cells = builder.finish()?;
@@ -2553,6 +2583,7 @@ impl Connection {
             side: Arc::default(),
             graph: GraphCancel::default(),
             statistics_expression: Arc::default(),
+            columns_generation: Arc::default(),
             // Reads of DBDelve's own, never a statement of the user's.
             startup: Arc::default(),
             held: self.held.clone(),
@@ -2587,7 +2618,16 @@ impl Connection {
 
     fn statistics_has_expression(&self) -> bool {
         cached_probe(&self.statistics_expression, || {
-            expression_probe(self.internal_query(STATISTICS_COLUMNS_SQL))
+            column_probe(self.internal_query(STATISTICS_COLUMNS_SQL), "EXPRESSION")
+        })
+    }
+
+    fn columns_have_generation(&self) -> bool {
+        cached_probe(&self.columns_generation, || {
+            column_probe(
+                self.internal_query(COLUMNS_COLUMNS_SQL),
+                "GENERATION_EXPRESSION",
+            )
         })
     }
 
@@ -2610,8 +2650,13 @@ impl Connection {
         relation: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<Structure, DbError> {
-        let columns_sql =
-            structure_columns_query(self.engine, self.server_version, schema, relation);
+        let columns_sql = structure_columns_query(
+            self.engine,
+            self.server_version,
+            self.columns_have_generation(),
+            schema,
+            relation,
+        );
         let columns_result = self.internal_query_cancellable(&columns_sql, cancel)?;
         if uses_show_metadata(self.engine, self.server_version) {
             let indexes_sql =
@@ -2670,28 +2715,32 @@ impl Connection {
     /// A Cancel stops it before any of its statements as well as during one:
     /// a `KILL QUERY` that reaches the session while it is idle between them
     /// stops nothing, and would let the rest run.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
-        self.schema_graph_with(schema, None)
-    }
-
-    fn schema_graph_with(
-        &self,
-        schema: &str,
-        cancel: Option<&CancelToken>,
-    ) -> Result<SchemaGraph, DbError> {
+    ///
+    /// The three are read once per schema and their rows put together:
+    /// MariaDB's `information_schema` opens one database's tables only for
+    /// `TABLE_SCHEMA = 'name'`, and every database on the server for an `IN`
+    /// of two.
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
-            let query = |template| {
-                let check = || held() && cancel.is_none_or(|c| !c.is_asked());
-                let held = Fetch {
-                    held: Some(&check),
-                    ..Fetch::default()
-                };
-                self.run(&graph_sql(template, schema), false, held, false)
-            };
-            let columns = query(GRAPH_COLUMNS_SQL)?;
-            let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
-            let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            let mut read: [QueryResult; 3] = Default::default();
+            for schema in schemas {
+                let templates = [
+                    GRAPH_COLUMNS_SQL,
+                    GRAPH_UNIQUE_KEYS_SQL,
+                    GRAPH_FOREIGN_KEYS_SQL,
+                ];
+                for (all, template) in read.iter_mut().zip(templates) {
+                    let held = Fetch {
+                        held: Some(held),
+                        ..Fetch::default()
+                    };
+                    let more = self.run(&graph_sql(template, schema), false, held, false)?;
+                    all.columns = more.columns;
+                    all.rows.extend(more.rows);
+                }
+            }
+            let [columns, unique_keys, foreign_keys] = &read;
+            assemble_schema_graph(schemas, columns, unique_keys, foreign_keys)
         })
     }
 
@@ -2850,6 +2899,7 @@ fn render<'a>(
     binary: bool,
     columns: &[Column],
     index: usize,
+    row: usize,
 ) -> Result<Option<Cow<'a, str>>, DbError> {
     Ok(match value {
         Value::NULL => None,
@@ -2862,7 +2912,7 @@ fn render<'a>(
             // stored can return bytes that are not text at all. Postgres raises
             // the same error for the same reason, naming the column.
             std::str::from_utf8(bytes)
-                .map_err(|_| non_utf8_error(columns, index))?
+                .map_err(|_| non_utf8_error(columns, index, row))?
                 .into(),
         ),
         // Unreachable through the text protocol, which sends everything as
@@ -3209,10 +3259,10 @@ fn ssl_options(server: &ServerConfig) -> Option<SslOpts> {
 /// ever check the name against the loopback address (AGENTS.md, hard rule 6).
 fn unverifiable_through_a_tunnel(server: &ServerConfig, engine: Engine) -> DbError {
     plain_error(format!(
-        "sslmode=verify-full cannot be honoured through an {} tunnel on {}: \
+        "sslmode=verify-full cannot be honoured through {} on {}: \
          the driver checks the certificate against the address it dials, which is \
-         the tunnel's loopback address rather than {}.",
-        if server.ssm.is_some() { "SSM" } else { "SSH" },
+         the forward's loopback address rather than {}.",
+        server.transport(),
         engine.label(),
         server.host
     ))
@@ -3715,6 +3765,51 @@ mod tests {
 
         let sizes = connection.sizes_of(std::slice::from_ref(&own)).unwrap();
         assert_eq!(sizes.keys().collect::<Vec<_>>(), [&own]);
+    }
+
+    /// `information_schema.COLUMNS` has no `GENERATION_EXPRESSION` before
+    /// 5.7.6, and naming it failed the whole Structure tab.
+    #[test]
+    #[ignore = "requires a MySQL before 5.7.6 configured through dbdelve_MYSQL56_URL"]
+    fn live_a_server_before_5_7_opens_structure() {
+        let Ok(url) = std::env::var("dbdelve_MYSQL56_URL") else {
+            eprintln!("skipped: dbdelve_MYSQL56_URL is not set");
+            return;
+        };
+        let config = config_from_url(&url).expect("dbdelve_MYSQL56_URL should parse");
+        let own = config.database.clone();
+        let connection = Connection::open(
+            &ServerConfig {
+                sslmode: SslMode::Disable,
+                ..config
+            },
+            Engine::MySql,
+        )
+        .expect("connection should open");
+        connection
+            .internal_query(
+                "CREATE TABLE IF NOT EXISTS structure_before_57 \
+                 (id INT PRIMARY KEY AUTO_INCREMENT, label VARCHAR(8) DEFAULT 'x')",
+            )
+            .unwrap();
+
+        let structure = connection.structure(&own, "structure_before_57");
+        connection
+            .internal_query("DROP TABLE structure_before_57")
+            .unwrap();
+        let defaults: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.default))
+            .collect();
+        assert_eq!(
+            defaults,
+            [
+                ("id".into(), Some("AUTO_INCREMENT".into())),
+                ("label".into(), Some("x".into())),
+            ]
+        );
     }
 
     #[test]
@@ -5025,6 +5120,28 @@ ORDER BY 1, 2
     }
 
     #[test]
+    fn a_proxy_does_not_weaken_mysql_hostname_verification() {
+        let server = ServerConfig {
+            host: "db.example.test".into(),
+            sslmode: SslMode::VerifyFull,
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let error = Connection::open(&server, Engine::MySql).err().unwrap();
+        assert!(
+            error
+                .message
+                .starts_with("sslmode=verify-full cannot be honoured through a proxy on MySQL"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
     fn the_cancel_connection_is_bounded_and_carries_no_init_statement() {
         // The bug this guards: a cancel that reuses the query connection's
         // options has no read/write timeout and runs an init statement it has
@@ -5102,6 +5219,15 @@ ORDER BY 1, 2
         assert!(!with.contains("/*!") && !without.contains("/*!"));
     }
 
+    #[test]
+    fn column_sql_reads_the_generation_expression_only_when_the_server_has_it() {
+        let with = structure_columns_sql(true);
+        let without = structure_columns_sql(false);
+        assert!(with.contains("GENERATION_EXPRESSION"));
+        assert!(!without.contains("GENERATION_EXPRESSION"));
+        assert!(!with.contains("{generated}") && !without.contains("{generated}"));
+    }
+
     fn described(names: &[&str]) -> Result<QueryResult, DbError> {
         Ok(QueryResult {
             columns: names
@@ -5116,23 +5242,26 @@ ORDER BY 1, 2
     }
 
     #[test]
-    fn expression_probe_finds_the_column_in_any_case() {
+    fn column_probe_finds_the_column_in_any_case() {
         for name in ["EXPRESSION", "expression", "Expression"] {
             assert_eq!(
-                expression_probe(described(&["TABLE_NAME", name])),
+                column_probe(described(&["TABLE_NAME", name]), "EXPRESSION"),
                 Some(true)
             );
         }
         assert_eq!(
-            expression_probe(described(&["TABLE_NAME", "COLUMN_NAME"])),
+            column_probe(described(&["TABLE_NAME", "COLUMN_NAME"]), "EXPRESSION"),
             Some(false)
         );
-        assert_eq!(expression_probe(described(&[])), Some(false));
+        assert_eq!(column_probe(described(&[]), "EXPRESSION"), Some(false));
     }
 
     #[test]
     fn a_failed_probe_is_unknown() {
-        assert_eq!(expression_probe(Err(plain_error("down".into()))), None);
+        assert_eq!(
+            column_probe(Err(plain_error("down".into())), "EXPRESSION"),
+            None
+        );
     }
 
     #[test]
@@ -5216,7 +5345,7 @@ ORDER BY 1, 2
             assert_eq!(catalog, "SHOW FULL TABLES FROM `shop`");
             assert!(!catalog.contains("information_schema"));
 
-            let columns = structure_columns_query(engine, version, "shop", "orders");
+            let columns = structure_columns_query(engine, version, false, "shop", "orders");
             assert_eq!(columns, "SHOW FULL COLUMNS FROM `shop`.`orders`");
 
             let indexes = structure_indexes_query(engine, version, false, "shop", "orders");
@@ -5237,7 +5366,7 @@ ORDER BY 1, 2
                 "{engine:?} {version:?}"
             );
             assert!(
-                structure_columns_query(engine, version, "shop", "orders")
+                structure_columns_query(engine, version, false, "shop", "orders")
                     .contains("information_schema.COLUMNS"),
                 "{engine:?} {version:?}"
             );
@@ -5887,7 +6016,7 @@ ORDER BY 1, 2
                 .expect("a session should open");
             other.cancel().expect("the cancel should be asked");
             first
-                .schema_graph("dbdelve_dev")
+                .schema_graph(&["dbdelve_dev".into()])
                 .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
         }
     }
@@ -6195,7 +6324,7 @@ ORDER BY 1, 2
         use crate::db::graph::seed;
 
         let graph = live_profile(engine)
-            .schema_graph("dbdelve_dev")
+            .schema_graph(&["dbdelve_dev".into()])
             .expect("the graph should read");
 
         assert!(
@@ -6212,9 +6341,13 @@ ORDER BY 1, 2
         );
 
         let archive = live_profile(engine)
-            .schema_graph("dbdelve_archive")
+            .schema_graph(&["dbdelve_archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "dbdelve_dev");
+        let both = live_profile(engine)
+            .schema_graph(&["dbdelve_dev".into(), "dbdelve_archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "dbdelve_dev", "dbdelve_archive");
     }
 
     fn live_a_unique_index_on_a_prefix_makes_its_column_unique(engine: Engine) {
@@ -6227,7 +6360,7 @@ ORDER BY 1, 2
                 Fetch::default(),
             )
             .expect("the fixture table should be created");
-        let graph = connection.schema_graph("dbdelve_dev");
+        let graph = connection.schema_graph(&["dbdelve_dev".into()]);
         connection
             .query("DROP TABLE dbdelve_test_prefix", Fetch::default())
             .expect("the fixture table should be cleaned up");
@@ -6276,11 +6409,11 @@ ORDER BY 1, 2
             .expect("a side connection should open");
         side.cancel().expect("the KILL QUERY should send");
         let error = side
-            .schema_graph("dbdelve_dev")
+            .schema_graph(&["dbdelve_dev".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
         assert!(
-            side.schema_graph("dbdelve_dev").is_ok(),
+            side.schema_graph(&["dbdelve_dev".into()]).is_ok(),
             "kept for one read"
         );
     }
@@ -6667,6 +6800,7 @@ ORDER BY 1, 2
                 // supplies this one, and saying otherwise would tell the user they
                 // have to.
                 default: Some("AUTO_INCREMENT".into()),
+                comment: None,
             })
         );
         assert!(
@@ -6885,6 +7019,35 @@ ORDER BY 1, 2
             .expect("structure should load");
 
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none(engine: Engine) {
+        let connection = live(engine);
+        for statement in [
+            "DROP TABLE IF EXISTS dbdelve_test_comments",
+            "CREATE TABLE dbdelve_test_comments (id bigint COMMENT 'The row''s key', note text)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture table should be created");
+        }
+        let structure = connection.structure("dbdelve_dev", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
     }
 
     fn live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form(engine: Engine) {
@@ -7935,6 +8098,7 @@ ORDER BY 1, 2
         live_the_selected_database_is_listed_even_when_the_server_owns_it,
         live_an_empty_database_is_listed,
         live_structure_round_trip,
+        live_a_column_comment_reads_back_and_an_uncommented_column_has_none,
         live_a_single_table_select_is_editable_by_its_primary_key,
         live_an_aliased_or_computed_column_reports_what_the_table_calls_it,
         live_a_join_an_aggregate_or_a_missing_key_is_not_editable,

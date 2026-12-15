@@ -539,13 +539,22 @@ impl gpui_base::RootPlugin for WindowState {
         TextSelection::activate_scope(self.active_text_selection_scope(), window, cx);
     }
 
-    fn style(&self, surface: &mut gpui::Stateful<gpui::Div>, _window: &mut Window, cx: &mut App) {
+    fn style(&self, surface: &mut gpui::Stateful<gpui::Div>, window: &mut Window, cx: &mut App) {
         use gpui::Refineable as _;
+        // dbdelve patch: the surface paints the window's background, so it has
+        // to stop at the frame's rounded corners. GPUI clips children to a
+        // rectangle, not to this radius; anything painted flush with a corner
+        // rounds itself.
+        let radii = window_border::window_corner_radii(window);
         surface.style().refine(
             &gpui::StyleRefinement::default()
                 .font_family(cx.theme().font_family.clone())
                 .bg(cx.theme().tokens.background)
-                .text_color(cx.theme().foreground),
+                .text_color(cx.theme().foreground)
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .rounded_bl(radii.bottom_left)
+                .rounded_br(radii.bottom_right),
         );
     }
 

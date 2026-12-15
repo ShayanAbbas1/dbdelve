@@ -11,7 +11,7 @@ mod tableplus;
 use serde::Deserialize;
 
 use crate::{
-    db::{ConnectionConfig, Engine, MongoConfig, ServerConfig, SslMode},
+    db::{ConnectionConfig, Engine, MongoConfig, ServerConfig, SslMode, Target},
     theme::ConnectionColor,
 };
 
@@ -190,6 +190,35 @@ pub(super) fn root_certificate(
     None
 }
 
+/// Carried as found, a lone half included: the connector names the missing
+/// one when it connects, which says more than leaving both off would.
+pub(super) fn client_certificate(
+    target: Target,
+    server: &mut ServerConfig,
+    certificate: Option<String>,
+    key: Option<String>,
+    notes: &mut Vec<String>,
+) {
+    // A JDBC URL may already have put its own pair on the server, which
+    // must meet the same checks as a pair read from the SSL settings.
+    let (certificate, key) = if certificate.is_some() || key.is_some() {
+        (certificate, key)
+    } else {
+        (server.client_certificate.take(), server.client_key.take())
+    };
+    if certificate.is_none() && key.is_none() {
+        return;
+    }
+    if !target.takes_client_certificate() {
+        notes.push("client certificate left off: DBDelve doesn't send one".into());
+    } else if server.sslmode == SslMode::Disable {
+        notes.push("client certificate left off: SSL mode disable doesn't send one".into());
+    } else {
+        server.client_certificate = certificate;
+        server.client_key = key;
+    }
+}
+
 impl Report {
     /// One line, because the status bar shows one.
     pub(crate) fn summary(&self, source: Source) -> String {
@@ -245,6 +274,28 @@ mod tests {
             user: user.into(),
             ..ServerConfig::default()
         })
+    }
+
+    #[test]
+    fn a_pair_a_jdbc_url_left_on_the_server_meets_the_same_checks() {
+        let postgres = || crate::db::Target::built_in(crate::db::Engine::Postgres);
+        let from_url = |sslmode| ServerConfig {
+            sslmode,
+            client_certificate: Some("/c.crt".into()),
+            client_key: Some("/c.key".into()),
+            ..ServerConfig::default()
+        };
+        let mut notes = Vec::new();
+        let mut server = from_url(SslMode::Disable);
+        client_certificate(postgres(), &mut server, None, None, &mut notes);
+        assert_eq!((server.client_certificate, server.client_key), (None, None));
+        assert_eq!(notes.len(), 1);
+
+        let mut server = from_url(SslMode::Require);
+        client_certificate(postgres(), &mut server, None, None, &mut notes);
+        assert_eq!(server.client_certificate.as_deref(), Some("/c.crt"));
+        assert_eq!(server.client_key.as_deref(), Some("/c.key"));
+        assert_eq!(notes.len(), 1);
     }
 
     #[test]

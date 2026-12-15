@@ -58,6 +58,11 @@ impl Workspace {
         self.sidebar_changed(cx);
     }
 
+    pub(crate) fn set_show_counts(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.settings.show_counts = show;
+        self.sidebar_changed(cx);
+    }
+
     /// Whether either tree draws sizes. Off, none is read; turned on again,
     /// every connected profile and every database already loaded is read.
     pub(crate) fn set_show_sizes(&mut self, show: bool, cx: &mut Context<Self>) {

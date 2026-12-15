@@ -158,7 +158,8 @@ SELECT
         default_kind = '', '',
         default_kind = 'DEFAULT', default_expression,
         trim(concat(default_kind, ' ', default_expression))
-    ) AS column_default
+    ) AS column_default,
+    comment AS column_comment
 FROM system.columns
 WHERE database = {schema} AND table = {relation}
 ORDER BY position";
@@ -4399,7 +4400,7 @@ mod live {
     use super::*;
     use crate::db::{Column, ConnectionConfig, Engine, ExplainMode, IndexKind, Shown, is_cancel};
     use crate::explorer::{drop_sql, select_top_sql, truncate_sql};
-    use crate::export::{RowsAs, render_rows_as};
+    use crate::export::{ExportFormat, InsertTarget};
     use crate::filter::{Operator, filter_predicate};
     use crate::sql::{Mode, Stop, classify, gate};
 
@@ -5427,6 +5428,32 @@ mod live {
 
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = live();
+        ran(
+            &connection,
+            "CREATE OR REPLACE TABLE dbdelve_dev.dbdelve_test_comments \
+             (id UInt64 COMMENT 'The row''s key', note String) ENGINE = Memory",
+        );
+        let structure = live_any(live_config()).structure("dbdelve_dev", "dbdelve_test_comments");
+        ran(&connection, "DROP TABLE dbdelve_dev.dbdelve_test_comments");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
     fn live_every_seeded_kind_lands_right_and_the_system_databases_stay_out() {
         let catalog = live_any(live_config())
             .catalog(&crate::db::Shown::everything())
@@ -5810,7 +5837,9 @@ mod live {
             &select_top_sql(Engine::ClickHouse, "dbdelve_dev", "conformance").unwrap(),
         );
         assert!(!result.rows.is_empty());
-        let csv = render_rows_as(RowsAs::CsvWithHeader, Engine::ClickHouse, None, &result);
+        let csv = ExportFormat::Csv
+            .render(Engine::ClickHouse, &InsertTarget::default(), &result)
+            .unwrap();
         let lines: Vec<&str> = csv.lines().collect();
         let header: Vec<&str> = result
             .columns
@@ -5954,7 +5983,10 @@ mod live {
         let name = format!("dbdelve_dev.{table}");
         ran(
             &connection,
-            &format!("CREATE TABLE {name} (id UInt32) ENGINE = MergeTree ORDER BY id"),
+            &format!(
+                "CREATE TABLE {name} (id UInt32) ENGINE = MergeTree ORDER BY id \
+                 SETTINGS enable_block_number_column = 1, enable_block_offset_column = 1"
+            ),
         );
         let update = |connection: &Connection| {
             connection
@@ -5963,15 +5995,17 @@ mod live {
                 .unwrap()
                 .update
         };
-        assert_eq!(update(&connection), AlterUpdate);
+        assert_eq!(update(&connection), Update);
+        // Turning both off is the one change newer servers still allow: turning
+        // them on after creation is refused, as rows could share a block offset.
         ran(
             &connection,
             &format!(
-                "ALTER TABLE {name} MODIFY SETTING enable_block_number_column = 1, \
-                 enable_block_offset_column = 1"
+                "ALTER TABLE {name} MODIFY SETTING enable_block_number_column = 0, \
+                 enable_block_offset_column = 0"
             ),
         );
-        assert_eq!(update(&connection), Update);
+        assert_eq!(update(&connection), AlterUpdate);
         ran(&connection, &format!("DROP TABLE {name}"));
     }
 

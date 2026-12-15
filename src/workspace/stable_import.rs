@@ -109,7 +109,9 @@ impl Workspace {
 
     /// For the import this launch put in place, once its window is up: on
     /// macOS each password can raise a Keychain prompt, which then has the
-    /// app behind it. Off this thread, as each read can wait on one.
+    /// app behind it. On the keychain worker, as each read can wait on one,
+    /// and queued from here, so a read asked for after this waits for what it
+    /// copies.
     ///
     /// Then connects `then_connect`, the profile the launch held back from
     /// connecting until its password was here, unless the user has taken it
@@ -128,9 +130,7 @@ impl Workspace {
                 .find(|profile| &profile.id == id)
                 .map(|profile| profile.generation)
         });
-        let failed = spawn_blocking(cx.background_executor(), move || {
-            copy_saved_passwords(secrets)
-        });
+        let failed = copy_saved_passwords(secrets);
         cx.spawn(async move |workspace, cx| {
             let failed = failed.await;
             _ = workspace.update(cx, |workspace, cx| {
@@ -353,22 +353,31 @@ impl Workspace {
     }
 }
 
-/// The saved passwords the import brought, from stable's services
-/// into this build's. Returns the names of the connections one didn't come
-/// across for: every one, when the services can't even be named, which
-/// leaves them to try again at the next launch.
-fn copy_saved_passwords(secrets: SecretsClaim) -> Vec<String> {
-    match Services::stable().and_then(|stable| Ok((stable, Services::this_build()?))) {
-        Ok((stable, here)) => {
-            stable_import::copy_pending_secrets(secrets, &stable, &here, &SystemKeychain, &VAULTS)
-        }
-        Err(error) => {
+/// The saved passwords the import brought, from stable's services into this
+/// build's, queued on the keychain worker. Resolves to the names of the
+/// connections one didn't come across for: every one, when the services
+/// can't even be named, which leaves them to try again at the next launch.
+fn copy_saved_passwords(secrets: SecretsClaim) -> impl Future<Output = Vec<String>> {
+    let names: Vec<String> = secrets
+        .connections
+        .iter()
+        .map(|connection| connection.name().to_string())
+        .collect();
+    let copied = store::queued(move || {
+        let stable = Services::stable()?;
+        let here = Services::this_build()?;
+        Ok(stable_import::copy_pending_secrets(
+            secrets,
+            &stable,
+            &here,
+            &SystemKeychain,
+            &VAULTS,
+        ))
+    });
+    async move {
+        copied.await.unwrap_or_else(|error| {
             tracing::warn!("saved passwords could not be imported: {error}");
-            secrets
-                .connections
-                .iter()
-                .map(|connection| connection.name().to_string())
-                .collect()
-        }
+            names
+        })
     }
 }

@@ -7,17 +7,27 @@
 //! `render_main_content` is the only way in. Everything else is a part of the
 //! surface it assembles, which is why the rest of the module is private.
 
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
     Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
     SelectableText,
-    actions::{SelectNextColumn, SelectPrevColumn},
+    actions::{
+        SelectDown, SelectNextColumn, SelectPageDown, SelectPageUp, SelectPrevColumn, SelectUp,
+    },
 };
 use gpui_component::{
     ActiveTheme, Disableable, ElementExt, FocusableExt, IconName, RopeExt, Sizable, ThemeStyled,
@@ -29,6 +39,7 @@ use gpui_component::{
     },
     menu::DropdownMenu,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    scroll::Scrollbar,
     spinner::Spinner,
     table::{DataTable, TableDelegate, TableState},
     tooltip::Tooltip,
@@ -174,13 +185,14 @@ pub fn render_main_content(
     strip: &TabStrip,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     keybindings: &HashMap<String, String>,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let body = match profile.session.active_object() {
         Some(tab) => render_object(
             tab,
-            &profile.id,
-            profile.config.target(),
+            profile,
             // A diagram reads the connection's own database, so a tab of
             // another one offers none.
             profile.draws_diagrams() && tab.database.is_none(),
@@ -193,6 +205,8 @@ pub fn render_main_content(
                 .filter(|form| form.tab == profile.session.active),
             (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
                 .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
+            bottom_corners,
+            window,
             cx,
         ),
         None => render_query_surface(
@@ -201,6 +215,8 @@ pub fn render_main_content(
             row_panel,
             plan_copied,
             custom_limit,
+            bottom_corners,
+            window,
             cx,
         ),
     };
@@ -270,6 +286,8 @@ fn render_editor_surface(
     // The editor is the prompt, one tone behind its results -- and one step
     // more transparent, since it is also one step further from the data.
     let buffer = completion_target(editor)
+        .capture_action(copy_editor_selection::<input::Copy>(editor))
+        .capture_action(copy_editor_selection::<input::Cut>(editor))
         .key_context("Editor")
         .flex_1()
         .min_h_0()
@@ -345,12 +363,15 @@ fn render_editor_surface(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
     editor_font_size: f32,
     row_panel: &RowPanel,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let Some(tab) = profile.session.active_query_tab() else {
@@ -398,6 +419,7 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
+            &profile.session,
             tab.row_panel_folded,
             tab.row_panel_editing,
             &tab.row_panel_split,
@@ -408,7 +430,10 @@ fn render_query_surface(
                 .as_ref()
                 .filter(|form| form.tab == Tab::Query(tab.id)),
             None,
+            None,
             &scope,
+            bottom_corners,
+            window,
             cx,
         ),
     });
@@ -1005,21 +1030,28 @@ fn round_count(value: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     tab: &ObjectTab,
-    profile_id: &str,
-    target: Target,
+    profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
     row_panel: &RowPanel,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
+    let target = profile.config.target();
     let engine = target.engine;
     // Scopes this tab's scroll state to its own id -- see the same line in
     // `render_query_surface`.
-    let scope = Tab::Object(tab.id).scroll_scope(profile_id);
+    let scope = Tab::Object(tab.id).scroll_scope(&profile.id);
     if let ObjectBody::Diagram { view, .. } = &tab.body {
+        view.update(cx, |view, cx| {
+            if view.set_window_corners(bottom_corners) {
+                cx.notify();
+            }
+        });
         return view
             .clone()
             .cached(gpui::StyleRefinement::default().size_full())
@@ -1028,6 +1060,11 @@ fn render_object(
     // Drawn again only when it changes, as the diagram is: not on every
     // frame of the window around it.
     if let ObjectBody::Users { view, .. } = &tab.body {
+        view.update(cx, |view, cx| {
+            if view.set_window_corners(bottom_corners) {
+                cx.notify();
+            }
+        });
         return view
             .clone()
             .cached(gpui::StyleRefinement::default().size_full())
@@ -1048,7 +1085,7 @@ fn render_object(
                     .border_color(t.border)
                     .child(div().flex_1())
                     .children(diagram_button(tab, draws_diagrams, cx))
-                    .child(relation_controls(true, false, cx)),
+                    .child(relation_controls(true, false, None, cx)),
             )
             .child(
                 div()
@@ -1057,6 +1094,8 @@ fn render_object(
                     .flex()
                     .flex_col()
                     .bg(t.data_glass())
+                    .rounded_bl(bottom_corners.bottom_left)
+                    .rounded_br(bottom_corners.bottom_right)
                     .child(render_structure(structure, grid, &scope, cx)),
             )
             .into_any_element();
@@ -1069,14 +1108,26 @@ fn render_object(
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
+        key_tree,
+        key_tree_focus,
+        key_delimiter_input,
         ..
     } = &tab.body
     else {
-        return render_routine(tab, &scope, cx);
+        return render_routine(tab, &scope, bottom_corners, cx);
     };
 
-    let takes_inserts = tab.takes_inserts(target);
-    let controls = relation_controls(false, takes_inserts, cx).into_any_element();
+    let tab_id = tab.id;
+    let key_tree_enabled = engine.groups_keys_as_tree() && key_tree.enabled;
+    // The tree draws only fetched keys, so a row added under it would be one
+    // nobody can see.
+    let takes_inserts =
+        tab.takes_inserts(target) && !key_tree_enabled && !profile.session.shows_json_results(cx);
+    let key_tree_controls = engine
+        .groups_keys_as_tree()
+        .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
+    let controls =
+        relation_controls(false, takes_inserts, key_tree_controls, cx).into_any_element();
     div()
         .size_full()
         .flex()
@@ -1095,13 +1146,17 @@ fn render_object(
             query,
             results,
             None,
+            &profile.session,
             *row_panel_folded,
             *row_panel_editing,
             row_panel_split,
             row_panel,
             form,
             import_invite,
+            key_tree_enabled.then_some((tab_id, key_tree, key_tree_focus)),
             &scope,
+            bottom_corners,
+            window,
             cx,
         )))
         .into_any_element()
@@ -1521,7 +1576,12 @@ fn render_new_row_panel(
         .into_any_element()
 }
 
-fn render_routine(tab: &ObjectTab, scope: &str, cx: &mut Context<Workspace>) -> AnyElement {
+fn render_routine(
+    tab: &ObjectTab,
+    scope: &str,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
     let ObjectBody::Routine(routine) = &tab.body else {
@@ -1537,6 +1597,8 @@ fn render_routine(tab: &ObjectTab, scope: &str, cx: &mut Context<Workspace>) -> 
         .flex()
         .flex_col()
         .bg(t.panel_glass())
+        .rounded_bl(bottom_corners.bottom_left)
+        .rounded_br(bottom_corners.bottom_right)
         .child(
             div()
                 .p(px(layout::SPACE_LG))
@@ -1590,6 +1652,22 @@ fn clock(elapsed: std::time::Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// A capture for a library key that steps the row: picked cells leave the
+/// library no row to step from, so it gets the ring's first. Not stopped, so
+/// the library then steps it. The grid's own keys only, not a menu's over it.
+fn ring_to_library_first<A: gpui::Action>(
+    results: &Entity<TableState<ResultGrid>>,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let results = results.clone();
+    move |_, window, cx| {
+        results.update(cx, |table, cx| {
+            if table.focus_handle(cx).is_focused(window) {
+                result_grid::ring_to_library(table, cx);
+            }
+        })
+    }
+}
+
 /// The results plane: the brightest tone, because the data is the point.
 ///
 /// A short status is centred and set in the app face -- it is a sentence
@@ -1610,6 +1688,7 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    session: &Session,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -1618,6 +1697,408 @@ fn render_results(
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
     import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
+    scope: &str,
+    bottom_corners: gpui::Corners<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid = results.read(cx).delegate();
+    let json = session.shown_json_results(cx);
+    let switch = session.offers_json_results(cx).then(|| {
+        let blocked = session.json_blocked(cx);
+        control_row().border_b_1().border_color(t.border).children(
+            [
+                ("table-results", "Table", false),
+                ("json-results", "JSON", true),
+            ]
+            .map(|(id, label, show)| {
+                choice_button(id, label, json.is_some() == show, t, cx)
+                    .accessibility_label(format!("Show results as {label}"))
+                    .debug_selector(move || id.into())
+                    .disabled(show && blocked.is_some())
+                    .when_some(blocked.filter(|_| show), |button, why| button.tooltip(why))
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        workspace.show_json_results(show, window, cx);
+                    }))
+            }),
+        )
+    });
+    let (switch, content) = match (json, switch) {
+        (Some(json), Some(switch)) => {
+            // Explain leaves Data in the grid but takes over its status line.
+            let result = grid.result();
+            let capped =
+                result.capped_from.is_some() || result.stopped == Some(db::Stopped::AtLimit);
+            let controls = switch.child(div().flex_1()).when(
+                matches!(query, QueryState::Explained { .. }) && capped,
+                |bar| {
+                    bar.child(
+                        div()
+                            .text_color(t.text_faint)
+                            .debug_selector(|| "json-row-limit".into())
+                            .child("Row limit reached"),
+                    )
+                },
+            );
+            (
+                None,
+                render_json_results(results, json, controls, window, cx),
+            )
+        }
+        (_, switch) => (
+            switch.map(|switch| switch.track_focus(&session.json_focus)),
+            render_result_body(
+                engine,
+                disconnected,
+                query,
+                results,
+                query_tab,
+                folded,
+                editing,
+                split,
+                row_panel,
+                form,
+                import_invite,
+                key_tree,
+                scope,
+                cx,
+            ),
+        ),
+    };
+    div()
+        .size_full()
+        .min_h_0()
+        .bg(t.data_glass())
+        .rounded_bl(bottom_corners.bottom_left)
+        .rounded_br(bottom_corners.bottom_right)
+        .flex()
+        .flex_col()
+        .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
+        .children(switch)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .when(json.is_some(), |pane| pane.track_focus(&session.json_focus))
+                .child(content),
+        )
+        .into_any_element()
+}
+
+pub(crate) struct JsonResults {
+    pub(crate) visible: bool,
+    pub(crate) editor: Entity<EditorState>,
+    /// The result the editor is being given, by its grid's fetched revision.
+    revision: Rc<Cell<Option<(u64, u64)>>>,
+    /// How many rows of how many the editor holds, once that result's
+    /// preview has been written into it; `None` while it is being written.
+    shown: Rc<Cell<Option<(usize, usize)>>>,
+    /// The preview being written. Replacing it drops the one a newer result
+    /// has made stale.
+    writing: RefCell<Option<Task<()>>>,
+}
+
+/// The Copy JSON being written, app-wide. A click on the result already being
+/// written joins it rather than writing the array again; a click on any other
+/// result replaces it, so only the latest click reaches the clipboard, and the
+/// write it replaced is dropped.
+#[derive(Default)]
+struct JsonCopy {
+    /// The window, grid and fetched revision being written.
+    asked: Option<(gpui::WindowId, gpui::EntityId, (u64, u64))>,
+    clicks: Arc<AtomicU64>,
+    writing: Option<Task<()>>,
+}
+
+impl gpui::Global for JsonCopy {}
+
+// A selection copied or cut while a large array is still being written wins.
+fn copy_editor_selection<A: gpui::Action>(
+    editor: &Entity<EditorState>,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let editor = editor.clone();
+    move |_, _, cx| {
+        if cx.has_global::<JsonCopy>() && editor.read(cx).is_copyable() {
+            cx.global_mut::<JsonCopy>().next_click();
+        }
+    }
+}
+
+/// A later copy from any view supersedes the array still being formatted.
+pub(crate) fn copy_to_clipboard(item: ClipboardItem, cx: &mut App) {
+    if cx.has_global::<JsonCopy>() {
+        cx.global_mut::<JsonCopy>().next_click();
+    }
+    cx.write_to_clipboard(item);
+}
+
+/// Reading DDL or formatting an import can finish after a newer Copy JSON.
+pub(crate) fn copy_when_ready(cx: &mut App) -> impl FnOnce(String, &mut App) -> bool + 'static {
+    let click = cx.default_global::<JsonCopy>().next_click();
+    move |text, cx| {
+        if cx.global::<JsonCopy>().clicks.load(Ordering::Relaxed) != click {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+}
+
+pub(crate) fn cancel_json_copy_on_deactivation(window: &Window, cx: &mut App) {
+    // A trip to another app can change the clipboard even if the user is back
+    // by the time the array finishes.
+    if !window.is_window_active()
+        && cx.has_global::<JsonCopy>()
+        && cx
+            .global::<JsonCopy>()
+            .asked
+            .is_some_and(|(owner, _, _)| owner == window.window_handle().window_id())
+    {
+        cx.global_mut::<JsonCopy>().next_click();
+    }
+}
+
+impl JsonCopy {
+    /// The click to start writing for, or `None` when that result is
+    /// already being written.
+    fn ask(&mut self, result: (gpui::WindowId, gpui::EntityId, (u64, u64))) -> Option<u64> {
+        if self.asked == Some(result) {
+            return None;
+        }
+        let click = self.next_click();
+        self.asked = Some(result);
+        Some(click)
+    }
+
+    fn next_click(&mut self) -> u64 {
+        self.asked = None;
+        self.writing = None;
+        self.clicks.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Whether `click`'s write is still the latest, which it stops being once
+    /// it has landed.
+    fn finish(&mut self, click: u64) -> bool {
+        let latest = self.clicks.load(Ordering::Relaxed) == click && self.asked.is_some();
+        if latest {
+            self.asked = None;
+        }
+        latest
+    }
+}
+
+impl JsonResults {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .folding(false)
+                // Wrapping lays out the whole document on the main thread
+                // whenever the width changes, not only the lines in view.
+                .soft_wrap(false);
+            state.set_readonly(true, cx);
+            state
+        });
+        Self {
+            editor,
+            visible: true,
+            revision: Rc::default(),
+            shown: Rc::default(),
+            writing: RefCell::default(),
+        }
+    }
+}
+
+fn render_json_results(
+    results: &Entity<TableState<ResultGrid>>,
+    json: &JsonResults,
+    controls: Div,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid = results.read(cx).delegate();
+    let revision = Some(grid.fetched_revision());
+    let warning = grid.json_copy_warning();
+    if json.revision.get() != revision {
+        // The editor stays mounted, emptied rather than left showing the rows
+        // it no longer stands for, so whatever in it holds focus keeps it.
+        json.revision.set(revision);
+        json.shown.set(None);
+        let rows = grid.json_snapshot();
+        json.editor
+            .update(cx, |editor, cx| editor.set_value("", window, cx));
+        let preview = cx
+            .background_executor()
+            .spawn(async move { rows.preview(result_grid::JSON_PREVIEW_BYTES) });
+        let (editor, asked, shown) = (
+            json.editor.downgrade(),
+            json.revision.clone(),
+            json.shown.clone(),
+        );
+        let writing = cx.spawn_in(window, async move |workspace, cx| {
+            let preview = preview.await;
+            if asked.get() != revision {
+                return;
+            }
+            _ = workspace.update_in(cx, |_, window, cx| {
+                let Some(editor) = editor.upgrade() else {
+                    return;
+                };
+                editor.update(cx, |editor, cx| editor.set_value(preview.text, window, cx));
+                shown.set(Some((preview.shown, preview.total)));
+                cx.notify();
+            });
+        });
+        *json.writing.borrow_mut() = Some(writing);
+    }
+    let status = match json.shown.get() {
+        None => Some(("json-formatting", "Formatting JSON…".to_string())),
+        Some((0, 1)) => Some((
+            "json-row-too-large",
+            "The row is too large to show here. Copy JSON copies it.".to_string(),
+        )),
+        Some((0, total)) if total > 0 => Some((
+            "json-row-too-large",
+            format!(
+                "The first row is too large to show here. Copy JSON copies all {} rows.",
+                group_thousands(total as u64)
+            ),
+        )),
+        Some((shown, total)) if shown < total => Some((
+            "json-preview-cut",
+            format!(
+                "Showing {} of {} rows. Copy JSON copies all of them.",
+                group_thousands(shown as u64),
+                group_thousands(total as u64)
+            ),
+        )),
+        Some(_) => None,
+    };
+    let editor = json.editor.downgrade();
+    let copied = results.downgrade();
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        // Result switching treats keyboard focus anywhere in this pane as
+        // focus in the current result.
+        .track_focus(&results.focus_handle(cx))
+        .debug_selector(|| "json-result-pane".into())
+        .child(
+            controls.child(
+                button(
+                    "copy-json-results",
+                    "Copy JSON",
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .accessibility_label("Copy JSON")
+                .debug_selector(|| "copy-json-results".into())
+                .on_click(move |_, window, cx| {
+                    // The editor holds a preview, so the array is written
+                    // again from the grid, whole and off the main thread.
+                    let Some(results) = copied.upgrade() else {
+                        return;
+                    };
+                    let grid = results.read(cx).delegate();
+                    let clicked_in = window.window_handle();
+                    let asked = (
+                        clicked_in.window_id(),
+                        results.entity_id(),
+                        grid.fetched_revision(),
+                    );
+                    let rows = grid.json_snapshot();
+                    if let Some(click) = cx.default_global::<JsonCopy>().ask(asked) {
+                        let clicks = Arc::clone(&cx.global::<JsonCopy>().clicks);
+                        let all = cx.background_executor().spawn(async move {
+                            rows.all_while(|| clicks.load(Ordering::Relaxed) == click)
+                        });
+                        let was_active = window.is_window_active();
+                        let writing = cx.spawn(async move |cx| {
+                            let Some(all) = all.await else { return };
+                            cx.update(|cx| {
+                                // Landing after the user has moved to another
+                                // window or app, it would overwrite whatever
+                                // they copied there since. Asked rather than
+                                // read off the clipboard, which can be anything
+                                // of any size.
+                                let active = clicked_in
+                                    .update(cx, |_, window, _| window.is_window_active())
+                                    .unwrap_or(false);
+                                let moved = (was_active && !active)
+                                    || cx.active_window().is_some_and(|front| front != clicked_in);
+                                if cx.global_mut::<JsonCopy>().finish(click) && !moved {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(all));
+                                }
+                            });
+                        });
+                        cx.global_mut::<JsonCopy>().writing = Some(writing);
+                    }
+                    if let Some(editor) = editor.upgrade() {
+                        editor.focus_handle(cx).focus(window, cx);
+                    }
+                }),
+            ),
+        )
+        .children(warning.map(|text| {
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_SM))
+                .pb(px(layout::SPACE_XS))
+                .text_color(t.text)
+                .debug_selector(|| "json-copy-warning".into())
+                .child(text)
+        }))
+        .children(status.map(|(selector, text)| {
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_SM))
+                .pb(px(layout::SPACE_XS))
+                .text_color(t.text_faint)
+                .debug_selector(move || selector.into())
+                .child(text)
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .debug_selector(|| "json-array-scroll".into())
+                .capture_action(copy_editor_selection::<input::Copy>(&json.editor))
+                .child(
+                    Editor::new(&json.editor)
+                        .h_full()
+                        .appearance(false)
+                        .bordered(false)
+                        .readonly(true)
+                        .aria_label("JSON results")
+                        .font_family(fonts(cx).editor.clone())
+                        .text_size(px(layout::grid(layout::BODY_FONT_SIZE))),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_result_body(
+    engine: Engine,
+    disconnected: bool,
+    query: &QueryState,
+    results: &Entity<TableState<ResultGrid>>,
+    query_tab: Option<&QueryTab>,
+    folded: bool,
+    editing: bool,
+    split: &Entity<ResizableState>,
+    row_panel: &RowPanel,
+    form: Option<&InsertForm>,
+    import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
@@ -1878,6 +2359,10 @@ fn render_results(
                         results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
                     }
                 })
+                .capture_action(ring_to_library_first::<SelectDown>(results))
+                .capture_action(ring_to_library_first::<SelectUp>(results))
+                .capture_action(ring_to_library_first::<SelectPageDown>(results))
+                .capture_action(ring_to_library_first::<SelectPageUp>(results))
                 .on_action(cx.listener(Workspace::hide_column))
                 .on_action(cx.listener(Workspace::toggle_pin_column))
                 .on_action(cx.listener(Workspace::show_all_columns))
@@ -1962,7 +2447,12 @@ fn render_results(
                         .child(overlay),
                 )
                 .into_any_element(),
-            None => grid,
+            None => match key_tree {
+                Some((tab_id, kt, focus)) => {
+                    render_key_tree(tab_id, results, query, kt, focus, scope, cx)
+                }
+                None => grid,
+            },
         },
     };
 
@@ -1977,7 +2467,7 @@ fn render_results(
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
-    let content = match panel {
+    match panel {
         None => body.child(content),
         // Folded, the panel keeps a strip of the edge rather than
         // vanishing: a selected row with nowhere to bring its
@@ -1996,16 +2486,6 @@ fn render_results(
                         .child(panel),
                 ),
         ),
-    };
-
-    let pane = div().size_full().min_h_0().bg(t.data_glass());
-    match query_tab.and_then(|tab| result_switcher(tab, cx)) {
-        None => pane.child(content),
-        Some(switcher) => pane
-            .flex()
-            .flex_col()
-            .child(switcher)
-            .child(div().flex_1().min_h_0().child(content)),
     }
     .into_any_element()
 }
@@ -2187,8 +2667,18 @@ fn result_chip(
         )
         .child(label.to_string())
         .children(readout.map(|readout| div().text_color(tint).child(readout)))
-        .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+            let focused_json = workspace.profile().is_some_and(|profile| {
+                let session = &profile.session;
+                session.shows_json_results(cx)
+                    && session.active_results().is_some_and(|results| {
+                        results.focus_handle(cx).contains_focused(window, cx)
+                    })
+            });
             workspace.show_queued_result(Tab::Query(id), index, cx);
+            if focused_json {
+                workspace.focus_shown_result(window, cx);
+            }
         }))
         .into_any_element()
 }
@@ -2827,6 +3317,7 @@ fn preview_tab(
     let t = *theme(cx);
     div()
         .id(label)
+        .debug_selector(move || label.into())
         .flex()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -3014,7 +3505,7 @@ fn render_structure(
         let grid = grid.clone();
         move |cx: &mut App| {
             if let Some(text) = grid.read(cx).delegate().selection_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                copy_to_clipboard(ClipboardItem::new_string(text), cx);
             }
         }
     };
@@ -3380,6 +3871,9 @@ pub(crate) fn render_edit_mode(
     profile: &Profile,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
+    if profile.session.shows_json_results(cx) {
+        return None;
+    }
     let t = *theme(cx);
     let target = profile.config.target();
     view_edit_mode(profile).map(|mode| {
@@ -4180,6 +4674,7 @@ fn render_query_toolbar(
 fn relation_controls(
     structure: bool,
     takes_inserts: bool,
+    key_tree: Option<(bool, Option<&Entity<InputState>>)>,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let t = *theme(cx);
@@ -4188,6 +4683,33 @@ fn relation_controls(
         .flex()
         .items_center()
         .gap(px(layout::SPACE_SM))
+        .when_some(key_tree, |row, (tree_enabled, delimiter_input)| {
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
+                    .child(preview_tab(
+                        "Flat",
+                        icon::TABLE,
+                        !tree_enabled,
+                        Command::ToggleKeyTree(false),
+                        cx,
+                    ))
+                    .child(preview_tab(
+                        "Tree",
+                        icon::FOLDER,
+                        tree_enabled,
+                        Command::ToggleKeyTree(true),
+                        cx,
+                    ))
+                    .when(tree_enabled, |row| {
+                        row.when_some(delimiter_input, |row, input| {
+                            row.child(div().w(px(44.0)).child(Input::new(input).small()))
+                        })
+                    }),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -4208,6 +4730,298 @@ fn relation_controls(
                 )),
         )
         .children(takes_inserts.then(|| insert_button("new-row", "Insert".into(), t)))
+}
+
+fn render_key_tree(
+    tab_id: u64,
+    results: &Entity<TableState<ResultGrid>>,
+    query: &QueryState,
+    key_tree: &crate::key_tree::KeyTreeState,
+    focus: &gpui::FocusHandle,
+    scope: &str,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid_font = fonts(cx).grid.clone();
+    let Some(tree) = &key_tree.tree else {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(match query {
+                        QueryState::Running { .. } => "Loading keys…",
+                        _ => "No keys to display.",
+                    }),
+            )
+            .into_any_element();
+    };
+
+    if key_tree.visible.is_empty() {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child("No keys to display."),
+            )
+            .into_any_element();
+    }
+
+    let visible = key_tree.visible.clone();
+    let tree = tree.clone();
+    let rows_id = key_tree.rows_id;
+    // One answer for drawing the ring and for every key that moves or acts on
+    // it: the tree's own cursor once it has been reached, else the key the
+    // grid shows. A folder has no row of its own, so the fallback never names
+    // one.
+    let ring = key_tree.ring(results.read(cx).delegate().current_row());
+    let scroll = key_tree.scroll.clone();
+    let results_entity = results.clone();
+    let workspace = cx.entity().clone();
+    let count = visible.len();
+
+    div()
+        .size_full()
+        // The tree's own handle: Tree mode unmounts the grid, and borrowing
+        // its handle would leave the grid's own actions on the dispatch path
+        // for keys meant for the list.
+        .key_context("DataTable")
+        .track_focus(focus)
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectDown, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, 1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectUp, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, -1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectNextColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(true), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectPrevColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(false), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &crate::actions::EditCell, window: &mut Window, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, None, Some(window), cx)
+                });
+            }
+        })
+        .relative()
+        .child(
+            // Per tab, so each keeps its own scroll position.
+            gpui::uniform_list(
+                format!("redis-key-tree:{scope}"),
+                count,
+                move |range, _window, cx| {
+                    let grid = results_entity.read(cx).delegate();
+                    let type_col = grid.column_named("type");
+                    let ttl_col = grid.column_named("ttl");
+                    range
+                        .map(|ix| {
+                            let row = visible[ix];
+                            let is_ringed = ring == Some(ix);
+                            let indent = px((row.depth as f32) * 16.0 + 8.0);
+                            match tree.node(row.node_index) {
+                                Some(crate::key_tree::KeyNode::Folder {
+                                    prefix,
+                                    segment,
+                                    key_count,
+                                    ..
+                                }) => {
+                                    let prefix = prefix.clone();
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let chevron = if row.is_expanded {
+                                        icon::CHEVRON_DOWN
+                                    } else {
+                                        icon::CHEVRON_RIGHT
+                                    };
+                                    div()
+                                        .id(("key-tree-folder", ix))
+                                        .h(px(26.0))
+                                        .pl(indent)
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |_, _, cx| {
+                                                let prefix = prefix.clone();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace
+                                                        .toggle_key_tree_folder(tab_id, prefix, cx);
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            icon(chevron)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            icon(icon::FOLDER)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                // A real segment spelled `(empty)`
+                                                // keeps the text, not the styling.
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                .text_color(t.text_muted)
+                                                .child(key_count.to_string()),
+                                        )
+                                        .into_any_element()
+                                }
+                                Some(crate::key_tree::KeyNode::Key {
+                                    segment, row_index, ..
+                                }) => {
+                                    let row_index = *row_index;
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let kind = type_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let ttl = ttl_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .filter(|v| !v.is_empty() && *v != "-1")
+                                        .map(str::to_string);
+                                    div()
+                                        .id(("key-tree-leaf", ix))
+                                        .h(px(26.0))
+                                        .pl(indent + px(16.0))
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |event: &ClickEvent, window, cx| {
+                                                let clicks = event.click_count();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if clicks >= 2 {
+                                                        workspace.open_key_tree_row(
+                                                            tab_id, rows_id, row_index, window, cx,
+                                                        );
+                                                    } else {
+                                                        workspace.select_key_tree_row(
+                                                            tab_id, rows_id, row_index, cx,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .when_some(ttl, |el, ttl| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(format!("TTL {ttl}")),
+                                            )
+                                        })
+                                        .when(!kind.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(kind),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                                None => div().h(px(26.0)).into_any_element(),
+                            }
+                        })
+                        .collect()
+                },
+            )
+            // The tab's own handle, so leaving it and coming back finds the
+            // list where it was left.
+            .track_scroll(&scroll)
+            .size_full()
+            // Flat draws a bar over its rows; without one a tree taller than
+            // the pane said nothing about the keys below. Its gutter is
+            // reserved so the labels do not sit under the bar.
+            .pr(Scrollbar::width()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(Scrollbar::width())
+                .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
+        )
+        .into_any_element()
 }
 
 /// A table's neighbourhood in its schema's diagram, where the profile draws
@@ -4298,6 +5112,108 @@ mod tests {
     use lsp_types::CompletionItem;
 
     use super::*;
+
+    #[test]
+    fn copy_json_clicks_on_one_result_share_a_write_and_the_latest_click_lands() {
+        let id = |n: u64| gpui::EntityId::from(n);
+        let window = gpui::WindowId::from(1u64);
+        let result = |n, revision| (window, id(n), (0, revision));
+        let mut copy = JsonCopy::default();
+        let first = copy.ask(result(1, 0)).unwrap();
+        assert_eq!(copy.ask(result(1, 0)), None);
+        // Another pane, then the first pane's newer revision, each replace it.
+        let other = copy.ask(result(2, 0)).unwrap();
+        let newer = copy.ask(result(1, 1)).unwrap();
+        assert!(!copy.finish(first) && !copy.finish(other));
+        assert!(copy.finish(newer));
+        // Landed, the same result can be asked for again.
+        assert!(!copy.finish(newer));
+        let pending = copy.ask(result(1, 1)).unwrap();
+        copy.next_click();
+        assert_ne!(copy.clicks.load(Ordering::Relaxed), pending);
+        assert!(!copy.finish(pending));
+        assert!(copy.ask(result(1, 1)).is_some());
+    }
+
+    #[gpui::test]
+    fn copying_from_another_view_supersedes_a_pending_json_array(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let result = (
+                gpui::WindowId::from(1u64),
+                gpui::EntityId::from(1u64),
+                (0, 0),
+            );
+            let earlier = copy_when_ready(cx);
+            let click = cx.global_mut::<JsonCopy>().ask(result).unwrap();
+            assert!(!earlier("old DDL".into(), cx));
+            assert!(cx.global_mut::<JsonCopy>().finish(click));
+
+            let click = cx.global_mut::<JsonCopy>().ask(result).unwrap();
+            let later = copy_when_ready(cx);
+            assert!(!cx.global_mut::<JsonCopy>().finish(click));
+            assert!(later("new DDL".into(), cx));
+
+            let pending = copy_when_ready(cx);
+            copy_to_clipboard(ClipboardItem::new_string("title".into()), cx);
+            assert!(!pending("import".into(), cx));
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("title")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn pending_json_copy_stays_cancelled_when_its_window_returns(cx: &mut TestAppContext) {
+        let observe = |window: &mut Window, cx: &mut Context<gpui::EmptyView>| {
+            cx.observe_window_activation(window, |_, window, cx| {
+                cancel_json_copy_on_deactivation(window, cx);
+            })
+            .detach();
+            gpui::EmptyView
+        };
+        let owner = cx.add_window(observe);
+        let other = cx.add_window(observe);
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(other.is_active(cx), Some(true)));
+
+        let result = (owner.window_id(), gpui::EntityId::from(1u64), (0, 0));
+        let ask = |cx: &mut App| cx.default_global::<JsonCopy>().ask(result).unwrap();
+        // The new front window can receive the click before the old window's
+        // deactivation callback runs.
+        let foreground = owner
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                ask(cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(other.is_active(cx), Some(false));
+            assert_eq!(owner.is_active(cx), Some(true));
+            assert!(cx.global_mut::<JsonCopy>().finish(foreground));
+        });
+
+        // Leave the next request pending until after a round trip to another window.
+        let pending = cx.update(ask);
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        owner
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(owner.is_active(cx), Some(true));
+            assert!(!cx.global_mut::<JsonCopy>().finish(pending));
+            let retry = ask(cx);
+            assert!(cx.global_mut::<JsonCopy>().finish(retry));
+        });
+    }
 
     #[test]
     fn the_button_over_staged_edits_names_what_it_does_in_each_mode() {

@@ -151,7 +151,9 @@ impl Workspace {
                         workspace.note(message, cx);
                     }
                 }
-                DiagramEvent::Viewed => workspace.remember_profiles(cx),
+                DiagramEvent::Viewed => {
+                    workspace.remember_profiles(cx);
+                }
                 DiagramEvent::Moved => workspace.remember_profiles_soon(cx),
                 DiagramEvent::Export(file) => workspace.export_diagram(view, *file, cx),
                 DiagramEvent::CopyMermaid => workspace.copy_diagram_mermaid(view, cx),
@@ -165,6 +167,7 @@ impl Workspace {
             schema,
             name: String::new(),
             kind: None,
+            export_format: Default::default(),
             body: ObjectBody::Diagram {
                 view,
                 side: None,
@@ -209,7 +212,7 @@ impl Workspace {
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(drawing.mermaid()));
+        views::copy_to_clipboard(ClipboardItem::new_string(drawing.mermaid()), cx);
         self.confirm("Copied the diagram as Mermaid.".to_string(), cx);
     }
 
@@ -363,7 +366,7 @@ impl Workspace {
             let Some(own) = reading.publish(session) else {
                 return Ok(None);
             };
-            let graph = without_hidden(own.schema_graph(&schema)?, |name| {
+            let graph = without_hidden(own.schema_graph(std::slice::from_ref(&schema))?, |name| {
                 listed.shows_relation(&schema, name)
             });
             let keys_only =
@@ -888,10 +891,13 @@ mod tests {
             unique: primary,
         };
         let table = |name: &str, columns: Vec<GraphColumn>| GraphTable {
+            schema: "public".into(),
             name: name.to_string().into(),
             columns,
+            composite_unique_keys: Vec::new(),
         };
         let key = |name: &str, table: u32, referenced: KeyTarget| GraphKey {
+            child_unique: None,
             name: name.to_string().into(),
             table,
             columns: vec![1],
@@ -902,7 +908,7 @@ mod tests {
             columns: vec![0],
         };
         let graph = SchemaGraph {
-            schema: "public".into(),
+            schemas: vec!["public".into()],
             tables: vec![
                 table(
                     "a",

@@ -221,6 +221,84 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn show_json_results(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let session = &mut profile.session;
+        let Some(results) = session.active_results().cloned() else {
+            return;
+        };
+        if show && !session.can_show_json_results(cx) {
+            return;
+        }
+        let Some(json) = session.json_results_mut(session.active) else {
+            return;
+        };
+        if show {
+            let pane = json.get_or_insert_with(|| views::JsonResults::new(window, cx));
+            pane.visible = true;
+            pane.editor.focus_handle(cx).focus(window, cx);
+        } else {
+            if let Some(pane) = json {
+                pane.visible = false;
+            }
+            results.focus_handle(cx).focus(window, cx);
+        }
+        session.editor_needs_focus = false;
+        cx.notify();
+    }
+
+    /// Table ↔ JSON on the result in front, from the keyboard. Said rather
+    /// than ignored when JSON cannot show, as the disabled switch's tooltip says.
+    pub(crate) fn toggle_json_results(
+        &mut self,
+        _: &crate::actions::ToggleJsonResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let json = self
+            .profile()
+            .is_some_and(|profile| !profile.session.shows_json_results(cx));
+        self.set_json_results(json, window, cx);
+    }
+
+    /// The palette's row names the view it shows, so a chord that flipped it
+    /// while the palette was up does not turn the row into its opposite.
+    pub(crate) fn set_json_results(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.profile().map(|profile| &profile.session) else {
+            return;
+        };
+        if !session.offers_json_results(cx) {
+            // Tree mode is a view of the same rows, not a result without
+            // JSON: the switch is there the moment Flat shows again.
+            self.note(
+                match session.shows_key_tree(session.active) {
+                    true => "Switch to Flat to show the result as JSON.",
+                    false => "There is no result to show as JSON.",
+                }
+                .into(),
+                cx,
+            );
+            return;
+        }
+        if show && let Some(why) = session.json_blocked(cx) {
+            self.note(why.into(), cx);
+            return;
+        }
+        self.show_json_results(show, window, cx);
+    }
+
     pub(crate) fn toggle_row_panel(
         &mut self,
         _: &ToggleRowPanel,
@@ -268,6 +346,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.shows_json_results(cx))
+        {
+            self.note("Switch to Table to edit a row.".into(), cx);
+            return;
+        }
         let editing = self
             .active_row_panel()
             .is_some_and(|(_, editing, _)| *editing);
@@ -1037,6 +1122,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Only while in front: the quit question and the run prompts go up
+        // over it, and are backed out of first.
+        if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
+            return;
+        }
         if self.project_name.is_some() {
             self.drop_project_name();
             cx.notify();
@@ -1093,6 +1183,11 @@ impl Workspace {
         }
         if self.render_pending_run(cx).is_some() {
             self.cancel_pending_run(cx);
+            return;
+        }
+        // The extension warning first: it is asked after the export question,
+        // so it is the one on top.
+        if self.cancel_extension_warning(cx) {
             return;
         }
         if self.cancel_pending_export(cx) {
@@ -1242,7 +1337,15 @@ impl Workspace {
         let editor = session.editor(session.active);
         let in_rows = session
             .active_results()
-            .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx));
+            .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx))
+            || session.active_object().is_some_and(|tab| match &tab.body {
+                ObjectBody::Relation {
+                    key_tree,
+                    key_tree_focus,
+                    ..
+                } => key_tree.enabled && key_tree_focus.contains_focused(window, cx),
+                _ => false,
+            });
         let target = match (in_rows, editor) {
             (true, Some(editor)) => Focus::Buffer(editor),
             (_, editor) => match (self.front_grid(cx), editor) {
@@ -1256,8 +1359,12 @@ impl Workspace {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
-            Focus::Diagram(handle) | Focus::Users(handle) => handle.focus(window, cx),
-            Focus::Buffer(editor) => editor.focus_handle(cx).focus(window, cx),
+            Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle) => {
+                handle.focus(window, cx)
+            }
+            Focus::Buffer(editor) | Focus::Json(editor) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Focus::Window => return,
         }
         // A hand-back asked for earlier would take the keyboard straight back.
@@ -1267,11 +1374,32 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The grid in front that can take the keyboard: one drawn, with a row for
-    /// the ring to sit on. A plan, the run's messages, or the line standing in
-    /// for rows that never came, has nothing in it to step through.
+    pub(crate) fn focus_shown_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.front_grid(cx) {
+            Some(Focus::Json(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
+                result_grid::take_keyboard(table, window, cx)
+            }),
+            Some(Focus::KeyTree(handle)) => handle.focus(window, cx),
+            _ => {
+                self.refocus_front();
+                return;
+            }
+        }
+        if let Some(profile) = self.profile_mut() {
+            profile.session.editor_needs_focus = false;
+        }
+        cx.notify();
+    }
+
+    /// The result in front that can take the keyboard. A table needs a row
+    /// for the ring to sit on, while the JSON editor can also show an empty array.
     pub(super) fn front_grid(&self, cx: &App) -> Option<Focus> {
+        let groups_keys = self.engine().groups_keys_as_tree();
         let session = &self.profile()?.session;
+        if let Some(json) = session.shown_json_results(cx) {
+            return Some(Focus::Json(json.editor.clone()));
+        }
         let has_rows = |grid: &Entity<gpui_component::table::TableState<ResultGrid>>| {
             !grid.read(cx).delegate().result().rows.is_empty()
         };
@@ -1288,6 +1416,13 @@ impl Workspace {
             return (drawn && has_rows(grid)).then(|| Focus::Grid(grid.clone()));
         };
         match &tab.body {
+            // The list is the rows' whole surface in Tree mode; a grid that
+            // is not drawn cannot hold the keyboard for it.
+            ObjectBody::Relation {
+                key_tree,
+                key_tree_focus,
+                ..
+            } if groups_keys && key_tree.enabled => Some(Focus::KeyTree(key_tree_focus.clone())),
             ObjectBody::Relation { query, results, .. } => {
                 (!matches!(query, QueryState::Failed(_)) && has_rows(results))
                     .then(|| Focus::Grid(results.clone()))

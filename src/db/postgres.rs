@@ -25,8 +25,8 @@ use super::{
     SchemaGraph, Sending, Sequences, ServerConfig, Sizes, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, create_table,
-    non_utf8_error, optional_cell, plain_error, required_cell, split_foreign_keys, terminated,
-    time_zone_statement,
+    non_utf8_error, optional_cell, plain_error, required_cell, schema_literals, split_foreign_keys,
+    terminated, time_zone_statement,
 };
 
 mod pgpass;
@@ -238,7 +238,15 @@ SELECT
             pg_catalog.pg_get_expr(attribute_default.adbin, attribute_default.adrelid),
             ''
         )
-    END AS column_default
+    END AS column_default,
+    -- As bytes, because a SQL_ASCII database keeps whatever bytes it was given
+    -- and a comment is free text: one that is not UTF-8 would fail the whole
+    -- row, and the tab with it. There the conversion is to its own encoding,
+    -- which hands the bytes over as stored where UTF8 would refuse them.
+    COALESCE(pg_catalog.encode(pg_catalog.convert_to(
+        pg_catalog.col_description(attribute.attrelid, attribute.attnum),
+        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
+    ), 'hex'), '') AS column_comment_hex
 FROM pg_catalog.pg_attribute AS attribute
 JOIN pg_catalog.pg_class AS class
     ON class.oid = attribute.attrelid
@@ -400,12 +408,13 @@ WHERE referenced_namespace.nspname = {schema}
 ORDER BY namespace.nspname, class.relname, table_constraint.conname, key.key_position
 ";
 
-// The ER diagram's three reads, each over a whole schema. A diagram draws base
+// The ER diagram's three reads, each over whole schemas. A diagram draws base
 // tables, so partitions (`relispartition`) are left out wherever a table is
 // named: they are folded into the parent the diagram draws instead. A table
 // with no columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     attribute.attname AS column_name,
     pg_catalog.format_type(attribute.atttypid, attribute.atttypmod) AS data_type,
@@ -417,10 +426,10 @@ LEFT JOIN pg_catalog.pg_attribute AS attribute
     ON attribute.attrelid = class.oid
     AND attribute.attnum > 0
     AND NOT attribute.attisdropped
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND class.relkind IN ('r', 'p')
     AND NOT class.relispartition
-ORDER BY class.relname, attribute.attnum
+ORDER BY namespace.nspname, class.relname, attribute.attnum
 ";
 
 // From the indexes rather than the constraints, because a unique index makes a
@@ -429,6 +438,7 @@ ORDER BY class.relname, attribute.attnum
 // `indnkeyatts` are `INCLUDE`d, not key.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     index_class.relname AS constraint_name,
     attribute.attname AS column_name,
@@ -444,14 +454,14 @@ CROSS JOIN LATERAL generate_series(0, index_entry.indnkeyatts - 1) AS key(positi
 JOIN pg_catalog.pg_attribute AS attribute
     ON attribute.attrelid = class.oid
     AND attribute.attnum = index_entry.indkey[key.position]
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND class.relkind IN ('r', 'p')
     AND NOT class.relispartition
     AND index_entry.indisunique
     AND index_entry.indisvalid
     AND index_entry.indpred IS NULL
     AND index_entry.indexprs IS NULL
-ORDER BY class.relname, index_class.relname, key.position
+ORDER BY namespace.nspname, class.relname, index_class.relname, key.position
 ";
 
 // `conparentid = 0` keeps a key declared on a partitioned table to the one row
@@ -463,6 +473,7 @@ ORDER BY class.relname, index_class.relname, key.position
 // some of its rows. Drawing it there, marked as partial, is the upgrade.
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
 SELECT
+    namespace.nspname AS table_schema,
     class.relname AS table_name,
     table_constraint.conname AS constraint_name,
     source_attribute.attname AS column_name,
@@ -486,12 +497,12 @@ JOIN pg_catalog.pg_attribute AS source_attribute
 JOIN pg_catalog.pg_attribute AS referenced_attribute
     ON referenced_attribute.attrelid = table_constraint.confrelid
     AND referenced_attribute.attnum = key.referenced_attnum
-WHERE namespace.nspname = {schema}
+WHERE namespace.nspname IN ({schemas})
     AND table_constraint.contype = 'f'
     AND table_constraint.conparentid = 0
     AND NOT class.relispartition
     AND NOT referenced_class.relispartition
-ORDER BY class.relname, table_constraint.conname, key.key_position
+ORDER BY namespace.nspname, class.relname, table_constraint.conname, key.key_position
 ";
 
 // Keyed by oid rather than by name: two schemas can hold a table of the same
@@ -593,6 +604,8 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
     // know.
     let mut sslmode = tls::SslMode::default();
     let mut root_certificate = None;
+    let mut client_certificate = None;
+    let mut client_key = None;
     let mut service = None;
     let mut passed_through = Vec::new();
     for (key, value) in url_parts.query_pairs() {
@@ -604,6 +617,10 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             "sslrootcert" => {
                 root_certificate = Some(value.trim().to_string()).filter(|p| !p.is_empty());
             }
+            "sslcert" => {
+                client_certificate = Some(value.trim().to_string()).filter(|p| !p.is_empty());
+            }
+            "sslkey" => client_key = Some(value.trim().to_string()).filter(|p| !p.is_empty()),
             _ => passed_through.push((key.into_owned(), value.into_owned())),
         }
     }
@@ -669,9 +686,12 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             password_command: None,
             sslmode,
             root_certificate,
+            client_certificate,
+            client_key,
             // A URL has nowhere to say it; the form is where it is set.
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -948,14 +968,22 @@ fn socket_path(server: &ServerConfig) -> String {
     )
 }
 
-/// Why `server` cannot be reached over SSH as it says, if it cannot. Asked as
-/// a connection opens, so a profile edited by hand meets it too.
+/// Why `server` cannot be reached over SSH as it says, if it cannot, or a
+/// socket through a proxy, which only SSH can bridge. Asked as a connection
+/// opens, so a profile edited by hand meets it too.
 ///
 /// A Host starting with `/` is the socket directory on the SSH host, libpq's
 /// convention. Postgres offers TLS only over TCP, so a socket cannot honour a
 /// mode that insists on it (AGENTS.md, hard rule 6); SSH is what encrypts
 /// the way there.
 pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
+    if server.proxy.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
+             proxy."
+                .into(),
+        );
+    }
     let ssh_tunnel = server.ssh.as_ref()?;
     if !server.host.starts_with('/') {
         return ssh::run_as_needs_a_socket(ssh_tunnel);
@@ -1292,11 +1320,16 @@ impl Connection {
         startup: &[String],
         held: bool,
     ) -> Result<Self, DbError> {
-        let connector = tls::connector(server.sslmode, server.root_certificate.as_deref())
-            .map_err(|message| DbError {
-                message,
-                position: None,
-            })?;
+        let connector = tls::connector(
+            server.sslmode,
+            server.root_certificate.as_deref(),
+            server.client_certificate.as_deref(),
+            server.client_key.as_deref(),
+        )
+        .map_err(|message| DbError {
+            message,
+            position: None,
+        })?;
         let password_file = password_file(server);
         // Only for this connect: the profile keeps its blank password, so the
         // file is read again by the next one and never reaches the Keychain.
@@ -2212,10 +2245,14 @@ impl Connection {
             self.internal_query(&structure_sql(template, schema, relation))
         };
         let columns = run(STRUCTURE_COLUMNS_SQL)?;
+        let comments = comments(&columns);
         let indexes = run(STRUCTURE_INDEXES_SQL)?;
         let constraints = run(STRUCTURE_CONSTRAINTS_SQL)?;
         let keys = run(STRUCTURE_FOREIGN_KEYS_SQL)?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for (column, comment) in structure.columns.iter_mut().zip(comments) {
+            column.comment = comment;
+        }
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
     }
@@ -2223,19 +2260,23 @@ impl Connection {
     /// A Cancel stops it before any of its statements as well as during one:
     /// one that reaches the session while it is idle between them is dropped
     /// by the server, and would let the rest run.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
-            let query = |template| {
+            let query = |template: &str| {
                 let held = Fetch {
                     held: Some(held),
                     ..Fetch::default()
                 };
-                self.run(&schema_sql(template, schema), false, held, None)
+                let sql = template.replace(
+                    "{schemas}",
+                    &schema_literals(super::Engine::Postgres, schemas),
+                );
+                self.run(&sql, false, held, None)
             };
             let columns = query(GRAPH_COLUMNS_SQL)?;
             let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
     }
 
@@ -3073,10 +3114,6 @@ fn resolve_edit_target(probed: &[ProbedColumn], table: &KeyedTable) -> Option<Ed
     })
 }
 
-fn schema_sql(template: &str, schema: &str) -> String {
-    template.replace("{schema}", &super::Engine::Postgres.quote_literal(schema))
-}
-
 /// A relation name is user data and can contain a quote.
 /// Whether a sequence's `value` lies outside its `minimum` and `maximum`, all
 /// as the server prints them. Text that does not read as a bigint is taken as
@@ -3090,6 +3127,19 @@ fn outside_bounds(value: &str, minimum: &str, maximum: &str) -> bool {
         (Ok(value), Ok(minimum), Ok(maximum)) => value < minimum || value > maximum,
         _ => false,
     }
+}
+
+/// Each column's comment, read from the bytes `STRUCTURE_COLUMNS_SQL` sends:
+/// a byte that is not UTF-8 shows as `�` rather than failing the tab.
+fn comments(columns: &QueryResult) -> Vec<Option<String>> {
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            let bytes = hex::decode(optional_cell(columns, row, "column_comment_hex")?).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect()
 }
 
 /// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
@@ -3265,9 +3315,9 @@ impl<'a> Assembly<'a> {
                         _ => None,
                     };
                     for index in 0..row.len() {
-                        let cell = row
-                            .try_get(index)
-                            .map_err(|_| non_utf8_error(&self.result.columns, index))?;
+                        let cell = row.try_get(index).map_err(|_| {
+                            non_utf8_error(&self.result.columns, index, self.returned)
+                        })?;
                         self.result.bytes += cell.map_or(0, str::len);
                         let wkt = cell
                             .filter(|_| {
@@ -3521,8 +3571,11 @@ mod tests {
             password_command: None,
             sslmode: SslMode::default(),
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -3567,8 +3620,11 @@ mod tests {
             password_command: None,
             sslmode: SslMode::Disable,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -5142,6 +5198,21 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_directory_through_a_proxy_is_refused() {
+        let server = ServerConfig {
+            host: "/var/run/postgresql".into(),
+            proxy: Some(crate::db::proxy::Proxy {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            }),
+            ..config()
+        };
+        let error = ssh_socket_error(&server).unwrap();
+        assert!(error.contains("never through a proxy"), "{error}");
+    }
+
+    #[test]
     fn blank_password_is_omitted_not_sent_empty() {
         // An empty `password=''` is not the same as offering no password, and
         // IAM auth relies on the latter.
@@ -5196,8 +5267,11 @@ mod tests {
                     password_command: None,
                     sslmode: SslMode::default(),
                     root_certificate: None,
+                    client_certificate: None,
+                    client_key: None,
                     statement_timeout: 0,
                     ssm: None,
+                    proxy: None,
                     ssh: None,
                     schema: None,
                     time_zone: None,
@@ -5243,14 +5317,15 @@ mod tests {
     }
 
     #[test]
-    fn the_two_keys_dbdelve_owns_are_kept_away_from_the_drivers_parser() {
-        // The driver knows neither `verify-full` nor `sslrootcert` and refuses
-        // the whole string for either, naming nothing useful. Both have to be
-        // taken out of the URL before it reaches that parser, and everything
-        // else has to survive the round trip.
+    fn the_tls_keys_dbdelve_owns_are_kept_away_from_the_drivers_parser() {
+        // The driver knows none of `verify-full`, `sslrootcert`, `sslcert` and
+        // `sslkey` and refuses the whole string for any, naming nothing
+        // useful. They have to be taken out of the URL before it reaches that
+        // parser, and everything else has to survive the round trip.
         let config = config_from_url(
             "postgresql://someone@db.example.test:5433/dbdelve_test\
-             ?sslmode=verify-full&sslrootcert=/tmp/rds.pem&application_name=dbdelve",
+             ?sslmode=verify-full&sslrootcert=/tmp/rds.pem&sslcert=/tmp/me.crt\
+             &sslkey=/tmp/me.key&application_name=dbdelve",
         )
         .unwrap();
 
@@ -5259,6 +5334,11 @@ mod tests {
             config.server.root_certificate.as_deref(),
             Some("/tmp/rds.pem")
         );
+        assert_eq!(
+            config.server.client_certificate.as_deref(),
+            Some("/tmp/me.crt")
+        );
+        assert_eq!(config.server.client_key.as_deref(), Some("/tmp/me.key"));
         assert_eq!(config.server.port, Some(5433));
         assert_eq!(config.server.user, "someone");
     }
@@ -6796,7 +6876,7 @@ mod tests {
         use crate::db::graph::seed;
 
         let graph = live_profile()
-            .schema_graph("public")
+            .schema_graph(&["public".into()])
             .expect("the graph should read");
 
         assert!(
@@ -6813,9 +6893,13 @@ mod tests {
         );
 
         let archive = live_profile()
-            .schema_graph("archive")
+            .schema_graph(&["archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "public");
+        let both = live_profile()
+            .schema_graph(&["public".into(), "archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "public", "archive");
     }
 
     #[test]
@@ -6829,7 +6913,7 @@ mod tests {
             .expect("a side connection should open");
         side.cancel().expect("the cancel request should send");
         let error = side
-            .schema_graph("public")
+            .schema_graph(&["public".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
         // Not read again here: the server can deliver the cancel request late
@@ -6866,7 +6950,7 @@ mod tests {
             )
             .expect("the dev role is a superuser");
         let reader = super::super::Connection::Postgres(side.clone());
-        let read = std::thread::spawn(move || reader.schema_graph("public"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["public".into()]));
         // Cancelled once it waits on the lock, so the cancel stops a running
         // statement rather than refusing the next one unsent.
         let waiting = format!(
@@ -7035,6 +7119,65 @@ mod tests {
             .expect_err("the statement should be cancelled");
         assert!(error.message.contains("cancel"), "{}", error.message);
         assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    /// The compose database as a proxy beyond this machine reaches it, by its
+    /// service name, which nothing here can resolve.
+    fn live_proxied(proxy: crate::db::proxy::Proxy) -> ServerConfig {
+        ServerConfig {
+            host: "postgres".into(),
+            port: Some(5432),
+            proxy: Some(proxy),
+            ..live_config()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the dev bastion and Postgres configured through dbdelve_SSH_CONFIG and PG*"]
+    fn live_proxy_a_query_and_a_cancel_run_through_socks5() {
+        let socks = crate::db::proxy::live_socks5();
+        let connection =
+            Connection::open(&live_proxied(socks.proxy.clone())).expect("connection should open");
+        let sizes = connection
+            .sizes()
+            .expect("sizes should load through the proxy");
+        assert!(sizes["public"].contains_key("accounts"));
+        let canceller = connection.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            canceller.cancel().expect("the cancel request should send");
+        });
+        let error = connection
+            .query("SELECT pg_sleep(30)", Fetch::default())
+            .expect_err("the statement should be cancelled");
+        assert!(error.message.contains("cancel"), "{}", error.message);
+        assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires the dev HTTP proxy and Postgres configured through dbdelve_HTTP_PROXY_URL and PG*"]
+    fn live_proxy_a_query_runs_through_http_connect() {
+        let connection = Connection::open(&live_proxied(crate::db::proxy::live_http_connect()))
+            .expect("connection should open");
+        let result = connection
+            .query("SELECT 1 AS one", Fetch::default())
+            .expect("query should succeed");
+        assert_eq!(result.rows, vec![vec![Some("1".into())]]);
+    }
+
+    #[test]
+    #[ignore = "requires the dev HTTP proxy and Postgres configured through dbdelve_HTTP_PROXY_URL and PG*"]
+    fn live_proxy_a_wrong_proxy_password_fails_with_the_proxy_s_reason() {
+        let mut proxy = crate::db::proxy::live_http_connect();
+        proxy.password = Some("not the password".into());
+        let said = format!(
+            "\nThe HTTP proxy {}:{} refused the username and password (401).",
+            proxy.host, proxy.port
+        );
+        let Err(error) = Connection::open(&live_proxied(proxy)) else {
+            panic!("a wrong proxy password connected");
+        };
+        assert!(error.message.ends_with(&said), "{}", error.message);
     }
 
     #[test]
@@ -8982,6 +9125,97 @@ mod tests {
             .expect("structure should load");
 
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        connection
+            .query(
+                "DROP TABLE IF EXISTS dbdelve_test_comments; \
+                 CREATE TABLE dbdelve_test_comments (id bigint, note text); \
+                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("public", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_comment_that_is_not_utf8_reads_with_a_replacement_and_keeps_the_tab() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP DATABASE IF EXISTS dbdelve_test_sql_ascii WITH (FORCE)";
+        for statement in [
+            drop,
+            "CREATE DATABASE dbdelve_test_sql_ascii ENCODING 'SQL_ASCII' \
+             LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the scratch database should be created");
+        }
+        let structure = connection
+            .on_database("dbdelve_test_sql_ascii")
+            .and_then(|scratch| {
+                scratch.query(
+                    "CREATE TABLE t (latin1 int, utf8 int); \
+                     COMMENT ON COLUMN t.latin1 IS E'caff\\xe8'; \
+                     COMMENT ON COLUMN t.utf8 IS 'città ✓'",
+                    Fetch::default(),
+                )?;
+                scratch.structure("public", "t")
+            });
+        connection
+            .query(drop, Fetch::default())
+            .expect("the scratch database should be cleaned up");
+
+        let comments: Vec<_> = structure
+            .expect("a comment the server cannot send as UTF-8 should not fail the tab")
+            .columns
+            .into_iter()
+            .map(|column| column.comment)
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                Some("caff\u{fffd}".to_string()),
+                Some("città ✓".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_reads_from_its_bytes_and_a_column_without_one_has_none() {
+        let columns = crate::db::result(
+            &["column_comment_hex"],
+            &[&[Some("63697474c3a0")], &[Some("63616666e8")], &[Some("")]],
+        );
+        assert_eq!(
+            comments(&columns),
+            [
+                Some("città".to_string()),
+                Some("caff\u{fffd}".to_string()),
+                None
+            ]
+        );
     }
 
     #[test]

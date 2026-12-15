@@ -8,7 +8,8 @@ use gpui::{Action, actions};
 use serde::Deserialize;
 
 use crate::{
-    db::ExplainMode, export::RowsAs, filter::Operator, import::Source, session::EditMode, sql::Mode,
+    db::ExplainMode, export::FixedCopy, filter::Operator, import::Source, session::EditMode,
+    sql::Mode,
 };
 
 /// A header click. The column is the one in the grid; which statement it
@@ -70,7 +71,7 @@ pub(crate) struct RemoveFilter {
 #[derive(Clone, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = dbdelve, no_json)]
 pub(crate) struct CopyRows {
-    pub(crate) kind: RowsAs,
+    pub(crate) kind: FixedCopy,
 }
 
 /// The arrow on a key cell: find which relations hold rows that reference the
@@ -257,6 +258,7 @@ actions!(
         ToggleResults,
         ToggleRowPanel,
         ToggleRowEdit,
+        ToggleJsonResults,
         ToggleStructure,
         ToggleResultsFocus,
         FocusSidebar,
@@ -268,9 +270,14 @@ actions!(
         ResetConfirmations,
         OpenLogsFolder,
         CopyDiagnostics,
+        CheckForUpdates,
+        About,
         SubmitConnection,
         Quit,
         Minimize,
+        Hide,
+        HideOthers,
+        ShowAll,
         OpenDiagramTable,
         OpenDiagramStructure,
         FindInDiagram,

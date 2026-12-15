@@ -119,6 +119,8 @@ pub mod layout {
     pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
     pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
     pub const DIALOG_WIDTH: f32 = 420.0;
+    /// The export dialog's, wide enough for its three buttons in a row.
+    pub const EXPORT_CHOICE_DIALOG_WIDTH: f32 = 560.0;
     /// The least the Show Grants dialog can be dragged down to: wide enough
     /// for its title, filter and Close beside each other, tall enough for the
     /// head, a few rows and the legend.
@@ -1171,6 +1173,10 @@ impl Theme {
             component.colors.foreground = self.text.into();
             component.colors.input = self.border.into();
             component.colors.border = self.border.into();
+            // The Linux client-side frame draws from its own token, so it is
+            // the same hairline as every other border rather than the
+            // library's default grey.
+            component.colors.window_border = self.border.into();
             component.colors.caret = self.cursor.into();
             component.colors.selection = self.selection.into();
             component.colors.ring = self.accent.into();
@@ -1283,7 +1289,7 @@ impl Theme {
             "preproc": style(self.syntax_keyword),
             "primary": style(self.text),
             "property": style(self.syntax_variable),
-            "punctuation": style(self.syntax_operator),
+            "punctuation": style(self.text_muted),
             "punctuation.bracket": style(self.syntax_operator),
             "punctuation.delimiter": style(self.syntax_operator),
             "punctuation.list_marker": style(self.syntax_operator),
@@ -2201,6 +2207,26 @@ pub(crate) fn restored_fonts(stored: Option<store::StoredFonts>, available: &[St
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn installing_a_theme_sets_the_window_border(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Fonts::default());
+
+            Theme::black().apply_to_components(cx);
+            assert_eq!(
+                gpui_component::Theme::global(cx).window_border,
+                Theme::black().border.into()
+            );
+
+            Theme::light().apply_to_components(cx);
+            assert_eq!(
+                gpui_component::Theme::global(cx).window_border,
+                Theme::light().border.into()
+            );
+        });
+    }
+
     /// WCAG AA: 4.5 for body text, 3.0 for large text and UI components.
     /// AAA: 7.0. dbdelve holds body text to AAA because a result grid is dense.
     const AAA_TEXT: f32 = 7.0;
@@ -2253,6 +2279,47 @@ mod tests {
                 missing.is_empty(),
                 "highlighter categories fell back to the component theme: {missing:?}"
             );
+        }
+    }
+
+    #[test]
+    fn json_tokens_use_distinct_roles_in_light_and_dark_themes() {
+        use gpui_component::{highlighter::SyntaxHighlighter, input::Rope};
+
+        let text = r#"{"text":"value","number":12,"true":true,"false":false,"null":null}"#;
+        let mut highlighter = SyntaxHighlighter::new("json");
+        highlighter.update(None, &Rope::from_str(text), None);
+
+        for theme in Theme::built_in() {
+            let highlight = theme.highlight_theme();
+            let styles = highlighter.styles(&(0..text.len()), &*highlight);
+            let color = |role| highlight.style.syntax.style(role).unwrap().color.unwrap();
+            let roles = ["property", "string", "number", "variant", "keyword"];
+            for (index, role) in roles.into_iter().enumerate() {
+                for previous in &roles[..index] {
+                    assert_ne!(color(role), color(previous), "{}: {role}", theme.name);
+                }
+            }
+            for (token, role) in [
+                (r#""text""#, "property"),
+                (r#""value""#, "string"),
+                ("12", "number"),
+                (":true", "variant"),
+                (":false", "variant"),
+                (":null", "keyword"),
+                ("{", "punctuation"),
+            ] {
+                let offset = text.find(token).unwrap() + usize::from(token.starts_with(':'));
+                assert_eq!(
+                    styles
+                        .iter()
+                        .find(|(range, _)| range.contains(&offset))
+                        .and_then(|(_, style)| style.color),
+                    Some(color(role)),
+                    "{}: {token}",
+                    theme.name
+                );
+            }
         }
     }
 

@@ -11,6 +11,7 @@ use crate::db::{
     DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind, Row, SshTunnel,
     Stopped, odbc_string,
 };
+pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
@@ -57,6 +58,12 @@ pub struct StoredProfile {
     pub sslmode: Option<String>,
     #[serde(default)]
     pub root_certificate: Option<String>,
+    /// Paths, as `root_certificate` is: the key itself never leaves its file.
+    /// Absent for every engine without a client certificate.
+    #[serde(default)]
+    pub client_certificate: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<String>,
     /// The engine's slug in memory; SSM adds a non-string guard on disk.
     /// Absent predates a second engine and still means Postgres.
     #[serde(default, getter = "StoredProfile::persisted_engine")]
@@ -254,6 +261,10 @@ pub struct StoredProfile {
     pub ssh: Option<SshTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssm: Option<crate::db::SsmTunnel>,
+    /// The proxy this profile dials through. Its password is skipped here and
+    /// kept in the Keychain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<crate::db::proxy::Proxy>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -281,19 +292,23 @@ pub struct StoredProfile {
     pub folds: BTreeMap<String, bool>,
 }
 
-/// Older readers ignore unknown fields, including `ssm`, but their engine
-/// field is a string. A table makes them hold this profile back (or refuse
-/// the file), even on their plain-reader fallback, before any connection.
+/// Older readers ignore unknown fields, including `ssm` and `proxy`, but
+/// their engine field is a string. A table makes them hold this profile back
+/// (or refuse the file), even on their plain-reader fallback, before any
+/// connection. A proxy's guard is a key no SSM-aware build knows, so one of
+/// those holds a proxied profile back too, SSM or not, rather than connecting
+/// around the proxy.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoredEngine {
     Plain(String),
-    Ssm { ssm: SsmEngine },
+    Ssm { ssm: GuardedEngine },
+    Proxy { proxy: GuardedEngine },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct SsmEngine {
+pub struct GuardedEngine {
     engine: Option<String>,
 }
 
@@ -303,7 +318,9 @@ impl std::ops::Deref for StoredEngine {
     fn deref(&self) -> &str {
         match self {
             Self::Plain(engine) => engine,
-            Self::Ssm { ssm } => ssm.engine.as_deref().unwrap_or("postgres"),
+            Self::Ssm { ssm: guarded } | Self::Proxy { proxy: guarded } => {
+                guarded.engine.as_deref().unwrap_or("postgres")
+            }
         }
     }
 }
@@ -320,17 +337,31 @@ impl From<&str> for StoredEngine {
     }
 }
 
+impl StoredEngine {
+    /// `engine` behind the guard a profile with these transports is written
+    /// with, or `None` for one that needs none.
+    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool) -> Option<Self> {
+        let guarded = GuardedEngine {
+            engine: engine.map(str::to_owned),
+        };
+        if proxy {
+            Some(Self::Proxy { proxy: guarded })
+        } else if ssm {
+            Some(Self::Ssm { ssm: guarded })
+        } else {
+            None
+        }
+    }
+}
+
 impl StoredProfile {
     fn persisted_engine(&self) -> Option<StoredEngine> {
-        if self.ssm.is_some() {
-            Some(StoredEngine::Ssm {
-                ssm: SsmEngine {
-                    engine: self.engine.as_deref().map(str::to_owned),
-                },
-            })
-        } else {
-            self.engine.clone()
-        }
+        StoredEngine::guarded(
+            self.engine.as_deref(),
+            self.ssm.is_some(),
+            self.proxy.is_some(),
+        )
+        .or_else(|| self.engine.clone())
     }
 }
 
@@ -345,15 +376,19 @@ impl Serialize for StoredProfile {
 impl<'de> Deserialize<'de> for StoredProfile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut profile = Self::deserialize(deserializer)?;
-        if let Some(StoredEngine::Ssm { ssm }) = &profile.engine {
-            if profile.ssm.is_none() {
-                return Err(serde::de::Error::custom(
-                    "SSM engine requires an SSM tunnel",
-                ));
+        match &profile.engine {
+            Some(StoredEngine::Ssm { .. }) if profile.ssm.is_none() => Err(
+                serde::de::Error::custom("SSM engine requires an SSM tunnel"),
+            ),
+            Some(StoredEngine::Proxy { .. }) if profile.proxy.is_none() => {
+                Err(serde::de::Error::custom("proxy engine requires a proxy"))
             }
-            profile.engine = ssm.engine.clone().map(StoredEngine::Plain);
+            Some(StoredEngine::Ssm { ssm: guarded } | StoredEngine::Proxy { proxy: guarded }) => {
+                profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
+                Ok(profile)
+            }
+            _ => Ok(profile),
         }
-        Ok(profile)
     }
 }
 
@@ -645,6 +680,11 @@ pub struct StoredFilter {
 pub struct StoredGrid {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,
+    /// Whether a result without columns came from a document row set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_document_rows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguous_json: Option<bool>,
     /// The row count before [`GRID_ROW_CAP`] trimmed it, so the UI can say
     /// "5000 of N" for a result that did not fit whole.
     pub total_rows: usize,
@@ -688,6 +728,14 @@ pub struct StoredGrid {
     pub active: Option<(usize, usize)>,
     #[serde(default)]
     pub last_query: Option<String>,
+    /// The batch chip that shared this grid, or the batch length for a
+    /// separate primary slot. Absent on standalone grids and older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_slot: Option<usize>,
+    /// One save of a batch may replace its chips while leaving the primary
+    /// snapshot on disk. Only files from the same save can share a grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_save: Option<[u8; 16]>,
     /// A relation tab's row limit, `0` for none: absent already means a
     /// snapshot from before it was kept, which takes the Settings default.
     #[serde(default)]
@@ -715,9 +763,7 @@ pub struct StoredGrid {
     /// written before plans were kept, which restores with none.
     #[serde(default)]
     pub plan: Option<StoredPlan>,
-    /// What the server said running the statement behind these rows -- or
-    /// behind no rows at all, which is the one reason a snapshot is written
-    /// with no columns.
+    /// What the server said running the statement, even if it returned no rows.
     #[serde(default)]
     pub messages: Vec<String>,
 }
@@ -829,6 +875,14 @@ pub struct StoredSettings {
     /// at all. Absent reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_show_sizes: Option<bool>,
+    /// Whether the connections tree's rows show how many items they hold.
+    /// Absent reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_show_counts: Option<bool>,
+    /// Whether the results grid's headers show each column's type. Absent
+    /// reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_show_types: Option<bool>,
     /// Whether the offer to move the saved queries out of the support
     /// directory was turned down or taken. Absent until either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -923,7 +977,8 @@ pub struct ProfileList {
 /// [`StoredProfile`], since the keys it needs may be ones this build has
 /// never heard of; only what the palette shows is read out of its table, and
 /// the table is written back with its keys sorted. The only migration here
-/// is the downgrade guard for an earlier development build's SSM profile.
+/// is the downgrade guard for an earlier development build's SSM profile
+/// and a hand-written proxied one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnavailableProfile {
     pub id: String,
@@ -993,22 +1048,19 @@ impl UnavailableProfile {
 
 impl Serialize for UnavailableProfile {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // A development SSM profile can be held back because its plugin is
-        // absent. It still needs the guard before an older build with that
-        // plugin installed sees it. Change only its legacy engine spelling;
-        // unknown fields and already-guarded/future engine tables stay whole.
-        if self.table.contains_key("ssm")
-            && self.table.get("engine").is_none_or(toml::Value::is_str)
+        // A development SSM profile, or a hand-written proxied one, can be
+        // held back because its plugin is absent. It still needs the guard
+        // before an older build with that plugin installed sees it. Change
+        // only its legacy engine spelling; unknown fields and
+        // already-guarded/future engine tables stay whole.
+        let spelled = self.table.get("engine");
+        if spelled.is_none_or(toml::Value::is_str)
+            && let Some(engine) = StoredEngine::guarded(
+                spelled.and_then(toml::Value::as_str),
+                self.table.contains_key("ssm"),
+                self.table.contains_key("proxy"),
+            )
         {
-            let engine = StoredEngine::Ssm {
-                ssm: SsmEngine {
-                    engine: self
-                        .table
-                        .get("engine")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned),
-                },
-            };
             let mut table = self.table.clone();
             table.insert(
                 "engine".into(),
@@ -1507,11 +1559,16 @@ pub fn profile_id(name: &str, existing: &[String]) -> String {
 /// prompt, a locked keychain and a secret that is not text are failures: a
 /// blank password is valid, so none of them can be inferred from the connect
 /// attempt that would follow.
+///
+/// Waits for every change to the keychain asked for before it, and for a
+/// prompt: never call it on the UI thread.
 pub fn password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::Password, profile_id)
 }
 
-pub fn set_password(profile_id: &str, password: &str) -> Result<(), String> {
+/// Queued behind every keychain read and change asked for before it,
+/// returning at once.
+pub fn set_password(profile_id: &str, password: &str) -> Pending<()> {
     set_secret(Secret::Password, profile_id, password)
 }
 
@@ -1521,24 +1578,82 @@ pub fn ssh_passphrase(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::SshPassphrase, profile_id)
 }
 
-pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Result<(), String> {
+pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
-/// Both of a profile's secrets, the password and the key passphrase.
-pub fn delete_secrets(profile_id: &str) {
-    let Ok(variant) = variant_name() else {
-        return;
-    };
-    if secrets::ONE_ITEM {
-        secrets::VAULTS.forget(&SystemKeychain, &variant, profile_id);
-        return;
-    }
-    for kind in Secret::BOTH {
-        if let Ok(entry) = keychain_entry(kind, &variant, profile_id) {
-            let _ = entry.delete_credential();
+/// The password a profile's proxy is logged in to with, read as [`password`]
+/// is.
+pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
+    secret(Secret::ProxyPassword, profile_id)
+}
+
+pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending<()> {
+    set_secret(Secret::ProxyPassword, profile_id, password)
+}
+
+/// A profile that no longer has a proxy login keeps no proxy password: on the
+/// macOS vault one left behind holds the vault at a version older builds
+/// cannot read. Queued as [`set_password`] is.
+pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
+    let profile_id = profile_id.to_string();
+    queued(move || {
+        let variant = variant_name()?;
+        let failed = |error: String| format!("Could not delete the proxy password: {error}");
+        if secrets::ONE_ITEM {
+            return secrets::VAULTS
+                .delete(
+                    &SystemKeychain,
+                    &variant,
+                    Secret::ProxyPassword,
+                    &profile_id,
+                )
+                .map_err(failed);
         }
-    }
+        match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(failed(error.to_string())),
+        }
+    })
+}
+
+/// Every one of a profile's secrets, queued as [`set_password`] is.
+pub fn delete_secrets(profile_id: &str) {
+    let profile_id = profile_id.to_string();
+    drop(queued(move || {
+        let variant = variant_name()?;
+        if secrets::ONE_ITEM {
+            secrets::VAULTS.forget(&SystemKeychain, &variant, &profile_id);
+            return Ok(());
+        }
+        for kind in Secret::ALL {
+            if let Ok(entry) = keychain_entry(kind, &variant, &profile_id) {
+                let _ = entry.delete_credential();
+            }
+        }
+        Ok(())
+    }));
+}
+
+/// Resolves once every keychain change asked for before it has run.
+pub fn keychain_settled() -> Pending<()> {
+    queued(|| Ok(()))
+}
+
+/// `job` on the keychain worker, behind every read and change before it.
+pub(crate) fn queued<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Pending<T> {
+    let pending = secrets::WORKER.queue(job);
+    // A job finds its lock file under HOME, which a test sets to its own only
+    // until it returns, so a test waits for the job, behind it in the queue.
+    // That also has the reply there before GPUI's test scheduler polls for
+    // it, as a wake from the worker's thread would fail the test. The cost:
+    // no test sees a change still running once its caller goes on, which
+    // only the worker's own tests in `secrets` show.
+    #[cfg(test)]
+    let _ = secrets::WORKER.queue(|| Ok(())).block();
+    pending
 }
 
 /// A service apart from the passwords', so no profile id, however
@@ -1549,7 +1664,17 @@ fn passphrase_service(variant: &str) -> String {
     format!("{variant}/ssh-passphrase")
 }
 
+/// Apart from the others for the reason [`passphrase_service`] is.
+fn proxy_password_service(variant: &str) -> String {
+    format!("{variant}/proxy-password")
+}
+
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
+    let profile_id = profile_id.to_string();
+    secrets::WORKER.wait(move || read_secret(kind, &profile_id))
+}
+
+fn read_secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     let what = kind.what();
     let variant = variant_name()?;
     if secrets::ONE_ITEM {
@@ -1569,7 +1694,12 @@ fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
+fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Pending<()> {
+    let (profile_id, secret) = (profile_id.to_string(), secret.to_string());
+    queued(move || save_secret(kind, &profile_id, &secret))
+}
+
+fn save_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
     let variant = variant_name()?;
     let saved = if secrets::ONE_ITEM {
         secrets::VAULTS.write(&SystemKeychain, &variant, kind, profile_id, secret)
@@ -1969,6 +2099,8 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
         capped = StoredGrid {
             columns: grid.columns.clone(),
             rows: grid.rows[..GRID_ROW_CAP].to_vec(),
+            empty_document_rows: grid.empty_document_rows,
+            ambiguous_json: grid.ambiguous_json,
             total_rows: grid.total_rows,
             stopped: grid.stopped,
             sort: grid.sort.clone(),
@@ -1981,6 +2113,8 @@ pub fn write_grid(profile_id: &str, key: &str, grid: &StoredGrid) -> Result<(), 
             parsed: grid.parsed.clone(),
             active: grid.active,
             last_query: grid.last_query.clone(),
+            queued_slot: grid.queued_slot,
+            batch_save: grid.batch_save,
             limit: grid.limit,
             filter: grid.filter.clone(),
             captured: grid.captured,
@@ -3998,6 +4132,8 @@ user = "shayan"
                 user: "dbdelve".into(),
                 sslmode: Some("verify-full".into()),
                 root_certificate: None,
+                client_certificate: None,
+                client_key: None,
                 engine: Some("postgres".into()),
                 speaks: None,
                 connection: None,
@@ -4022,6 +4158,7 @@ user = "shayan"
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
                 ssm: None,
+                proxy: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
                 recent_added: Vec::new(),
@@ -4071,6 +4208,8 @@ user = "shayan"
             user: "dbdelve".into(),
             sslmode: Some("verify-full".into()),
             root_certificate: Some("/etc/ssl/rds.pem".into()),
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -4095,6 +4234,7 @@ user = "shayan"
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4232,6 +4372,8 @@ open_objects = []
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -4256,6 +4398,7 @@ open_objects = []
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5023,6 +5166,138 @@ folder = "Hot"
         );
     }
 
+    fn a_proxy() -> crate::db::proxy::Proxy {
+        crate::db::proxy::Proxy {
+            kind: crate::db::proxy::ProxyKind::HttpConnect,
+            host: "proxy.example.test".into(),
+            port: 3128,
+            user: "relay".into(),
+            password: None,
+        }
+    }
+
+    #[test]
+    fn proxied_profiles_are_unreadable_by_readers_without_the_proxy() {
+        // v0.1.0 and v0.7.2 decode engine as Option<String>, and the builds
+        // since SSM as a string or an `ssm` guard. Spelled out here, like the
+        // SSM check above, so a change to StoredProfile cannot move them.
+        #[derive(Debug, Deserialize)]
+        struct LegacyProfile {
+            #[serde(default)]
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum SsmAwareEngine {
+            Plain(String),
+            Ssm { ssm: SsmAwareGuard },
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct SsmAwareGuard {
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct SsmAwareProfile {
+            #[serde(default)]
+            engine: Option<SsmAwareEngine>,
+        }
+        let direct = toml::to_string(&a_stored_profile()).unwrap();
+        let legacy: LegacyProfile = toml::from_str(&direct).unwrap();
+        assert_eq!(legacy.engine.as_deref(), Some("postgres"));
+        let aware: SsmAwareProfile = toml::from_str(&direct).unwrap();
+        assert!(matches!(aware.engine, Some(SsmAwareEngine::Plain(_))));
+        let ssm = crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        };
+        for engine in [None, Some("postgres"), Some("mysql"), Some("plugin:odbc")] {
+            for ssm in [None, Some(ssm.clone())] {
+                let mut profile = a_stored_profile();
+                profile.engine = engine.map(Into::into);
+                profile.ssm = ssm;
+                profile.proxy = Some(a_proxy());
+                let text = toml::to_string(&profile).unwrap();
+                assert!(toml::from_str::<LegacyProfile>(&text).is_err(), "{text}");
+                assert!(toml::from_str::<SsmAwareProfile>(&text).is_err(), "{text}");
+                assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_guard_requires_its_proxy_even_on_the_plain_reader_fallback() {
+        let profile = stub("proxied", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { proxy = { engine = 'postgres' } }",
+        );
+        for payload in [
+            "",
+            "proxy = {}\n",
+            "proxy = false\n",
+            "ssm = { target = 'i-0123456789abcdef0' }\n",
+        ] {
+            for extra in ["", "odd = { '$__toml_private_datetime' = 'not a date' }\n"] {
+                let text = format!("{profile}{payload}{extra}");
+                assert!(decode_profiles(&text, &[]).is_err(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_guard_survives_an_old_readers_unavailable_profile_round_trip() {
+        let mut profile = a_stored_profile();
+        profile.proxy = Some(a_proxy());
+        let mut list = decode_profiles(&written_alone(a_stored_profile()), &[]).unwrap();
+        list.profiles[0].id = "direct".into();
+        list.profiles.push(profile.clone());
+        let text = encode_profiles(&list).unwrap();
+        let tags: Tags = toml::from_str(&text).unwrap();
+        assert!(matches!(
+            tags.profiles[1].engine,
+            Some(toml::Value::Table(_))
+        ));
+        let old = decode_mixed(&text, &[false, true]).unwrap();
+        assert_eq!(old.profiles, [list.profiles[0].clone()]);
+        assert_eq!(old.unavailable.len(), 1);
+        let upgraded = decode_profiles(&encode_profiles(&old).unwrap(), &[]).unwrap();
+        assert!(upgraded.unavailable.is_empty());
+        assert_eq!(upgraded, list);
+        let held = UnavailableProfile::held_back(&profile, std::iter::empty()).unwrap();
+        assert!(held.table["engine"]["proxy"].is_table());
+    }
+
+    #[test]
+    fn an_unavailable_proxied_profile_acquires_the_guard_on_save() {
+        let text = ODBC.split("[profiles.ssh]").next().unwrap().to_owned()
+            + "proxy = { kind = 'socks5', host = 'proxy.example.test', port = 1080 }\n";
+        let unavailable = decode_profiles(&text, &[]).unwrap();
+        assert!(unavailable.profiles.is_empty());
+        let saved = encode_profiles(&unavailable).unwrap();
+        let written: toml::Table = toml::from_str(&saved).unwrap();
+        assert!(written["profiles"][0]["engine"]["proxy"].is_table());
+        let plugins = [odbc_plugin()];
+        let upgraded = decode_profiles(&saved, &plugins).unwrap();
+        assert_eq!(upgraded, decode_profiles(&text, &plugins).unwrap());
+        assert!(upgraded.profiles[0].proxy.is_some());
+    }
+
+    #[test]
+    fn a_proxy_password_is_never_written() {
+        let mut profile = a_stored_profile();
+        profile.proxy = Some(crate::db::proxy::Proxy {
+            password: Some("correct horse".into()),
+            ..a_proxy()
+        });
+        let text = toml::to_string(&profile).unwrap();
+        assert!(!text.contains("correct horse"), "{text}");
+        assert!(!text.contains("password"), "{text}");
+        let decoded: StoredProfile = toml::from_str(&text).unwrap();
+        assert_eq!(decoded.proxy, Some(a_proxy()));
+    }
+
     #[test]
     fn a_profile_written_before_the_flag_loads_hidden_and_saves_without_it() {
         let file = |extra: &str| {
@@ -5287,6 +5562,8 @@ folder = "Hot"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -5311,6 +5588,7 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5387,6 +5665,8 @@ folder = "Hot"
             user: String::new(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("sqlite".into()),
             speaks: None,
             connection: None,
@@ -5411,6 +5691,7 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5473,6 +5754,8 @@ folder = "Hot"
             user: "TIM".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("snowflake".into()),
             speaks: None,
             connection: None,
@@ -5497,6 +5780,7 @@ folder = "Hot"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5605,6 +5889,8 @@ open_objects = []
             user: String::new(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("sqlite".into()),
             speaks: None,
             connection: None,
@@ -5629,6 +5915,7 @@ open_objects = []
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5734,6 +6021,8 @@ open_objects = []
                 sidebar_density: Some("compact".into()),
                 sidebar_show_host: Some(false),
                 sidebar_show_sizes: Some(false),
+                sidebar_show_counts: Some(false),
+                grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
                 files_order: Some("added".into()),
@@ -5773,6 +6062,8 @@ open_objects = []
                     user: "dbdelve".into(),
                     sslmode: Some("prefer".into()),
                     root_certificate: None,
+                    client_certificate: None,
+                    client_key: None,
                     engine: Some("postgres".into()),
                     speaks: None,
                     connection: None,
@@ -5797,6 +6088,7 @@ open_objects = []
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
+                    proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -5826,6 +6118,8 @@ open_objects = []
                     user: String::new(),
                     sslmode: None,
                     root_certificate: None,
+                    client_certificate: None,
+                    client_key: None,
                     engine: Some("sqlite".into()),
                     speaks: None,
                     connection: None,
@@ -5850,6 +6144,7 @@ open_objects = []
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
+                    proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -5963,16 +6258,39 @@ open_objects = []
     }
 
     #[test]
+    fn the_grid_type_labels_setting_round_trips_and_an_old_file_reads_none() {
+        let list =
+            decode_profiles("[settings]\ngrid_show_types = false\n", &[]).expect("the file loads");
+        let settings = list.settings.as_ref().expect("settings");
+        assert_eq!(settings.grid_show_types, Some(false));
+        let text = encode_profiles(&list).expect("the file encodes");
+        assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
+
+        let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
+            .expect("the file loads");
+        assert_eq!(
+            old.settings.as_ref().expect("settings").grid_show_types,
+            None
+        );
+        assert!(
+            !encode_profiles(&old)
+                .expect("it encodes")
+                .contains("grid_show_types")
+        );
+    }
+
+    #[test]
     fn the_sidebar_display_settings_round_trip_and_an_old_file_reads_the_defaults() {
         let file = "[settings]\nsidebar_density = \"compact\"\nsidebar_show_host = false\n\
-                    sidebar_show_sizes = false\n";
+                    sidebar_show_sizes = false\nsidebar_show_counts = false\n";
         let list = decode_profiles(file, &[]).expect("the file loads");
         let settings = list.settings.as_ref().expect("settings");
         assert_eq!(settings.sidebar_density.as_deref(), Some("compact"));
         assert_eq!(settings.sidebar_show_host, Some(false));
         assert_eq!(settings.sidebar_show_sizes, Some(false));
+        assert_eq!(settings.sidebar_show_counts, Some(false));
         let text = encode_profiles(&list).expect("the file encodes");
-        assert_eq!(text.matches("sidebar_").count(), 3, "{text}");
+        assert_eq!(text.matches("sidebar_").count(), 4, "{text}");
         assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
 
         let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
@@ -5982,9 +6300,10 @@ open_objects = []
             (
                 &settings.sidebar_density,
                 settings.sidebar_show_host,
-                settings.sidebar_show_sizes
+                settings.sidebar_show_sizes,
+                settings.sidebar_show_counts
             ),
-            (&None, None, None)
+            (&None, None, None, None)
         );
         assert!(
             !encode_profiles(&old)
@@ -6112,13 +6431,23 @@ open_objects = []
     /// `DBDELVE_VARIANT` is process-wide too, and every other test here reads
     /// it through `dbdelve_directory`.
     #[test]
-    fn no_variant_is_named_like_another_variants_passphrase_service() {
-        for variant in ["dbdelve", "dbdelve-dev", "dbdelve-x.ssh-passphrase"] {
-            let service = passphrase_service(variant);
-            assert_ne!(service, variant);
-            let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
-            assert!(unsafe_component(suffix).is_some(), "{service}");
+    fn no_variant_is_named_like_another_variants_secret_service() {
+        for variant in [
+            "dbdelve",
+            "dbdelve-dev",
+            "dbdelve-x.ssh-passphrase",
+            "dbdelve-x.proxy-password",
+        ] {
+            for service in [passphrase_service(variant), proxy_password_service(variant)] {
+                assert_ne!(service, variant);
+                let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
+                assert!(unsafe_component(suffix).is_some(), "{service}");
+            }
         }
+        assert_ne!(
+            passphrase_service("dbdelve"),
+            proxy_password_service("dbdelve")
+        );
     }
 
     #[test]
@@ -6769,6 +7098,8 @@ active = true
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -6793,6 +7124,7 @@ active = true
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6881,6 +7213,8 @@ active = true
     fn pruning_takes_the_snapshots_no_tab_claims_and_leaves_the_rest() {
         with_home(|| {
             let grid = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["n".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,
@@ -6895,6 +7229,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 0,
@@ -6935,6 +7271,8 @@ active = true
     fn a_grid_round_trips_caps_its_rows_and_keys_do_not_collide() {
         with_home(|| {
             let small = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["id".into(), "name".into()],
                 rows: rows(vec![vec![Some("1".into()), None]]),
                 total_rows: 1,
@@ -6949,6 +7287,8 @@ active = true
                 parsed: Vec::new(),
                 active: Some((0, 1)),
                 last_query: Some("select * from accounts".into()),
+                queued_slot: None,
+                batch_save: None,
                 limit: Some(1_000),
                 filter: String::new(),
                 captured: 1_700_000_000,
@@ -6975,6 +7315,8 @@ active = true
             // first `GRID_ROW_CAP` rows are on disk -- `total_rows` is what
             // says the rest existed.
             let oversized = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: Some(true),
                 columns: vec!["n".into()],
                 rows: rows(
                     (0..GRID_ROW_CAP + 10)
@@ -6993,6 +7335,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: None,
                 filter: String::new(),
                 captured: 0,
@@ -7007,6 +7351,7 @@ active = true
             let read_back = read_grid("dev", &big_key).expect("the capped grid must read back");
             assert_eq!(read_back.rows.len(), GRID_ROW_CAP);
             assert_eq!(read_back.total_rows, GRID_ROW_CAP + 10);
+            assert_eq!(read_back.ambiguous_json, Some(true));
             assert_eq!(read_back.client_sort, Some(Vec::new()));
             assert_eq!(
                 oversized.rows.len(),
@@ -7034,6 +7379,8 @@ active = true
     fn a_snapshot_keeps_the_filter_its_rows_were_read_under() {
         with_home(|| {
             let filtered = StoredGrid {
+                empty_document_rows: false,
+                ambiguous_json: None,
                 columns: vec!["id".into()],
                 rows: rows(vec![vec![Some("1".into())]]),
                 total_rows: 1,
@@ -7048,6 +7395,8 @@ active = true
                 parsed: Vec::new(),
                 active: None,
                 last_query: None,
+                queued_slot: None,
+                batch_save: None,
                 limit: Some(1_000),
                 filter: r#""state" = 'ok'"#.into(),
                 captured: 1_700_000_000,
@@ -7410,6 +7759,8 @@ name = \"accounts\"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -7434,6 +7785,7 @@ name = \"accounts\"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -7552,6 +7904,8 @@ name = \"accounts\"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -7576,6 +7930,7 @@ name = \"accounts\"
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
+            proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),

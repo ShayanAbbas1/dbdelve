@@ -1,4 +1,5 @@
-//! Where a build keeps its connections' passwords and key passphrases.
+//! Where a build keeps its connections' passwords, key passphrases and proxy
+//! passwords.
 //!
 //! On macOS they all live in one generic-password item per variant, the
 //! vault. A build is signed ad hoc, so "Always Allow" on an item trusts that
@@ -13,12 +14,16 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::pin::Pin;
+use std::sync::{LazyLock, Mutex, MutexGuard, mpsc};
+use std::task::{Context, Poll};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
-use super::{data_root, passphrase_service};
+use super::{data_root, passphrase_service, proxy_password_service};
 
 /// Whether this platform keeps a build's secrets in one item.
 pub(crate) const ONE_ITEM: bool = cfg!(target_os = "macos");
@@ -33,8 +38,8 @@ pub(crate) trait Keychain {
 }
 
 /// Keychain Services, Secret Service or Credential Manager. On macOS a read
-/// can raise a prompt, for an item another build saved: run it off the UI
-/// thread.
+/// can raise a prompt, for an item another build saved, and a change reads
+/// before it writes: reach it only through [`WORKER`], never on the UI thread.
 pub(crate) struct SystemKeychain;
 
 impl Keychain for SystemKeychain {
@@ -57,6 +62,99 @@ impl Keychain for SystemKeychain {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(described(&error)),
         }
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Every read, write and delete of this build's secrets, run one at a time on
+/// a thread of its own, in the order they were asked for. A change returns
+/// to its caller before it runs, so the UI thread never waits on the keychain
+/// or on a prompt another read raised; a read asked for after it queues
+/// behind it, so it still finds what the change wrote.
+pub(crate) struct Worker {
+    jobs: mpsc::Sender<Job>,
+}
+
+pub(crate) static WORKER: LazyLock<Worker> = LazyLock::new(Worker::start);
+
+const STOPPED: &str = "The keychain stopped answering.";
+
+impl Worker {
+    pub(crate) fn start() -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        // One that doesn't start drops `queue`, which fails every job sent.
+        let _ = std::thread::Builder::new()
+            .name(THREAD.into())
+            .spawn(move || {
+                for job in queue {
+                    // A job that panics fails its own caller by dropping the
+                    // reply; the ones queued behind it still run.
+                    let _ = panic::catch_unwind(AssertUnwindSafe(job));
+                }
+            });
+        Self { jobs }
+    }
+
+    /// `job`'s result, once every job queued before it has run. Blocks for as
+    /// long as those and a prompt take: never call it on the UI thread.
+    pub(crate) fn wait<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        self.queue(job).block()
+    }
+
+    /// `job` queued behind every job before it, returning at once.
+    pub(crate) fn queue<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Pending<T> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.jobs.send(Box::new(move || {
+            let _ = reply.send(job());
+        }));
+        Pending(answer)
+    }
+}
+
+const THREAD: &str = "keychain";
+
+/// A job [`Worker::queue`]d, resolving to its result once it has run.
+#[must_use = "a failed job is only reported through this"]
+pub struct Pending<T>(oneshot::Receiver<Result<T, String>>);
+
+impl<T> Pending<T> {
+    /// The result, blocking until the job has run. Not inside a Tokio
+    /// runtime, which refuses to block.
+    pub(crate) fn block(self) -> Result<T, String> {
+        // On the worker's own thread it would wait on itself for good.
+        debug_assert!(
+            !matches!(std::thread::current().name(), Some("main" | THREAD)),
+            "a keychain job waited on the UI thread or on the worker"
+        );
+        self.0
+            .blocking_recv()
+            .unwrap_or_else(|_| Err(STOPPED.into()))
+    }
+
+    #[cfg(test)]
+    fn try_take(&mut self) -> Option<Result<T, String>> {
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(Err(STOPPED.into())),
+        }
+    }
+}
+
+impl<T> Future for Pending<T> {
+    type Output = Result<T, String>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|result| result.unwrap_or_else(|_| Err(STOPPED.into())))
     }
 }
 
@@ -96,15 +194,17 @@ fn described(error: &keyring::Error) -> String {
 pub(crate) enum Secret {
     Password,
     SshPassphrase,
+    ProxyPassword,
 }
 
 impl Secret {
-    pub(crate) const BOTH: [Self; 2] = [Self::Password, Self::SshPassphrase];
+    pub(crate) const ALL: [Self; 3] = [Self::Password, Self::SshPassphrase, Self::ProxyPassword];
 
     pub(crate) fn what(self) -> &'static str {
         match self {
             Self::Password => "password",
             Self::SshPassphrase => "SSH key passphrase",
+            Self::ProxyPassword => "proxy password",
         }
     }
 
@@ -115,6 +215,7 @@ impl Secret {
         match self {
             Self::Password => variant.to_string(),
             Self::SshPassphrase => passphrase_service(variant),
+            Self::ProxyPassword => proxy_password_service(variant),
         }
     }
 }
@@ -127,7 +228,9 @@ pub(crate) fn vault_service(variant: &str) -> String {
 
 const VAULT_ACCOUNT: &str = "vault";
 
-const VAULT_VERSION: u32 = 1;
+/// The newest vault this build reads. [`Vault::encode`] writes the oldest
+/// version that holds what the vault does.
+const VAULT_VERSION: u32 = 2;
 
 /// Every secret a build keeps, by profile id. Strict, as a vault read as
 /// empty or short would be written back that way at the next save.
@@ -152,6 +255,9 @@ struct Saved {
     password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh_passphrase: Option<String>,
+    /// New in version 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_password: Option<String>,
 }
 
 impl Saved {
@@ -159,6 +265,7 @@ impl Saved {
         match kind {
             Secret::Password => &mut self.password,
             Secret::SshPassphrase => &mut self.ssh_passphrase,
+            Secret::ProxyPassword => &mut self.proxy_password,
         }
     }
 }
@@ -169,6 +276,7 @@ impl Vault {
         match kind {
             Secret::Password => saved.password.as_deref(),
             Secret::SshPassphrase => saved.ssh_passphrase.as_deref(),
+            Secret::ProxyPassword => saved.proxy_password.as_deref(),
         }
     }
 
@@ -184,6 +292,15 @@ impl Vault {
         self.profiles.remove(profile_id);
     }
 
+    fn clear(&mut self, profile_id: &str, kind: Secret) {
+        if let Some(saved) = self.profiles.get_mut(profile_id) {
+            *saved.slot(kind) = None;
+            if *saved == Saved::default() {
+                self.profiles.remove(profile_id);
+            }
+        }
+    }
+
     fn decode(text: &str) -> Result<Self, String> {
         let unreadable = |_| "the saved item could not be read".to_string();
         let Version { version } = serde_json::from_str(text).map_err(unreadable)?;
@@ -197,7 +314,18 @@ impl Vault {
 
     fn encode(&self) -> String {
         let mut vault = self.clone();
-        vault.version = VAULT_VERSION;
+        // A version 1 reader refuses a field it does not know, and with it
+        // every password in the vault. Kept at 1 until a proxy password is
+        // saved, so a downgrade costs nothing until then, and then says why.
+        vault.version = if self
+            .profiles
+            .values()
+            .any(|saved| saved.proxy_password.is_some())
+        {
+            VAULT_VERSION
+        } else {
+            1
+        };
         serde_json::to_string(&vault).expect("a map of strings serializes")
     }
 
@@ -337,7 +465,9 @@ impl Vaults {
         profile_id: &str,
     ) -> Result<Option<String>, String> {
         // Held across the keychain calls, so reads waiting on the first one's
-        // prompt don't each raise their own.
+        // prompt don't each raise their own. The keychain worker already runs
+        // the app's reads one at a time; this is for a caller that reaches
+        // `Vaults` directly, as the tests and the stable import's copy do.
         let mut loaded = self.cache();
         if let Some(secret) = loaded
             .get(variant)
@@ -405,6 +535,22 @@ impl Vaults {
         Ok(())
     }
 
+    /// One secret of a profile, in the vault and in its item of its own.
+    pub(crate) fn delete(
+        &self,
+        keychain: &impl Keychain,
+        variant: &str,
+        kind: Secret,
+        profile_id: &str,
+    ) -> Result<(), String> {
+        let mut loaded = self.cache();
+        let _held = self.update(&mut loaded, keychain, variant, |vault| {
+            vault.clear(profile_id, kind)
+        })?;
+        delete_item(keychain, &kind.item_service(variant), profile_id);
+        Ok(())
+    }
+
     /// Every secret a profile keeps, in the vault and in items of its own.
     pub(crate) fn forget(&self, keychain: &impl Keychain, variant: &str, profile_id: &str) {
         let mut loaded = self.cache();
@@ -417,7 +563,7 @@ impl Vaults {
                 None
             }
         };
-        for kind in Secret::BOTH {
+        for kind in Secret::ALL {
             delete_item(keychain, &kind.item_service(variant), profile_id);
         }
     }
@@ -584,6 +730,7 @@ mod tests {
         let vault = vault_service(VARIANT);
         assert_ne!(vault, VARIANT);
         assert_ne!(vault, passphrase_service(VARIANT));
+        assert_ne!(vault, proxy_password_service(VARIANT));
         assert!(vault.contains('/'));
     }
 
@@ -624,6 +771,9 @@ mod tests {
             .write(&keychain, VARIANT, Secret::SshPassphrase, "a", "pass-a")
             .unwrap();
         vaults
+            .write(&keychain, VARIANT, Secret::ProxyPassword, "a", "proxy-a")
+            .unwrap();
+        vaults
             .write(&keychain, VARIANT, Secret::Password, "b", "")
             .unwrap();
 
@@ -631,12 +781,14 @@ mod tests {
         let read = |kind, id| fresh.read(&keychain, VARIANT, kind, id).unwrap();
         assert_eq!(read(Secret::Password, "a").as_deref(), Some("pw-a"));
         assert_eq!(read(Secret::SshPassphrase, "a").as_deref(), Some("pass-a"));
+        assert_eq!(read(Secret::ProxyPassword, "a").as_deref(), Some("proxy-a"));
         assert_eq!(
             read(Secret::Password, "b").as_deref(),
             Some(""),
             "a blank password is one"
         );
         assert_eq!(read(Secret::SshPassphrase, "b"), None);
+        assert_eq!(read(Secret::ProxyPassword, "b"), None);
         assert_eq!(read(Secret::Password, "c"), None);
 
         assert_eq!(keychain.len(), 1);
@@ -736,7 +888,7 @@ mod tests {
     fn a_vault_that_doesnt_parse_or_is_newer_is_never_written_over() {
         for text in [
             "not json",
-            r#"{"version":2,"profiles":{},"more":1}"#,
+            r#"{"version":3,"profiles":{},"more":1}"#,
             r#"{"version":1}"#,
             r#"{"version":1,"profile":{"a":{"password":"pw-a"}}}"#,
             r#"{"version":1,"profiles":{"a":{"pasword":"pw-a"}}}"#,
@@ -759,7 +911,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Vault::decode(r#"{"version":2,"profiles":{},"more":1}"#).unwrap_err(),
+            Vault::decode(r#"{"version":3,"profiles":{},"more":1}"#).unwrap_err(),
             "the saved item is from a newer DBDelve"
         );
         assert!(
@@ -768,6 +920,50 @@ mod tests {
                 .profiles
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_vault_is_written_as_version_1_until_it_holds_a_proxy_password() {
+        let keychain = FakeKeychain::default();
+        let vaults = Vaults::scratch();
+        let version = || {
+            let text = keychain.get("dbdelve/secrets", "vault").unwrap();
+            serde_json::from_str::<Version>(&text).unwrap().version
+        };
+        vaults
+            .write(&keychain, VARIANT, Secret::SshPassphrase, "a", "pass-a")
+            .unwrap();
+        assert_eq!(version(), 1);
+        vaults
+            .write(&keychain, VARIANT, Secret::ProxyPassword, "a", "proxy-a")
+            .unwrap();
+        assert_eq!(version(), 2);
+        assert_eq!(
+            vault_of(&keychain).get("a", Secret::ProxyPassword),
+            Some("proxy-a")
+        );
+        vaults.forget(&keychain, VARIANT, "a");
+        assert_eq!(version(), 1);
+    }
+
+    #[test]
+    fn deleting_the_only_proxy_password_returns_the_vault_to_version_1() {
+        let keychain = FakeKeychain::default();
+        let vaults = Vaults::scratch();
+        vaults
+            .write(&keychain, VARIANT, Secret::Password, "a", "pw-a")
+            .unwrap();
+        vaults
+            .write(&keychain, VARIANT, Secret::ProxyPassword, "a", "proxy-a")
+            .unwrap();
+        vaults
+            .delete(&keychain, VARIANT, Secret::ProxyPassword, "a")
+            .unwrap();
+        let text = keychain.get("dbdelve/secrets", "vault").unwrap();
+        assert_eq!(serde_json::from_str::<Version>(&text).unwrap().version, 1);
+        let vault = vault_of(&keychain);
+        assert_eq!(vault.get("a", Secret::ProxyPassword), None);
+        assert_eq!(vault.get("a", Secret::Password), Some("pw-a"));
     }
 
     #[test]
@@ -913,6 +1109,7 @@ mod tests {
         let keychain = FakeKeychain::with(&[
             ("dbdelve", "a", "old"),
             ("dbdelve/ssh-passphrase", "a", "pass-a"),
+            ("dbdelve/proxy-password", "a", "proxy-a"),
             ("dbdelve", "b", "pw-b"),
         ]);
         let vaults = Vaults::scratch();
@@ -925,12 +1122,99 @@ mod tests {
 
         vaults.forget(&keychain, VARIANT, "a");
 
-        for kind in Secret::BOTH {
+        for kind in Secret::ALL {
             assert_eq!(vaults.read(&keychain, VARIANT, kind, "a").unwrap(), None);
             assert_eq!(keychain.get(&kind.item_service(VARIANT), "a"), None);
         }
         assert_eq!(vault_of(&keychain).get("c", Secret::Password), Some("pw-c"));
         assert_eq!(keychain.get("dbdelve", "b").as_deref(), Some("pw-b"));
+    }
+
+    #[test]
+    fn a_change_asked_for_while_a_read_waits_on_the_keychain_returns_at_once() {
+        let variant = "dbdelve-worker-busy";
+        let keychain = Arc::new(FakeKeychain::default());
+        let vaults = Arc::new(Vaults::scratch());
+        let worker = Worker::start();
+        // The read waits in the keychain, as on a prompt, until let go.
+        let (reading, read_started) = mpsc::channel();
+        let (let_go, released) = mpsc::channel::<()>();
+        keychain.on_read(
+            &vault_service(variant),
+            VAULT_ACCOUNT,
+            Box::new(move || {
+                reading.send(()).unwrap();
+                let _ = released.recv();
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let (keychain, vaults) = (Arc::clone(&keychain), Arc::clone(&vaults));
+                worker.wait(move || vaults.read(&*keychain, variant, Secret::Password, "a"))
+            });
+            read_started.recv().unwrap();
+
+            let mut write = {
+                let (keychain, vaults) = (Arc::clone(&keychain), Arc::clone(&vaults));
+                worker
+                    .queue(move || vaults.write(&*keychain, variant, Secret::Password, "a", "pw-a"))
+            };
+            assert_eq!(write.try_take(), None, "back before the read let go");
+
+            let_go.send(()).unwrap();
+            assert_eq!(read.join().unwrap(), Ok(None), "the read came first");
+            assert_eq!(write.block(), Ok(()));
+        });
+        assert_eq!(
+            Vault::load(&*keychain, variant)
+                .unwrap()
+                .get("a", Secret::Password),
+            Some("pw-a")
+        );
+    }
+
+    #[test]
+    fn a_read_asked_for_after_a_change_finds_what_it_wrote() {
+        let variant = "dbdelve-worker-order";
+        let keychain = Arc::new(FakeKeychain::default());
+        let vaults = Arc::new(Vaults::scratch());
+        let worker = Worker::start();
+        // The change waits in the keychain, on its reload of the vault, until
+        // let go.
+        let (reloading, reload_started) = mpsc::channel();
+        let (let_go, released) = mpsc::channel::<()>();
+        keychain.on_read(
+            &vault_service(variant),
+            VAULT_ACCOUNT,
+            Box::new(move || {
+                reloading.send(()).unwrap();
+                let _ = released.recv();
+            }),
+        );
+        let write = {
+            let (keychain, vaults) = (Arc::clone(&keychain), Arc::clone(&vaults));
+            worker.queue(move || vaults.write(&*keychain, variant, Secret::Password, "a", "pw-a"))
+        };
+        reload_started.recv().unwrap();
+
+        std::thread::scope(|scope| {
+            // Straight from the keychain rather than through `vaults`, whose
+            // own lock would hold the read behind the change without the
+            // worker.
+            let read = scope.spawn(|| {
+                let keychain = Arc::clone(&keychain);
+                worker.wait(move || {
+                    let vault = Vault::load(&*keychain, variant)?;
+                    Ok(vault.get("a", Secret::Password).map(str::to_string))
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!read.is_finished(), "the read waits behind the change");
+            let_go.send(()).unwrap();
+            assert_eq!(read.join().unwrap().unwrap().as_deref(), Some("pw-a"));
+        });
+        assert_eq!(write.block(), Ok(()));
     }
 
     #[test]

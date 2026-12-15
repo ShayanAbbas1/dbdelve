@@ -12,7 +12,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Imported, Report, Skipped, mongo, mongo_url, port, root_certificate};
+use super::{
+    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
+};
 use crate::{
     db::{ConnectionConfig, ServerConfig, SshTunnel, SslMode},
     store,
@@ -387,7 +389,7 @@ fn import(name: String, row: &Row) -> Result<Imported, String> {
             if row.host.is_empty() {
                 return Err("it has no host".into());
             }
-            let (sslmode, ca) = ssl(row, tls, &mut notes);
+            let (sslmode, ca, [certificate, key]) = ssl(row, tls, &mut notes);
             let mut config = engine(ServerConfig {
                 host: row.host.clone(),
                 port: port("port", filled(&row.port), &mut notes),
@@ -399,6 +401,10 @@ fn import(name: String, row: &Row) -> Result<Imported, String> {
                 ssh: ssh(row, &mut notes),
                 ..ServerConfig::default()
             });
+            let target = config.target();
+            if let Some(server) = config.server_mut() {
+                client_certificate(target, server, certificate, key, &mut notes);
+            }
             if matches!(config, ConnectionConfig::MongoDb(_)) {
                 // A host that is a connection string says more than the
                 // fields beside it, TLS included, so it is read as one. Only
@@ -428,7 +434,12 @@ fn import(name: String, row: &Row) -> Result<Imported, String> {
     })
 }
 
-fn ssl(row: &Row, tls: &[SslMode], notes: &mut Vec<String>) -> (SslMode, Option<String>) {
+/// The mode, CA certificate, and client certificate and key.
+fn ssl(
+    row: &Row,
+    tls: &[SslMode],
+    notes: &mut Vec<String>,
+) -> (SslMode, Option<String>, [Option<String>; 2]) {
     let sslmode = usize::try_from(row.tls_mode)
         .ok()
         .and_then(|index| tls.get(index).copied())
@@ -445,12 +456,8 @@ fn ssl(row: &Row, tls: &[SslMode], notes: &mut Vec<String>) -> (SslMode, Option<
         .split(',')
         .position(|name| name.trim() == "Certificate Authority")
         .unwrap_or(2);
-    if (0..row.tls_key_paths.len().max(authority))
-        .any(|index| index != authority && key_path(index).is_some())
-    {
-        notes.push("client certificate left off: DBDelve doesn't send one".into());
-    }
-    (sslmode, key_path(authority))
+    let client = |index: usize| key_path(index).filter(|_| index != authority);
+    (sslmode, key_path(authority), [client(1), client(0)])
 }
 
 fn ssh(row: &Row, notes: &mut Vec<String>) -> Option<SshTunnel> {
@@ -964,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ca_certificate_is_kept_where_checked_and_a_client_certificate_is_said() {
+    fn the_ca_certificate_is_kept_where_checked_and_a_client_certificate_where_sent() {
         let ssl = |tls_mode: i64, paths: [&str; 3]| {
             let imported = imported(
                 "PostgreSQL",
@@ -984,9 +991,40 @@ mod tests {
                 vec!["CA certificate left off: SSL mode require doesn't check one".to_string()]
             )
         );
-        let client = vec!["client certificate left off: DBDelve doesn't send one".to_string()];
-        assert_eq!(ssl(4, ["/k.pem", "", ""]), (None, client.clone()));
-        assert_eq!(ssl(4, ["", "/c.pem", ""]), (None, client));
+
+        let client = |driver: &str, tls_mode: i64| {
+            let imported = imported(
+                driver,
+                json!({ "tLSMode": tls_mode, "TlsKeyPaths": ["/k.pem", "/c.pem", ""] }),
+            )
+            .unwrap();
+            let server = server(&imported);
+            (
+                server.client_certificate.clone(),
+                server.client_key.clone(),
+                imported.notes,
+            )
+        };
+        assert_eq!(
+            client("PostgreSQL", 4),
+            (Some("/c.pem".into()), Some("/k.pem".into()), vec![])
+        );
+        assert_eq!(
+            client("PostgreSQL", 1),
+            (
+                None,
+                None,
+                vec!["client certificate left off: SSL mode disable doesn't send one".to_string()]
+            )
+        );
+        assert_eq!(
+            client("MySQL", 2),
+            (
+                None,
+                None,
+                vec!["client certificate left off: DBDelve doesn't send one".to_string()]
+            )
+        );
     }
 
     #[test]

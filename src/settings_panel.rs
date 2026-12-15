@@ -22,7 +22,7 @@ use gpui_component::{
 
 use crate::{
     Workspace,
-    actions::LimitTarget,
+    actions::{CheckForUpdates, LimitTarget},
     channel::Channel,
     fuzzy::{Fuzzy, Query},
     icons::icon,
@@ -131,10 +131,13 @@ enum SettingId {
     RowLimit,
     DefaultSorting,
     DefaultEditMode,
+    ShowColumnTypes,
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
     CheckForUpdates,
+    /// This build's, with a check run now.
+    Version,
     VerboseLogging,
     ImportFromStable,
     MatchSystemAppearance,
@@ -147,6 +150,7 @@ enum SettingId {
     SidebarDensity,
     SidebarShowHost,
     SidebarShowSizes,
+    SidebarShowCounts,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
@@ -220,6 +224,14 @@ fn setting_rows() -> Vec<SettingRow> {
              left or saved, with no dialog. Tabs already open keep theirs; \
              each can be switched from its status bar.",
             &["edit", "row", "draft", "classic", "save"],
+        ),
+        row(
+            SettingId::ShowColumnTypes,
+            SettingsTab::General,
+            "Results",
+            "Show column types",
+            "Column headers show each column's type beside its name.",
+            &["data type", "header", "grid", "label", "hide"],
         ),
         row(
             SettingId::QualifyCompletions,
@@ -318,6 +330,16 @@ fn setting_rows() -> Vec<SettingRow> {
             &["sidebar", "tree", "bytes", "disk", "statistics"],
         ),
         row(
+            SettingId::SidebarShowCounts,
+            SettingsTab::General,
+            "Sidebar",
+            "Show counts",
+            "Rows in the connections tree show how many items they hold, in \
+             parentheses after the name, as (3 of 10) where a filter hides \
+             some.",
+            &["sidebar", "tree", "number", "total", "filter"],
+        ),
+        row(
             SettingId::CheckForUpdates,
             SettingsTab::General,
             "Updates",
@@ -326,6 +348,15 @@ fn setting_rows() -> Vec<SettingRow> {
              exists. Nothing is sent about you or your databases.",
             &["update", "release", "version", "github"],
         ),
+        // Described by the build it is on, which no `&'static str` can say.
+        SettingRow {
+            id: SettingId::Version,
+            tab: SettingsTab::General,
+            group: "Updates",
+            title: "Version",
+            description: None,
+            keywords: &["update", "release", "about", "check", "build"],
+        },
         row(
             SettingId::VerboseLogging,
             SettingsTab::General,
@@ -947,6 +978,11 @@ fn render_row(
     let nothing_to_import =
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
     let description = match row.id {
+        SettingId::Version => Some(SharedString::from(format!(
+            "{} {}",
+            Channel::current().display_name(),
+            crate::channel::VERSION
+        ))),
         SettingId::AiFeatures => Some(SharedString::from(if workspace.settings.ai_features {
             "On. Agents can reach the connections you share below."
         } else {
@@ -1060,6 +1096,12 @@ fn render_control(
             workspace.import_from_stable(cx);
         }))
         .into_any_element(),
+        SettingId::Version => button("check-now", "Check now", Tone::Quiet, Control::Compact, t)
+            .disabled(workspace.manual_check.is_some())
+            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                workspace.check_now(&CheckForUpdates, window, cx);
+            }))
+            .into_any_element(),
         SettingId::QualifyCompletions => {
             switch("qualify-completions", settings.qualify_completions, t)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
@@ -1068,6 +1110,12 @@ fn render_control(
                 }))
                 .into_any_element()
         }
+        SettingId::ShowColumnTypes => switch("show-column-types", settings.show_column_types, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_column_types;
+                workspace.set_show_column_types(show, cx);
+            }))
+            .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let alias = !workspace.settings.alias_completions;
@@ -1151,6 +1199,12 @@ fn render_control(
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let show = !workspace.settings.show_sizes;
                 workspace.set_show_sizes(show, cx);
+            }))
+            .into_any_element(),
+        SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_counts;
+                workspace.set_show_counts(show, cx);
             }))
             .into_any_element(),
         SettingId::MatchSystemAppearance => switch(
@@ -1727,6 +1781,14 @@ mod tests {
         assert!(found("density").contains(&SettingId::SidebarDensity));
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
+        assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+    }
+
+    #[test]
+    fn the_column_types_setting_is_found_by_its_words() {
+        for word in ["types", "data type", "header"] {
+            assert!(found(word).contains(&SettingId::ShowColumnTypes), "{word}");
+        }
     }
 
     #[test]
@@ -1746,6 +1808,8 @@ mod tests {
         assert!(found("unparseable").contains(&SettingId::RunUnreadable));
         assert!(found("transparency").contains(&SettingId::Opacity));
         assert!(found("updates").contains(&SettingId::CheckForUpdates));
+        assert!(found("version").contains(&SettingId::Version));
+        assert!(found("about").contains(&SettingId::Version));
         assert!(found("auto").contains(&SettingId::MatchSystemAppearance));
     }
 
@@ -1802,7 +1866,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 27);
+        assert_eq!(found("!keyboard").len(), 30);
     }
 
     #[test]

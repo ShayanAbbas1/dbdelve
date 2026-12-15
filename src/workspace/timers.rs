@@ -243,7 +243,7 @@ impl Workspace {
         // As a disconnect does: a schema graph read still running holds a
         // session the close would otherwise leave open.
         self.cancel_diagram_reads(index, cx);
-        self.close_sessions(index, cx);
+        self.close_sessions(index);
         let Some(profile) = self.profiles.get_mut(index) else {
             return;
         };

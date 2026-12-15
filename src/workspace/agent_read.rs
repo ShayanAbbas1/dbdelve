@@ -2332,6 +2332,9 @@ mod tests {
             // place a plaintext connection is the point.
             sslmode: crate::db::SslMode::Disable,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
+            proxy: None,
             statement_timeout: 0,
             ssh: None,
             ssm: None,
@@ -2424,6 +2427,7 @@ mod tests {
             data_type: data_type.to_string(),
             nullable,
             default: default.map(str::to_string),
+            comment: None,
         }
     }
 
@@ -3086,6 +3090,7 @@ mod tests {
                     data_type: "text".to_string(),
                     nullable: true,
                     default: None,
+                    comment: None,
                 })
                 .collect(),
             ..Structure::default()
