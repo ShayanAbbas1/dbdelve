@@ -23,6 +23,7 @@ pub(crate) struct SelectableStyledText {
     id: ElementId,
     text: SharedString,
     styled: StyledText,
+    document_order: u64,
 }
 
 impl SelectableStyledText {
@@ -43,7 +44,16 @@ impl SelectableStyledText {
             id: id.into(),
             styled: StyledText::new(text.clone()).with_highlights(highlights),
             text,
+            document_order: 0,
         }
+    }
+
+    /// Places this run in reading order among the window's selectable text,
+    /// so a selection across several runs is copied in the order they are
+    /// drawn rather than in the order they happen to be registered.
+    pub(crate) fn document_order(mut self, order: u64) -> Self {
+        self.document_order = order;
+        self
     }
 }
 
@@ -108,6 +118,7 @@ impl Element for SelectableStyledText {
             .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
+            .with_document_order(self.document_order)
             .with_text_bounds(vec![bounds])
             .with_rendered_element(handle, window, cx);
         handle.register(registration, window, cx);
@@ -127,11 +138,10 @@ impl Element for SelectableStyledText {
         let layout = self.styled.layout().clone();
         let selected_before = TextSelection::selected_text(window, cx);
         let projection = handle.update_runs(
-            &[TextSelectionRun::new(
-                self.text.clone(),
-                layout.clone(),
-                bounds,
-            )],
+            &[
+                TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+                    .with_document_order(self.document_order),
+            ],
             cx,
         );
         if selected_before != TextSelection::selected_text(window, cx) {

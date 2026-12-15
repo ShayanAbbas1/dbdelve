@@ -3054,11 +3054,15 @@ fn render_row_inspector(
                                         .text_size(px(layout::grid(layout::TEXT_SM)))
                                         .map(|value| {
                                             // Selectable, so part of a value can be copied and
-                                            // not only the whole of it; keyed by row as well, so
-                                            // a selection does not carry over to the next row.
+                                            // not only the whole of it; keyed by tab and row as
+                                            // well, so a selection does not carry over to the
+                                            // next row or to the same cell of another tab.
                                             let id = SharedString::from(format!(
-                                                "row-value-{row_ix}-{col_ix}"
+                                                "row-value-{scope}-{row_ix}-{col_ix}"
                                             ));
+                                            // Drawn order, so a selection over several fields
+                                            // is copied top to bottom.
+                                            let order = ix as u64;
                                             match field.value {
                                                 Some(text) if field.json => {
                                                     let highlights = json_highlights(
@@ -3068,18 +3072,23 @@ fn render_row_inspector(
                                                     value.text_color(t.text).child(
                                                         SelectableStyledText::new(
                                                             id, text, highlights,
-                                                        ),
+                                                        )
+                                                        .document_order(order),
                                                     )
                                                 }
-                                                Some(text) if field.unparsed => value
-                                                    .text_color(t.text_muted)
-                                                    .child(SelectableStyledText::new(
-                                                        id,
-                                                        text,
-                                                        Vec::new(),
-                                                    )),
+                                                Some(text) if field.unparsed => {
+                                                    value.text_color(t.text_muted).child(
+                                                        SelectableStyledText::new(
+                                                            id,
+                                                            text,
+                                                            Vec::new(),
+                                                        )
+                                                        .document_order(order),
+                                                    )
+                                                }
                                                 Some(text) => value.text_color(t.text).child(
-                                                    SelectableStyledText::new(id, text, Vec::new()),
+                                                    SelectableStyledText::new(id, text, Vec::new())
+                                                        .document_order(order),
                                                 ),
                                                 None if field.missing => value,
                                                 // Italic so a NULL cannot be read
