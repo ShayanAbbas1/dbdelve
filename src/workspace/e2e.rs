@@ -6323,7 +6323,7 @@ fn the_street_map_answer_is_saved_only_once_given_and_reaches_the_tile_cache(
             MapTiles::Allowed
         );
 
-        // The map's own Not now answers through the cache, and is kept.
+        // The map's own No thanks answers through the cache, and is kept.
         cache.update(cx, |cache, cx| cache.set_consent(MapTiles::Declined, cx));
         settle(cx);
         workspace.read_with(cx, |workspace, _| {

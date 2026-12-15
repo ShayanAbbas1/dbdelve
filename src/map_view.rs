@@ -456,7 +456,7 @@ impl Render for MapView {
                                 .child(
                                     ui::button(
                                         "map-decline",
-                                        "Not now",
+                                        "No thanks",
                                         Tone::Quiet,
                                         Control::Inline,
                                         t,

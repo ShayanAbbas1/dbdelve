@@ -273,7 +273,7 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
   so carrying it is the upgrade. Only degrees get tiles; a plane gets a plain
   grid.
 - **Tiles are opt-in.** `MapTiles` is `Unasked` by default, and nothing leaves the
-  machine until it is `Allowed`. The map asks once in a strip (Allow / Not now),
+  machine until it is `Allowed`. The map asks once in a strip (Allow / No thanks),
   Settings flips it, and the cache's `TilesEvent::Consent` is how the workspace
   saves an answer given on a map.
 - **The tile server's usage policy is the shape of `map/tiles.rs`.** Two requests
