@@ -36999,6 +36999,29 @@ fn draft_by_default(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
 /// `BIRDS` with no rows: a table whose grid has nothing to draw until a row is added.
 const EMPTY_BIRDS: &str = "create table birds (id integer primary key, name text not null);";
 
+#[gpui::test]
+fn reopening_filter_after_removing_its_focused_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, EMPTY_BIRDS);
+        open_own_table(&workspace, cx, "birds");
+        click_selector(cx, "add-filter");
+        click_selector(cx, "filter-value");
+        cx.simulate_input("id");
+        settle(cx);
+        click_selector(cx, "remove-filter-0");
+        assert!(cx.debug_bounds("remove-filter-0").is_none());
+        click_selector(cx, "add-filter");
+        assert!(cx.debug_bounds("remove-filter-0").is_some());
+        click_selector(cx, "filter-value");
+        cx.dispatch_action(crate::actions::ClearFilter);
+        settle(cx);
+        assert!(cx.debug_bounds("remove-filter-0").is_none());
+        click_selector(cx, "add-filter");
+        assert!(cx.debug_bounds("remove-filter-0").is_some());
+        quit(workspace, cx);
+    });
+}
+
 /// In a Draft view Delete row is a mark on the selected rows: nothing is
 /// asked and nothing is sent, and pressing it again takes the mark back.
 #[gpui::test]

@@ -1333,6 +1333,7 @@ fn render_filter_bar(
                         Control::Compact,
                         t,
                     )
+                    .debug_selector(move || format!("remove-filter-{row}"))
                     .tooltip("Remove filter")
                     .on_click(move |_, window, cx| {
                         window.dispatch_action(Box::new(RemoveFilter { row }), cx);
@@ -1349,11 +1350,11 @@ fn render_filter_bar(
                     })
                 }))
                 .child(
-                    button("add-filter", "Add filter", Tone::Quiet, Control::Compact, t).on_click(
-                        |_, window, cx| {
+                    button("add-filter", "Add filter", Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "add-filter".into())
+                        .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(AddFilter), cx);
-                        },
-                    ),
+                        }),
                 )
                 .child(div().flex_1())
                 .child(controls),
@@ -1392,6 +1393,7 @@ impl RenderOnce for FilterValue {
         let height = window.rem_size() * 1.5;
         let editor = self.editor.clone();
         completion_target(&self.editor)
+            .debug_selector(|| "filter-value".into())
             .relative()
             .flex_1()
             .min_w_0()
