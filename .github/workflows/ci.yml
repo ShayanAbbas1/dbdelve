@@ -323,10 +323,14 @@ jobs:
       # never runs them. Release, because only release builds use the shaders
       # fxc compiles in build.rs, which is what ships. Thin LTO and one codegen
       # unit are the shipped profile's settings; here they only slow a separate
-      # build of every dependency and bloat the cache.
+      # build of every dependency and bloat the cache. The DirectWrite bidi
+      # layout test rides on the same build.
       - name: pixel tests
         if: steps.vendor.outputs.changed == 'true'
-        run: cargo test --release -p gpui-pre-windows --lib directx_renderer::backdrop_tests -- --test-threads=1
+        run: >-
+          cargo test --release -p gpui-pre-windows --lib --
+          directx_renderer::backdrop_tests direct_write::tests::right_to_left
+          --test-threads=1
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
