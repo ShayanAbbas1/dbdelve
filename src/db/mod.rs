@@ -3331,6 +3331,16 @@ pub fn is_numeric_type(data_type: &str) -> bool {
     )
 }
 
+/// Whether a [`Column::data_type`] names a spatial type whose values the
+/// engine renders as well-known text, so a view can draw them on a map without
+/// knowing which engine they came from.
+pub fn is_spatial_type(data_type: &str) -> bool {
+    matches!(
+        data_type.to_ascii_lowercase().as_str(),
+        "geometry" | "geography"
+    )
+}
+
 /// The cell type of a field its document does not have: no value at all,
 /// where a null is a value.
 pub const MISSING: &str = "missing";
@@ -6738,6 +6748,16 @@ mod tests {
             "timestamp",
         ] {
             assert!(!is_numeric_type(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn spatial_types_are_geometry_and_geography_and_not_their_lookalikes() {
+        for spatial in ["geometry", "geography", "GEOMETRY"] {
+            assert!(is_spatial_type(spatial), "{spatial}");
+        }
+        for other in ["point", "text", "geometry_columns", "box", "jsonb"] {
+            assert!(!is_spatial_type(other), "{other}");
         }
     }
 
