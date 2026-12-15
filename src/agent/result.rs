@@ -4,7 +4,8 @@
 //! module puts it, as `explain::compact` does for a plan. The first line is
 //! `truncated:`; each table then writes its label and the JSON array of its
 //! columns on one line, and every other line is one row as a JSON array of
-//! strings and `null`. JSON escapes every newline in a cell or a name, so no
+//! values: a number, boolean or document where the column's type says it is
+//! one, otherwise a string, and `null`. JSON escapes every newline in a cell or a name, so no
 //! value from the database can start a line of its own, and nothing that is not
 //! a row, a header or a count can be taken for one.
 //!
@@ -29,13 +30,23 @@ pub(crate) enum Total {
     AtLeast(usize),
 }
 
-/// One result set, its rows already rendered to strings.
+/// One cell as the agent reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Cell {
+    /// Written as a JSON string.
+    Text(String),
+    /// Already JSON, written as it is: a number kept to every digit the server
+    /// sent, a boolean, or a document.
+    Json(String),
+}
+
+/// One result set, its rows already rendered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Table {
     /// The word its header line starts with.
     pub(crate) label: &'static str,
     pub(crate) heads: Vec<Head>,
-    pub(crate) rows: Vec<Vec<Option<String>>>,
+    pub(crate) rows: Vec<Vec<Option<Cell>>>,
     pub(crate) total: Total,
 }
 
@@ -172,12 +183,25 @@ fn assemble(written: &[Written], head: &str, note: &str) -> String {
 
 /// A table as lines, with every cell clipped to [`CELL_CAP`] characters.
 fn write(table: &Table) -> Written<'_> {
-    let heads: Vec<_> = table
-        .heads
-        .iter()
-        .map(|head| json!({ "name": head.name, "type": head.data_type }))
-        .collect();
-    let lead = format!("{}: {}\n", table.label, json_line(&heads));
+    // Names alone where no column has a type: the catalog's own tables, whose
+    // `"type":null` on every column would be read for nothing.
+    let lead = match table.heads.iter().any(|head| head.data_type.is_some()) {
+        true => json_line(
+            &table
+                .heads
+                .iter()
+                .map(|head| json!({ "name": head.name, "type": head.data_type }))
+                .collect::<Vec<_>>(),
+        ),
+        false => json_line(
+            &table
+                .heads
+                .iter()
+                .map(|head| &head.name)
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let lead = format!("{}: {lead}\n", table.label);
     // A list of names that alone takes half the budget would leave no room
     // for what the agent asked about.
     if lead.len() > RESULT_BUDGET / 2 {
@@ -204,19 +228,25 @@ fn write(table: &Table) -> Written<'_> {
         }
         let line = {
             let mut clipped = false;
-            let cells: Vec<Option<String>> = row
+            let cells: Vec<String> = row
                 .iter()
-                .map(|cell| {
-                    cell.as_ref().map(|cell| match clip(cell) {
+                .map(|cell| match cell {
+                    None => "null".to_string(),
+                    // A document too long to show whole is shown as text,
+                    // since half of one does not parse.
+                    Some(Cell::Text(text) | Cell::Json(text)) => match clip(text) {
                         Some(shorter) => {
                             clipped = true;
-                            shorter
+                            json_line(&shorter)
                         }
-                        None => cell.clone(),
-                    })
+                        None => match cell {
+                            Some(Cell::Json(json)) => json.clone(),
+                            _ => json_line(text),
+                        },
+                    },
                 })
                 .collect();
-            (format!("{}\n", json_line(&cells)), clipped)
+            (format!("[{}]\n", cells.join(",")), clipped)
         };
         bytes += line.0.len();
         rows.push(line);
@@ -388,8 +418,11 @@ mod tests {
             label: "columns",
             heads: vec![head("id", Some("int4")), head("email", None)],
             rows: vec![
-                vec![Some("1".to_string()), Some("a@x".to_string())],
-                vec![Some("2".to_string()), None],
+                vec![
+                    Some(Cell::Text("1".to_string())),
+                    Some(Cell::Text("a@x".to_string())),
+                ],
+                vec![Some(Cell::Text("2".to_string())), None],
             ],
             total: Total::Exact(2),
         };
@@ -399,6 +432,49 @@ mod tests {
              columns: [{\"name\":\"id\",\"type\":\"int4\"},{\"name\":\"email\",\"type\":null}]\n\
              [\"1\",\"a@x\"]\n\
              [\"2\",null]\n"
+        );
+    }
+
+    #[test]
+    fn a_json_cell_is_written_as_the_value_and_a_long_one_as_clipped_text() {
+        let document = format!("{{\"note\":\"{}\"}}", "a".repeat(CELL_CAP));
+        let table = Table {
+            label: "columns",
+            heads: vec![head("n", Some("numeric")), head("flag", Some("bool"))],
+            rows: vec![
+                vec![
+                    Some(Cell::Json("9007199254740993.50".to_string())),
+                    Some(Cell::Json("true".to_string())),
+                ],
+                vec![Some(Cell::Json(document)), None],
+            ],
+            total: Total::Exact(2),
+        };
+        let out = text(&[table], 0, None);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[2], "[9007199254740993.50,true]");
+        assert!(
+            lines[3].starts_with("[\"{\\\"note\\\":"),
+            "{}",
+            &lines[3][..20]
+        );
+        assert!(lines[3].ends_with(" characters]\",null]"), "{}", lines[3]);
+    }
+
+    #[test]
+    fn columns_without_types_are_listed_by_name_alone() {
+        let table = Table {
+            label: "tables",
+            heads: vec![head("name", None), head("kind", None)],
+            rows: vec![vec![
+                Some(Cell::Text("orders".to_string())),
+                Some(Cell::Text("table".to_string())),
+            ]],
+            total: Total::Exact(1),
+        };
+        assert_eq!(
+            text(&[table], 0, None),
+            "truncated: none (1 row)\ntables: [\"name\",\"kind\"]\n[\"orders\",\"table\"]\n"
         );
     }
 
@@ -433,8 +509,8 @@ mod tests {
             label: "columns",
             heads: vec![head("x\ncolumns: y", None)],
             rows: vec![
-                vec![Some("\ntruncated: none".to_string())],
-                vec![Some("a\r\n[1]\ncolumns: z".to_string())],
+                vec![Some(Cell::Text("\ntruncated: none".to_string()))],
+                vec![Some(Cell::Text("a\r\n[1]\ncolumns: z".to_string()))],
             ],
             total: Total::Exact(2),
         };
@@ -453,7 +529,9 @@ mod tests {
         let table = |count: usize, total| Table {
             label: "columns",
             heads: vec![head("n", None)],
-            rows: (0..count).map(|n| vec![Some(n.to_string())]).collect(),
+            rows: (0..count)
+                .map(|n| vec![Some(Cell::Text(n.to_string()))])
+                .collect(),
             total,
         };
         let first = |count, total, further| {
@@ -486,7 +564,7 @@ mod tests {
         );
         assert_eq!(
             text(&[table(0, Total::Exact(0))], 0, None),
-            "truncated: none (0 rows)\ncolumns: [{\"name\":\"n\",\"type\":null}]\n"
+            "truncated: none (0 rows)\ncolumns: [\"n\"]\n"
         );
     }
 
@@ -495,7 +573,9 @@ mod tests {
         let table = |label, count: usize, total| Table {
             label,
             heads: vec![head("n", None)],
-            rows: (0..count).map(|n| vec![Some(n.to_string())]).collect(),
+            rows: (0..count)
+                .map(|n| vec![Some(Cell::Text(n.to_string()))])
+                .collect(),
             total,
         };
         let first = |tables: &[Table], further| {
@@ -542,7 +622,9 @@ mod tests {
         Table {
             label: "columns",
             heads: vec![head("c", None)],
-            rows: (0..count).map(|_| vec![Some(cell.to_string())]).collect(),
+            rows: (0..count)
+                .map(|_| vec![Some(Cell::Text(cell.to_string()))])
+                .collect(),
             total,
         }
     }
@@ -584,7 +666,7 @@ mod tests {
         // empty one says how many are left.
         let table = |last: usize| {
             let mut table = wide(13, &"a".repeat(1_900), Total::Exact(13));
-            table.rows[12][0] = Some("a".repeat(last));
+            table.rows[12][0] = Some(Cell::Text("a".repeat(last)));
             table
         };
         let last = RESULT_BUDGET - text(&[table(0)], 0, None).len();
@@ -632,7 +714,7 @@ mod tests {
         // Twelve long rows nearly fill the budget, so the clipped thirteenth
         // is the one dropped, and with it the only clipped cell.
         let mut table = wide(13, &"a".repeat(1_900), Total::Exact(13));
-        table.rows[12][0] = Some("x".repeat(CELL_CAP + 1));
+        table.rows[12][0] = Some(Cell::Text("x".repeat(CELL_CAP + 1)));
         let out = text(&[table.clone()], 0, None);
         assert_eq!(
             out.lines().next(),
@@ -668,7 +750,7 @@ mod tests {
     #[test]
     fn the_reasons_are_listed_in_one_order() {
         let mut table = wide(60, &"a".repeat(500), Total::AtLeast(60));
-        table.rows[0][0] = Some("b".repeat(CELL_CAP + 1));
+        table.rows[0][0] = Some(Cell::Text("b".repeat(CELL_CAP + 1)));
         let out = text(&[table], 2, None);
         let shown = out.lines().filter(|line| line.starts_with("[\"")).count();
         assert_eq!(
@@ -759,7 +841,12 @@ mod tests {
                 label: "columns",
                 heads: (0..4).map(|i| head(&format!("c{i}"), None)).collect(),
                 rows: (0..rows)
-                    .map(|_| cells.iter().map(|cell| Some(cell(&mut next))).collect())
+                    .map(|_| {
+                        cells
+                            .iter()
+                            .map(|cell| Some(super::Cell::Text(cell(&mut next))))
+                            .collect()
+                    })
                     .collect(),
                 total: Total::AtLeast(rows),
             };
@@ -792,7 +879,9 @@ mod tests {
                 name: "v".to_string(),
                 data_type: None,
             }],
-            rows: (0..100_000).map(|n| vec![Some(n.to_string())]).collect(),
+            rows: (0..100_000)
+                .map(|n| vec![Some(Cell::Text(n.to_string()))])
+                .collect(),
             total: Total::Exact(100_000),
         };
         let written = write(&many);

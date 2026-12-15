@@ -19,6 +19,6 @@ Every answer's first line is `status: <code>`:
 - app_not_running: DBDelve is closed, or its MCP server is off. Ask the user to open it before you try again.
 - no_answer: DBDelve stopped after it got the call and before it answered, so it may have run. Before you send a write again, read the data to check whether it already happened.
 
-A row answer starts with a `truncated:` line that says whether rows or cells were left out. Then each result set gives its column names and types on one line, followed by one JSON array per row.
+A row answer starts with a `truncated:` line that says whether rows or cells were left out. Then each result set gives its columns on one line, followed by one JSON array per row. A query's columns carry the server's type names, and its numbers, booleans and JSON documents arrive as JSON values: numbers keep every digit the server sent. Other values, dates included, are strings.
 
 To see what the user is looking at, use list_tabs and read_query_tab. To show the user something, use open_table (a table's rows, its structure, or the ER diagram) or open_query_tab.

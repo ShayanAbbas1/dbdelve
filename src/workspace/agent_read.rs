@@ -569,18 +569,30 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
         .into_iter()
         .map(|(row, column, _, value)| ((row, column), value))
         .collect();
-    let rows: Vec<Vec<Option<String>>> = result
+    // Typed as the grid's JSON view types them: a cell's own type where the
+    // engine reports one per cell, otherwise its column's.
+    let rows: Vec<Vec<Option<result::Cell>>> = result
         .rows
         .iter()
         .enumerate()
         .map(|(at, row)| {
+            let tags = result.cell_types.get(at);
             row.iter()
                 .enumerate()
                 .map(|(column, cell)| {
-                    rendered
-                        .get(&(at, column))
-                        .cloned()
-                        .or_else(|| cell.map(str::to_string))
+                    if let Some(shown) = rendered.get(&(at, column)) {
+                        return Some(result::Cell::Text(shown.clone()));
+                    }
+                    let tag = tags.and_then(|tags| tags.get(column).copied()).or(result
+                        .columns
+                        .get(column)?
+                        .data_type
+                        .as_deref());
+                    cell.map(|text| match engine.json_cell(text, tag) {
+                        db::JsonCell::Text(text) => result::Cell::Text(text.to_string()),
+                        db::JsonCell::Raw(raw) => result::Cell::Json(raw.get().to_string()),
+                        db::JsonCell::Value(value) => result::Cell::Json(value.to_string()),
+                    })
                 })
                 .collect()
         })
@@ -1851,6 +1863,14 @@ fn plan_reply(engine: Engine, result: &QueryResult) -> (Status, String) {
 }
 
 fn table_of_names(heads: &[&str], rows: Vec<Vec<Option<String>>>) -> result::Table {
+    let rows: Vec<Vec<Option<result::Cell>>> = rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| cell.map(result::Cell::Text))
+                .collect()
+        })
+        .collect();
     result::Table {
         label: "columns",
         heads: heads
@@ -2465,15 +2485,11 @@ mod tests {
         assert_eq!(
             text,
             "truncated: none\n\
-             tables: [{\"name\":\"name\",\"type\":null},{\"name\":\"kind\",\"type\":null},\
-             {\"name\":\"partition_of\",\"type\":null},{\"name\":\"rows\",\"type\":null},\
-             {\"name\":\"bytes\",\"type\":null}]\n\
+             tables: [\"name\",\"kind\",\"partition_of\",\"rows\",\"bytes\"]\n\
              [\"orders\",\"table\",null,\"42\",null]\n\
              [\"orders_2024\",\"table\",\"orders\",null,null]\n\
              [\"v\",\"view\",null,null,null]\n\
-             routines: [{\"name\":\"name\",\"type\":null},{\"name\":\"kind\",\"type\":null},\
-             {\"name\":\"arguments\",\"type\":null},{\"name\":\"result_type\",\"type\":null},\
-             {\"name\":\"language\",\"type\":null}]\n"
+             routines: [\"name\",\"kind\",\"arguments\",\"result_type\",\"language\"]\n"
         );
         assert_eq!(tables_text(&catalog, "Public", Some(&[]), None), None);
         let routines = [routine("f", "a integer", "select 1")];
@@ -2745,7 +2761,7 @@ mod tests {
         assert_eq!(
             schemas_text(&catalog, None).0,
             "truncated: none (2 rows)\n\
-             columns: [{\"name\":\"name\",\"type\":null}]\n\
+             columns: [\"name\"]\n\
              [\"a\"]\n\
              [\"b\"]\n"
         );
@@ -2938,13 +2954,17 @@ mod tests {
             rows: vec![Row::new([Some(point), Some(point)]).expect("a row")],
             ..QueryResult::default()
         };
+        let text = |cell: &Option<result::Cell>| match cell {
+            Some(result::Cell::Text(text)) => text.clone(),
+            other => panic!("{other:?} is not text"),
+        };
         let table = table_of(Engine::Postgres, &result);
-        let geometry = table.rows[0][0].as_deref().expect("a cell");
+        let geometry = text(&table.rows[0][0]);
         assert!(geometry.starts_with("POINT"), "{geometry}");
-        assert_eq!(table.rows[0][1].as_deref(), Some(point));
+        assert_eq!(text(&table.rows[0][1]), point);
         // Another engine's cells are not read as EWKB.
         let other = table_of(Engine::MySql, &result);
-        assert_eq!(other.rows[0][0].as_deref(), Some(point));
+        assert_eq!(text(&other.rows[0][0]), point);
     }
 
     #[test]

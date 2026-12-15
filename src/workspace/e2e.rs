@@ -18819,8 +18819,8 @@ fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut Test
             text.starts_with("status: executed\ntruncated: none (3 rows)\ncolumns: "),
             "{text}"
         );
-        assert!(text.contains("[\"1\","), "{text}");
-        assert!(text.contains("null]"), "{text}");
+        assert!(text.contains("\n[1,\"a@x\"]\n"), "{text}");
+        assert!(text.contains("\n[2,null]\n"), "{text}");
 
         assert_eq!(
             untouched(cx),
@@ -19168,7 +19168,7 @@ fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
             "{}",
             long.text
         );
-        let row_lines = |text: &str| text.lines().filter(|line| line.starts_with("[\"")).count();
+        let row_lines = |text: &str| text.lines().filter(|line| line.starts_with('[')).count();
         assert_eq!(row_lines(&long.text), 100, "{}", long.text);
 
         let limited = read("SELECT id FROM t ORDER BY id LIMIT 3");
@@ -19671,11 +19671,11 @@ fn an_agent_read_on_a_duckdb_file_sees_the_latest_commit(cx: &mut TestAppContext
             answer.text
         };
         let first = count(cx);
-        assert!(first.contains("[\"1\"]"), "{first}");
+        assert!(first.contains("\n[1]\n"), "{first}");
         user.execute_batch("INSERT INTO t VALUES (2)")
             .expect("the user commits a row");
         let second = count(cx);
-        assert!(second.contains("[\"2\"]"), "{second}");
+        assert!(second.contains("\n[2]\n"), "{second}");
         drop(user);
         quit(workspace, cx);
     });
@@ -19748,7 +19748,7 @@ fn an_approved_read_of_a_file_runs_read_only_and_answers_rows(cx: &mut TestAppCo
             "{}",
             answer.text
         );
-        assert!(answer.text.contains("[\"3\"]"), "{}", answer.text);
+        assert!(answer.text.ends_with("\n[3]\n"), "{}", answer.text);
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.agent.writes.is_empty(), "a write was started");
             let entry = workspace.agent.log.front().expect("the call is logged");
