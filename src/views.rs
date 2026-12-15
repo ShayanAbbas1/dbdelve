@@ -65,6 +65,7 @@ use crate::{
     result_grid,
     result_grid::{NewValue, ResultGrid},
     scroller::{SmoothScrollable, scroll_to, smooth, smooth_for, smooth_scoped},
+    selectable::SelectableStyledText,
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, Profile, ProfileState,
         QueryState, QueryTab, Said, Session, StructureState, Tab, insert_left_out, query_label,
@@ -3051,32 +3052,48 @@ fn render_row_inspector(
                                     div()
                                         .font_family(grid.clone())
                                         .text_size(px(layout::grid(layout::TEXT_SM)))
-                                        .map(|value| match field.value {
-                                            Some(text) if field.json => {
-                                                value.text_color(t.text).child(
-                                                    StyledText::new(text.clone()).with_highlights(
-                                                        json_highlights(
-                                                            &text,
-                                                            &cx.theme().highlight_theme,
+                                        .map(|value| {
+                                            // Selectable, so part of a value can be copied and
+                                            // not only the whole of it; keyed by row as well, so
+                                            // a selection does not carry over to the next row.
+                                            let id = SharedString::from(format!(
+                                                "row-value-{row_ix}-{col_ix}"
+                                            ));
+                                            match field.value {
+                                                Some(text) if field.json => {
+                                                    let highlights = json_highlights(
+                                                        &text,
+                                                        &cx.theme().highlight_theme,
+                                                    );
+                                                    value.text_color(t.text).child(
+                                                        SelectableStyledText::new(
+                                                            id, text, highlights,
                                                         ),
-                                                    ),
-                                                )
+                                                    )
+                                                }
+                                                Some(text) if field.unparsed => value
+                                                    .text_color(t.text_muted)
+                                                    .child(SelectableStyledText::new(
+                                                        id,
+                                                        text,
+                                                        Vec::new(),
+                                                    )),
+                                                Some(text) => value.text_color(t.text).child(
+                                                    SelectableStyledText::new(id, text, Vec::new()),
+                                                ),
+                                                None if field.missing => value,
+                                                // Italic so a NULL cannot be read
+                                                // as the four-letter string.
+                                                None => value
+                                                    .text_color(t.text_faint)
+                                                    .italic()
+                                                    .child(match field.edit {
+                                                        Some(NewValue::Default) => {
+                                                            result_grid::DEFAULT_LABEL
+                                                        }
+                                                        _ => result_grid::NULL_LABEL,
+                                                    }),
                                             }
-                                            Some(text) if field.unparsed => {
-                                                value.text_color(t.text_muted).child(text)
-                                            }
-                                            Some(text) => value.text_color(t.text).child(text),
-                                            None if field.missing => value,
-                                            // Italic so a NULL cannot be read
-                                            // as the four-letter string.
-                                            None => value.text_color(t.text_faint).italic().child(
-                                                match field.edit {
-                                                    Some(NewValue::Default) => {
-                                                        result_grid::DEFAULT_LABEL
-                                                    }
-                                                    _ => result_grid::NULL_LABEL,
-                                                },
-                                            ),
                                         }),
                                 ),
                             })

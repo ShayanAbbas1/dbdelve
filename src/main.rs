@@ -26,6 +26,7 @@ mod prompt;
 mod redis_cmd;
 mod result_grid;
 mod scroller;
+mod selectable;
 mod session;
 mod settings_panel;
 mod sidebar;
