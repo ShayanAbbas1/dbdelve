@@ -6579,6 +6579,24 @@ fn a_selection_failing_part_way_says_what_it_already_committed(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_failed_querys_error_copies_to_the_clipboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from nope");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let error = query_tab(&workspace, cx, |tab, _, _| match &tab.query {
+            QueryState::Failed(error) => error.message.clone(),
+            _ => panic!("the query did not fail"),
+        });
+        click_selector(cx, "copy-error");
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), error);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_selection_failing_inside_a_bound_tabs_transaction_says_nothing_was_committed(
     cx: &mut TestAppContext,
 ) {

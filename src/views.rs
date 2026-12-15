@@ -20,7 +20,7 @@ use std::{
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
     Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
@@ -1944,7 +1944,6 @@ fn render_result_body(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
-    let code = fonts(cx).editor.clone();
     let grid = fonts(cx).grid.clone();
     let centered = |child: AnyElement| {
         div()
@@ -2062,50 +2061,15 @@ fn render_result_body(
                 (None, Some(position)) => format!(" (at byte {position})"),
                 _ => String::new(),
             };
-            Some(
-                div()
-                    .size_full()
-                    .p(px(layout::SPACE_LG))
-                    .flex()
-                    .flex_col()
-                    .gap(px(layout::SPACE_MD))
-                    .child(
-                        div()
-                            .font_family(code)
-                            .text_color(t.danger)
-                            .child(format!("{}{position}", error.message)),
-                    )
-                    .when_some(at, |pane, at| {
-                        pane.child(
-                            div().flex().child(
-                                button(
-                                    "jump-to-error",
-                                    format!(
-                                        "Go to line {}, column {}",
-                                        at.line + 1,
-                                        at.character + 1
-                                    ),
-                                    Tone::Quiet,
-                                    Control::Compact,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    |workspace, _, window, cx| {
-                                        workspace.jump_to_error(window, cx);
-                                    },
-                                )),
-                            ),
-                        )
-                    })
-                    .when(disconnected, |pane| {
-                        pane.child(
-                            div()
-                                .flex()
-                                .child(reconnect_button("reconnect-from-error", t)),
-                        )
-                    })
-                    .into_any_element(),
-            )
+            let jump =
+                at.map(|at| format!("Go to line {}, column {}", at.line + 1, at.character + 1));
+            Some(render_query_error(
+                &error.message,
+                &position,
+                jump,
+                disconnected,
+                cx,
+            ))
         }
         // A restored snapshot written before it kept a row count is `Complete`
         // over zero rows it can nonetheless show, so the count alone cannot
@@ -2524,6 +2488,85 @@ fn result_chip(
         .into_any_element()
 }
 
+/// The pane under a run's selectable text: its messages or its error.
+///
+/// Copy is `Root`'s, which reads the window's selection, and a focused buffer
+/// or grid would take the keystroke for a copy of its own first, so a press
+/// hands focus to the window's floor, which has no copy of its own.
+///
+/// `SelectableText` emits its selection's change without asking for a frame,
+/// so the highlight would lag the pointer until something else repainted.
+/// Hence a frame on every press (a double click's word) and on every move
+/// with the button held (a drag).
+fn selectable_text_floor<E: InteractiveElement>(pane: E, cx: &mut Context<Workspace>) -> E {
+    pane.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
+            workspace.focus.focus(window, cx);
+            cx.notify();
+        }),
+    )
+    .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+        if event.pressed_button == Some(MouseButton::Left) {
+            cx.notify();
+        }
+    }))
+}
+
+/// A failed run's error, selectable and copyable so it can be searched for.
+/// Copy takes the server's words alone, without the byte offset DBDelve adds.
+fn render_query_error(
+    message: &str,
+    position: &str,
+    jump: Option<String>,
+    disconnected: bool,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let code = fonts(cx).editor.clone();
+    let copied = message.to_string();
+    selectable_text_floor(div(), cx)
+        .size_full()
+        .p(px(layout::SPACE_LG))
+        .flex()
+        .flex_col()
+        .gap(px(layout::SPACE_MD))
+        .child(
+            div()
+                .font_family(code)
+                .text_color(t.danger)
+                .child(SelectableText::new(
+                    "query-error",
+                    format!("{message}{position}"),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    button("copy-error", "Copy error", Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "copy-error".into())
+                        .on_click(move |_, _, cx| {
+                            copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                        }),
+                )
+                .when_some(jump, |row, label| {
+                    row.child(
+                        button("jump-to-error", label, Tone::Quiet, Control::Compact, t).on_click(
+                            cx.listener(|workspace, _, window, cx| {
+                                workspace.jump_to_error(window, cx);
+                            }),
+                        ),
+                    )
+                })
+                .when(disconnected, |row| {
+                    row.child(reconnect_button("reconnect-from-error", t))
+                }),
+        )
+        .into_any_element()
+}
+
 /// What the server said running a run's statements, as it said it, read top
 /// to bottom like the log it is. In the editor's face, as an error is: it
 /// quotes the server. Under a heading per statement only when more than one
@@ -2577,8 +2620,7 @@ fn render_messages(
                 }))
         })
         .collect();
-    div()
-        .id(id)
+    selectable_text_floor(div().id(id), cx)
         .size_full()
         .min_h_0()
         .overflow_y_scroll()
@@ -2588,15 +2630,6 @@ fn render_messages(
         .flex_col()
         .gap(px(layout::SPACE_MD))
         .font_family(code)
-        // Copy is `Root`'s, which reads the window's selection, and a focused
-        // buffer or grid would take the keystroke for a copy of its own
-        // first. The window's floor has no copy of its own to take it with.
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
-                workspace.focus.focus(window, cx)
-            }),
-        )
         .children(groups)
         .children(tail.map(|tail| div().font_family(chrome).child(tail)))
         .into_any_element()
