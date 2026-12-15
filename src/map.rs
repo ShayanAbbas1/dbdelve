@@ -1,0 +1,563 @@
+//! The map's model side: shapes, how coordinates become world units, which
+//! part of the world a viewport shows, and which tiles and grid lines lie
+//! under it. Nothing here touches gpui, so all of it is tested without a
+//! window. `map_view` paints what this computes and `map::tiles` fetches the
+//! pictures.
+
+mod wkt;
+
+pub use wkt::parse;
+
+/// A pair of numbers: a coordinate as stored, a point in world units, or a
+/// size or position in pixels. Which one is the caller's to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Vec2 {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// One drawable piece of a geometry. Multi-part types and collections are
+/// flattened into these: the map draws pieces and never needs to know which
+/// whole they came from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    Point(Vec2),
+    Line(Vec<Vec2>),
+    /// The outer ring first, then its holes. Rings are closed by the data.
+    Polygon(Vec<Vec<Vec2>>),
+}
+
+impl Shape {
+    pub fn coords(&self) -> Box<dyn Iterator<Item = Vec2> + '_> {
+        match self {
+            Self::Point(at) => Box::new(std::iter::once(*at)),
+            Self::Line(points) => Box::new(points.iter().copied()),
+            Self::Polygon(rings) => Box::new(rings.iter().flatten().copied()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+impl Bounds {
+    pub fn of(points: impl IntoIterator<Item = Vec2>) -> Option<Self> {
+        points.into_iter().fold(None, |bounds, at| {
+            Some(match bounds {
+                None => Self { min: at, max: at },
+                Some(b) => Self {
+                    min: Vec2::new(b.min.x.min(at.x), b.min.y.min(at.y)),
+                    max: Vec2::new(b.max.x.max(at.x), b.max.y.max(at.y)),
+                },
+            })
+        })
+    }
+
+    fn centre(self) -> Vec2 {
+        Vec2::new(
+            (self.min.x + self.max.x) / 2.0,
+            (self.min.y + self.max.y) / 2.0,
+        )
+    }
+}
+
+/// What the numbers mean, which decides whether a street map can sit under
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crs {
+    /// Degrees of longitude and latitude, drawn on Web Mercator.
+    LonLat,
+    /// Units of some projected system, drawn as they are.
+    Planar,
+}
+
+/// How far in a view may be asked to go, as Web Mercator zoom levels: level
+/// `z` makes the world `256 * 2^z` pixels across.
+const TILE_SIZE: f64 = 256.0;
+const MIN_ZOOM: f64 = -1.0;
+const MAX_ZOOM: f64 = 19.0;
+/// Where a lone point is shown: a neighbourhood, not the whole planet.
+const POINT_ZOOM: f64 = 14.0;
+/// The OSM tile server serves no deeper than this.
+const MAX_TILE_ZOOM: i32 = 19;
+
+/// Latitudes past this do not exist on Web Mercator's square.
+const MAX_LATITUDE: f64 = 85.051_128_779_806_59;
+
+impl Crs {
+    /// Geography is always degrees. Geometry says nothing, and the Postgres
+    /// render drops its SRID, so degrees is a guess that holds while every
+    /// coordinate fits on the globe.
+    // ponytail: a projected geometry that happens to sit inside +-180/+-90
+    // reads as degrees. Carrying the SRID from the db boundary is the upgrade.
+    pub fn detect(data_type: &str, shapes: &[Shape]) -> Self {
+        if data_type.eq_ignore_ascii_case("geography") {
+            return Self::LonLat;
+        }
+        let on_globe = shapes
+            .iter()
+            .flat_map(Shape::coords)
+            .all(|at| at.x.abs() <= 180.0 && at.y.abs() <= 90.0);
+        if on_globe { Self::LonLat } else { Self::Planar }
+    }
+
+    /// A coordinate in world units: Web Mercator's unit square, north up, for
+    /// degrees; the plane with y flipped to screen order otherwise.
+    pub fn project(self, at: Vec2) -> Vec2 {
+        match self {
+            Self::LonLat => {
+                let lat = at.y.clamp(-MAX_LATITUDE, MAX_LATITUDE).to_radians();
+                Vec2::new(
+                    (at.x + 180.0) / 360.0,
+                    0.5 - (std::f64::consts::FRAC_PI_4 + lat / 2.0).tan().ln()
+                        / std::f64::consts::TAU,
+                )
+            }
+            Self::Planar => Vec2::new(at.x, -at.y),
+        }
+    }
+
+    pub fn has_tiles(self) -> bool {
+        self == Self::LonLat
+    }
+
+    fn scale_range(self) -> (f64, f64) {
+        match self {
+            Self::LonLat => (TILE_SIZE * MIN_ZOOM.exp2(), TILE_SIZE * MAX_ZOOM.exp2()),
+            Self::Planar => (1e-9, 1e12),
+        }
+    }
+}
+
+/// The part of the world in view: the world point at the middle of the pane
+/// and how many pixels one world unit takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub centre: Vec2,
+    pub scale: f64,
+}
+
+impl Viewport {
+    /// Everything in `shapes` in a pane of `size`, with `margin` pixels clear
+    /// on every side. A point, or shapes with no extent, get a fixed
+    /// neighbourhood rather than an infinite zoom.
+    pub fn fit(crs: Crs, shapes: &[Shape], size: Vec2, margin: f64) -> Self {
+        let projected = shapes
+            .iter()
+            .flat_map(Shape::coords)
+            .map(|at| crs.project(at));
+        let Some(bounds) = Bounds::of(projected) else {
+            return Self::world(crs, size);
+        };
+        let (min, max) = crs.scale_range();
+        let room = Vec2::new(
+            (size.x - 2.0 * margin).max(1.0),
+            (size.y - 2.0 * margin).max(1.0),
+        );
+        let extent = Vec2::new(bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y);
+        let wanted = f64::min(
+            if extent.x > 0.0 {
+                room.x / extent.x
+            } else {
+                f64::INFINITY
+            },
+            if extent.y > 0.0 {
+                room.y / extent.y
+            } else {
+                f64::INFINITY
+            },
+        );
+        let scale = if wanted.is_finite() {
+            wanted
+        } else {
+            match crs {
+                Crs::LonLat => TILE_SIZE * POINT_ZOOM.exp2(),
+                Crs::Planar => 1.0,
+            }
+        };
+        let scale = match crs {
+            // Zooming in past a street is no better a picture of one shape.
+            Crs::LonLat => scale.min(TILE_SIZE * POINT_ZOOM.exp2()),
+            Crs::Planar => scale,
+        };
+        Self {
+            centre: bounds.centre(),
+            scale: scale.clamp(min, max),
+        }
+    }
+
+    /// The whole of what a crs can show, for a pane with nothing in it.
+    fn world(crs: Crs, size: Vec2) -> Self {
+        match crs {
+            Crs::LonLat => Self {
+                centre: Vec2::new(0.5, 0.5),
+                scale: size.x.min(size.y).max(TILE_SIZE * MIN_ZOOM.exp2()),
+            },
+            Crs::Planar => Self {
+                centre: Vec2::default(),
+                scale: 1.0,
+            },
+        }
+    }
+
+    /// Where a world point lands in a pane of `size`, from its top left.
+    pub fn to_screen(self, world: Vec2, size: Vec2) -> Vec2 {
+        Vec2::new(
+            (world.x - self.centre.x) * self.scale + size.x / 2.0,
+            (world.y - self.centre.y) * self.scale + size.y / 2.0,
+        )
+    }
+
+    pub fn to_world(self, screen: Vec2, size: Vec2) -> Vec2 {
+        Vec2::new(
+            (screen.x - size.x / 2.0) / self.scale + self.centre.x,
+            (screen.y - size.y / 2.0) / self.scale + self.centre.y,
+        )
+    }
+
+    /// Drag the map by `delta` pixels.
+    pub fn pan(&mut self, delta: Vec2) {
+        self.centre.x -= delta.x / self.scale;
+        self.centre.y -= delta.y / self.scale;
+    }
+
+    /// Zoom by `factor`, keeping the world point under `anchor` where it is.
+    pub fn zoom_at(&mut self, crs: Crs, anchor: Vec2, size: Vec2, factor: f64) {
+        let under = self.to_world(anchor, size);
+        let (min, max) = crs.scale_range();
+        self.scale = (self.scale * factor).clamp(min, max);
+        self.centre.x = under.x - (anchor.x - size.x / 2.0) / self.scale;
+        self.centre.y = under.y - (anchor.y - size.y / 2.0) / self.scale;
+    }
+}
+
+/// One picture of the street map, by the tile server's own addressing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Tile {
+    pub z: u8,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// A tile and where it falls in the pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedTile {
+    pub tile: Tile,
+    pub origin: Vec2,
+    pub size: f64,
+}
+
+/// The tiles that cover a pane, and no others. The level is the nearest to
+/// the viewport's scale, so a tile is drawn at most a little larger or smaller
+/// than it was made.
+pub fn visible_tiles(viewport: Viewport, size: Vec2) -> Vec<PlacedTile> {
+    let z = (viewport.scale / TILE_SIZE)
+        .log2()
+        .round()
+        .clamp(0.0, f64::from(MAX_TILE_ZOOM)) as u8;
+    let across = f64::from(1u32 << z);
+    let tile_px = viewport.scale / across;
+
+    let top_left = viewport.to_world(Vec2::default(), size);
+    let bottom_right = viewport.to_world(size, size);
+    let first_x = (top_left.x * across).floor() as i64;
+    // An edge exactly on a tile's border belongs to the tile before it.
+    let last_x = ((bottom_right.x * across).ceil() as i64 - 1).max(first_x);
+    let first_y = ((top_left.y * across).floor() as i64).max(0);
+    let last_y = ((bottom_right.y * across).ceil() as i64 - 1).min(across as i64 - 1);
+
+    let mut placed = Vec::new();
+    for x in first_x..=last_x {
+        for y in first_y..=last_y {
+            let origin = viewport.to_screen(Vec2::new(x as f64 / across, y as f64 / across), size);
+            placed.push(PlacedTile {
+                // The world repeats sideways; the server only knows one copy.
+                tile: Tile {
+                    z,
+                    x: x.rem_euclid(across as i64) as u32,
+                    y: y as u32,
+                },
+                origin,
+                size: tile_px,
+            });
+        }
+    }
+    placed
+}
+
+/// A line of the graticule, as a pixel offset from the pane's left or top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridLine {
+    pub vertical: bool,
+    pub at: f64,
+}
+
+/// The least a graticule's lines may be apart.
+const GRID_SPACING: f64 = 56.0;
+
+/// Lines at round numbers of degrees (or units), spaced so none crowd.
+pub fn grid_lines(crs: Crs, viewport: Viewport, size: Vec2) -> Vec<GridLine> {
+    let top_left = viewport.to_world(Vec2::default(), size);
+    let bottom_right = viewport.to_world(size, size);
+
+    // Each axis as (data value at the pane's start, at its end), and what a
+    // data value is in world units.
+    let (data_x, data_y, per_unit) = match crs {
+        Crs::LonLat => (
+            (top_left.x * 360.0 - 180.0, bottom_right.x * 360.0 - 180.0),
+            (unproject_lat(top_left.y), unproject_lat(bottom_right.y)),
+            1.0 / 360.0,
+        ),
+        Crs::Planar => (
+            (top_left.x, bottom_right.x),
+            (-top_left.y, -bottom_right.y),
+            1.0,
+        ),
+    };
+    let step = nice_step(GRID_SPACING / (viewport.scale * per_unit));
+
+    let mut lines = Vec::new();
+    let mut along = |range: (f64, f64), vertical: bool, limit: f64| {
+        let (lo, hi) = (
+            range.0.min(range.1).max(-limit),
+            range.0.max(range.1).min(limit),
+        );
+        let mut at = (lo / step).ceil() * step;
+        while at <= hi {
+            let world = match (crs, vertical) {
+                (Crs::LonLat, true) => Vec2::new((at + 180.0) / 360.0, 0.0),
+                (Crs::LonLat, false) => crs.project(Vec2::new(0.0, at)),
+                (Crs::Planar, true) => Vec2::new(at, 0.0),
+                (Crs::Planar, false) => Vec2::new(0.0, -at),
+            };
+            let screen = viewport.to_screen(world, size);
+            lines.push(GridLine {
+                vertical,
+                at: if vertical { screen.x } else { screen.y },
+            });
+            at += step;
+        }
+    };
+    let (x_limit, y_limit) = match crs {
+        Crs::LonLat => (180.0, MAX_LATITUDE),
+        Crs::Planar => (f64::MAX, f64::MAX),
+    };
+    along(data_x, true, x_limit);
+    along(data_y, false, y_limit);
+    lines
+}
+
+fn unproject_lat(world_y: f64) -> f64 {
+    let n = std::f64::consts::PI * (1.0 - 2.0 * world_y);
+    n.sinh().atan().to_degrees()
+}
+
+/// The next 1, 2 or 5 times a power of ten at or above `at_least`.
+fn nice_step(at_least: f64) -> f64 {
+    let magnitude = 10f64.powf(at_least.log10().floor());
+    [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * magnitude)
+        .find(|step| *step >= at_least)
+        .unwrap_or(10.0 * magnitude)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PANE: Vec2 = Vec2::new(400.0, 300.0);
+
+    fn point(x: f64, y: f64) -> Shape {
+        Shape::Point(Vec2::new(x, y))
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn geography_is_always_degrees_and_geometry_only_while_it_fits_the_globe() {
+        let far = [point(500_000.0, 4_000_000.0)];
+        assert_eq!(Crs::detect("geography", &far), Crs::LonLat);
+        assert_eq!(Crs::detect("geometry", &far), Crs::Planar);
+        assert_eq!(Crs::detect("geometry", &[point(-122.4, 37.8)]), Crs::LonLat);
+        assert_eq!(Crs::detect("geometry", &[point(10.0, 91.0)]), Crs::Planar);
+    }
+
+    #[test]
+    fn mercator_puts_the_origin_in_the_middle_and_the_poles_at_the_edges() {
+        let middle = Crs::LonLat.project(Vec2::new(0.0, 0.0));
+        assert!(close(middle.x, 0.5) && close(middle.y, 0.5));
+        let corner = Crs::LonLat.project(Vec2::new(180.0, 90.0));
+        assert!(close(corner.x, 1.0) && corner.y.abs() < 1e-9);
+        assert!(Crs::LonLat.project(Vec2::new(0.0, -90.0)).y <= 1.0 + 1e-9);
+    }
+
+    #[test]
+    fn planar_keeps_north_up_on_a_screen_that_counts_down() {
+        let high = Crs::Planar.project(Vec2::new(3.0, 10.0));
+        let low = Crs::Planar.project(Vec2::new(3.0, 2.0));
+        assert!(high.y < low.y);
+    }
+
+    #[test]
+    fn a_fit_shows_every_corner_inside_the_margin() {
+        let shapes = [Shape::Line(vec![
+            Vec2::new(-10.0, -5.0),
+            Vec2::new(20.0, 15.0),
+        ])];
+        let view = Viewport::fit(Crs::LonLat, &shapes, PANE, 20.0);
+        for at in shapes[0].coords() {
+            let on = view.to_screen(Crs::LonLat.project(at), PANE);
+            assert!(on.x >= 19.9 && on.x <= PANE.x - 19.9, "{on:?}");
+            assert!(on.y >= 19.9 && on.y <= PANE.y - 19.9, "{on:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_point_gets_a_neighbourhood_not_an_infinite_zoom() {
+        let view = Viewport::fit(Crs::LonLat, &[point(2.35, 48.85)], PANE, 20.0);
+        assert!(close(view.scale, TILE_SIZE * POINT_ZOOM.exp2()));
+        let at = view.to_screen(Crs::LonLat.project(Vec2::new(2.35, 48.85)), PANE);
+        assert!(close(at.x, PANE.x / 2.0) && close(at.y, PANE.y / 2.0));
+
+        let planar = Viewport::fit(Crs::Planar, &[point(500_000.0, 4_000_000.0)], PANE, 20.0);
+        assert!(planar.scale.is_finite() && planar.scale > 0.0);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_cursor_where_it_was() {
+        let mut view = Viewport {
+            centre: Vec2::new(0.4, 0.45),
+            scale: 2000.0,
+        };
+        let anchor = Vec2::new(310.0, 80.0);
+        let before = view.to_world(anchor, PANE);
+        view.zoom_at(Crs::LonLat, anchor, PANE, 1.7);
+        let after = view.to_world(anchor, PANE);
+        assert!(close(before.x, after.x) && close(before.y, after.y));
+        assert!(close(view.scale, 3400.0));
+    }
+
+    #[test]
+    fn zoom_stops_at_the_ends_of_the_tile_pyramid() {
+        let mut view = Viewport {
+            centre: Vec2::new(0.5, 0.5),
+            scale: 512.0,
+        };
+        view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e9);
+        assert!(close(view.scale, TILE_SIZE * MAX_ZOOM.exp2()));
+        view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e-12);
+        assert!(close(view.scale, TILE_SIZE * MIN_ZOOM.exp2()));
+    }
+
+    #[test]
+    fn dragging_moves_the_map_with_the_pointer() {
+        let mut view = Viewport {
+            centre: Vec2::new(0.5, 0.5),
+            scale: 1000.0,
+        };
+        let at = Vec2::new(0.6, 0.5);
+        let before = view.to_screen(at, PANE);
+        view.pan(Vec2::new(30.0, -10.0));
+        let after = view.to_screen(at, PANE);
+        assert!(close(after.x - before.x, 30.0) && close(after.y - before.y, -10.0));
+    }
+
+    #[test]
+    fn the_whole_world_is_one_tile_and_a_closer_view_is_only_what_it_needs() {
+        let world = Viewport {
+            centre: Vec2::new(0.5, 0.5),
+            scale: 256.0,
+        };
+        let tiles = visible_tiles(world, Vec2::new(256.0, 256.0));
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].tile, Tile { z: 0, x: 0, y: 0 });
+
+        let near = Viewport::fit(Crs::LonLat, &[point(2.35, 48.85)], PANE, 20.0);
+        let tiles = visible_tiles(near, PANE);
+        assert!(tiles.len() <= 9, "{}", tiles.len());
+        assert!(tiles.iter().all(|t| t.tile.z == 14));
+        for corner in [Vec2::default(), PANE] {
+            let covered = tiles.iter().any(|t| {
+                corner.x >= t.origin.x - 1e-6
+                    && corner.x <= t.origin.x + t.size + 1e-6
+                    && corner.y >= t.origin.y - 1e-6
+                    && corner.y <= t.origin.y + t.size + 1e-6
+            });
+            assert!(covered, "{corner:?}");
+        }
+    }
+
+    #[test]
+    fn tiles_past_the_antimeridian_name_the_one_copy_the_server_has() {
+        let view = Viewport {
+            centre: Vec2::new(1.0, 0.5),
+            scale: 1024.0,
+        };
+        let tiles = visible_tiles(view, PANE);
+        let n = 1u32 << tiles[0].tile.z;
+        assert!(tiles.iter().all(|t| t.tile.x < n && t.tile.y < n));
+    }
+
+    #[test]
+    fn grid_lines_sit_on_round_degrees_and_keep_their_distance() {
+        let view = Viewport {
+            centre: Vec2::new(0.5, 0.5),
+            scale: 256.0 * 4.0,
+        };
+        let lines = grid_lines(Crs::LonLat, view, PANE);
+        let mut verticals: Vec<f64> = lines.iter().filter(|l| l.vertical).map(|l| l.at).collect();
+        verticals.sort_by(f64::total_cmp);
+        assert!(verticals.len() >= 2);
+        assert!(
+            verticals
+                .windows(2)
+                .all(|w| w[1] - w[0] >= GRID_SPACING - 1e-6)
+        );
+        // 0 degrees is a line, and the pane is centred on it.
+        assert!(verticals.iter().any(|at| (at - PANE.x / 2.0).abs() < 1e-6));
+        assert!(lines.iter().any(|l| !l.vertical));
+    }
+
+    #[test]
+    fn planar_grid_lines_follow_the_data_units() {
+        let view = Viewport {
+            centre: Vec2::new(0.0, 0.0),
+            scale: 10.0,
+        };
+        let lines = grid_lines(Crs::Planar, view, PANE);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.vertical && (l.at - PANE.x / 2.0).abs() < 1e-6)
+        );
+        let gap = lines
+            .iter()
+            .filter(|l| l.vertical)
+            .map(|l| l.at)
+            .fold((f64::MAX, f64::MIN), |(lo, hi), at| {
+                (lo.min(at), hi.max(at))
+            });
+        assert!(gap.1 > gap.0);
+    }
+
+    #[test]
+    fn steps_are_one_two_or_five_of_a_power_of_ten() {
+        assert!(close(nice_step(0.8), 1.0));
+        assert!(close(nice_step(1.1), 2.0));
+        assert!(close(nice_step(3.0), 5.0));
+        assert!(close(nice_step(7.0), 10.0));
+        assert!(close(nice_step(0.03), 0.05));
+    }
+}
