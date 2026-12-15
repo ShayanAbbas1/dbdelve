@@ -4,6 +4,7 @@
 //! window. `map_view` paints what this computes and `map::tiles` fetches the
 //! pictures.
 
+pub mod tiles;
 mod wkt;
 
 pub use wkt::parse;

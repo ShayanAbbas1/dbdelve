@@ -2652,6 +2652,12 @@ pub(crate) fn theme_directory() -> Result<PathBuf, String> {
     Ok(dbdelve_directory()?.join("themes"))
 }
 
+/// Where map tiles fetched from the tile server are kept between runs. A
+/// cache: deleting it costs a download and nothing else.
+pub(crate) fn tile_directory() -> Result<PathBuf, String> {
+    Ok(dbdelve_directory()?.join("tiles"))
+}
+
 /// Zed's native themes directory, then its Flatpak's on Linux.
 pub(crate) fn zed_theme_directories() -> Result<Vec<PathBuf>, String> {
     #[cfg(target_os = "macos")]
