@@ -1517,7 +1517,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 26);
+        assert_eq!(found("!keyboard").len(), 27);
     }
 
     #[test]
