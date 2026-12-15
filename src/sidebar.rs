@@ -584,6 +584,9 @@ pub(crate) struct SelectedNode {
     pub(crate) name: String,
     /// The schema an object is in.
     pub(crate) schema: Option<String>,
+    /// A routine's argument types, which tell it from its overloads once a
+    /// catalog read has moved what `leaf` points at.
+    pub(crate) arguments: Option<String>,
     pub(crate) leaf: Option<ExplorerLeaf>,
 }
 
