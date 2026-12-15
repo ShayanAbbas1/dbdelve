@@ -277,6 +277,19 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
             );
         }
         Ok(wire::Hello::Presence { .. }) => presence(&stream, conn, shared, inbound),
+        // A shim left running from another build after an update is told so,
+        // rather than left to say the app is not running while it is. Any
+        // other frame is no shim's, and is closed unanswered.
+        Err(reason) if wire::speaks_another_version(&line) => answer(
+            &stream,
+            &Reply {
+                status: Status::Failed,
+                text: format!(
+                    "{reason} The agent's DBDelve MCP server is from another build: restart \
+                     it, or the agent, to run this one."
+                ),
+            },
+        ),
         Err(_) => {}
     }
 }
@@ -639,6 +652,22 @@ mod tests {
                 .expect("the bytes are sent");
             assert!(Rig::closed_with(&mut client).is_empty(), "{sent:?}");
         }
+        rig.nothing_arrives();
+    }
+
+    #[test]
+    fn a_frame_from_another_version_is_answered_with_what_to_restart() {
+        let rig = Rig::new(FIRST_FRAME_TIMEOUT);
+        let mut client = rig.client();
+        let call = frame(r#""kind":"call","tool":"list_connections""#)
+            .replace(&format!("\"v\":{}", wire::PROTOCOL_VERSION), "\"v\":4");
+        client
+            .write_all(format!("{call}\n").as_bytes())
+            .expect("the frame is sent");
+        let answered = String::from_utf8(Rig::closed_with(&mut client)).expect("UTF-8");
+        assert!(answered.contains("\"failed\""), "{answered}");
+        assert!(answered.contains("speaks version 4"), "{answered}");
+        assert!(answered.contains("restart"), "{answered}");
         rig.nothing_arrives();
     }
 

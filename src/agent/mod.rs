@@ -58,8 +58,9 @@ pub(crate) fn socket_is_live() -> bool {
 /// `expired` is the app's, for an approval nobody answered;
 /// `cancelled` is the app's, logged only, because the caller has already gone;
 /// `rejected` is the human's no, from the dialog or the kill switch;
-/// `app_not_running` is the shim's, for a connection that failed or closed
-/// without an answer; `failed` is the app's, for a statement that failed, ran
+/// `app_not_running` is the shim's, for a connection that could not be made;
+/// `no_answer` is the shim's, for a call sent whose answer never came, so
+/// whether it ran is not known; `failed` is the app's, for a statement that failed, ran
 /// out of time, or a connection that would not open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +72,7 @@ pub(crate) enum Status {
     Cancelled,
     Expired,
     AppNotRunning,
+    NoAnswer,
     Failed,
 }
 
@@ -86,6 +88,7 @@ impl Status {
             Status::Cancelled => "cancelled",
             Status::Expired => "expired",
             Status::AppNotRunning => "app_not_running",
+            Status::NoAnswer => "no_answer",
             Status::Failed => "failed",
         }
     }
@@ -263,6 +266,7 @@ pub(crate) mod tests {
             Status::Cancelled,
             Status::Expired,
             Status::AppNotRunning,
+            Status::NoAnswer,
             Status::Failed,
         ] {
             assert_eq!(

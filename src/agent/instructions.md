@@ -17,6 +17,7 @@ Every answer's first line is `status: <code>`:
 - expired: nobody answered the approval in time.
 - failed: the database returned an error, or the call ran out of time. The text has the error.
 - app_not_running: DBDelve is closed, or its MCP server is off. Ask the user to open it before you try again.
+- no_answer: DBDelve stopped after it got the call and before it answered, so it may have run. Before you send a write again, read the data to check whether it already happened.
 
 A row answer starts with a `truncated:` line that says whether rows or cells were left out. Then each result set gives its column names and types on one line, followed by one JSON array per row.
 

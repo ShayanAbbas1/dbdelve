@@ -79,6 +79,15 @@ pub(super) fn read_frame(reader: &mut impl BufRead, limit: u64) -> io::Result<Op
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a frame was not UTF-8"))
 }
 
+/// Whether `line` is a frame that names a protocol version other than
+/// [`PROTOCOL_VERSION`], whatever else it holds.
+pub(super) fn speaks_another_version(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|frame| frame.get("v")?.as_u64())
+        .is_some_and(|v| v != u64::from(PROTOCOL_VERSION))
+}
+
 /// Read a first frame, refusing an unknown field, kind or tool and any
 /// version but [`PROTOCOL_VERSION`].
 pub(super) fn decode_hello(line: &str) -> Result<Hello, String> {
@@ -138,6 +147,7 @@ mod tests {
             Status::Cancelled,
             Status::Expired,
             Status::AppNotRunning,
+            Status::NoAnswer,
             Status::Failed,
         ]
         .map(|status| serde_json::to_string(&status).expect("a status serializes"))
@@ -152,6 +162,7 @@ mod tests {
                 "\"cancelled\"",
                 "\"expired\"",
                 "\"app_not_running\"",
+                "\"no_answer\"",
                 "\"failed\""
             ]
         );

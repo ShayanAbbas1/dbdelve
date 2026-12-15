@@ -375,12 +375,15 @@ fn served_by(stream: &UnixStream, expected: u32) -> bool {
 
 /// The connection ended with no answer on it, which is all the shim saw.
 #[cfg(unix)]
+/// The call reached DBDelve and no answer came back: the app quit, or crashed,
+/// with it in hand. A write may have run, so the agent is told to look before
+/// it sends one again rather than that the app is not running.
 fn closed_without_answering() -> CallToolResult {
-    answer(
-        Status::AppNotRunning,
-        "DBDelve closed the connection without answering.",
-    )
+    answer(Status::NoAnswer, NO_ANSWER)
 }
+
+const NO_ANSWER: &str = "DBDelve closed the connection after the call was sent and before \
+     it answered, so whether it ran is not known. Check the data before sending a write again.";
 
 /// What a failed connect is reported as: the app's absence in the two ways a
 /// socket path can say it, and for any other failure only what was observed.
@@ -1407,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_closed_before_an_answer_reads_app_not_running() {
+    fn a_connection_closed_before_an_answer_says_its_outcome_is_not_known() {
         let app = App::bound_at(short_socket_path(), Behaviour::DropCalls);
         let result =
             testing::call_through_the_shim(app.path.clone(), "list_connections", json!({}))
@@ -1416,7 +1419,7 @@ mod tests {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(
             result["content"][0]["text"],
-            "status: app_not_running\nDBDelve closed the connection without answering."
+            format!("status: no_answer\n{NO_ANSWER}")
         );
     }
 
