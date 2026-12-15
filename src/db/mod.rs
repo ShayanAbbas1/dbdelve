@@ -3440,6 +3440,16 @@ impl Connection {
     /// them, and its exported-keys listing is not one this has been checked
     /// against, so it answers nothing rather than a guess.
     pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+        Ok(self
+            .incoming_keys(schema, relation)?
+            .into_iter()
+            .filter_map(IncomingKey::single)
+            .collect())
+    }
+
+    /// Every foreign key that points at this relation, whole: what
+    /// [`Self::references`] keeps only the one-column ones of.
+    fn incoming_keys(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         match self {
             Self::Postgres(connection) => connection.references(schema, relation),
             Self::MySql(connection) => connection.references(schema, relation),
@@ -3740,13 +3750,13 @@ impl Connection {
         }
     }
 
-    /// [`Self::references`] that honours `cancel`.
-    pub fn references_cancellable(
+    /// [`Self::incoming_keys`] that honours `cancel`.
+    pub fn incoming_keys_cancellable(
         &self,
         schema: &str,
         relation: &str,
         cancel: &CancelToken,
-    ) -> Result<Vec<Reference>, DbError> {
+    ) -> Result<Vec<IncomingKey>, DbError> {
         if cancel.is_asked() {
             return Err(plain_error(CANCELLED_UNSENT.into()));
         }
@@ -4810,6 +4820,34 @@ pub struct ForeignKey {
     pub referenced_schema: String,
     pub referenced_table: String,
     pub referenced_column: String,
+}
+
+/// A foreign key seen from the relation it points at, every column of it:
+/// `columns` of `schema.table` hold values of this relation's
+/// `referenced_columns`, position by position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingKey {
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub referenced_columns: Vec<String>,
+}
+
+impl IncomingKey {
+    /// The key as a [`Reference`] when it is one column, the only kind a row
+    /// can be followed by.
+    pub fn single(self) -> Option<Reference> {
+        let ([column], [referenced_column]) = (
+            <[String; 1]>::try_from(self.columns).ok()?,
+            <[String; 1]>::try_from(self.referenced_columns).ok()?,
+        );
+        Some(Reference {
+            schema: self.schema,
+            table: self.table,
+            column,
+            referenced_column,
+        })
+    }
 }
 
 /// A foreign key seen from the relation it points at: `column` of `schema.table`
@@ -6125,33 +6163,37 @@ pub(super) fn assemble_foreign_keys(result: &QueryResult) -> Result<Vec<ForeignK
 
 /// The rows of a reverse foreign-key query: `source_schema`, `source_table`,
 /// `column_name`, `referenced_column` and `constraint_name`, one row per column
-/// of each key. Keys of more than one column are dropped here, once, for every
-/// engine that reads them this way.
-pub(super) fn assemble_references(result: &QueryResult) -> Result<Vec<Reference>, DbError> {
-    let mut keys: Vec<((String, String, String), Vec<Reference>)> = Vec::new();
+/// of each key, in key order. Grouped into whole keys by constraint.
+pub(super) fn assemble_references(result: &QueryResult) -> Result<Vec<IncomingKey>, DbError> {
+    let mut keys: Vec<(String, IncomingKey)> = Vec::new();
     for row in &result.rows {
-        let reference = Reference {
-            schema: required_cell(result, row, "source_schema")?.to_string(),
-            table: required_cell(result, row, "source_table")?.to_string(),
-            column: required_cell(result, row, "column_name")?.to_string(),
-            referenced_column: required_cell(result, row, "referenced_column")?.to_string(),
-        };
-        let name = (
-            reference.schema.clone(),
-            reference.table.clone(),
-            required_cell(result, row, "constraint_name")?.to_string(),
-        );
-        match keys.iter_mut().find(|(key, _)| *key == name) {
-            Some((_, columns)) => columns.push(reference),
-            None => keys.push((name, vec![reference])),
+        let schema = required_cell(result, row, "source_schema")?;
+        let table = required_cell(result, row, "source_table")?;
+        let constraint = required_cell(result, row, "constraint_name")?;
+        let column = required_cell(result, row, "column_name")?.to_string();
+        let referenced_column = required_cell(result, row, "referenced_column")?.to_string();
+        match keys
+            .iter_mut()
+            .find(|(name, key)| name == constraint && key.schema == schema && key.table == table)
+        {
+            Some((_, key)) => {
+                key.columns.push(column);
+                key.referenced_columns.push(referenced_column);
+            }
+            None => keys.push((
+                constraint.to_string(),
+                IncomingKey {
+                    schema: schema.to_string(),
+                    table: table.to_string(),
+                    columns: vec![column],
+                    referenced_columns: vec![referenced_column],
+                },
+            )),
         }
     }
-    let mut references: Vec<Reference> = keys
-        .into_iter()
-        .filter_map(|(_, mut columns)| (columns.len() == 1).then(|| columns.remove(0)))
-        .collect();
-    references.dedup();
-    Ok(references)
+    let mut keys: Vec<IncomingKey> = keys.into_iter().map(|(_, key)| key).collect();
+    keys.dedup();
+    Ok(keys)
 }
 
 fn schema<'a>(

@@ -9,7 +9,7 @@ use turso_sdk_kit::rsapi::{
 
 use super::sqlite::{Schema, render_real};
 use super::{
-    Catalog, Column, DbError, Engine, Fetch, QueryResult, Reference, RowBuilder, SchemaGraph,
+    Catalog, Column, DbError, Engine, Fetch, IncomingKey, QueryResult, RowBuilder, SchemaGraph,
     Stopped, Structure, plain_error,
 };
 
@@ -307,7 +307,7 @@ impl Connection {
         self.schema().routines()
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         self.schema().references(schema, relation)
     }
 

@@ -21724,7 +21724,7 @@ fn the_catalog_tools_search_list_keys_and_routines_through_the_window(cx: &mut T
         assert!(
             orders
                 .text
-                .contains(r#"["main","order_items","order_id","id"]"#),
+                .contains(r#"["main","order_items","[\"order_id\"]","[\"id\"]"]"#),
             "{}",
             orders.text
         );

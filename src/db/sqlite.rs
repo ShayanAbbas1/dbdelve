@@ -29,7 +29,7 @@ use sqlparser::parser::Parser;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, ColumnDefinition, DbError, EditTarget, Engine,
-    Fetch, ForeignKey, Index, IndexKind, KeyTarget, NamedDefinition, QueryResult, Reference, Row,
+    Fetch, ForeignKey, IncomingKey, Index, IndexKind, KeyTarget, NamedDefinition, QueryResult, Row,
     RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
     assemble_references, assemble_schema_graph, assemble_structure, named, non_utf8_error,
     optional_cell, percent_decoded, plain_error, required_cell,
@@ -355,7 +355,7 @@ impl Connection {
         self.schema().routines()
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         self.schema().references(schema, relation)
     }
 
@@ -520,7 +520,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         &self,
         schema: &str,
         relation: &str,
-    ) -> Result<Vec<Reference>, DbError> {
+    ) -> Result<Vec<IncomingKey>, DbError> {
         let mut result = (self.run)(&format!(
             "SELECT {schema_literal} AS source_schema,
                     tables.name AS source_table,
@@ -538,14 +538,23 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             relation = self.engine.quote_literal(relation),
         ))?;
         if result.rows.iter().any(|row| row.get(3) == Some("")) {
+            // The rows of one key come in `seq` order, which is the order of
+            // the primary key's columns it borrows.
             let key = self.primary_key(schema, relation)?;
-            let only = match key.as_slice() {
-                [only] => Some(only.as_str()),
-                _ => None,
-            };
+            let mut position = 0;
+            let mut previous: Option<(String, String)> = None;
             for row in &mut result.rows {
+                let this = (
+                    row.get(1).unwrap_or_default().to_string(),
+                    row.get(4).unwrap_or_default().to_string(),
+                );
+                position = match previous.as_ref() == Some(&this) {
+                    true => position + 1,
+                    false => 0,
+                };
+                previous = Some(this);
                 if row.get(3) == Some("") {
-                    row.replace(&[(3, only)]);
+                    row.replace(&[(3, key.get(position).map(String::as_str))]);
                 }
             }
             result.rows.retain(|row| row.get(3).is_some());
@@ -4163,7 +4172,7 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
     }
 
     #[test]
-    fn a_relation_lists_the_single_column_keys_that_point_at_it() {
+    fn a_relation_lists_every_key_that_points_at_it_whole() {
         let connection = memory(
             "CREATE TABLE parent (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, UNIQUE (a, b));
              CREATE TABLE named (parent_id INTEGER REFERENCES parent (id));
@@ -4172,15 +4181,19 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
              CREATE TABLE unrelated (id INTEGER PRIMARY KEY);",
         );
 
-        let reference = |table: &str| Reference {
+        let key = |table: &str, columns: &[&str], referenced: &[&str]| IncomingKey {
             schema: "main".into(),
             table: table.into(),
-            column: "parent_id".into(),
-            referenced_column: "id".into(),
+            columns: columns.iter().map(|column| column.to_string()).collect(),
+            referenced_columns: referenced.iter().map(|column| column.to_string()).collect(),
         };
         assert_eq!(
             connection.references("main", "parent").expect("references"),
-            vec![reference("implicit"), reference("named")]
+            vec![
+                key("implicit", &["parent_id"], &["id"]),
+                key("named", &["parent_id"], &["id"]),
+                key("pair", &["x", "y"], &["a", "b"]),
+            ]
         );
         assert!(
             connection
@@ -4220,6 +4233,15 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                     referenced_column: "b".into(),
                 },
             ]
+        );
+        assert_eq!(
+            connection.references("main", "parent").expect("references"),
+            vec![IncomingKey {
+                schema: "main".into(),
+                table: "child".into(),
+                columns: vec!["x".into(), "y".into()],
+                referenced_columns: vec!["a".into(), "b".into()],
+            }]
         );
     }
 

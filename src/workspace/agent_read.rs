@@ -1464,12 +1464,12 @@ fn describe_on(
                 catalog.read_relations(schema, loaded);
             }
             describe(&catalog, schema, table, note, |kind| {
-                let mut structure = connection.structure_cancellable(schema, table, cancel)?;
+                let structure = connection.structure_cancellable(schema, table, cancel)?;
                 // Both are read for the columns' sake, never a reason not to
                 // give them: one that cannot be read is said so instead.
-                let references = connection.references_cancellable(schema, table, cancel);
+                let references = connection.incoming_keys_cancellable(schema, table, cancel);
                 let references_read = references.is_ok();
-                structure.referenced_by = references.unwrap_or_default();
+                let referenced_by = references.unwrap_or_default();
                 let ddl = ddl.then(|| {
                     connection
                         .ddl_cancellable(schema, table, kind, cancel)
@@ -1477,6 +1477,7 @@ fn describe_on(
                 });
                 Ok(Described {
                     structure,
+                    referenced_by,
                     references_read,
                     ddl,
                 })
@@ -1491,8 +1492,11 @@ fn describe_on(
 
 /// What `describe_table` read of one relation beyond the catalog.
 struct Described {
-    /// Its `referenced_by` filled, as the structure tab fills it.
     structure: Structure,
+    /// The foreign keys pointing at it, each whole: the structure tab keeps
+    /// only one-column keys, which a row can be followed by, and an agent
+    /// needs every key to know how the tables join.
+    referenced_by: Vec<crate::db::IncomingKey>,
     /// Whether the foreign keys pointing at it could be read.
     references_read: bool,
     /// Its CREATE statement when asked for, or why it could not be read.
@@ -1962,15 +1966,19 @@ fn structure_text(described: &Described, note: Option<&str>) -> (String, usize) 
             ]
         })
         .collect();
-    let referenced_by = structure
+    let referenced_by = described
         .referenced_by
         .iter()
-        .map(|reference| {
+        .map(|key| {
             vec![
-                Some(reference.schema.clone()),
-                Some(reference.table.clone()),
-                Some(reference.column.clone()),
-                Some(reference.referenced_column.clone()),
+                Some(key.schema.clone()),
+                Some(key.table.clone()),
+                // Lists of strings always serialize, as an index's columns do.
+                Some(serde_json::to_string(&key.columns).unwrap_or_else(|_| "[]".to_string())),
+                Some(
+                    serde_json::to_string(&key.referenced_columns)
+                        .unwrap_or_else(|_| "[]".to_string()),
+                ),
             ]
         })
         .collect();
@@ -2001,7 +2009,7 @@ fn structure_text(described: &Described, note: Option<&str>) -> (String, usize) 
             ),
             labelled(
                 "referenced_by",
-                &["schema", "table", "column", "referenced_column"],
+                &["schema", "table", "columns", "referenced_columns"],
                 referenced_by,
             ),
         ],
@@ -2454,6 +2462,7 @@ mod tests {
     fn read(structure: Structure) -> Described {
         Described {
             structure,
+            referenced_by: Vec::new(),
             references_read: true,
             ddl: None,
         }
@@ -2492,14 +2501,26 @@ mod tests {
                 referenced_table: "teams".to_string(),
                 referenced_column: "id".to_string(),
             }],
-            referenced_by: vec![crate::db::Reference {
-                schema: "main".to_string(),
-                table: "orders".to_string(),
-                column: "customer".to_string(),
-                referenced_column: "id".to_string(),
-            }],
+            ..Structure::default()
         };
-        let (text, _) = structure_text(&read(structure), None);
+        let described = Described {
+            referenced_by: vec![
+                crate::db::IncomingKey {
+                    schema: "main".to_string(),
+                    table: "orders".to_string(),
+                    columns: vec!["customer".to_string()],
+                    referenced_columns: vec!["id".to_string()],
+                },
+                crate::db::IncomingKey {
+                    schema: "main".to_string(),
+                    table: "visits".to_string(),
+                    columns: vec!["region".to_string(), "customer".to_string()],
+                    referenced_columns: vec!["region".to_string(), "id".to_string()],
+                },
+            ],
+            ..read(structure)
+        };
+        let (text, _) = structure_text(&described, None);
         let sections = [
             "columns",
             "primary_key",
@@ -2515,7 +2536,10 @@ mod tests {
         assert_eq!(labels, sections);
         assert_eq!(
             section(&text, "referenced_by")[1..],
-            ["[\"main\",\"orders\",\"customer\",\"id\"]"]
+            [
+                "[\"main\",\"orders\",\"[\\\"customer\\\"]\",\"[\\\"id\\\"]\"]",
+                "[\"main\",\"visits\",\"[\\\"region\\\",\\\"customer\\\"]\",\"[\\\"region\\\",\\\"id\\\"]\"]"
+            ]
         );
         assert_eq!(
             section(&text, "columns")[1..],
@@ -3006,7 +3030,7 @@ mod tests {
         let text = orders.expect("orders is in the catalog").text;
         assert!(
             text.contains("referenced_by: ")
-                && text.contains(r#"["main","order_items","order_id","id"]"#),
+                && text.contains(r#"["main","order_items","[\"order_id\"]","[\"id\"]"]"#),
             "{text}"
         );
         assert!(!text.contains("ddl: "), "{text}");

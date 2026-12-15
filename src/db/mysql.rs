@@ -31,7 +31,7 @@ use ::mysql::{Conn, OptsBuilder, SslOpts, Value};
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, CancelToken, Catalog, Column, ColumnDefinition, DbError, EditTarget,
-    Engine, Fetch, GraphCancel, Index, IndexKind, NamedDefinition, QueryResult, Reference,
+    Engine, Fetch, GraphCancel, IncomingKey, Index, IndexKind, NamedDefinition, QueryResult,
     Relation, RelationKind, RowBuilder, RowMatch, Schema, SchemaGraph, Sending, ServerConfig,
     Shown, Sizes, SslMode, Statistics, StepKind, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
@@ -2596,7 +2596,7 @@ impl Connection {
         })
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query(&structure_sql(
             REFERENCES_SQL,
             schema,
@@ -2609,7 +2609,7 @@ impl Connection {
         schema: &str,
         relation: &str,
         cancel: &CancelToken,
-    ) -> Result<Vec<Reference>, DbError> {
+    ) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query_cancellable(
             &structure_sql(REFERENCES_SQL, schema, relation),
             Some(cancel),

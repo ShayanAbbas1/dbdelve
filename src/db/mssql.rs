@@ -35,11 +35,11 @@ use tracing::span;
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Cell, Column, DbError, EditTarget, Engine, ExportDdl, Fetch,
-    GraphCancel, Index, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
-    ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
-    assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
-    assemble_structure, create_table, plain_error, required_cell, schema_literals,
-    split_foreign_keys, terminated,
+    GraphCancel, IncomingKey, Index, QueryResult, RelationKind, Row, RowMatch, SchemaGraph,
+    Sending, ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog,
+    assemble_databases, assemble_foreign_keys, assemble_references, assemble_schema_graph,
+    assemble_sequences, assemble_structure, create_table, plain_error, required_cell,
+    schema_literals, split_foreign_keys, terminated,
 };
 
 const DATABASES_SQL: &str = "
@@ -1830,7 +1830,7 @@ impl Connection {
         ))
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query(&structure_sql(
             REFERENCES_SQL,
             schema,
@@ -1843,7 +1843,7 @@ impl Connection {
         schema: &str,
         relation: &str,
         cancel: &super::CancelToken,
-    ) -> Result<Vec<Reference>, DbError> {
+    ) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(
             &self.internal_query_cancellable(
                 &structure_sql(REFERENCES_SQL, schema, relation),

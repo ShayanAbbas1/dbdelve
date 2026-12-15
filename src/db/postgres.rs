@@ -21,7 +21,7 @@ use super::ssh::{self, Bridged, SocketBridge};
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, ExportDdl, Feed, Fetch,
-    GraphCancel, Properties, QueryResult, Reference, RelationKind, Row, RowBuilder, RowMatch,
+    GraphCancel, IncomingKey, Properties, QueryResult, RelationKind, Row, RowBuilder, RowMatch,
     SchemaGraph, Sending, Sequences, ServerConfig, Sizes, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, create_table,
@@ -2211,7 +2211,7 @@ impl Connection {
         )
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query(&structure_sql(
             REFERENCES_SQL,
             schema,
@@ -8382,24 +8382,26 @@ mod tests {
 
     #[test]
     #[ignore = "requires a local Postgres server configured through PG*"]
-    fn live_a_relation_lists_the_single_column_keys_that_point_at_it() {
+    fn live_a_relation_lists_every_key_that_points_at_it_whole() {
         let connection = Connection::open(&live_config()).expect("connection should open");
-        let references = connection
-            .references("public", "accounts")
-            .expect("references should load");
+        let keys = |relation: &str| {
+            connection
+                .references("public", relation)
+                .expect("references should load")
+        };
 
-        assert!(references.contains(&Reference {
+        assert!(keys("accounts").contains(&IncomingKey {
             schema: "public".into(),
             table: "orders".into(),
-            column: "account_id".into(),
-            referenced_column: "id".into(),
+            columns: vec!["account_id".into()],
+            referenced_columns: vec!["id".into()],
         }));
-        assert!(
-            references
-                .iter()
-                .all(|reference| reference.referenced_column != "number"),
-            "a composite key names no single column: {references:?}"
-        );
+        assert!(keys("orders").contains(&IncomingKey {
+            schema: "public".into(),
+            table: "order_items".into(),
+            columns: vec!["order_account_id".into(), "order_number".into()],
+            referenced_columns: vec!["account_id".into(), "number".into()],
+        }));
     }
 
     #[test]

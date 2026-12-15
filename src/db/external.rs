@@ -39,8 +39,8 @@ use super::odbc_string::{self, Refusal};
 use super::plugin::Plugin;
 use super::tunnel::Tunnel;
 use super::{
-    CancelToken, Cancelling, Catalog, ColumnDefinition, DbError, Engine, Fetch, ForeignKey, Index,
-    IndexKind, NamedDefinition, QueryResult, Reference, Relation, RelationKind, Schema,
+    CancelToken, Cancelling, Catalog, ColumnDefinition, DbError, Engine, Fetch, ForeignKey,
+    IncomingKey, Index, IndexKind, NamedDefinition, QueryResult, Relation, RelationKind, Schema,
     SchemaGraph, SshTunnel, Stopped, Structure, assemble_schema_graph, named,
 };
 use crate::sql;
@@ -647,7 +647,7 @@ impl Connection {
 
     /// Empty when the plugin did not offer `references`: nothing is sent it
     /// never listed.
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         if !self.opened.optional.iter().any(|name| name == REFERENCES) {
             return Ok(Vec::new());
         }
@@ -658,11 +658,11 @@ impl Connection {
         match self.call(request)? {
             Response::References { references } => Ok(references
                 .into_iter()
-                .map(|wire| Reference {
+                .map(|wire| IncomingKey {
                     schema: wire.schema,
                     table: wire.table,
-                    column: wire.column,
-                    referenced_column: wire.referenced_column,
+                    columns: vec![wire.column],
+                    referenced_columns: vec![wire.referenced_column],
                 })
                 .collect()),
             _ => Err(self

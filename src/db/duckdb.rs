@@ -38,7 +38,7 @@ use crate::sql::Projected;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, Databases, DbError, EditTarget, Engine, Fetch,
-    QueryResult, Reference, RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure,
+    IncomingKey, QueryResult, RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure,
     Unpicked, VerifiedStep, assemble_catalog, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_structure, plain_error, required_cell,
     schema_literals, terminated,
@@ -883,7 +883,7 @@ impl Connection {
 
     /// Who points at this relation. A DuckDB foreign key names its parent by
     /// table alone, in its own schema.
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         let result = self.internal_query(&format!(
             "SELECT schema_name AS source_schema, table_name AS source_table,
                         unnest(constraint_column_names) AS column_name,
