@@ -1196,7 +1196,8 @@ fn file_writer<W: io::Write>(
         .unwrap_or(Path::new("."));
     Ok(format
         .writer(out, engine, target, columns, true)?
-        .spooling_in(directory))
+        .spooling_in(directory)
+        .refusing_nul())
 }
 
 /// `target`, for a file of `INSERT`s into a real table, told what the server
@@ -1666,6 +1667,41 @@ mod tests {
             None
         );
         assert!(refetch_refusal(Engine::Postgres, &relation, Mode::ReadOnly, &[], true).is_some());
+    }
+
+    #[test]
+    fn a_nul_is_refused_by_a_delimited_file_and_kept_by_the_clipboard() {
+        let directory = scratch("delimited-nul");
+        let result = QueryResult {
+            columns: vec![Column {
+                name: "note".into(),
+                data_type: None,
+            }],
+            rows: crate::db::rows(vec![vec![Some("first".into())], vec![Some("a\0bc".into())]]),
+            ..QueryResult::default()
+        };
+        for format in [ExportFormat::Csv, ExportFormat::Tsv] {
+            let path = directory.join(format!("out.{}", format.extension()));
+            std::fs::write(&path, "kept").unwrap();
+
+            let error = write_shown(
+                &result,
+                format,
+                &InsertTarget::default(),
+                Engine::Sqlite,
+                &path,
+            )
+            .unwrap_err();
+            assert!(error.notice(&path).contains("Choose JSON or INSERTs"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+            assert!(staged(&directory).is_empty());
+
+            let copied = format
+                .render(Engine::Sqlite, &InsertTarget::default(), &result)
+                .unwrap();
+            assert!(copied.contains("a\0bc"));
+        }
+        _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
