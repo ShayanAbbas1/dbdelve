@@ -27,7 +27,7 @@ use crate::{
     agent::{CallId, Reply, Status, result, result::Total, tools::Tool},
     db::{
         CancelToken, Catalog, Connection, ConnectionConfig, DbError, ExplainMode, Fetch, IndexKind,
-        KeyTarget, QueryResult, RelationKind, Routine, RoutineKind, Structure,
+        QueryResult, RelationKind, Routine, RoutineKind, Structure,
     },
     explain::compact,
     sql::{AgentVerdict, agent_gate_on},
@@ -327,22 +327,18 @@ pub(crate) enum AgentWork {
     /// relations of that one. DBDelve reads it through the driver and sends no
     /// statement of its own for it.
     Catalog { schema: Option<String> },
-    /// One relation's definition, read through the driver like the catalog.
-    Structure { schema: String, table: String },
-    /// One relation's CREATE statement (DDL), read through the driver.
-    Ddl { schema: String, table: String },
+    /// One relation's definition and the foreign keys pointing at it, and
+    /// with `ddl` its CREATE statement, read through the driver like the
+    /// catalog.
+    Structure {
+        schema: String,
+        table: String,
+        ddl: bool,
+    },
     /// The catalog's schema, relation and routine names that match `query`.
     Search { query: String },
-    /// One schema's foreign keys, read in bulk as the ER diagram reads them.
-    Relationships { schema: String },
-    /// Incoming single-column foreign keys pointing at `schema.table`.
-    References { schema: String, table: String },
-    /// One schema's routines by signature, or with `routine` the definitions
-    /// of every one of that name.
-    Routines {
-        schema: String,
-        routine: Option<String>,
-    },
+    /// The definitions of every routine of one name in one schema.
+    Routine { schema: String, routine: String },
     /// The engine's EXPLAIN of the agent's statement, already composed and
     /// already judged by the gate as this exact text.
     Explain { statement: String },
@@ -356,14 +352,8 @@ impl AgentWork {
             AgentWork::Catalog { schema: None } => Tool::ListSchemas,
             AgentWork::Catalog { schema: Some(_) } => Tool::ListTables,
             AgentWork::Structure { .. } => Tool::DescribeTable,
-            AgentWork::Ddl { .. } => Tool::ShowDdl,
             AgentWork::Search { .. } => Tool::SearchSchema,
-            AgentWork::Relationships { .. } => Tool::ListRelationships,
-            AgentWork::References { .. } => Tool::ListReferences,
-            AgentWork::Routines { routine: None, .. } => Tool::ListRoutines,
-            AgentWork::Routines {
-                routine: Some(_), ..
-            } => Tool::DescribeRoutine,
+            AgentWork::Routine { .. } => Tool::DescribeRoutine,
             AgentWork::Explain { .. } => Tool::ExplainQuery,
         }
     }
@@ -384,11 +374,8 @@ impl AgentWork {
             AgentWork::Databases
             | AgentWork::Catalog { .. }
             | AgentWork::Structure { .. }
-            | AgentWork::Ddl { .. }
             | AgentWork::Search { .. }
-            | AgentWork::Relationships { .. }
-            | AgentWork::References { .. }
-            | AgentWork::Routines { .. } => None,
+            | AgentWork::Routine { .. } => None,
         }
     }
 }
@@ -421,11 +408,8 @@ fn no_longer_admitted(
         AgentWork::Databases
         | AgentWork::Catalog { .. }
         | AgentWork::Structure { .. }
-        | AgentWork::Ddl { .. }
         | AgentWork::Search { .. }
-        | AgentWork::Relationships { .. }
-        | AgentWork::References { .. }
-        | AgentWork::Routines { .. } => return None,
+        | AgentWork::Routine { .. } => return None,
     };
     let version = waiting
         .work
@@ -560,11 +544,6 @@ struct Listing {
 }
 
 impl Listing {
-    /// A reply that lists every one of its `rows`.
-    fn all(text: String, rows: usize) -> Self {
-        Self::shown(text, rows, rows)
-    }
-
     /// A reply that wrote `shown` of `total` rows, the rest dropped for the
     /// byte budget.
     fn shown(text: String, shown: usize, total: usize) -> Self {
@@ -987,7 +966,7 @@ impl Workspace {
         // whether it was a schema or a relation.
         let tool = lane.running.as_ref().map(|running| running.tool);
         let not_found = match tool {
-            Some(Tool::DescribeTable | Tool::ShowDdl | Tool::ListReferences) => NOT_IN_CATALOG,
+            Some(Tool::DescribeTable) => NOT_IN_CATALOG,
             Some(Tool::DescribeRoutine) => NO_SUCH_ROUTINE,
             _ => NO_SUCH_SCHEMA,
         };
@@ -1314,22 +1293,15 @@ fn run_work(
         AgentWork::Explain { statement } => {
             explain_on(connection, hidden, &statement, cancel, engine)
         }
-        AgentWork::Structure { schema, table } => describe_on(
+        AgentWork::Structure { schema, table, ddl } => describe_on(
             connection,
             hidden,
             &schema,
             &table,
+            ddl,
             engine.agent_catalog_note(),
             cancel,
         ),
-        AgentWork::Ddl { schema, table } => {
-            let listed = show_ddl(&connection, &schema, &table, cancel);
-            Ran::Listed {
-                connection,
-                hidden,
-                listed,
-            }
-        }
         AgentWork::Search { query } => {
             let listed = search(&connection, &query, engine.agent_catalog_note(), cancel);
             Ran::Listed {
@@ -1338,24 +1310,8 @@ fn run_work(
                 listed,
             }
         }
-        AgentWork::Relationships { schema } => {
-            let listed = relationships(&connection, &schema, engine, cancel);
-            Ran::Listed {
-                connection,
-                hidden,
-                listed,
-            }
-        }
-        AgentWork::References { schema, table } => {
-            let listed = list_references(&connection, &schema, &table, cancel);
-            Ran::Listed {
-                connection,
-                hidden,
-                listed,
-            }
-        }
-        AgentWork::Routines { schema, routine } => {
-            let listed = routines(&connection, &schema, routine.as_deref(), cancel);
+        AgentWork::Routine { schema, routine } => {
+            let listed = routine_definitions(&connection, &schema, &routine, cancel);
             Ran::Listed {
                 connection,
                 hidden,
@@ -1469,7 +1425,21 @@ fn list(
     if let Ok(sizes) = connection.sizes_for_schema_cancellable(schema, cancel) {
         catalog.set_sizes(&sizes);
     }
-    Ok(tables_text(&catalog, schema, note).map(|(text, shown)| Listing::shown(text, shown, rows)))
+    // So are the routines: a server that refuses them still has its tables to
+    // list, and the agent is told the section could not be read.
+    let routines = connection
+        .routines_cancellable(&crate::db::Shown::everything(), cancel)
+        .ok()
+        .map(|routines| {
+            routines
+                .schemas
+                .into_iter()
+                .find(|held| held.name == schema)
+                .map(|held| held.routines)
+                .unwrap_or_default()
+        });
+    Ok(tables_text(&catalog, schema, routines.as_deref(), note)
+        .map(|(text, shown)| Listing::shown(text, shown, rows)))
 }
 
 /// The blocking half of `describe_table`: see [`describe`].
@@ -1478,6 +1448,7 @@ fn describe_on(
     hidden: Vec<String>,
     schema: &str,
     table: &str,
+    ddl: bool,
     note: Option<&str>,
     cancel: &CancelToken,
 ) -> Ran {
@@ -1492,8 +1463,23 @@ fn describe_on(
                 )?;
                 catalog.read_relations(schema, loaded);
             }
-            describe(&catalog, schema, table, note, |s, t| {
-                connection.structure_cancellable(s, t, cancel)
+            describe(&catalog, schema, table, note, |kind| {
+                let mut structure = connection.structure_cancellable(schema, table, cancel)?;
+                // Both are read for the columns' sake, never a reason not to
+                // give them: one that cannot be read is said so instead.
+                let references = connection.references_cancellable(schema, table, cancel);
+                let references_read = references.is_ok();
+                structure.referenced_by = references.unwrap_or_default();
+                let ddl = ddl.then(|| {
+                    connection
+                        .ddl_cancellable(schema, table, kind, cancel)
+                        .map_err(|error| error.message)
+                });
+                Ok(Described {
+                    structure,
+                    references_read,
+                    ddl,
+                })
             })
         });
     Ran::Listed {
@@ -1501,6 +1487,16 @@ fn describe_on(
         hidden,
         listed,
     }
+}
+
+/// What `describe_table` read of one relation beyond the catalog.
+struct Described {
+    /// Its `referenced_by` filled, as the structure tab fills it.
+    structure: Structure,
+    /// Whether the foreign keys pointing at it could be read.
+    references_read: bool,
+    /// Its CREATE statement when asked for, or why it could not be read.
+    ddl: Option<Result<String, String>>,
 }
 
 /// Describe `table` of `schema`, once the catalog holds both by exact name.
@@ -1514,20 +1510,29 @@ fn describe(
     schema: &str,
     table: &str,
     note: Option<&str>,
-    load: impl FnOnce(&str, &str) -> Result<Structure, DbError>,
+    load: impl FnOnce(RelationKind) -> Result<Described, DbError>,
 ) -> Result<Option<Listing>, DbError> {
-    let held = catalog
+    let Some(kind) = catalog
         .schemas
         .iter()
         .find(|held| held.name == schema)
-        .is_some_and(|held| held.relations.iter().any(|relation| relation.name == table));
-    if !held {
+        .and_then(|held| {
+            held.relations
+                .iter()
+                .find(|relation| relation.name == table)
+        })
+        .map(|relation| relation.kind)
+    else {
         return Ok(None);
-    }
-    let structure = load(schema, table)?;
+    };
+    let described = load(kind)?;
     // The columns are what is counted: the other sections are about them.
-    let (text, columns) = structure_text(&structure, note);
-    Ok(Some(Listing::shown(text, columns, structure.columns.len())))
+    let (text, columns) = structure_text(&described, note);
+    Ok(Some(Listing::shown(
+        text,
+        columns,
+        described.structure.columns.len(),
+    )))
 }
 
 /// A name the catalog holds, as `search_schema` ranks it.
@@ -1634,198 +1639,24 @@ fn list_databases(
     Ok(Some(Listing::shown(text, shown, count)))
 }
 
-/// Look up `schema.table` in the catalog, loading `schema` lazily when it is
-/// unread (MySQL 5.x), and return its [`RelationKind`] or `None` if absent.
-fn relation_kind_in_catalog(
+/// The reply for `describe_routine`: the definition of every routine named
+/// `name` in `schema`. `None` is a schema the routines catalog does not hold
+/// or a name none of its routines has: the catalog only holds schemas that
+/// have some, so either way there is no routine to describe.
+fn routine_definitions(
     connection: &Connection,
     schema: &str,
-    table: &str,
-    cancel: &CancelToken,
-) -> Result<Option<RelationKind>, DbError> {
-    let mut catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel)?;
-    if catalog.unread.contains_key(schema) {
-        let loaded = connection.schema_relations_cancellable(
-            schema,
-            &crate::db::Shown::everything(),
-            cancel,
-        )?;
-        catalog.read_relations(schema, loaded);
-    }
-    Ok(catalog
-        .schemas
-        .iter()
-        .find(|held| held.name == schema)
-        .and_then(|held| {
-            held.relations
-                .iter()
-                .find(|relation| relation.name == table)
-                .map(|relation| relation.kind)
-        }))
-}
-
-/// The reply for `show_ddl`: the CREATE statement for `schema.table`, once the
-/// catalog holds both by exact name. Returned as raw text clipped to
-/// [`result::RESULT_BUDGET`] rather than inside a table cell (which clips at
-/// 2,000 characters).
-fn show_ddl(
-    connection: &Connection,
-    schema: &str,
-    table: &str,
-    cancel: &CancelToken,
-) -> Result<Option<Listing>, DbError> {
-    let Some(kind) = relation_kind_in_catalog(connection, schema, table, cancel)? else {
-        return Ok(None);
-    };
-    let ddl = connection.ddl_cancellable(schema, table, kind, cancel)?;
-    let (text, kept) = result::clipped_kept(&ddl, result::RESULT_BUDGET);
-    let shown = usize::from(kept == ddl.len());
-    Ok(Some(Listing::shown(text, shown, 1)))
-}
-
-/// The reply for `list_references`: every single-column foreign key across
-/// schemas pointing at `schema.table`, once the catalog holds both by exact
-/// name.
-fn list_references(
-    connection: &Connection,
-    schema: &str,
-    table: &str,
-    cancel: &CancelToken,
-) -> Result<Option<Listing>, DbError> {
-    if relation_kind_in_catalog(connection, schema, table, cancel)?.is_none() {
-        return Ok(None);
-    }
-    let refs = connection.references_cancellable(schema, table, cancel)?;
-    let count = refs.len();
-    let rows: Vec<_> = refs
-        .into_iter()
-        .map(|reference| {
-            vec![
-                Some(reference.schema),
-                Some(reference.table),
-                Some(reference.column),
-                Some(reference.referenced_column),
-            ]
-        })
-        .collect();
-    let mut table = table_of_names(&["schema", "table", "column", "referenced_column"], rows);
-    table.label = "references";
-    let (text, shown) = result::text_shown(&[table], 0, None);
-    Ok(Some(Listing::shown(text, shown, count)))
-}
-
-/// The reply for `list_relationships`: one row per foreign key of `schema`,
-/// its columns and the ones it references as JSON arrays paired by position.
-/// `None` is a schema the catalog does not hold, looked for first so a name
-/// the agent made up reaches no loader.
-fn relationships(
-    connection: &Connection,
-    schema: &str,
-    engine: Engine,
-    cancel: &CancelToken,
-) -> Result<Option<Listing>, DbError> {
-    if !connection
-        .catalog_cancellable(&crate::db::Shown::everything(), cancel)?
-        .schemas
-        .iter()
-        .any(|held| held.name == schema)
-    {
-        return Ok(None);
-    }
-    // A plugin answers for itself whatever the target says, so the engine's
-    // own target is enough to ask with.
-    if !connection.draws_diagrams(crate::db::Target::built_in(engine)) {
-        return Ok(Some(Listing::all(
-            format!("DBDelve reads no foreign keys from {}.", engine.label()),
-            0,
-        )));
-    }
-    let graph = connection.schema_graph_cancellable(schema, cancel)?;
-    let names = |table: u32, columns: &[u32]| -> Option<String> {
-        let table = graph.tables.get(table as usize)?;
-        let names = columns
-            .iter()
-            .map(|&column| Some(table.columns.get(column as usize)?.name.to_string()))
-            .collect::<Option<Vec<_>>>()?;
-        serde_json::to_string(&names).ok()
-    };
-    let rows: Vec<_> = graph
-        .keys
-        .iter()
-        .map(|key| {
-            let (references_schema, references_table, references_columns) = match &key.referenced {
-                KeyTarget::Table { table, columns } => (
-                    graph.schema.to_string(),
-                    graph
-                        .tables
-                        .get(*table as usize)
-                        .map(|table| table.name.to_string()),
-                    names(*table, columns),
-                ),
-                // A table in another schema is drawn as a stub, its columns
-                // unread.
-                KeyTarget::Elsewhere { schema, table } => {
-                    (schema.to_string(), Some(table.to_string()), None)
-                }
-            };
-            vec![
-                graph
-                    .tables
-                    .get(key.table as usize)
-                    .map(|table| table.name.to_string()),
-                Some(key.name.to_string()),
-                names(key.table, &key.columns),
-                Some(references_schema),
-                references_table,
-                references_columns,
-            ]
-        })
-        .collect();
-    let count = rows.len();
-    let mut table = table_of_names(
-        &[
-            "table",
-            "constraint",
-            "columns",
-            "references_schema",
-            "references_table",
-            "references_columns",
-        ],
-        rows,
-    );
-    table.label = "foreign_keys";
-    let (text, shown) = result::text_shown(&[table], 0, None);
-    Ok(Some(Listing::shown(text, shown, count)))
-}
-
-/// The reply for `list_routines`, or with `routine` for `describe_routine`.
-/// `None` is a schema the catalog does not hold, or for `describe_routine` a
-/// name none of its routines has.
-fn routines(
-    connection: &Connection,
-    schema: &str,
-    routine: Option<&str>,
+    name: &str,
     cancel: &CancelToken,
 ) -> Result<Option<Listing>, DbError> {
     let catalog = connection.routines_cancellable(&crate::db::Shown::everything(), cancel)?;
-    // The routines catalog holds only the schemas that have some, so one with
-    // none is told apart from one that is not there by the relations catalog.
-    let held = match catalog.schemas.iter().find(|held| held.name == schema) {
-        Some(held) => held.routines.iter().collect::<Vec<_>>(),
-        None if connection
-            .catalog_cancellable(&crate::db::Shown::everything(), cancel)?
-            .schemas
-            .iter()
-            .any(|held| held.name == schema) =>
-        {
-            Vec::new()
-        }
-        None => return Ok(None),
-    };
-    let Some(name) = routine else {
-        let (text, shown) = result::text_shown(&[signatures(&held)], 0, None);
-        return Ok(Some(Listing::shown(text, shown, held.len())));
-    };
-    let named: Vec<_> = held.into_iter().filter(|held| held.name == name).collect();
+    let named: Vec<_> = catalog
+        .schemas
+        .iter()
+        .filter(|held| held.name == schema)
+        .flat_map(|held| held.routines.iter())
+        .filter(|held| held.name == name)
+        .collect();
     if named.is_empty() {
         return Ok(None);
     }
@@ -2038,9 +1869,16 @@ fn schemas_text(catalog: &Catalog, note: Option<&str>) -> (String, usize) {
 
 /// The reply for `list_tables`: one row per relation of `schema`, with its
 /// kind, the relation it is a partition of and the row estimate, `null` where
-/// there is none. `None` is a schema the catalog does not hold. Also how many
-/// relations it wrote, the budget having dropped the rest.
-fn tables_text(catalog: &Catalog, schema: &str, note: Option<&str>) -> Option<(String, usize)> {
+/// there is none, then the schema's routines by signature. `routines` is
+/// `None` when they could not be read, which the note then says. `None` is a
+/// schema the catalog does not hold. Also how many relations it wrote, the
+/// budget having dropped the rest.
+fn tables_text(
+    catalog: &Catalog,
+    schema: &str,
+    routines: Option<&[Routine]>,
+    note: Option<&str>,
+) -> Option<(String, usize)> {
     let schema = catalog.schemas.iter().find(|held| held.name == schema)?;
     let rows = schema
         .relations
@@ -2056,14 +1894,26 @@ fn tables_text(catalog: &Catalog, schema: &str, note: Option<&str>) -> Option<(S
         })
         .collect();
     let heads = ["name", "kind", "partition_of", "rows", "bytes"];
-    Some(result::text_shown(&[table_of_names(&heads, rows)], 0, note))
+    let mut tables = table_of_names(&heads, rows);
+    tables.label = "tables";
+    let held: Vec<&Routine> = routines.unwrap_or_default().iter().collect();
+    let unread = "The schema's routines could not be read.";
+    let note = match (note, routines) {
+        (note, Some(_)) => note.map(str::to_string),
+        (Some(note), None) => Some(format!("{note} {unread}")),
+        (None, None) => Some(unread.to_string()),
+    };
+    let (text, kept) = result::text_kept(&[tables, signatures(&held)], 0, note.as_deref());
+    Some((text, kept[0]))
 }
 
-/// The reply for `describe_table`: four tables, in the order the agent reads a
-/// table's shape. An index's key entries are one JSON array in one cell,
-/// because an entry can itself hold a comma. The names are the database's own.
-/// Also how many column rows it wrote, the budget having dropped the rest.
-fn structure_text(structure: &Structure, note: Option<&str>) -> (String, usize) {
+/// The reply for `describe_table`: five tables, in the order the agent reads a
+/// table's shape, then the CREATE statement when it was asked for. An index's
+/// key entries are one JSON array in one cell, because an entry can itself
+/// hold a comma. The names are the database's own. Also how many column rows
+/// it wrote, the budget having dropped the rest.
+fn structure_text(described: &Described, note: Option<&str>) -> (String, usize) {
+    let structure = &described.structure;
     let labelled = |label: &'static str, heads: &[&str], rows: Vec<Vec<Option<String>>>| {
         let mut table = table_of_names(heads, rows);
         table.label = label;
@@ -2112,7 +1962,25 @@ fn structure_text(structure: &Structure, note: Option<&str>) -> (String, usize) 
             ]
         })
         .collect();
-    let (text, kept) = result::text_kept(
+    let referenced_by = structure
+        .referenced_by
+        .iter()
+        .map(|reference| {
+            vec![
+                Some(reference.schema.clone()),
+                Some(reference.table.clone()),
+                Some(reference.column.clone()),
+                Some(reference.referenced_column.clone()),
+            ]
+        })
+        .collect();
+    let unread = "The foreign keys pointing at it could not be read.";
+    let note = match (note, described.references_read) {
+        (note, true) => note.map(str::to_string),
+        (Some(note), false) => Some(format!("{note} {unread}")),
+        (None, false) => Some(unread.to_string()),
+    };
+    let (mut text, kept) = result::text_kept(
         &[
             labelled("columns", &["name", "type", "nullable", "default"], columns),
             labelled("primary_key", &["column"], primary_key),
@@ -2131,11 +1999,47 @@ fn structure_text(structure: &Structure, note: Option<&str>) -> (String, usize) 
                 &["name", "kind", "columns", "predicate"],
                 indexes,
             ),
+            labelled(
+                "referenced_by",
+                &["schema", "table", "column", "referenced_column"],
+                referenced_by,
+            ),
         ],
         0,
-        note,
+        note.as_deref(),
     );
+    if let Some(ddl) = &described.ddl {
+        text.push_str(&ddl_line(
+            ddl,
+            result::RESULT_BUDGET.saturating_sub(text.len()),
+        ));
+    }
     (text, kept[0])
+}
+
+/// The `ddl:` line: the CREATE statement as one JSON string, so none of its
+/// lines can be read as a row, or `ddl_error:` and why it was not read. At
+/// most `room` bytes, the statement clipped to fit with a marker that says
+/// how long it was.
+fn ddl_line(ddl: &Result<String, String>, room: usize) -> String {
+    let (label, text) = match ddl {
+        Ok(ddl) => ("ddl", ddl.as_str()),
+        Err(error) => ("ddl_error", error.as_str()),
+    };
+    let line = |text: &str| format!("{label}: {}\n", serde_json::Value::from(text));
+    let mut keep = text.len();
+    loop {
+        let written = line(&result::clipped_to(text, keep));
+        if written.len() <= room || keep == 0 {
+            return if written.len() <= room {
+                written
+            } else {
+                String::new()
+            };
+        }
+        // Escaping can make a byte two or more; shrink by what is over.
+        keep = keep.saturating_sub((written.len() - room).max(keep / 8).max(1));
+    }
 }
 
 fn index_kind_name(kind: IndexKind) -> &'static str {
@@ -2480,18 +2384,33 @@ mod tests {
             database: None,
             ..Catalog::default()
         };
-        let (text, _) = tables_text(&catalog, "public", None).expect("the schema is there");
+        let (text, _) =
+            tables_text(&catalog, "public", Some(&[]), None).expect("the schema is there");
         assert_eq!(
             text,
-            "truncated: none (3 rows)\n\
-             columns: [{\"name\":\"name\",\"type\":null},{\"name\":\"kind\",\"type\":null},\
+            "truncated: none\n\
+             tables: [{\"name\":\"name\",\"type\":null},{\"name\":\"kind\",\"type\":null},\
              {\"name\":\"partition_of\",\"type\":null},{\"name\":\"rows\",\"type\":null},\
              {\"name\":\"bytes\",\"type\":null}]\n\
              [\"orders\",\"table\",null,\"42\",null]\n\
              [\"orders_2024\",\"table\",\"orders\",null,null]\n\
-             [\"v\",\"view\",null,null,null]\n"
+             [\"v\",\"view\",null,null,null]\n\
+             routines: [{\"name\":\"name\",\"type\":null},{\"name\":\"kind\",\"type\":null},\
+             {\"name\":\"arguments\",\"type\":null},{\"name\":\"result_type\",\"type\":null},\
+             {\"name\":\"language\",\"type\":null}]\n"
         );
-        assert_eq!(tables_text(&catalog, "Public", None), None);
+        assert_eq!(tables_text(&catalog, "Public", Some(&[]), None), None);
+        let routines = [routine("f", "a integer", "select 1")];
+        let (text, _) = tables_text(&catalog, "public", Some(&routines), None).unwrap();
+        assert!(
+            text.ends_with("[\"f\",\"function\",\"a integer\",\"integer\",\"sql\"]\n"),
+            "{text}"
+        );
+        let (text, _) = tables_text(&catalog, "public", None, None).unwrap();
+        assert!(
+            text.contains("note: The schema's routines could not be read."),
+            "{text}"
+        );
     }
 
     fn column(
@@ -2511,7 +2430,14 @@ mod tests {
     /// The lines of a reply that start with `label: ` and the row lines after
     /// each, up to the next label.
     fn section<'a>(text: &'a str, label: &str) -> Vec<&'a str> {
-        let labels = ["columns: ", "primary_key: ", "foreign_keys: ", "indexes: "];
+        let labels = [
+            "columns: ",
+            "primary_key: ",
+            "foreign_keys: ",
+            "indexes: ",
+            "referenced_by: ",
+            "ddl: ",
+        ];
         let start = format!("{label}: ");
         let mut lines = text.lines().skip_while(|line| !line.starts_with(&start));
         let mut found = vec![lines.next().expect("the label is there")];
@@ -2519,8 +2445,18 @@ mod tests {
         found
     }
 
+    /// `structure` as `describe_table` read it, with every part read and no
+    /// DDL asked for.
+    fn read(structure: Structure) -> Described {
+        Described {
+            structure,
+            references_read: true,
+            ddl: None,
+        }
+    }
+
     #[test]
-    fn a_structure_is_described_in_four_labelled_tables() {
+    fn a_structure_is_described_in_five_labelled_tables() {
         let structure = Structure {
             columns: vec![
                 column("id", "integer", false, None),
@@ -2552,17 +2488,30 @@ mod tests {
                 referenced_table: "teams".to_string(),
                 referenced_column: "id".to_string(),
             }],
-            referenced_by: Vec::new(),
+            referenced_by: vec![crate::db::Reference {
+                schema: "main".to_string(),
+                table: "orders".to_string(),
+                column: "customer".to_string(),
+                referenced_column: "id".to_string(),
+            }],
         };
-        let (text, _) = structure_text(&structure, None);
+        let (text, _) = structure_text(&read(structure), None);
+        let sections = [
+            "columns",
+            "primary_key",
+            "foreign_keys",
+            "indexes",
+            "referenced_by",
+        ];
         let labels: Vec<&str> = text
             .lines()
             .filter_map(|line| line.split_once(": ").map(|(label, _)| label))
-            .filter(|label| ["columns", "primary_key", "foreign_keys", "indexes"].contains(label))
+            .filter(|label| sections.contains(label))
             .collect();
+        assert_eq!(labels, sections);
         assert_eq!(
-            labels,
-            ["columns", "primary_key", "foreign_keys", "indexes"]
+            section(&text, "referenced_by")[1..],
+            ["[\"main\",\"orders\",\"customer\",\"id\"]"]
         );
         assert_eq!(
             section(&text, "columns")[1..],
@@ -2594,9 +2543,9 @@ mod tests {
             ],
             ..Structure::default()
         };
-        let (text, _) = structure_text(&structure, None);
+        let (text, _) = structure_text(&read(structure), None);
         assert_eq!(section(&text, "columns").len(), 3, "{text}");
-        for label in ["primary_key", "foreign_keys", "indexes"] {
+        for label in ["primary_key", "foreign_keys", "indexes", "referenced_by"] {
             assert_eq!(section(&text, label).len(), 1, "{label}: {text}");
         }
     }
@@ -2611,7 +2560,7 @@ mod tests {
             database: None,
             ..Catalog::default()
         };
-        let refuse = |_: &str, _: &str| -> Result<Structure, DbError> {
+        let refuse = |_: RelationKind| -> Result<Described, DbError> {
             panic!("the loader was handed a name the catalog does not hold")
         };
         for (schema, table) in [
@@ -2626,12 +2575,12 @@ mod tests {
             );
         }
         let mut asked = Vec::new();
-        let held = describe(&catalog, "main", "t", None, |schema, table| {
-            asked.push((schema.to_string(), table.to_string()));
-            Ok(Structure::default())
+        let held = describe(&catalog, "main", "t", None, |kind| {
+            asked.push(kind);
+            Ok(read(Structure::default()))
         });
         assert!(matches!(held, Ok(Some(_))));
-        assert_eq!(asked, [("main".to_string(), "t".to_string())]);
+        assert_eq!(asked, [RelationKind::Table]);
     }
 
     #[test]
@@ -2641,13 +2590,19 @@ mod tests {
             database: None,
             ..Catalog::default()
         };
-        let (text, _) = tables_text(&catalog, "empty", None).expect("the schema is there");
+        let (text, _) =
+            tables_text(&catalog, "empty", Some(&[]), None).expect("the schema is there");
         let mut lines = text.lines();
-        assert_eq!(lines.next(), Some("truncated: none (0 rows)"));
+        assert_eq!(lines.next(), Some("truncated: none"));
         assert!(
             lines
                 .next()
-                .is_some_and(|line| line.starts_with("columns: "))
+                .is_some_and(|line| line.starts_with("tables: "))
+        );
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("routines: "))
         );
         assert_eq!(lines.next(), None);
     }
@@ -2669,13 +2624,14 @@ mod tests {
             schemas.starts_with(&format!("truncated: none (1 row)\n{note_line}columns: ")),
             "{schemas}"
         );
-        let (tables, _) = tables_text(&catalog, "db0", note).expect("the schema is there");
+        let (tables, _) =
+            tables_text(&catalog, "db0", Some(&[]), note).expect("the schema is there");
         assert!(
-            tables.starts_with(&format!("truncated: none (1 row)\n{note_line}columns: ")),
+            tables.starts_with(&format!("truncated: none\n{note_line}tables: ")),
             "{tables}"
         );
         assert!(
-            tables.ends_with("[\"keys\",\"table\",null,\"7\",null]\n"),
+            tables.contains("[\"keys\",\"table\",null,\"7\",null]\nroutines: "),
             "{tables}"
         );
         // Another engine's reply has no such line.
@@ -3021,116 +2977,79 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the directory goes");
     }
 
+    /// `describe_table` on an agent connection, and the connection back.
+    fn described(connection: Connection, table: &str, ddl: bool) -> (Connection, Option<Listing>) {
+        match describe_on(
+            connection,
+            Vec::new(),
+            "main",
+            table,
+            ddl,
+            None,
+            &CancelToken::default(),
+        ) {
+            Ran::Listed {
+                connection, listed, ..
+            } => (connection, listed.expect("the catalog is read")),
+            _ => panic!("a description is a listing"),
+        }
+    }
+
     #[test]
-    fn a_schemas_foreign_keys_are_listed_with_both_ends() {
-        let (connection, dir) = agent_sqlite("relationships", SHOP);
-        let cancel = CancelToken::default();
-        let listing = relationships(&connection, "main", Engine::Sqlite, &cancel)
-            .expect("the graph is read")
-            .expect("the schema is there");
-        assert_eq!(listing.rows, (1, Total::Exact(1)), "{}", listing.text);
-        // SQLite names a key by its position in the table's key list.
-        assert_eq!(
-            listing.text,
-            "truncated: none (1 row)\n\
-             foreign_keys: [{\"name\":\"table\",\"type\":null},{\"name\":\"constraint\",\"type\":null},\
-             {\"name\":\"columns\",\"type\":null},{\"name\":\"references_schema\",\"type\":null},\
-             {\"name\":\"references_table\",\"type\":null},{\"name\":\"references_columns\",\"type\":null}]\n\
-             [\"order_items\",\"0\",\"[\\\"order_id\\\"]\",\"main\",\"orders\",\"[\\\"id\\\"]\"]\n"
-        );
-        assert!(listing.text.contains("foreign_keys:"), "{}", listing.text);
+    fn a_description_carries_incoming_references_and_the_ddl_when_asked() {
+        let (connection, dir) = agent_sqlite("describe", SHOP);
+        let (connection, orders) = described(connection, "orders", false);
+        let text = orders.expect("orders is in the catalog").text;
         assert!(
-            relationships(&connection, "nope", Engine::Sqlite, &cancel)
-                .unwrap()
-                .is_none()
+            text.contains("referenced_by: ")
+                && text.contains(r#"["main","order_items","order_id","id"]"#),
+            "{text}"
         );
+        assert!(!text.contains("ddl: "), "{text}");
+
+        let (connection, orders) = described(connection, "orders", true);
+        let text = orders.unwrap().text;
+        let ddl = text
+            .lines()
+            .find_map(|line| line.strip_prefix("ddl: "))
+            .expect("the DDL was asked for");
+        let ddl: String = serde_json::from_str(ddl).expect("the DDL is one JSON string");
+        assert!(ddl.contains("CREATE TABLE orders"), "{ddl}");
+
+        let (connection, view) = described(connection, "recent_orders", true);
+        assert!(view.unwrap().text.contains("CREATE VIEW recent_orders"));
+
+        let (connection, missing) = described(connection, "nope", true);
+        assert!(missing.is_none());
         drop(connection);
         std::fs::remove_dir_all(&dir).expect("the directory goes");
     }
 
     #[test]
-    fn a_schema_without_routines_lists_none_and_an_unknown_one_is_not_there() {
+    fn a_ddl_too_long_for_the_room_is_clipped_and_stays_one_line() {
+        let ddl = format!("CREATE TABLE t (\n{}\n)", "\"a\" int,\n".repeat(2_000));
+        let line = ddl_line(&Ok(ddl), 1_000);
+        assert!(line.len() <= 1_000, "{}", line.len());
+        assert_eq!(line.matches('\n').count(), 1, "{line}");
+        let text: String =
+            serde_json::from_str(line.trim_end().strip_prefix("ddl: ").unwrap()).unwrap();
+        assert!(text.contains("[clipped from"), "{text}");
+        assert_eq!(ddl_line(&Err("no".to_string()), 100), "ddl_error: \"no\"\n");
+        assert_eq!(ddl_line(&Ok("x".repeat(50)), 5), "");
+    }
+
+    #[test]
+    fn an_unknown_routine_or_schema_is_not_there() {
         let (connection, dir) = agent_sqlite("routines", SHOP);
         let cancel = CancelToken::default();
-        let listing = routines(&connection, "main", None, &cancel)
-            .expect("the routines are read")
-            .expect("the schema is there");
-        assert_eq!(listing.rows, (0, Total::Exact(0)));
-        assert!(
-            routines(&connection, "main", Some("f"), &cancel)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            routines(&connection, "nope", None, &cancel)
-                .unwrap()
-                .is_none()
-        );
-        drop(connection);
-        std::fs::remove_dir_all(&dir).expect("the directory goes");
-    }
-
-    #[test]
-    fn show_ddl_returns_create_statement_for_tables_and_views_and_rejects_unknown() {
-        let (connection, dir) = agent_sqlite("show-ddl", SHOP);
-        let cancel = CancelToken::default();
-
-        let table_ddl = show_ddl(&connection, "main", "orders", &cancel)
-            .expect("table ddl succeeds")
-            .expect("orders is in catalog");
-        assert_eq!(table_ddl.rows, (1, Total::Exact(1)));
-        assert!(
-            table_ddl.text.contains("CREATE TABLE orders"),
-            "{}",
-            table_ddl.text
-        );
-
-        let view_ddl = show_ddl(&connection, "main", "recent_orders", &cancel)
-            .expect("view ddl succeeds")
-            .expect("recent_orders is in catalog");
-        assert!(
-            view_ddl.text.contains("CREATE VIEW recent_orders"),
-            "{}",
-            view_ddl.text
-        );
-
-        assert!(
-            show_ddl(&connection, "main", "does_not_exist", &cancel)
-                .unwrap()
-                .is_none()
-        );
-        drop(connection);
-        std::fs::remove_dir_all(&dir).expect("the directory goes");
-    }
-
-    #[test]
-    fn list_references_lists_incoming_foreign_keys_and_rejects_unknown() {
-        let (connection, dir) = agent_sqlite("list-references", SHOP);
-        let cancel = CancelToken::default();
-
-        let listing = list_references(&connection, "main", "orders", &cancel)
-            .expect("references succeed")
-            .expect("orders is in catalog");
-        assert_eq!(listing.rows, (1, Total::Exact(1)), "{}", listing.text);
-        assert!(listing.text.contains("references:"), "{}", listing.text);
-        assert!(
-            listing
-                .text
-                .contains(r#"["main","order_items","order_id","id"]"#),
-            "{}",
-            listing.text
-        );
-
-        let none = list_references(&connection, "main", "customers", &cancel)
-            .expect("references succeed")
-            .expect("customers is in catalog");
-        assert_eq!(none.rows, (0, Total::Exact(0)));
-
-        assert!(
-            list_references(&connection, "main", "nope", &cancel)
-                .unwrap()
-                .is_none()
-        );
+        for (schema, name) in [("main", "f"), ("nope", "f")] {
+            assert!(
+                routine_definitions(&connection, schema, name, &cancel)
+                    .expect("the routines are read")
+                    .is_none(),
+                "{schema}.{name}"
+            );
+        }
         drop(connection);
         std::fs::remove_dir_all(&dir).expect("the directory goes");
     }
@@ -3171,7 +3090,7 @@ mod tests {
                 .collect(),
             ..Structure::default()
         };
-        let (_, columns) = structure_text(&structure, None);
+        let (_, columns) = structure_text(&read(structure), None);
         assert!(0 < columns && columns < 100, "{columns}");
     }
 

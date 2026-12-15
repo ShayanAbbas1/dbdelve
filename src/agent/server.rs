@@ -262,31 +262,10 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
         Ok(wire::Hello::Call {
             tool,
             connection,
-            sql,
-            schema,
-            table,
-            analyze,
-            query,
-            routine,
-            database,
-            tab_id,
-            structure,
-            project,
+            args,
             ..
         }) => {
             drop(registered);
-            let args = CallArgs {
-                sql,
-                schema,
-                table,
-                analyze,
-                query,
-                routine,
-                database,
-                tab_id,
-                structure,
-                project,
-            };
             call(
                 &stream,
                 CallId(conn.0),

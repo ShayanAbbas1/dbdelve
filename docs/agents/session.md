@@ -391,30 +391,32 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`start_next`): one whose profile was hidden, here or in another window's
   saved file, one admitted for a target the profile no longer reaches, and one
   whose gate verdict changed with the mode are answered and never sent; a
-  running read is left to finish. The wire speaks version 4; a shim already running from an
+  running read is left to finish. The wire speaks version 5, a call's
+  arguments nested under `args` as `CallArgs`; a shim already running from an
   older build keeps speaking an earlier version until its agent restarts it, and is
   refused. AI Features is gated by `Settings::ai_features` (default false, with
   no migration from `agent_access`) and configured in Settings tab "05 · AI
   FEATURES" (master switch, MCP server On/Off button pair mapping to
   `agent_access`, reachable connections with per-connection switch/remove/add,
   and the agent registration snippet with Copy for Claude Code, Codex,
-  Antigravity CLI and Antigravity App). Per-tool and per-class policy
-  lives in `Settings::agent_policy` (`agent::policy::AgentPolicy`): the 12 schema/plan
-  tools, `execute_sql` reads, `get_workspace_state` and `list_tabs` default to `Auto`,
-  `execute_sql` writes and the 11 remaining workspace-control tools (`read_query_tab`,
-  `switch_connection`, `open_query_tab`, `open_table`, `open_diagram`, `activate_tab`,
-  `close_tab`, `switch_database`, `refresh_connection`, `move_connection_to_project`,
-  `disconnect_connection`) default to `Ask` (`execute_sql` writes switching to `Auto`
-  asks in `agent-writes-auto` with Cancel default; `switch_database` offers `Deny` and
-  `Ask` only and withdraws agent visibility after switching),
-  and `execute_sql` sensitive reads default to `Deny` (offering `Deny` and `Ask`
-  only); missing or unknown entries fall back to each row's default, never more
-  permissive. Every workspace tool filters strictly through `agent_reachable_profiles`
-  (never disclosing hidden profiles or projects holding only hidden profiles), never
-  modifies an existing user SQL buffer (`open_query_tab` opens a new untitled tab
-  without executing it), and refuses to close or disconnect tabs/connections with
-  running statements, unsaved file changes, unapplied edits, imports or exports.
-  Window-requiring workspace actions queue onto `AgentState::pending_ui_actions`,
+  Antigravity CLI and Antigravity App). Policy lives in `Settings::agent_policy`
+  (`agent::policy::AgentPolicy`) as one row per kind of call, never per tool,
+  because a person decides how far to trust an agent by what a call can do:
+  Schema and plans (every catalog tool, `explain_query` and `list_tabs`) and
+  `execute_sql` reads default to `Auto`; `execute_sql` writes, Read query tabs
+  and Open tabs (`open_query_tab`, `open_table`) default to `Ask`
+  (`execute_sql` writes switching to `Auto` asks in `agent-writes-auto` with
+  Cancel default); and `execute_sql` sensitive reads default to `Deny`
+  (offering `Deny` and `Ask` only). Missing or unknown entries fall back to
+  each row's default, never more permissive. Every workspace tool filters
+  strictly through `agent_reachable_profiles` (never disclosing hidden
+  profiles) and never modifies an existing user SQL buffer (`open_query_tab`
+  opens a new untitled tab without executing it). There is no tool that
+  closes, switches, disconnects or rearranges what the user has open: an agent
+  that needs one of those asks the user. An approved write that lands reads the
+  profile's catalog again if it is connected, so the sidebar shows what the
+  agent created. Window-requiring workspace actions queue onto
+  `AgentState::pending_ui_actions`,
   drained via `window_handle.update` and `Workspace::render` (and swept on hangup,
   hide or kill switch). A denied tool or class is answered `refused_by_policy` and audited
   before anything is sent, `list_tools` in the shim reads `[settings.agent_policy]`

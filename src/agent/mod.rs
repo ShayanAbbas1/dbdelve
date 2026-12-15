@@ -21,7 +21,6 @@
 pub(crate) mod policy;
 pub(crate) mod result;
 pub(crate) mod shim;
-pub(crate) mod skills;
 pub(crate) mod tools;
 
 #[cfg(unix)]
@@ -116,35 +115,40 @@ pub(crate) struct CallId(pub(crate) u64);
 pub(crate) struct ConnId(pub(crate) u64);
 
 /// The arguments a call carries beyond the connection it names, across the
-/// socket boundary. One field per argument a tool reads, so none is ever
-/// carried unread.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// socket boundary: one field per argument some tool takes, spelled as the
+/// tool's input schema spells it, so the shim fills it from the call as it
+/// came. Which tool takes which is [`Tool::check`]'s, done before this is
+/// built.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CallArgs {
-    /// The statement `execute_sql` was asked to run, exactly as written.
+    /// The statement `execute_sql` or `explain_query` was asked about, or the
+    /// text `open_query_tab` puts in its tab, exactly as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sql: Option<String>,
-    /// The schema `list_tables` or `describe_table` was asked about, exactly as
-    /// written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema: Option<String>,
-    /// The table `describe_table` was asked about, exactly as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) table: Option<String>,
     /// Whether `explain_query` was asked to run the statement to measure it.
-    /// `None` is not asked, which is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) analyze: Option<bool>,
-    /// What `search_schema` was asked to find, exactly as written.
+    /// What `search_schema` was asked to find.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) query: Option<String>,
-    /// The routine `describe_routine` was asked about, exactly as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) routine: Option<String>,
-    /// The database `open_query_tab`, `open_table`, `open_diagram` or
-    /// `switch_database` was asked about, exactly as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) database: Option<String>,
-    /// The tab identifier (`query:<id>` or `object:<id>`) `read_query_tab`,
-    /// `activate_tab` or `close_tab` was asked about.
+    /// A tab as `list_tabs` names it: `query:<id>` or `object:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tab_id: Option<String>,
-    /// Whether `open_table` should open the Structure tab instead of Data.
-    pub(crate) structure: Option<bool>,
-    /// The target project name for `move_connection_to_project`, or `None` /
-    /// empty for No project.
-    pub(crate) project: Option<String>,
+    /// Whether `describe_table` should also return the CREATE statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ddl: Option<bool>,
+    /// Which view `open_table` opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) view: Option<tools::TableView>,
 }
 
 /// What a connection thread tells the window.

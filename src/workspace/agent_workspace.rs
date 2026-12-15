@@ -6,8 +6,8 @@
 //! the user's back; `open_query_tab` opens a new untitled tab without running
 //! it).
 //!
-//! Tools that need a `&mut Window` (opening/closing/activating tabs, opening
-//! tables or diagrams, switching databases) queue a [`PendingUiAction`] on
+//! Tools that need a `&mut Window` (opening a query tab, a table or a diagram)
+//! queue a [`PendingUiAction`] on
 //! [`super::agent::AgentState::pending_ui_actions`], drained both via a
 //! scheduled `window_handle.update` task and on the next [`Workspace::render`]
 //! frame so each action runs at most once even if the window is occluded.
@@ -26,11 +26,14 @@ use serde_json::json;
 
 use super::{
     agent::{CallFacts, Decision, NO_LONGER_AVAILABLE, elapsed_ms},
-    profiles::unapplied_edits_of,
     *,
 };
 use crate::{
-    agent::{CallArgs, CallId, Reply, Status, result::RESULT_BUDGET, tools::Tool},
+    agent::{
+        CallArgs, CallId, Reply, Status,
+        result::RESULT_BUDGET,
+        tools::{TableView, Tool},
+    },
     db::{ConnectionConfig, RelationKind},
     session::{Binding, ObjectBody, OpenedObject, Profile, ProfileState, QueryState, Tab},
 };
@@ -49,28 +52,8 @@ pub(crate) struct PendingUiAction {
     pub(crate) gone: Arc<AtomicBool>,
 }
 
-/// Whether `tool` is one of the workspace-control tools handled in this module.
-pub(crate) fn is_workspace_tool(tool: Tool) -> bool {
-    matches!(
-        tool,
-        Tool::GetWorkspaceState
-            | Tool::ListTabs
-            | Tool::ReadQueryTab
-            | Tool::SwitchConnection
-            | Tool::OpenQueryTab
-            | Tool::OpenTable
-            | Tool::OpenDiagram
-            | Tool::ActivateTab
-            | Tool::CloseTab
-            | Tool::SwitchDatabase
-            | Tool::RefreshConnection
-            | Tool::MoveConnectionToProject
-            | Tool::DisconnectConnection
-    )
-}
-
 /// Format a [`Tab`] as the stable string identifier returned by `list_tabs`
-/// and accepted by `read_query_tab`, `activate_tab` and `close_tab`.
+/// and accepted by `read_query_tab`.
 pub(crate) fn format_tab_id(tab: Tab) -> String {
     match tab {
         Tab::Query(id) => format!("query:{id}"),
@@ -125,13 +108,6 @@ fn query_tab_title(tab: &QueryTab) -> String {
         .unwrap_or_else(|| format!("Query {}", tab.id + 1))
 }
 
-fn tab_exists(profile: &Profile, tab: Tab) -> bool {
-    match tab {
-        Tab::Query(id) => profile.session.queries.iter().any(|q| q.id == id),
-        Tab::Object(id) => profile.session.objects.iter().any(|o| o.id == id),
-    }
-}
-
 fn relation_kind_in_catalog(
     profile: &Profile,
     database: Option<&str>,
@@ -160,8 +136,9 @@ fn relation_kind_in_catalog(
         .unwrap_or(RelationKind::Table)
 }
 
+/// One entry of `list_connections`.
 #[derive(Serialize)]
-struct WorkspaceConnectionSummary {
+struct ConnectionSummary {
     name: String,
     engine: &'static str,
     mode: &'static str,
@@ -173,15 +150,29 @@ struct WorkspaceConnectionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     active: bool,
-    tab_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active_tab_id: Option<String>,
+    tabs: usize,
 }
 
-#[derive(Serialize)]
-struct VisibleProjectSummary {
-    name: String,
-    connections: Vec<String>,
+/// `shape` of all of `items` when it fits the reply budget; otherwise of as
+/// many as fit, with how many were left out, so the agent is told rather than
+/// handed a list it would take for the whole. A name has no length limit, so
+/// even one item may not fit, and then none is listed.
+fn fitted<T: Serialize>(items: &[T], shape: impl Fn(&[T]) -> serde_json::Value) -> String {
+    let whole = shape(items).to_string();
+    if whole.len() <= RESULT_BUDGET {
+        return whole;
+    }
+    let mut fit = items.len();
+    loop {
+        let mut value = shape(&items[..fit]);
+        value["omitted"] = json!(items.len() - fit);
+        value["note"] = json!("Not everything fits in one answer: the names are too long.");
+        let text = value.to_string();
+        if text.len() <= RESULT_BUDGET || fit == 0 {
+            return text;
+        }
+        fit -= 1;
+    }
 }
 
 #[derive(Serialize)]
@@ -223,27 +214,6 @@ impl Workspace {
         gone: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
-        if tool == Tool::GetWorkspaceState {
-            let text = self.workspace_state_json();
-            self.agent_answered(
-                id,
-                tool,
-                None,
-                None,
-                &reply,
-                Reply {
-                    status: Status::Executed,
-                    text,
-                },
-                CallFacts {
-                    elapsed_ms: elapsed_ms(arrived),
-                    decision,
-                    ..CallFacts::default()
-                },
-            );
-            return;
-        }
-
         let Some(profile_id) = profile_id else {
             self.agent_answered(
                 id,
@@ -314,81 +284,7 @@ impl Workspace {
                     },
                 );
             }
-            Tool::SwitchConnection => {
-                let answer = self.agent_switch_connection(&profile_id, cx);
-                self.agent_answered(
-                    id,
-                    tool,
-                    Some(profile_name),
-                    None,
-                    &reply,
-                    answer,
-                    CallFacts {
-                        elapsed_ms: elapsed_ms(arrived),
-                        decision,
-                        engine,
-                        ..CallFacts::default()
-                    },
-                );
-            }
-            Tool::RefreshConnection => {
-                let answer = self.agent_refresh_connection(&profile_id, cx);
-                self.agent_answered(
-                    id,
-                    tool,
-                    Some(profile_name),
-                    None,
-                    &reply,
-                    answer,
-                    CallFacts {
-                        elapsed_ms: elapsed_ms(arrived),
-                        decision,
-                        engine,
-                        ..CallFacts::default()
-                    },
-                );
-            }
-            Tool::MoveConnectionToProject => {
-                let answer =
-                    self.agent_move_connection_to_project(&profile_id, args.project.as_deref(), cx);
-                self.agent_answered(
-                    id,
-                    tool,
-                    Some(profile_name),
-                    None,
-                    &reply,
-                    answer,
-                    CallFacts {
-                        elapsed_ms: elapsed_ms(arrived),
-                        decision,
-                        engine,
-                        ..CallFacts::default()
-                    },
-                );
-            }
-            Tool::DisconnectConnection => {
-                let answer = self.agent_disconnect_connection(&profile_id, cx);
-                self.agent_answered(
-                    id,
-                    tool,
-                    Some(profile_name),
-                    None,
-                    &reply,
-                    answer,
-                    CallFacts {
-                        elapsed_ms: elapsed_ms(arrived),
-                        decision,
-                        engine,
-                        ..CallFacts::default()
-                    },
-                );
-            }
-            Tool::OpenQueryTab
-            | Tool::OpenTable
-            | Tool::OpenDiagram
-            | Tool::ActivateTab
-            | Tool::CloseTab
-            | Tool::SwitchDatabase => {
+            Tool::OpenQueryTab | Tool::OpenTable => {
                 let Some(expected_config) = expected_config else {
                     self.agent_answered(
                         id,
@@ -506,11 +402,10 @@ impl Workspace {
             }
             let answer = match tool {
                 Tool::OpenQueryTab => self.agent_open_query_tab(&profile_id, &args, window, cx),
+                Tool::OpenTable if args.view == Some(TableView::Diagram) => {
+                    self.agent_open_diagram(&profile_id, &args, window, cx)
+                }
                 Tool::OpenTable => self.agent_open_table(&profile_id, &args, window, cx),
-                Tool::OpenDiagram => self.agent_open_diagram(&profile_id, &args, window, cx),
-                Tool::ActivateTab => self.agent_activate_tab(&profile_id, &args, window, cx),
-                Tool::CloseTab => self.agent_close_tab(&profile_id, &args, window, cx),
-                Tool::SwitchDatabase => self.agent_switch_database(&profile_id, &args, window, cx),
                 _ => Reply {
                     status: Status::Failed,
                     text: "Unsupported workspace UI action.".to_string(),
@@ -534,81 +429,26 @@ impl Workspace {
         }
     }
 
-    fn workspace_state_json(&self) -> String {
+    /// The `list_connections` answer: every agent-visible connection as the
+    /// window shows it, and nothing that says where the database is or how
+    /// to get in.
+    pub(super) fn connections_json(&self) -> String {
         let active_id = self.profile().map(|p| p.id.as_str());
-        let visible_ids: HashSet<&str> = self
+        let connections: Vec<ConnectionSummary> = self
             .agent_reachable_profiles()
-            .map(|p| p.id.as_str())
-            .collect();
-
-        let summaries: Vec<WorkspaceConnectionSummary> = self
-            .agent_reachable_profiles()
-            .map(|profile| {
-                let active = active_id == Some(profile.id.as_str());
-                let active_tab_id = tab_exists(profile, profile.session.active)
-                    .then(|| format_tab_id(profile.session.active));
-                WorkspaceConnectionSummary {
-                    name: profile.name.clone(),
-                    engine: profile.config.engine().as_str(),
-                    mode: profile.mode.label(),
-                    state: profile_state_str(&profile.state),
-                    database: profile.active_database(),
-                    schema: profile.active_schema().map(str::to_string),
-                    project: self.group_of(&profile.id).map(str::to_string),
-                    active,
-                    tab_count: profile.session.queries.len() + profile.session.objects.len(),
-                    active_tab_id,
-                }
+            .map(|profile| ConnectionSummary {
+                name: profile.name.clone(),
+                engine: profile.config.engine().as_str(),
+                mode: profile.mode.label(),
+                state: profile_state_str(&profile.state),
+                database: profile.active_database(),
+                schema: profile.active_schema().map(str::to_string),
+                project: self.group_of(&profile.id).map(str::to_string),
+                active: active_id == Some(profile.id.as_str()),
+                tabs: profile.session.queries.len() + profile.session.objects.len(),
             })
             .collect();
-
-        // Only disclose projects that hold at least one agent-visible profile.
-        let projects: Vec<VisibleProjectSummary> = self
-            .projects
-            .iter()
-            .filter_map(|project| {
-                let members: Vec<String> = project
-                    .connections
-                    .iter()
-                    .filter(|id| visible_ids.contains(id.as_str()))
-                    .filter_map(|id| self.sole_profile(id).map(|p| p.name.clone()))
-                    .collect();
-                (!members.is_empty()).then(|| VisibleProjectSummary {
-                    name: project.name.clone(),
-                    connections: members,
-                })
-            })
-            .collect();
-
-        let active_connection = summaries.iter().find(|s| s.active);
-        let sidebar_mode = self.view_mode().slug();
-
-        let whole = json!({
-            "active_connection": active_connection,
-            "sidebar_mode": sidebar_mode,
-            "connections": summaries,
-            "projects": projects,
-        })
-        .to_string();
-        if whole.len() <= RESULT_BUDGET {
-            return whole;
-        }
-        let mut fit = summaries.len();
-        loop {
-            let text = json!({
-                "active_connection": active_connection,
-                "sidebar_mode": sidebar_mode,
-                "connections": &summaries[..fit],
-                "omitted_connections": summaries.len() - fit,
-                "projects": projects,
-                "note": "Some visible connections were omitted to stay within the reply budget.",
-            })
-            .to_string();
-            if text.len() <= RESULT_BUDGET || fit == 0 {
-                return text;
-            }
-            fit -= 1;
-        }
+        fitted(&connections, |fit| json!({ "connections": fit }))
     }
 
     fn list_tabs_json(&self, profile_id: &str, cx: &App) -> Result<String, (Status, String)> {
@@ -664,28 +504,10 @@ impl Workspace {
                 }
             }
         }
-        let whole = json!({
-            "connection": profile.name,
-            "tabs": tabs,
-        })
-        .to_string();
-        if whole.len() <= RESULT_BUDGET {
-            return Ok(whole);
-        }
-        let mut fit = tabs.len();
-        loop {
-            let text = json!({
-                "connection": profile.name,
-                "tabs": &tabs[..fit],
-                "omitted": tabs.len() - fit,
-                "note": "Some tabs were omitted to stay within the reply budget.",
-            })
-            .to_string();
-            if text.len() <= RESULT_BUDGET || fit == 0 {
-                return Ok(text);
-            }
-            fit -= 1;
-        }
+        Ok(fitted(
+            &tabs,
+            |fit| json!({ "connection": profile.name, "tabs": fit }),
+        ))
     }
 
     fn read_query_tab_json(
@@ -748,171 +570,6 @@ impl Workspace {
             return None;
         }
         self.profiles.iter().position(|p| p.id == profile_id)
-    }
-
-    fn agent_switch_connection(&mut self, profile_id: &str, cx: &mut Context<Self>) -> Reply {
-        let Some(index) = self.visible_profile_index(profile_id) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        if self.active != Some(index) {
-            self.activate(index, cx);
-        }
-        let Some(profile) = self.profiles.get(index) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        Reply {
-            status: Status::Executed,
-            text: json!({
-                "connection": profile.name,
-                "active": true,
-                "state": profile_state_str(&profile.state),
-            })
-            .to_string(),
-        }
-    }
-
-    fn agent_refresh_connection(&mut self, profile_id: &str, cx: &mut Context<Self>) -> Reply {
-        let Some(index) = self.visible_profile_index(profile_id) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        self.refresh_schema_of(index, cx);
-        let Some(profile) = self.profiles.get(index) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        Reply {
-            status: Status::Executed,
-            text: json!({
-                "connection": profile.name,
-                "refreshed": true,
-                "state": profile_state_str(&profile.state),
-            })
-            .to_string(),
-        }
-    }
-
-    fn agent_move_connection_to_project(
-        &mut self,
-        profile_id: &str,
-        project: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> Reply {
-        if self.pending_import.is_some() {
-            return Reply {
-                status: Status::Failed,
-                text: "An import is waiting for a project choice, so connections cannot be moved right now."
-                    .to_string(),
-            };
-        }
-        let Some(index) = self.visible_profile_index(profile_id) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        let target_project = project.map(str::trim).filter(|name| !name.is_empty());
-        if let Some(name) = target_project {
-            let _ = self.project_named(name);
-            self.move_to_project(index, Some(name), cx);
-        } else {
-            self.move_to_project(index, None, cx);
-        }
-        let name = self.profiles[index].name.clone();
-        Reply {
-            status: Status::Executed,
-            text: json!({
-                "connection": name,
-                "project": target_project,
-            })
-            .to_string(),
-        }
-    }
-
-    fn agent_disconnect_connection(&mut self, profile_id: &str, cx: &mut Context<Self>) -> Reply {
-        let Some(index) = self.visible_profile_index(profile_id) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        if let Some(running) = self.running_import_into(profile_id) {
-            return Reply {
-                status: Status::Failed,
-                text: format!(
-                    "An import into {running} is running, so the connection was not closed."
-                ),
-            };
-        }
-        if let Some(edited) = unapplied_edits_of(&self.profiles[index], cx) {
-            return Reply {
-                status: Status::Failed,
-                text: format!("{edited}, so the connection was not closed."),
-            };
-        }
-        if let Some(exporting) = self.profiles[index].session.exporting.as_ref() {
-            return Reply {
-                status: Status::Failed,
-                text: format!(
-                    "An export to {} is running, so the connection was not closed.",
-                    exporting.file
-                ),
-            };
-        }
-
-        let was_front = self.active == Some(index);
-        if was_front {
-            let _ = self.persist_buffer(cx);
-        }
-        self.abandon_import(profile_id, cx);
-        self.runs_on_connect
-            .retain(|(waiting, ..)| waiting != profile_id);
-        let (queries, objects) = {
-            let session = &self.profiles[index].session;
-            (
-                session.queries.iter().map(|tab| tab.id).collect::<Vec<_>>(),
-                session.objects.iter().map(|tab| tab.id).collect::<Vec<_>>(),
-            )
-        };
-        if was_front {
-            for query in queries {
-                self.stop_queue_on(Tab::Query(query), cx);
-                self.stop_run(Tab::Query(query), cx);
-            }
-            for object in objects {
-                self.stop_run(Tab::Object(object), cx);
-                self.cancel_count(object, cx);
-            }
-        }
-        self.cancel_diagram_reads(index, cx);
-        let rolled_back = self.close_sessions(index, cx);
-        let name = self.profiles[index].name.clone();
-        if was_front {
-            self.active = None;
-            self.refocus_front();
-        }
-        self.remember_profiles(cx);
-        self.rebuild_connections(cx);
-        cx.notify();
-        Reply {
-            status: Status::Executed,
-            text: json!({
-                "connection": name,
-                "disconnected": true,
-                "rolled_back_transaction": rolled_back,
-            })
-            .to_string(),
-        }
     }
 
     fn agent_open_query_tab(
@@ -1035,7 +692,7 @@ impl Workspace {
             .profile()
             .map(|profile| relation_kind_in_catalog(profile, database.as_deref(), schema, table))
             .unwrap_or(RelationKind::Table);
-        let structure = args.structure.unwrap_or(false);
+        let structure = args.view == Some(TableView::Structure);
         let opened = if structure {
             OpenedObject::Structure {
                 schema: schema.to_string(),
@@ -1153,189 +810,34 @@ impl Workspace {
             .to_string(),
         }
     }
-
-    fn agent_activate_tab(
-        &mut self,
-        profile_id: &str,
-        args: &CallArgs,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Reply {
-        let Some(index) = self.visible_profile_index(profile_id) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        let raw_tab_id = args.tab_id.as_deref().unwrap_or_default();
-        let Some(tab) = parse_tab_id(raw_tab_id) else {
-            return Reply {
-                status: Status::Failed,
-                text: "Invalid `tab_id`: expected `query:<id>` or `object:<id>`.".to_string(),
-            };
-        };
-        if !tab_exists(&self.profiles[index], tab) {
-            return Reply {
-                status: Status::Failed,
-                text: "No open tab with that tab_id exists on this connection.".to_string(),
-            };
-        }
-        if self.active != Some(index) {
-            self.activate(index, cx);
-        }
-        self.activate_tab(tab, window, cx);
-        let name = self.profiles[index].name.clone();
-        Reply {
-            status: Status::Executed,
-            text: json!({
-                "connection": name,
-                "tab_id": format_tab_id(tab),
-                "active": true,
-            })
-            .to_string(),
-        }
-    }
-
-    fn agent_close_tab(
-        &mut self,
-        profile_id: &str,
-        args: &CallArgs,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Reply {
-        let Some(index) = self.visible_profile_index(profile_id) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        let raw_tab_id = args.tab_id.as_deref().unwrap_or_default();
-        let Some(tab) = parse_tab_id(raw_tab_id) else {
-            return Reply {
-                status: Status::Failed,
-                text: "Invalid `tab_id`: expected `query:<id>` or `object:<id>`.".to_string(),
-            };
-        };
-        if !tab_exists(&self.profiles[index], tab) {
-            return Reply {
-                status: Status::Failed,
-                text: "No open tab with that tab_id exists on this connection.".to_string(),
-            };
-        }
-        if self.profiles[index].session.running(tab) {
-            return Reply {
-                status: Status::RefusedByGate,
-                text: "That tab has a statement running, so it was not closed.".to_string(),
-            };
-        }
-        if let Tab::Query(id) = tab
-            && let Some(qt) = self.profiles[index].session.query_tab(id)
-            && qt.dirty
-        {
-            return Reply {
-                status: Status::RefusedByGate,
-                text: "That tab has unsaved file changes, so it was not closed.".to_string(),
-            };
-        }
-        if self.profiles[index]
-            .session
-            .results(tab)
-            .is_some_and(|results| results.read(cx).delegate().has_pending())
-        {
-            return Reply {
-                status: Status::RefusedByGate,
-                text: "That tab has unapplied cell edits, so it was not closed.".to_string(),
-            };
-        }
-        if self.active != Some(index) {
-            self.activate(index, cx);
-        }
-        if self.would_lose_on_close(tab, cx) {
-            return Reply {
-                status: Status::RefusedByGate,
-                text: "That tab has unapplied cell edits, so it was not closed.".to_string(),
-            };
-        }
-        if self.has_unsaved_file(tab) {
-            return Reply {
-                status: Status::RefusedByGate,
-                text: "That tab has unsaved file changes, so it was not closed.".to_string(),
-            };
-        }
-        self.close_now(tab, window, cx);
-        let name = self.profiles[index].name.clone();
-        Reply {
-            status: Status::Executed,
-            text: json!({
-                "connection": name,
-                "tab_id": format_tab_id(tab),
-                "closed": true,
-            })
-            .to_string(),
-        }
-    }
-
-    fn agent_switch_database(
-        &mut self,
-        profile_id: &str,
-        args: &CallArgs,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Reply {
-        let Some(index) = self.visible_profile_index(profile_id) else {
-            return Reply {
-                status: Status::Rejected,
-                text: NO_LONGER_AVAILABLE.to_string(),
-            };
-        };
-        let target = self.profiles[index].config.target();
-        if !target.switches_database() {
-            return Reply {
-                status: Status::Failed,
-                text: format!(
-                    "A {} connection has no other database to switch to.",
-                    target.label()
-                ),
-            };
-        }
-        let database = args.database.as_deref().unwrap_or_default().trim();
-        if database.is_empty() {
-            return Reply {
-                status: Status::Failed,
-                text: "`database` must be non-empty.".to_string(),
-            };
-        }
-        let name = self.profiles[index].name.clone();
-        if self.active != Some(index) {
-            self.activate(index, cx);
-        }
-        if self.set_database(database.to_string(), window, cx) {
-            Reply {
-                status: Status::Executed,
-                text: json!({
-                    "connection": name,
-                    "database": database,
-                    "switched": true,
-                    "note": "This connection is now hidden from agents because its database changed; re-enable it in DBDelve to continue using it.",
-                })
-                .to_string(),
-            }
-        } else {
-            let reason = self
-                .profile()
-                .and_then(|p| p.session.notice.clone())
-                .unwrap_or_else(|| "Could not switch the database.".to_string());
-            Reply {
-                status: Status::Failed,
-                text: reason,
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_past_the_budget_says_what_it_left_out() {
+        #[derive(Serialize)]
+        struct Named<'a> {
+            name: &'a str,
+        }
+        let shape = |fit: &[Named]| json!({ "connections": fit });
+        assert_eq!(
+            fitted(&[Named { name: "Orders" }], shape),
+            r#"{"connections":[{"name":"Orders"}]}"#
+        );
+        let long = "n".repeat(RESULT_BUDGET / 3);
+        let many: Vec<_> = (0..5).map(|_| Named { name: &long }).collect();
+        let text = fitted(&many, shape);
+        assert!(text.len() <= RESULT_BUDGET, "{}", text.len());
+        let read: serde_json::Value = serde_json::from_str(&text).expect("the answer is JSON");
+        assert_eq!(read["connections"].as_array().map(Vec::len), Some(2));
+        assert_eq!(read["omitted"], 3);
+        let huge = "n".repeat(RESULT_BUDGET * 2);
+        let text = fitted(&[Named { name: &huge }], shape);
+        assert!(text.len() <= RESULT_BUDGET, "{}", text.len());
+    }
 
     #[test]
     fn tab_id_round_trips_and_rejects_invalid_strings() {

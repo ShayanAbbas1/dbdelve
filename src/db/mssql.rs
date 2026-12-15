@@ -1839,14 +1839,6 @@ impl Connection {
         self.schema_graph_with(schema, None)
     }
 
-    pub fn schema_graph_cancellable(
-        &self,
-        schema: &str,
-        cancel: &super::CancelToken,
-    ) -> Result<SchemaGraph, DbError> {
-        self.schema_graph_with(schema, Some(cancel))
-    }
-
     fn schema_graph_with(
         &self,
         schema: &str,

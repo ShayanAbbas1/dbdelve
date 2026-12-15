@@ -49,173 +49,69 @@ impl PolicyLevel {
     }
 }
 
-/// Every row in the policy table: the 12 schema/plan tools, the 3 classes of
-/// `execute_sql` statements, and the 13 workspace control tools.
+/// Every row in the policy table: a kind of call, not a tool. A person decides
+/// how much to trust an agent by what a call can do (read the catalog, read
+/// rows, change rows, see their editor, change their window), and every tool
+/// in a row does the same kind of thing, so a row per tool would ask the same
+/// question many times over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum PolicyRow {
-    ListConnections = 0,
-    SearchSchema = 1,
-    ListDatabases = 2,
-    ListSchemas = 3,
-    ListTables = 4,
-    DescribeTable = 5,
-    ShowDdl = 6,
-    ListRelationships = 7,
-    ListReferences = 8,
-    ListRoutines = 9,
-    DescribeRoutine = 10,
-    ExplainQuery = 11,
-    ExecuteSqlReads = 12,
-    ExecuteSqlWrites = 13,
-    ExecuteSqlSensitiveReads = 14,
-    GetWorkspaceState = 15,
-    ListTabs = 16,
-    ReadQueryTab = 17,
-    SwitchConnection = 18,
-    OpenQueryTab = 19,
-    OpenTable = 20,
-    OpenDiagram = 21,
-    ActivateTab = 22,
-    CloseTab = 23,
-    SwitchDatabase = 24,
-    RefreshConnection = 25,
-    MoveConnectionToProject = 26,
-    DisconnectConnection = 27,
+    /// The catalog tools, `explain_query` and `list_tabs`: names and shapes,
+    /// never a row value.
+    Schema = 0,
+    ExecuteSqlReads = 1,
+    ExecuteSqlWrites = 2,
+    ExecuteSqlSensitiveReads = 3,
+    /// `read_query_tab`: the text in the user's own editor.
+    ReadQueryTab = 4,
+    /// `open_query_tab` and `open_table`: a new tab brought to the front.
+    OpenTabs = 5,
 }
 
 impl PolicyRow {
-    pub(crate) const SCHEMA_TOOLS: [Self; 12] = [
-        Self::ListConnections,
-        Self::SearchSchema,
-        Self::ListDatabases,
-        Self::ListSchemas,
-        Self::ListTables,
-        Self::DescribeTable,
-        Self::ShowDdl,
-        Self::ListRelationships,
-        Self::ListReferences,
-        Self::ListRoutines,
-        Self::DescribeRoutine,
-        Self::ExplainQuery,
-    ];
-
     pub(crate) const SQL_CLASSES: [Self; 3] = [
         Self::ExecuteSqlReads,
         Self::ExecuteSqlWrites,
         Self::ExecuteSqlSensitiveReads,
     ];
 
-    pub(crate) const WORKSPACE_TOOLS: [Self; 13] = [
-        Self::GetWorkspaceState,
-        Self::ListTabs,
-        Self::ReadQueryTab,
-        Self::SwitchConnection,
-        Self::OpenQueryTab,
-        Self::OpenTable,
-        Self::OpenDiagram,
-        Self::ActivateTab,
-        Self::CloseTab,
-        Self::SwitchDatabase,
-        Self::RefreshConnection,
-        Self::MoveConnectionToProject,
-        Self::DisconnectConnection,
-    ];
-
-    pub(crate) const ALL: [Self; 28] = [
-        Self::ListConnections,
-        Self::SearchSchema,
-        Self::ListDatabases,
-        Self::ListSchemas,
-        Self::ListTables,
-        Self::DescribeTable,
-        Self::ShowDdl,
-        Self::ListRelationships,
-        Self::ListReferences,
-        Self::ListRoutines,
-        Self::DescribeRoutine,
-        Self::ExplainQuery,
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Schema,
         Self::ExecuteSqlReads,
         Self::ExecuteSqlWrites,
         Self::ExecuteSqlSensitiveReads,
-        Self::GetWorkspaceState,
-        Self::ListTabs,
         Self::ReadQueryTab,
-        Self::SwitchConnection,
-        Self::OpenQueryTab,
-        Self::OpenTable,
-        Self::OpenDiagram,
-        Self::ActivateTab,
-        Self::CloseTab,
-        Self::SwitchDatabase,
-        Self::RefreshConnection,
-        Self::MoveConnectionToProject,
-        Self::DisconnectConnection,
+        Self::OpenTabs,
     ];
 
     /// The row for a non-`execute_sql` tool, or `None` for `execute_sql`,
     /// whose class is decided from the gate's verdict.
     pub(crate) fn from_tool(tool: Tool) -> Option<Self> {
         match tool {
-            Tool::ListConnections => Some(Self::ListConnections),
-            Tool::SearchSchema => Some(Self::SearchSchema),
-            Tool::ListDatabases => Some(Self::ListDatabases),
-            Tool::ListSchemas => Some(Self::ListSchemas),
-            Tool::ListTables => Some(Self::ListTables),
-            Tool::DescribeTable => Some(Self::DescribeTable),
-            Tool::ShowDdl => Some(Self::ShowDdl),
-            Tool::ListRelationships => Some(Self::ListRelationships),
-            Tool::ListReferences => Some(Self::ListReferences),
-            Tool::ListRoutines => Some(Self::ListRoutines),
-            Tool::DescribeRoutine => Some(Self::DescribeRoutine),
-            Tool::ExplainQuery => Some(Self::ExplainQuery),
             Tool::ExecuteSql => None,
-            Tool::GetWorkspaceState => Some(Self::GetWorkspaceState),
-            Tool::ListTabs => Some(Self::ListTabs),
             Tool::ReadQueryTab => Some(Self::ReadQueryTab),
-            Tool::SwitchConnection => Some(Self::SwitchConnection),
-            Tool::OpenQueryTab => Some(Self::OpenQueryTab),
-            Tool::OpenTable => Some(Self::OpenTable),
-            Tool::OpenDiagram => Some(Self::OpenDiagram),
-            Tool::ActivateTab => Some(Self::ActivateTab),
-            Tool::CloseTab => Some(Self::CloseTab),
-            Tool::SwitchDatabase => Some(Self::SwitchDatabase),
-            Tool::RefreshConnection => Some(Self::RefreshConnection),
-            Tool::MoveConnectionToProject => Some(Self::MoveConnectionToProject),
-            Tool::DisconnectConnection => Some(Self::DisconnectConnection),
+            Tool::OpenQueryTab | Tool::OpenTable => Some(Self::OpenTabs),
+            Tool::ListConnections
+            | Tool::ListDatabases
+            | Tool::ListSchemas
+            | Tool::ListTables
+            | Tool::SearchSchema
+            | Tool::DescribeTable
+            | Tool::DescribeRoutine
+            | Tool::ExplainQuery
+            | Tool::ListTabs => Some(Self::Schema),
         }
     }
 
     pub(crate) fn slug(self) -> &'static str {
         match self {
-            Self::ListConnections => "list_connections",
-            Self::SearchSchema => "search_schema",
-            Self::ListDatabases => "list_databases",
-            Self::ListSchemas => "list_schemas",
-            Self::ListTables => "list_tables",
-            Self::DescribeTable => "describe_table",
-            Self::ShowDdl => "show_ddl",
-            Self::ListRelationships => "list_relationships",
-            Self::ListReferences => "list_references",
-            Self::ListRoutines => "list_routines",
-            Self::DescribeRoutine => "describe_routine",
-            Self::ExplainQuery => "explain_query",
+            Self::Schema => "schema",
             Self::ExecuteSqlReads => "execute_sql_reads",
             Self::ExecuteSqlWrites => "execute_sql_writes",
             Self::ExecuteSqlSensitiveReads => "execute_sql_sensitive_reads",
-            Self::GetWorkspaceState => "get_workspace_state",
-            Self::ListTabs => "list_tabs",
             Self::ReadQueryTab => "read_query_tab",
-            Self::SwitchConnection => "switch_connection",
-            Self::OpenQueryTab => "open_query_tab",
-            Self::OpenTable => "open_table",
-            Self::OpenDiagram => "open_diagram",
-            Self::ActivateTab => "activate_tab",
-            Self::CloseTab => "close_tab",
-            Self::SwitchDatabase => "switch_database",
-            Self::RefreshConnection => "refresh_connection",
-            Self::MoveConnectionToProject => "move_connection_to_project",
-            Self::DisconnectConnection => "disconnect_connection",
+            Self::OpenTabs => "open_tabs",
         }
     }
 
@@ -225,49 +121,31 @@ impl PolicyRow {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Schema => "Schema and plans",
             Self::ExecuteSqlReads => "Reads",
             Self::ExecuteSqlWrites => "Writes",
             Self::ExecuteSqlSensitiveReads => "Sensitive reads",
-            other => other.slug(),
+            Self::ReadQueryTab => "Read query tabs",
+            Self::OpenTabs => "Open tabs",
         }
     }
 
     pub(crate) fn default_level(self) -> PolicyLevel {
         match self {
-            Self::ExecuteSqlWrites
-            | Self::ReadQueryTab
-            | Self::SwitchConnection
-            | Self::OpenQueryTab
-            | Self::OpenTable
-            | Self::OpenDiagram
-            | Self::ActivateTab
-            | Self::CloseTab
-            | Self::SwitchDatabase
-            | Self::RefreshConnection
-            | Self::MoveConnectionToProject
-            | Self::DisconnectConnection => PolicyLevel::Ask,
+            Self::Schema | Self::ExecuteSqlReads => PolicyLevel::Auto,
+            Self::ExecuteSqlWrites | Self::ReadQueryTab | Self::OpenTabs => PolicyLevel::Ask,
             Self::ExecuteSqlSensitiveReads => PolicyLevel::Deny,
-            _ => PolicyLevel::Auto,
         }
     }
 
-    /// Sensitive reads and `switch_database` offer Deny and Ask only, never
-    /// Auto (`switch_database` reconnects the user's session and hides the
-    /// profile from agents until re-enabled).
+    /// Sensitive reads offer Deny and Ask only, never Auto.
     pub(crate) fn allows(self, level: PolicyLevel) -> bool {
-        match self {
-            Self::ExecuteSqlSensitiveReads | Self::SwitchDatabase => {
-                matches!(level, PolicyLevel::Deny | PolicyLevel::Ask)
-            }
-            _ => true,
-        }
+        self.choices().contains(&level)
     }
 
     pub(crate) fn choices(self) -> &'static [PolicyLevel] {
         match self {
-            Self::ExecuteSqlSensitiveReads | Self::SwitchDatabase => {
-                &[PolicyLevel::Deny, PolicyLevel::Ask]
-            }
+            Self::ExecuteSqlSensitiveReads => &[PolicyLevel::Deny, PolicyLevel::Ask],
             _ => &[PolicyLevel::Deny, PolicyLevel::Ask, PolicyLevel::Auto],
         }
     }
@@ -463,7 +341,7 @@ pub(crate) fn read_saved_policy(path: &Path) -> AgentPolicy {
     )
 }
 
-/// The message returned to an agent when a schema tool is denied by policy.
+/// The message returned to an agent when a tool's row is denied by policy.
 pub(crate) fn tool_denied_text(tool: Tool) -> String {
     format!(
         "The `{}` tool is denied by DBDelve's AI Features policy.",
@@ -485,8 +363,8 @@ pub(crate) fn sql_class_denied_text(row: PolicyRow) -> String {
             "Sensitive reads (files, URLs, or unlisted functions) are denied by DBDelve's AI Features policy.".to_string()
         }
         other => format!(
-            "The `{}` tool is denied by DBDelve's AI Features policy.",
-            other.slug()
+            "{} are denied by DBDelve's AI Features policy.",
+            other.label()
         ),
     }
 }
@@ -499,23 +377,22 @@ mod tests {
     #[test]
     fn defaults_are_schema_and_reads_auto_writes_ask_sensitive_deny() {
         let policy = AgentPolicy::default();
-        for row in PolicyRow::SCHEMA_TOOLS {
-            assert_eq!(policy.get(row), PolicyLevel::Auto, "{row:?}");
-        }
+        assert_eq!(policy.get(PolicyRow::Schema), PolicyLevel::Auto);
         assert_eq!(policy.get(PolicyRow::ExecuteSqlReads), PolicyLevel::Auto);
         assert_eq!(policy.get(PolicyRow::ExecuteSqlWrites), PolicyLevel::Ask);
         assert_eq!(
             policy.get(PolicyRow::ExecuteSqlSensitiveReads),
             PolicyLevel::Deny
         );
-        assert_eq!(policy.get(PolicyRow::GetWorkspaceState), PolicyLevel::Auto);
-        assert_eq!(policy.get(PolicyRow::ListTabs), PolicyLevel::Auto);
-        for row in PolicyRow::WORKSPACE_TOOLS {
-            if !matches!(row, PolicyRow::GetWorkspaceState | PolicyRow::ListTabs) {
-                assert_eq!(policy.get(row), PolicyLevel::Ask, "{row:?}");
-            }
+        assert_eq!(policy.get(PolicyRow::ReadQueryTab), PolicyLevel::Ask);
+        assert_eq!(policy.get(PolicyRow::OpenTabs), PolicyLevel::Ask);
+        for tool in Tool::ALL {
+            assert_eq!(
+                PolicyRow::from_tool(tool).is_none(),
+                tool == Tool::ExecuteSql,
+                "{tool:?}"
+            );
         }
-        assert!(!PolicyRow::SwitchDatabase.allows(PolicyLevel::Auto));
         assert_eq!(policy.to_stored(), None);
         assert_eq!(policy.listed_tool_count(), Tool::ALL.len());
     }
@@ -528,7 +405,7 @@ mod tests {
             "auto".to_string(),
         );
         raw.insert("execute_sql_writes".to_string(), "bogus".to_string());
-        raw.insert("list_tables".to_string(), "allow_all".to_string());
+        raw.insert("schema".to_string(), "allow_all".to_string());
         raw.insert("unknown_tool".to_string(), "auto".to_string());
 
         let policy = AgentPolicy::from_stored(Some(&raw));
@@ -539,7 +416,7 @@ mod tests {
         );
         // Unknown values fall back to each row's default.
         assert_eq!(policy.get(PolicyRow::ExecuteSqlWrites), PolicyLevel::Ask);
-        assert_eq!(policy.get(PolicyRow::ListTables), PolicyLevel::Auto);
+        assert_eq!(policy.get(PolicyRow::Schema), PolicyLevel::Auto);
 
         // `set` also refuses Auto on sensitive reads.
         let mut live = AgentPolicy::default();
@@ -700,8 +577,8 @@ mod tests {
     #[test]
     fn stored_round_trip_and_list_tools_omits_denied_schema_tools() {
         let mut policy = AgentPolicy::default();
-        policy.set(PolicyRow::ListTables, PolicyLevel::Deny);
-        policy.set(PolicyRow::DescribeTable, PolicyLevel::Ask);
+        policy.set(PolicyRow::OpenTabs, PolicyLevel::Deny);
+        policy.set(PolicyRow::Schema, PolicyLevel::Ask);
         policy.set(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto);
         policy.set(PolicyRow::ExecuteSqlSensitiveReads, PolicyLevel::Ask);
 
@@ -709,9 +586,10 @@ mod tests {
         assert_eq!(stored.len(), 4);
         assert_eq!(AgentPolicy::from_stored(Some(&stored)), policy);
 
-        assert!(!policy.tool_listed(Tool::ListTables));
+        assert!(!policy.tool_listed(Tool::OpenTable));
+        assert!(!policy.tool_listed(Tool::OpenQueryTab));
         assert!(policy.tool_listed(Tool::DescribeTable));
         assert!(policy.tool_listed(Tool::ExecuteSql));
-        assert_eq!(policy.listed_tool_count(), Tool::ALL.len() - 1);
+        assert_eq!(policy.listed_tool_count(), Tool::ALL.len() - 2);
     }
 }

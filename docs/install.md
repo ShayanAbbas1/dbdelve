@@ -308,16 +308,19 @@ these tools:
 
 | Tool | What it answers |
 | --- | --- |
-| `list_connections` | The connections shown to agents, by name and engine |
-| `search_schema` | Schemas, tables, views and routines whose names match a query |
+| `list_connections` | The connections shown to agents: name, engine, access level, current database, and whether it's in front |
+| `list_databases` | The databases on a connection's server |
 | `list_schemas` | A connection's schemas |
-| `list_tables` | A schema's tables and views, with row estimates and sizes |
-| `describe_table` | A table's columns, keys and indexes |
-| `list_relationships` | Every foreign key of a schema |
-| `list_routines` | A schema's functions and procedures, by signature |
+| `list_tables` | A schema's tables and views, with row estimates and sizes, and its functions and procedures |
+| `search_schema` | Schemas, tables, views and routines whose names match a query |
+| `describe_table` | A table's columns, keys, indexes, the foreign keys pointing at it, and on request its `CREATE` statement |
 | `describe_routine` | A function's or procedure's definition |
 | `execute_sql` | One statement: a read runs at once; a write the connection's access level allows waits for your approval in DBDelve; anything refused (such as `DROP`, `TRUNCATE` or `DELETE`) never runs, approval or not |
 | `explain_query` | The plan of one statement |
+| `list_tabs` | The tabs you have open on a connection, without their text |
+| `read_query_tab` | The SQL in one of your query tabs, once you allow it |
+| `open_query_tab` | A new query tab holding SQL for you to read and run |
+| `open_table` | A table's rows, its structure, or its schema's diagram, in a new tab |
 
 Reads run on a read-only connection of the agent's own, never on yours. A
 statement that changes data, and that the gate admits, waits in DBDelve until

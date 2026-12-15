@@ -22,11 +22,9 @@ use std::{
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomRequest,
-        CustomResult, ExtensionCapabilities, Implementation, JsonObject, ListResourcesResult,
-        ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
-        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-        ResourceContents, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ServerCapabilities,
+        ServerConfig, ToolAnnotations,
     },
     service::RequestContext,
     transport::stdio,
@@ -44,10 +42,16 @@ use tokio::{
 };
 
 #[cfg(unix)]
-use super::{CallArgs, Reply, Status, skills, tools::Tool, wire};
+use super::{CallArgs, Reply, Status, tools::Tool, wire};
 
 /// What an agent is told when it cannot reach the app. The shim cannot tell an
 /// app that is closed from one with its agent access off, so it says both.
+/// What the client puts in front of the model once, before any tool: how the
+/// tools fit together and what every answer's first line means. What one tool
+/// does is its description's; this is what no single description can say.
+#[cfg(unix)]
+const INSTRUCTIONS: &str = include_str!("instructions.md");
+
 #[cfg(unix)]
 const NOT_RUNNING: &str = "DBDelve is not running, or its agent access is off.";
 
@@ -234,86 +238,13 @@ impl Shim {
 #[cfg(unix)]
 impl ServerHandler for Shim {
     fn get_info(&self) -> ServerConfig {
-        let mut extensions = ExtensionCapabilities::new();
-        extensions.insert(skills::EXTENSION_ID.to_string(), JsonObject::new());
-        let capabilities = ServerCapabilities::builder()
-            .enable_tools()
-            .enable_resources()
-            .enable_extensions_with(extensions)
-            .build();
+        let capabilities = ServerCapabilities::builder().enable_tools().build();
         let mut info = ServerConfig::new(capabilities);
         // The struct cannot be built by literal from here, and its default
         // name would announce the library rather than this program.
         info.server_info = Implementation::new("dbdelve", env!("CARGO_PKG_VERSION"));
+        info.instructions = Some(INSTRUCTIONS.to_string());
         info
-    }
-
-    async fn list_resources(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListResourcesResult, ErrorData> {
-        let resources = skills::all_files()
-            .map(|file| {
-                Resource::new(file.uri, file.name)
-                    .with_mime_type(file.mime_type)
-                    .with_size(file.content.len() as u64)
-            })
-            .collect();
-        Ok(ListResourcesResult::with_all_items(resources))
-    }
-
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, ErrorData> {
-        let file = skills::read(&request.uri).ok_or_else(|| {
-            ErrorData::resource_not_found(
-                format!("There is no resource at `{}`.", request.uri),
-                None,
-            )
-        })?;
-        Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(file.content, file.uri).with_mime_type(file.mime_type),
-        ])
-        .into())
-    }
-
-    async fn on_custom_request(
-        &self,
-        request: CustomRequest,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<CustomResult, ErrorData> {
-        match request.method.as_str() {
-            "skills/list" => {
-                let value = serde_json::to_value(skills::list()).map_err(|error| {
-                    ErrorData::internal_error(format!("Could not encode skills: {error}"), None)
-                })?;
-                Ok(CustomResult::new(value))
-            }
-            "skills/get" => {
-                let params: skills::GetSkillParams =
-                    request.params_as().ok().flatten().ok_or_else(|| {
-                        ErrorData::invalid_params("`skills/get` takes a string `uri`.", None)
-                    })?;
-                let result = skills::get(&params.uri).ok_or_else(|| {
-                    ErrorData::resource_not_found(
-                        format!("There is no skill at `{}`.", params.uri),
-                        None,
-                    )
-                })?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    ErrorData::internal_error(format!("Could not encode skill: {error}"), None)
-                })?;
-                Ok(CustomResult::new(value))
-            }
-            other => Err(ErrorData::new(
-                rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-                format!("Method not found: {other}"),
-                None,
-            )),
-        }
     }
 
     async fn list_tools(
@@ -330,7 +261,20 @@ impl ServerHandler for Shim {
             Tool::ALL
                 .into_iter()
                 .filter(|tool| policy.tool_listed(*tool))
-                .map(|tool| McpTool::new(tool.name(), tool.description(), tool.input_schema()))
+                .map(|tool| {
+                    McpTool::new(tool.name(), tool.description(), tool.input_schema())
+                        .with_title(tool.title())
+                        .with_annotations(
+                            ToolAnnotations::with_title(tool.title())
+                                .read_only(tool.read_only())
+                                // Only execute_sql changes data, and an UPDATE
+                                // can overwrite values; the window's tools add a
+                                // tab and nothing else.
+                                .destructive(tool == Tool::ExecuteSql)
+                                .idempotent(tool.read_only())
+                                .open_world(false),
+                        )
+                })
                 .collect(),
         ))
     }
@@ -349,16 +293,7 @@ impl ServerHandler for Shim {
             v: wire::PROTOCOL_VERSION,
             tool,
             connection,
-            sql: args.sql,
-            schema: args.schema,
-            table: args.table,
-            analyze: args.analyze,
-            query: args.query,
-            routine: args.routine,
-            database: args.database,
-            tab_id: args.tab_id,
-            structure: args.structure,
-            project: args.project,
+            args,
         });
         if hello.len() as u64 > wire::FRAME_LIMIT {
             return Err(ErrorData::invalid_params(
@@ -378,387 +313,25 @@ impl ServerHandler for Shim {
 }
 
 /// The tool a request names, the connection it gives and the other arguments it
-/// carries, or why the request is not one. An unknown tool or an argument the tool does not take is a protocol
-/// error answered here, not a tool result, and it never reaches the app.
+/// carries, or why the request is not one. An unknown tool or an argument the
+/// tool does not take is a protocol error answered here, not a tool result,
+/// and it never reaches the app.
 #[cfg(unix)]
 fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, CallArgs), ErrorData> {
     let tool = Tool::from_name(&request.name).ok_or_else(|| {
         ErrorData::invalid_params(format!("There is no tool named `{}`.", request.name), None)
     })?;
-    let none = JsonObject::new();
-    let arguments = request.arguments.as_ref().unwrap_or(&none);
-    match tool {
-        Tool::ListConnections | Tool::GetWorkspaceState if arguments.is_empty() => {
-            Ok((tool, None, CallArgs::default()))
-        }
-        Tool::ListConnections | Tool::GetWorkspaceState => Err(ErrorData::invalid_params(
-            format!("`{}` takes no arguments.", tool.name()),
-            None,
-        )),
-        Tool::ListDatabases
-        | Tool::ListSchemas
-        | Tool::ListTabs
-        | Tool::SwitchConnection
-        | Tool::RefreshConnection
-        | Tool::DisconnectConnection => match (arguments.len(), arguments.get("connection")) {
-            (1, Some(serde_json::Value::String(name))) => {
-                Ok((tool, Some(name.clone()), CallArgs::default()))
-            }
-            _ => Err(ErrorData::invalid_params(
-                format!("`{}` takes one string argument, `connection`.", tool.name()),
-                None,
-            )),
-        },
-        Tool::ListTables => match (
-            arguments.len(),
-            arguments.get("connection"),
-            arguments.get("schema"),
-        ) {
-            (2, Some(serde_json::Value::String(name)), Some(serde_json::Value::String(schema))) => {
-                Ok((
-                    tool,
-                    Some(name.clone()),
-                    CallArgs {
-                        schema: Some(schema.clone()),
-                        ..CallArgs::default()
-                    },
-                ))
-            }
-            _ => Err(ErrorData::invalid_params(
-                "`list_tables` takes two string arguments, `connection` and `schema`.",
-                None,
-            )),
-        },
-        Tool::DescribeTable | Tool::ShowDdl | Tool::ListReferences => match (
-            arguments.len(),
-            arguments.get("connection"),
-            arguments.get("schema"),
-            arguments.get("table"),
-        ) {
-            (
-                3,
-                Some(serde_json::Value::String(name)),
-                Some(serde_json::Value::String(schema)),
-                Some(serde_json::Value::String(table)),
-            ) => Ok((
-                tool,
-                Some(name.clone()),
-                CallArgs {
-                    schema: Some(schema.clone()),
-                    table: Some(table.clone()),
-                    ..CallArgs::default()
-                },
-            )),
-            _ => Err(ErrorData::invalid_params(
-                format!(
-                    "`{}` takes three string arguments, `connection`, `schema` and `table`.",
-                    tool.name()
-                ),
-                None,
-            )),
-        },
-        Tool::ExplainQuery => {
-            // `analyze` is the one optional argument: absent, or a boolean.
-            let analyze = match arguments.get("analyze") {
-                None => Some(None),
-                Some(serde_json::Value::Bool(asked)) => Some(Some(*asked)),
-                Some(_) => None,
-            };
-            let others = arguments.len() - usize::from(arguments.contains_key("analyze"));
-            match (
-                others,
-                arguments.get("connection"),
-                arguments.get("sql"),
-                analyze,
-            ) {
-                (
-                    2,
-                    Some(serde_json::Value::String(name)),
-                    Some(serde_json::Value::String(sql)),
-                    Some(analyze),
-                ) => Ok((
-                    tool,
-                    Some(name.clone()),
-                    CallArgs {
-                        sql: Some(sql.clone()),
-                        analyze,
-                        ..CallArgs::default()
-                    },
-                )),
-                _ => Err(ErrorData::invalid_params(
-                    "`explain_query` takes two string arguments, `connection` and `sql`, and an optional boolean, `analyze`.",
-                    None,
-                )),
-            }
-        }
-        Tool::SearchSchema => match strings(arguments, ["connection", "query"]) {
-            Some([name, query]) => Ok((
-                tool,
-                Some(name),
-                CallArgs {
-                    query: Some(query),
-                    ..CallArgs::default()
-                },
-            )),
-            None => Err(ErrorData::invalid_params(
-                "`search_schema` takes two string arguments, `connection` and `query`.",
-                None,
-            )),
-        },
-        Tool::ListRelationships | Tool::ListRoutines => {
-            match strings(arguments, ["connection", "schema"]) {
-                Some([name, schema]) => Ok((
-                    tool,
-                    Some(name),
-                    CallArgs {
-                        schema: Some(schema),
-                        ..CallArgs::default()
-                    },
-                )),
-                None => Err(ErrorData::invalid_params(
-                    format!(
-                        "`{}` takes two string arguments, `connection` and `schema`.",
-                        tool.name()
-                    ),
-                    None,
-                )),
-            }
-        }
-        Tool::DescribeRoutine => match strings(arguments, ["connection", "schema", "routine"]) {
-            Some([name, schema, routine]) => Ok((
-                tool,
-                Some(name),
-                CallArgs {
-                    schema: Some(schema),
-                    routine: Some(routine),
-                    ..CallArgs::default()
-                },
-            )),
-            None => Err(ErrorData::invalid_params(
-                "`describe_routine` takes three string arguments, `connection`, `schema` and `routine`.",
-                None,
-            )),
-        },
-        Tool::ExecuteSql => match (
-            arguments.len(),
-            arguments.get("connection"),
-            arguments.get("sql"),
-        ) {
-            (2, Some(serde_json::Value::String(name)), Some(serde_json::Value::String(sql))) => {
-                Ok((
-                    tool,
-                    Some(name.clone()),
-                    CallArgs {
-                        sql: Some(sql.clone()),
-                        ..CallArgs::default()
-                    },
-                ))
-            }
-            _ => Err(ErrorData::invalid_params(
-                "`execute_sql` takes two string arguments, `connection` and `sql`.",
-                None,
-            )),
-        },
-        Tool::ReadQueryTab | Tool::ActivateTab | Tool::CloseTab => {
-            match strings(arguments, ["connection", "tab_id"]) {
-                Some([name, tab_id]) => Ok((
-                    tool,
-                    Some(name),
-                    CallArgs {
-                        tab_id: Some(tab_id),
-                        ..CallArgs::default()
-                    },
-                )),
-                None => Err(ErrorData::invalid_params(
-                    format!(
-                        "`{}` takes two string arguments, `connection` and `tab_id`.",
-                        tool.name()
-                    ),
-                    None,
-                )),
-            }
-        }
-        Tool::OpenQueryTab => {
-            let name = match arguments.get("connection") {
-                Some(serde_json::Value::String(name)) => name.clone(),
-                _ => {
-                    return Err(ErrorData::invalid_params(
-                        "`open_query_tab` takes a string `connection` and optional strings `sql`, `database` and `schema`.",
-                        None,
-                    ));
-                }
-            };
-            let sql = optional_string(arguments, "sql")?;
-            let database = optional_string(arguments, "database")?;
-            let schema = optional_string(arguments, "schema")?;
-            let expected = 1
-                + usize::from(sql.is_some())
-                + usize::from(database.is_some())
-                + usize::from(schema.is_some());
-            if arguments.len() != expected {
-                return Err(ErrorData::invalid_params(
-                    "`open_query_tab` takes a string `connection` and optional strings `sql`, `database` and `schema`.",
-                    None,
-                ));
-            }
-            Ok((
-                tool,
-                Some(name),
-                CallArgs {
-                    sql,
-                    database,
-                    schema,
-                    ..CallArgs::default()
-                },
-            ))
-        }
-        Tool::OpenTable => {
-            let (
-                Some(serde_json::Value::String(name)),
-                Some(serde_json::Value::String(schema)),
-                Some(serde_json::Value::String(table)),
-            ) = (
-                arguments.get("connection"),
-                arguments.get("schema"),
-                arguments.get("table"),
-            )
-            else {
-                return Err(ErrorData::invalid_params(
-                    "`open_table` takes string arguments `connection`, `schema`, `table`, an optional string `database` and an optional boolean `structure`.",
-                    None,
-                ));
-            };
-            let database = optional_string(arguments, "database")?;
-            let structure = optional_bool(arguments, "structure")?;
-            let expected = 3 + usize::from(database.is_some()) + usize::from(structure.is_some());
-            if arguments.len() != expected {
-                return Err(ErrorData::invalid_params(
-                    "`open_table` takes string arguments `connection`, `schema`, `table`, an optional string `database` and an optional boolean `structure`.",
-                    None,
-                ));
-            }
-            Ok((
-                tool,
-                Some(name.clone()),
-                CallArgs {
-                    schema: Some(schema.clone()),
-                    table: Some(table.clone()),
-                    database,
-                    structure,
-                    ..CallArgs::default()
-                },
-            ))
-        }
-        Tool::OpenDiagram => {
-            let (Some(serde_json::Value::String(name)), Some(serde_json::Value::String(schema))) =
-                (arguments.get("connection"), arguments.get("schema"))
-            else {
-                return Err(ErrorData::invalid_params(
-                    "`open_diagram` takes string arguments `connection` and `schema`, and optional strings `database` and `table`.",
-                    None,
-                ));
-            };
-            let database = optional_string(arguments, "database")?;
-            let table = optional_string(arguments, "table")?;
-            let expected = 2 + usize::from(database.is_some()) + usize::from(table.is_some());
-            if arguments.len() != expected {
-                return Err(ErrorData::invalid_params(
-                    "`open_diagram` takes string arguments `connection` and `schema`, and optional strings `database` and `table`.",
-                    None,
-                ));
-            }
-            Ok((
-                tool,
-                Some(name.clone()),
-                CallArgs {
-                    schema: Some(schema.clone()),
-                    database,
-                    table,
-                    ..CallArgs::default()
-                },
-            ))
-        }
-        Tool::SwitchDatabase => match strings(arguments, ["connection", "database"]) {
-            Some([name, database]) => Ok((
-                tool,
-                Some(name),
-                CallArgs {
-                    database: Some(database),
-                    ..CallArgs::default()
-                },
-            )),
-            None => Err(ErrorData::invalid_params(
-                "`switch_database` takes two string arguments, `connection` and `database`.",
-                None,
-            )),
-        },
-        Tool::MoveConnectionToProject => {
-            let Some(serde_json::Value::String(name)) = arguments.get("connection") else {
-                return Err(ErrorData::invalid_params(
-                    "`move_connection_to_project` takes a string `connection` and an optional string `project`.",
-                    None,
-                ));
-            };
-            let project = optional_string(arguments, "project")?;
-            let expected = 1 + usize::from(project.is_some());
-            if arguments.len() != expected {
-                return Err(ErrorData::invalid_params(
-                    "`move_connection_to_project` takes a string `connection` and an optional string `project`.",
-                    None,
-                ));
-            }
-            Ok((
-                tool,
-                Some(name.clone()),
-                CallArgs {
-                    project,
-                    ..CallArgs::default()
-                },
-            ))
-        }
-    }
-}
-
-/// Optional string argument: `Ok(None)` when absent, `Ok(Some(s))` when a
-/// string, and `Err(invalid_params)` when present with another JSON type.
-#[cfg(unix)]
-fn optional_string(arguments: &JsonObject, key: &str) -> Result<Option<String>, ErrorData> {
-    match arguments.get(key) {
-        None => Ok(None),
-        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(ErrorData::invalid_params(
-            format!("`{key}` must be a string."),
-            None,
-        )),
-    }
-}
-
-/// Optional boolean argument: `Ok(None)` when absent, `Ok(Some(b))` when a
-/// boolean, and `Err(invalid_params)` when present with another JSON type.
-#[cfg(unix)]
-fn optional_bool(arguments: &JsonObject, key: &str) -> Result<Option<bool>, ErrorData> {
-    match arguments.get(key) {
-        None => Ok(None),
-        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(ErrorData::invalid_params(
-            format!("`{key}` must be a boolean."),
-            None,
-        )),
-    }
-}
-
-/// The values of exactly `names`, each a string, when `arguments` holds those
-/// and nothing else.
-#[cfg(unix)]
-fn strings<const N: usize>(arguments: &JsonObject, names: [&str; N]) -> Option<[String; N]> {
-    if arguments.len() != N {
-        return None;
-    }
-    let mut values = names.map(|_| String::new());
-    for (value, name) in values.iter_mut().zip(names) {
-        *value = arguments.get(name)?.as_str()?.to_string();
-    }
-    Some(values)
+    let mut arguments = request.arguments.clone().unwrap_or_default();
+    tool.check(&arguments)
+        .map_err(|error| ErrorData::invalid_params(error, None))?;
+    let connection = match arguments.remove("connection") {
+        Some(serde_json::Value::String(name)) => Some(name),
+        _ => None,
+    };
+    // Checked above, so every key left is a field and every value its type.
+    let args = serde_json::from_value(serde_json::Value::Object(arguments))
+        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+    Ok((tool, connection, args))
 }
 
 /// A tool's result: its status first, then one sentence or the app's own text.
@@ -1589,9 +1162,35 @@ mod tests {
                 answered["result"]["serverInfo"]["version"],
                 env!("CARGO_PKG_VERSION")
             );
+            let instructions = answered["result"]["instructions"]
+                .as_str()
+                .expect("the server says how its tools fit together");
+            for word in [
+                "list_connections",
+                "status: ",
+                "open_query_tab",
+                "truncated:",
+            ] {
+                assert!(instructions.contains(word), "{word}");
+            }
+            // Only tools: nothing a client would show as a resource to attach.
+            assert!(
+                answered["result"]["capabilities"]
+                    .get("resources")
+                    .is_none(),
+                "{answered}"
+            );
             let listed = client.request("tools/list", json!({})).await;
             let expected: Vec<&str> = Tool::ALL.into_iter().map(Tool::name).collect();
             assert_eq!(listed_names(&listed), expected);
+            for tool in listed["result"]["tools"].as_array().unwrap() {
+                let name = tool["name"].as_str().unwrap();
+                let hints = &tool["annotations"];
+                let read_only = !matches!(name, "execute_sql" | "open_query_tab" | "open_table");
+                assert_eq!(hints["readOnlyHint"], read_only, "{name}");
+                assert_eq!(hints["destructiveHint"], name == "execute_sql", "{name}");
+                assert!(tool["title"].is_string(), "{name}");
+            }
         });
     }
 
@@ -1945,48 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_sql_takes_a_connection_and_a_statement_and_nothing_else() {
-        // The app side reads the frame as the wire carries it, so the test
-        // sees what the shim wrote and not what it meant to.
-        let capture = FrameCapture::bound();
-        let (path, written) = (capture.path.clone(), &capture.written);
-        block_on(async {
-            let mut client = Client::serve(Shim::new(Ok(path.clone())));
-            client.initialize().await;
-            for arguments in [
-                json!({"connection": "Orders"}),
-                json!({"sql": "SELECT 1"}),
-                json!({"connection": "Orders", "sql": 3}),
-                json!({"connection": 3, "sql": "SELECT 1"}),
-                json!({"connection": "Orders", "sql": "SELECT 1", "limit": 5}),
-            ] {
-                let answered = client.call("execute_sql", arguments.clone()).await;
-                assert_eq!(answered["error"]["code"], -32602, "{arguments}: {answered}");
-            }
-            assert!(
-                written.try_recv().is_err(),
-                "an invalid call reached the socket"
-            );
-
-            let answered = client
-                .call(
-                    "execute_sql",
-                    json!({"connection": "Orders", "sql": "SELECT 1"}),
-                )
-                .await;
-            assert_eq!(answered["result"]["isError"], false, "{answered}");
-            let frame = written
-                .recv_timeout(PATIENCE)
-                .expect("the call reaches the app");
-            let frame: Value = serde_json::from_str(&frame).expect("the frame is JSON");
-            assert_eq!(frame["tool"], "execute_sql");
-            assert_eq!(frame["connection"], "Orders");
-            assert_eq!(frame["sql"], "SELECT 1");
-        });
-    }
-
-    #[test]
-    fn each_catalog_tool_takes_only_its_own_arguments() {
+    fn a_call_reaches_the_app_only_as_its_schema_allows_and_carries_its_arguments_nested() {
         // The app side reads the frame as the wire carries it, so the test
         // sees what the shim wrote and not what it meant to.
         let capture = FrameCapture::bound();
@@ -1995,63 +1553,36 @@ mod tests {
             let mut client = Client::serve(Shim::new(Ok(path.clone())));
             client.initialize().await;
             for (tool, arguments) in [
-                ("list_schemas", json!({})),
-                ("list_schemas", json!({"connection": 3})),
+                ("execute_sql", json!({"connection": "Orders"})),
+                ("execute_sql", json!({"sql": "SELECT 1"})),
+                ("execute_sql", json!({"connection": 3, "sql": "SELECT 1"})),
+                (
+                    "execute_sql",
+                    json!({"connection": "Orders", "sql": "SELECT 1", "limit": 5}),
+                ),
+                (
+                    "explain_query",
+                    json!({"connection": "Orders", "sql": "SELECT 1", "analyze": null}),
+                ),
                 (
                     "list_schemas",
                     json!({"connection": "Orders", "schema": "main"}),
                 ),
-                ("list_tables", json!({"connection": "Orders"})),
-                ("list_tables", json!({"schema": "main"})),
-                ("list_tables", json!({"connection": "Orders", "schema": 3})),
-                ("list_tables", json!({"connection": 3, "schema": "main"})),
-                (
-                    "list_tables",
-                    json!({"connection": "Orders", "schema": "main", "limit": 5}),
-                ),
-                ("describe_table", json!({})),
                 (
                     "describe_table",
-                    json!({"connection": "Orders", "schema": "main"}),
+                    json!({"connection": "Orders", "schema": "main", "table": "t", "ddl": "yes"}),
                 ),
                 (
-                    "describe_table",
-                    json!({"connection": "Orders", "table": "t"}),
+                    "open_table",
+                    json!({"connection": "Orders", "schema": "main", "view": "rows"}),
                 ),
                 (
-                    "describe_table",
-                    json!({"connection": "Orders", "schema": "main", "table": 3}),
-                ),
-                (
-                    "describe_table",
-                    json!({"connection": 3, "schema": "main", "table": "t"}),
-                ),
-                (
-                    "describe_table",
-                    json!({"connection": "Orders", "schema": "main", "table": "t", "limit": 5}),
-                ),
-                ("search_schema", json!({"connection": "Orders"})),
-                ("search_schema", json!({"connection": "Orders", "query": 3})),
-                (
-                    "search_schema",
-                    json!({"connection": "Orders", "query": "o", "schema": "main"}),
-                ),
-                ("list_relationships", json!({"connection": "Orders"})),
-                (
-                    "list_relationships",
+                    "show_ddl",
                     json!({"connection": "Orders", "schema": "main", "table": "t"}),
                 ),
                 (
-                    "list_routines",
-                    json!({"connection": "Orders", "schema": 3}),
-                ),
-                (
-                    "describe_routine",
-                    json!({"connection": "Orders", "schema": "main"}),
-                ),
-                (
-                    "describe_routine",
-                    json!({"connection": "Orders", "schema": "main", "table": "f"}),
+                    "switch_database",
+                    json!({"connection": "Orders", "database": "x"}),
                 ),
             ] {
                 let answered = client.call(tool, arguments.clone()).await;
@@ -2065,70 +1596,23 @@ mod tests {
                 "an invalid call reached the socket"
             );
 
-            let answered = client
-                .call("list_schemas", json!({"connection": "Orders"}))
-                .await;
-            assert_eq!(answered["result"]["isError"], false, "{answered}");
-            let frame = written
-                .recv_timeout(PATIENCE)
-                .expect("the call reaches the app");
-            let frame: Value = serde_json::from_str(&frame).expect("the frame is JSON");
-            assert_eq!(frame["tool"], "list_schemas");
-            assert_eq!(frame["connection"], "Orders");
-            assert!(frame.get("schema").is_none(), "{frame}");
-
-            let answered = client
-                .call(
-                    "list_tables",
-                    json!({"connection": "Orders", "schema": "main"}),
-                )
-                .await;
-            assert_eq!(answered["result"]["isError"], false, "{answered}");
-            let frame = written
-                .recv_timeout(PATIENCE)
-                .expect("the call reaches the app");
-            let frame: Value = serde_json::from_str(&frame).expect("the frame is JSON");
-            assert_eq!(frame["tool"], "list_tables");
-            assert_eq!(frame["connection"], "Orders");
-            assert_eq!(frame["schema"], "main");
-            assert!(frame.get("table").is_none(), "{frame}");
-
-            let answered = client
-                .call(
+            for (tool, arguments) in [
+                ("list_connections", json!({})),
+                (
+                    "execute_sql",
+                    json!({"connection": "Orders", "sql": "SELECT 1"}),
+                ),
+                (
                     "describe_table",
-                    json!({"connection": "Orders", "schema": "main", "table": "t"}),
-                )
-                .await;
-            assert_eq!(answered["result"]["isError"], false, "{answered}");
-            let frame = written
-                .recv_timeout(PATIENCE)
-                .expect("the call reaches the app");
-            let frame: Value = serde_json::from_str(&frame).expect("the frame is JSON");
-            assert_eq!(frame["tool"], "describe_table");
-            assert_eq!(frame["connection"], "Orders");
-            assert_eq!(frame["schema"], "main");
-            assert_eq!(frame["table"], "t");
-
-            for (tool, arguments, carried) in [
-                (
-                    "search_schema",
-                    json!({"connection": "Orders", "query": "ord"}),
-                    "query",
+                    json!({"connection": "Orders", "schema": "main", "table": "t", "ddl": true}),
                 ),
                 (
-                    "list_relationships",
-                    json!({"connection": "Orders", "schema": "main"}),
-                    "schema",
+                    "explain_query",
+                    json!({"connection": "Orders", "sql": "SELECT 1", "analyze": true}),
                 ),
                 (
-                    "list_routines",
-                    json!({"connection": "Orders", "schema": "main"}),
-                    "schema",
-                ),
-                (
-                    "describe_routine",
-                    json!({"connection": "Orders", "schema": "main", "routine": "f"}),
-                    "routine",
+                    "open_table",
+                    json!({"connection": "Orders", "schema": "main", "view": "diagram"}),
                 ),
             ] {
                 let answered = client.call(tool, arguments.clone()).await;
@@ -2138,68 +1622,13 @@ mod tests {
                     .expect("the call reaches the app");
                 let frame: Value = serde_json::from_str(&frame).expect("the frame is JSON");
                 assert_eq!(frame["tool"], tool);
-                assert_eq!(frame["connection"], "Orders");
-                assert_eq!(frame[carried], arguments[carried], "{frame}");
-                assert!(frame.get("table").is_none(), "{frame}");
+                let mut expected = arguments.as_object().unwrap().clone();
+                assert_eq!(
+                    frame.get("connection"),
+                    expected.remove("connection").as_ref()
+                );
+                assert_eq!(frame["args"], Value::Object(expected), "{frame}");
             }
-        });
-    }
-
-    #[test]
-    fn explain_query_takes_a_statement_and_an_optional_analyze_flag() {
-        let capture = FrameCapture::bound();
-        let (path, written) = (capture.path.clone(), &capture.written);
-        block_on(async {
-            let mut client = Client::serve(Shim::new(Ok(path.clone())));
-            client.initialize().await;
-            for arguments in [
-                json!({}),
-                json!({"connection": "Orders"}),
-                json!({"sql": "SELECT 1"}),
-                json!({"connection": "Orders", "sql": 3}),
-                json!({"connection": 3, "sql": "SELECT 1"}),
-                json!({"connection": "Orders", "sql": "SELECT 1", "analyze": "yes"}),
-                json!({"connection": "Orders", "sql": "SELECT 1", "analyze": 1}),
-                json!({"connection": "Orders", "sql": "SELECT 1", "analyze": null}),
-                json!({"connection": "Orders", "sql": "SELECT 1", "limit": 5}),
-                json!({"connection": "Orders", "sql": "SELECT 1", "analyze": true, "limit": 5}),
-            ] {
-                let answered = client.call("explain_query", arguments.clone()).await;
-                assert_eq!(answered["error"]["code"], -32602, "{arguments}: {answered}");
-            }
-            assert!(
-                written.try_recv().is_err(),
-                "an invalid call reached the socket"
-            );
-
-            let answered = client
-                .call(
-                    "explain_query",
-                    json!({"connection": "Orders", "sql": "SELECT 1"}),
-                )
-                .await;
-            assert_eq!(answered["result"]["isError"], false, "{answered}");
-            let frame = written
-                .recv_timeout(PATIENCE)
-                .expect("the call reaches the app");
-            let frame: Value = serde_json::from_str(&frame).expect("the frame is JSON");
-            assert_eq!(frame["tool"], "explain_query");
-            assert_eq!(frame["connection"], "Orders");
-            assert_eq!(frame["sql"], "SELECT 1");
-            assert!(frame.get("analyze").is_none(), "{frame}");
-
-            let answered = client
-                .call(
-                    "explain_query",
-                    json!({"connection": "Orders", "sql": "SELECT 1", "analyze": true}),
-                )
-                .await;
-            assert_eq!(answered["result"]["isError"], false, "{answered}");
-            let frame = written
-                .recv_timeout(PATIENCE)
-                .expect("the call reaches the app");
-            let frame: Value = serde_json::from_str(&frame).expect("the frame is JSON");
-            assert_eq!(frame["analyze"], true, "{frame}");
         });
     }
 
@@ -2392,13 +1821,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn list_tools_omits_schema_tools_denied_by_saved_policy() {
+    fn list_tools_omits_tools_denied_by_saved_policy() {
         let dir = std::env::temp_dir().join(format!("dbdelve-shim-policy-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("profiles.toml");
         std::fs::write(
             &path,
-            "[settings.agent_policy]\nlist_tables = \"deny\"\nexplain_query = \"deny\"\ndescribe_table = \"ask\"\n",
+            "[settings.agent_policy]\nopen_tabs = \"deny\"\nread_query_tab = \"ask\"\n",
         )
         .expect("profiles file writes");
 
@@ -2413,203 +1842,13 @@ mod tests {
                 .iter()
                 .map(|tool| tool["name"].as_str().expect("tool name"))
                 .collect();
-            assert!(!names.contains(&"list_tables"), "{names:?}");
-            assert!(!names.contains(&"explain_query"), "{names:?}");
-            assert!(names.contains(&"describe_table"), "{names:?}");
+            assert!(!names.contains(&"open_table"), "{names:?}");
+            assert!(!names.contains(&"open_query_tab"), "{names:?}");
+            assert!(names.contains(&"read_query_tab"), "{names:?}");
             assert!(names.contains(&"execute_sql"), "{names:?}");
             assert_eq!(names.len(), Tool::ALL.len() - 2);
         });
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn skills_extension_capabilities_discovery_and_resource_reads() {
-        testing::block_on(async {
-            let shim = Shim::new(Err("no socket".to_string()));
-            let mut client = testing::Client::serve(shim);
-            let init = client.initialize().await;
-
-            // Capabilities advertise both `resources` and `io.modelcontextprotocol/skills`.
-            let caps = &init["result"]["capabilities"];
-            assert!(caps["resources"].is_object(), "{caps}");
-            assert!(
-                caps["extensions"][skills::EXTENSION_ID].is_object(),
-                "{caps}"
-            );
-
-            // `skills/list` returns all bundled skills with manifests.
-            let listed = client.request("skills/list", json!({})).await;
-            let skills_arr = listed["result"]["skills"]
-                .as_array()
-                .expect("skills/list returns skills array");
-            assert_eq!(skills_arr.len(), 3, "{listed}");
-
-            for skill in skills_arr {
-                let uri = skill["uri"].as_str().expect("skill uri");
-                let name = skill["frontmatter"]["name"].as_str().expect("skill name");
-                assert_eq!(uri, format!("skill://{name}/SKILL.md"));
-
-                // `skills/get` returns the same skill metadata.
-                let fetched = client.request("skills/get", json!({ "uri": uri })).await;
-                assert_eq!(&fetched["result"]["skill"], skill, "{fetched}");
-
-                // Every manifest entry is readable via `resources/read` with matching size.
-                let manifest = skill["resources"].as_array().expect("resources array");
-                assert!(!manifest.is_empty());
-                for entry in manifest {
-                    let res_uri = entry["uri"].as_str().expect("resource uri");
-                    let res_size = entry["size"].as_u64().expect("resource size") as usize;
-                    let read = client
-                        .request("resources/read", json!({ "uri": res_uri }))
-                        .await;
-                    let contents = read["result"]["contents"]
-                        .as_array()
-                        .expect("contents array");
-                    assert_eq!(contents.len(), 1, "{read}");
-                    assert_eq!(contents[0]["uri"].as_str(), Some(res_uri));
-                    assert_eq!(contents[0]["mimeType"].as_str(), Some("text/markdown"));
-                    let text = contents[0]["text"].as_str().expect("markdown text");
-                    assert_eq!(text.len(), res_size);
-                }
-            }
-
-            // `resources/list` enumerates all skill files.
-            let res_list = client.request("resources/list", json!({})).await;
-            let resources = res_list["result"]["resources"]
-                .as_array()
-                .expect("resources array");
-            assert_eq!(resources.len(), 5, "{res_list}");
-
-            // Unknown / traversal URIs are rejected on both `resources/read` and `skills/get`.
-            let bad_read = client
-                .request(
-                    "resources/read",
-                    json!({ "uri": "skill://dbdelve-explore/../secret.md" }),
-                )
-                .await;
-            assert!(bad_read["error"].is_object(), "{bad_read}");
-
-            let bad_get = client
-                .request("skills/get", json!({ "uri": "skill://nope/SKILL.md" }))
-                .await;
-            assert!(bad_get["error"].is_object(), "{bad_get}");
-
-            // `resources/directory/read` is not advertised (`directoryRead` omitted),
-            // so calling it returns METHOD_NOT_FOUND (-32601).
-            let dir_read = client
-                .request(
-                    "resources/directory/read",
-                    json!({ "uri": "skill://dbdelve-explore" }),
-                )
-                .await;
-            assert_eq!(
-                dir_read["error"]["code"].as_i64(),
-                Some(-32601),
-                "{dir_read}"
-            );
-        });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workspace_tool_arguments_are_strictly_validated_at_the_shim() {
-        let req = |name: &str, arguments: serde_json::Value| -> CallToolRequestParams {
-            serde_json::from_value(json!({ "name": name, "arguments": arguments }))
-                .expect("CallToolRequestParams decodes")
-        };
-
-        assert!(resolve(&req("get_workspace_state", json!({}))).is_ok());
-        assert!(resolve(&req("get_workspace_state", json!({ "extra": 1 }))).is_err());
-
-        let (tool, conn, args) = resolve(&req(
-            "open_query_tab",
-            json!({ "connection": "Orders", "sql": "SELECT 1", "database": "analytics", "schema": "public" }),
-        ))
-        .expect("valid open_query_tab");
-        assert_eq!(tool, Tool::OpenQueryTab);
-        assert_eq!(conn.as_deref(), Some("Orders"));
-        assert_eq!(args.sql.as_deref(), Some("SELECT 1"));
-        assert_eq!(args.database.as_deref(), Some("analytics"));
-        assert_eq!(args.schema.as_deref(), Some("public"));
-        assert!(
-            resolve(&req(
-                "open_query_tab",
-                json!({ "connection": "Orders", "sql": 123 })
-            ))
-            .is_err()
-        );
-        assert!(
-            resolve(&req(
-                "open_query_tab",
-                json!({ "connection": "Orders", "run": true })
-            ))
-            .is_err()
-        );
-
-        let (tool, conn, args) = resolve(&req(
-            "open_table",
-            json!({ "connection": "Orders", "schema": "main", "table": "items", "structure": true }),
-        ))
-        .expect("valid open_table");
-        assert_eq!(tool, Tool::OpenTable);
-        assert_eq!(conn.as_deref(), Some("Orders"));
-        assert_eq!(args.schema.as_deref(), Some("main"));
-        assert_eq!(args.table.as_deref(), Some("items"));
-        assert_eq!(args.structure, Some(true));
-        assert!(resolve(&req(
-            "open_table",
-            json!({ "connection": "Orders", "schema": "main", "table": "items", "structure": "yes" }),
-        ))
-        .is_err());
-
-        let (tool, _, args) = resolve(&req(
-            "open_diagram",
-            json!({ "connection": "Orders", "schema": "main", "table": "items" }),
-        ))
-        .expect("valid open_diagram");
-        assert_eq!(tool, Tool::OpenDiagram);
-        assert_eq!(args.table.as_deref(), Some("items"));
-
-        for name in ["read_query_tab", "activate_tab", "close_tab"] {
-            assert!(
-                resolve(&req(
-                    name,
-                    json!({ "connection": "Orders", "tab_id": "query:0" })
-                ))
-                .is_ok()
-            );
-            assert!(resolve(&req(name, json!({ "connection": "Orders" }))).is_err());
-        }
-
-        assert!(
-            resolve(&req(
-                "switch_database",
-                json!({ "connection": "Orders", "database": "staging" }),
-            ))
-            .is_ok()
-        );
-        assert!(
-            resolve(&req(
-                "move_connection_to_project",
-                json!({ "connection": "Orders" }),
-            ))
-            .is_ok()
-        );
-        assert!(
-            resolve(&req(
-                "move_connection_to_project",
-                json!({ "connection": "Orders", "project": "Work" }),
-            ))
-            .is_ok()
-        );
-        assert!(
-            resolve(&req(
-                "move_connection_to_project",
-                json!({ "connection": "Orders", "project": 7 }),
-            ))
-            .is_err()
-        );
     }
 }
 

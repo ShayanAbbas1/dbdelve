@@ -6,11 +6,11 @@ use std::io::{self, BufRead, Read};
 
 use serde::{Deserialize, Serialize};
 
-use super::tools::Tool;
+use super::{CallArgs, tools::Tool};
 
 /// The version the first frame must carry. A frame from another one is
 /// refused rather than read as if it meant what this build's frames mean.
-pub(super) const PROTOCOL_VERSION: u32 = 4;
+pub(super) const PROTOCOL_VERSION: u32 = 5;
 
 // ponytail: a first frame is a tool name, a profile name and now an agent's
 // statement, so 64 KiB is beyond any statement worth reading back as rows; the
@@ -38,26 +38,8 @@ pub(super) enum Hello {
         tool: Tool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sql: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        schema: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        table: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        analyze: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        query: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        routine: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        database: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tab_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        structure: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        project: Option<String>,
+        #[serde(default)]
+        args: CallArgs,
     },
     /// An agent is attached. Asks nothing, and ends when the connection does.
     Presence { v: u32 },
@@ -124,16 +106,10 @@ mod tests {
             v: PROTOCOL_VERSION,
             tool: Tool::ExecuteSql,
             connection: Some("Orders".to_string()),
-            sql: Some("SELECT 1".to_string()),
-            schema: None,
-            table: None,
-            analyze: None,
-            query: None,
-            routine: None,
-            database: None,
-            tab_id: None,
-            structure: None,
-            project: None,
+            args: CallArgs {
+                sql: Some("SELECT 1".to_string()),
+                ..CallArgs::default()
+            },
         };
         let line = encode(&hello);
         assert!(line.ends_with('\n'));
@@ -188,8 +164,9 @@ mod tests {
             call(r#""tool":"list_connections","extra":1"#),
             r#"{"v":1,"kind":"call","tool":"list_connections"}"#.to_string(),
             r#"{"v":2,"kind":"call","tool":"list_connections"}"#.to_string(),
-            r#"{"v":3,"kind":"call","tool":"list_connections"}"#.to_string(),
-            r#"{"v":5,"kind":"call","tool":"list_connections"}"#.to_string(),
+            r#"{"v":4,"kind":"call","tool":"list_connections"}"#.to_string(),
+            r#"{"v":6,"kind":"call","tool":"list_connections"}"#.to_string(),
+            call(r#""tool":"execute_sql","args":{"sql":"SELECT 1","limit":1}"#),
             frame(r#""kind":"shout","tool":"list_connections""#),
             call(r#""tool":"drop_everything""#),
             String::new(),
@@ -200,25 +177,19 @@ mod tests {
         assert!(decode_hello(&call(r#""tool":"list_connections""#)).is_ok());
         assert!(decode_hello(&frame(r#""kind":"presence""#)).is_ok());
         assert!(decode_hello(r#"{"v":3,"kind":"presence"}"#).is_err());
-        assert!(decode_hello(r#"{"v":5,"kind":"presence"}"#).is_err());
+        assert!(decode_hello(r#"{"v":6,"kind":"presence"}"#).is_err());
         assert_eq!(
             decode_hello(&call(
-                r#""tool":"execute_sql","connection":"Orders","sql":"SELECT 1""#
+                r#""tool":"execute_sql","connection":"Orders","args":{"sql":"SELECT 1"}"#
             )),
             Ok(Hello::Call {
                 v: PROTOCOL_VERSION,
                 tool: Tool::ExecuteSql,
                 connection: Some("Orders".to_string()),
-                sql: Some("SELECT 1".to_string()),
-                schema: None,
-                table: None,
-                analyze: None,
-                query: None,
-                routine: None,
-                database: None,
-                tab_id: None,
-                structure: None,
-                project: None,
+                args: CallArgs {
+                    sql: Some("SELECT 1".to_string()),
+                    ..CallArgs::default()
+                },
             })
         );
 

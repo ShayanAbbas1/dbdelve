@@ -63,6 +63,9 @@ pub(crate) fn agent_write_config(config: &ConnectionConfig) -> ConnectionConfig 
 /// [`Workspace::finish_write`].
 pub(crate) struct Writing {
     pub(crate) id: CallId,
+    /// The profile it was approved on, whose catalog is read again once the
+    /// write lands.
+    profile_id: String,
     profile_name: String,
     engine: Engine,
     /// Kept after a hangup: the answer is still sent and nobody reads it.
@@ -296,6 +299,7 @@ impl Workspace {
         let session = self.agent.session;
         let work = cx.spawn({
             let sql = sql.clone();
+            let profile_id = profile_id.clone();
             async move |workspace, cx| {
                 let wrote = run(cx.background_executor(), config, profile_id, sql, engine).await;
                 // The window may have closed meanwhile, and then nobody is
@@ -307,6 +311,7 @@ impl Workspace {
         });
         self.agent.writes.push(Writing {
             id,
+            profile_id,
             profile_name,
             engine,
             reply,
@@ -372,6 +377,18 @@ impl Workspace {
         // still sent, because a dropped sender would close the socket with no
         // answer for a caller that is still there.
         let _ = write.reply.send(Reply { status, text });
+        // A write the user did not type is one they may not know changed the
+        // catalog, so its tables are read again, as Refresh would. Only on a
+        // connection that is open: a write never makes the window connect.
+        if status == Status::Executed
+            && let Some(index) = self
+                .profiles
+                .iter()
+                .position(|profile| profile.id == write.profile_id)
+            && self.profiles[index].connection().is_some()
+        {
+            self.refresh_schema_of(index, cx);
+        }
         self.agent.record(
             id,
             Tool::ExecuteSql,

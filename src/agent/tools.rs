@@ -1,6 +1,14 @@
-//! The agent's tool list. Static: it never varies with what is visible or what
+//! The agent's tool list. The set never varies with what is visible or what
 //! state the app is in, because a list that changed under the agent would be a
-//! tool the agent had approved turning into another. Only results vary.
+//! tool the agent had approved turning into another; the one exception is a
+//! tool the owner set to Deny, which is left out of the list
+//! (`AgentPolicy::tool_listed`). Only results vary.
+//!
+//! Each tool answers one question an agent asks while working on a database,
+//! and a question is never split across two tools the agent would always call
+//! together: `describe_table` carries incoming references and, on request, the
+//! DDL; `list_tables` carries the schema's routines; `list_connections` carries
+//! what the window shows of each connection.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -10,127 +18,83 @@ use serde_json::{Map, Value, json};
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Tool {
     ListConnections,
-    /// Finds schemas, relations and routines by name across a connection's
-    /// whole catalog.
-    SearchSchema,
-    /// Lists a connection's databases on the server and marks the current one.
     ListDatabases,
-    /// Lists a connection's schemas from its catalog.
     ListSchemas,
-    /// Lists one schema's relations from the connection's catalog.
     ListTables,
-    /// Describes one relation the catalog holds: columns, keys and indexes.
+    SearchSchema,
     DescribeTable,
-    /// Returns the CREATE statement (DDL) for one table or view.
-    ShowDdl,
-    /// Lists one schema's foreign keys, every relation's at once.
-    ListRelationships,
-    /// Lists incoming foreign keys pointing at one table across schemas.
-    ListReferences,
-    /// Lists one schema's functions and procedures by signature.
-    ListRoutines,
-    /// Gives the definition of every routine of one name in one schema.
     DescribeRoutine,
-    /// Runs one statement: a read at once, anything else once the user has
-    /// approved it in the window.
     ExecuteSql,
-    /// Asks the database for the plan of one statement, without running it
-    /// unless asked to measure it.
     ExplainQuery,
-    /// Inspects the workspace's active visible connection, open tabs summary
-    /// and projects containing visible connections.
-    GetWorkspaceState,
-    /// Lists the open tabs of one visible connection (metadata only).
     ListTabs,
-    /// Reads the SQL text and status of one query tab of a visible connection.
     ReadQueryTab,
-    /// Switches the front connection in the DBDelve window to a visible one.
-    SwitchConnection,
-    /// Opens a new untitled query tab on a visible connection, optionally
-    /// prefilled with SQL and/or bound to a database and schema.
     OpenQueryTab,
-    /// Opens a table or view tab (data preview or structure) on a visible
-    /// connection.
     OpenTable,
-    /// Opens a schema's ER diagram tab on a visible connection.
-    OpenDiagram,
-    /// Brings an open tab of a visible connection to the front.
-    ActivateTab,
-    /// Closes a clean tab of a visible connection; refuses unsaved or busy tabs.
-    CloseTab,
-    /// Switches a visible connection's active database (and withdraws agent
-    /// visibility until the user re-enables it).
-    SwitchDatabase,
-    /// Refreshes the schema catalog (or reconnects) a visible connection.
-    RefreshConnection,
-    /// Moves a visible connection into a named project (creating it if needed)
-    /// or removes it from its project.
-    MoveConnectionToProject,
-    /// Disconnects a visible connection cleanly; refuses if edits, import or
-    /// export are active.
-    DisconnectConnection,
+}
+
+/// Which view `open_table` opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TableView {
+    #[default]
+    Data,
+    Structure,
+    Diagram,
+}
+
+impl TableView {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Data => "data",
+            Self::Structure => "structure",
+            Self::Diagram => "diagram",
+        }
+    }
+}
+
+/// The type of one argument, as its JSON Schema says it.
+#[derive(Clone, Copy)]
+enum Kind {
+    String,
+    Boolean,
+    View,
 }
 
 impl Tool {
-    /// Every tool, in the order the agent is shown them.
-    pub(crate) const ALL: [Tool; 26] = [
+    /// Every tool, in the order the agent is shown them: the order it would
+    /// reach for them in.
+    pub(crate) const ALL: [Tool; 13] = [
         Tool::ListConnections,
-        Tool::SearchSchema,
         Tool::ListDatabases,
         Tool::ListSchemas,
         Tool::ListTables,
+        Tool::SearchSchema,
         Tool::DescribeTable,
-        Tool::ShowDdl,
-        Tool::ListRelationships,
-        Tool::ListReferences,
-        Tool::ListRoutines,
         Tool::DescribeRoutine,
         Tool::ExecuteSql,
         Tool::ExplainQuery,
-        Tool::GetWorkspaceState,
         Tool::ListTabs,
         Tool::ReadQueryTab,
-        Tool::SwitchConnection,
         Tool::OpenQueryTab,
         Tool::OpenTable,
-        Tool::OpenDiagram,
-        Tool::ActivateTab,
-        Tool::CloseTab,
-        Tool::SwitchDatabase,
-        Tool::RefreshConnection,
-        Tool::MoveConnectionToProject,
-        Tool::DisconnectConnection,
     ];
 
     /// The name the agent calls it by: the spelling serde writes for it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Tool::ListConnections => "list_connections",
-            Tool::SearchSchema => "search_schema",
             Tool::ListDatabases => "list_databases",
             Tool::ListSchemas => "list_schemas",
             Tool::ListTables => "list_tables",
+            Tool::SearchSchema => "search_schema",
             Tool::DescribeTable => "describe_table",
-            Tool::ShowDdl => "show_ddl",
-            Tool::ListRelationships => "list_relationships",
-            Tool::ListReferences => "list_references",
-            Tool::ListRoutines => "list_routines",
             Tool::DescribeRoutine => "describe_routine",
             Tool::ExecuteSql => "execute_sql",
             Tool::ExplainQuery => "explain_query",
-            Tool::GetWorkspaceState => "get_workspace_state",
             Tool::ListTabs => "list_tabs",
             Tool::ReadQueryTab => "read_query_tab",
-            Tool::SwitchConnection => "switch_connection",
             Tool::OpenQueryTab => "open_query_tab",
             Tool::OpenTable => "open_table",
-            Tool::OpenDiagram => "open_diagram",
-            Tool::ActivateTab => "activate_tab",
-            Tool::CloseTab => "close_tab",
-            Tool::SwitchDatabase => "switch_database",
-            Tool::RefreshConnection => "refresh_connection",
-            Tool::MoveConnectionToProject => "move_connection_to_project",
-            Tool::DisconnectConnection => "disconnect_connection",
         }
     }
 
@@ -138,208 +102,298 @@ impl Tool {
         Tool::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
+    /// The short name a client shows a person.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Tool::ListConnections => "List connections",
+            Tool::ListDatabases => "List databases",
+            Tool::ListSchemas => "List schemas",
+            Tool::ListTables => "List tables and routines",
+            Tool::SearchSchema => "Search schema",
+            Tool::DescribeTable => "Describe table",
+            Tool::DescribeRoutine => "Describe routine",
+            Tool::ExecuteSql => "Run SQL",
+            Tool::ExplainQuery => "Explain query",
+            Tool::ListTabs => "List open tabs",
+            Tool::ReadQueryTab => "Read query tab",
+            Tool::OpenQueryTab => "Open query tab",
+            Tool::OpenTable => "Open table",
+        }
+    }
+
+    /// Whether the tool changes nothing: not the database, not the window.
+    pub(crate) fn read_only(self) -> bool {
+        !matches!(
+            self,
+            Tool::ExecuteSql | Tool::OpenQueryTab | Tool::OpenTable
+        )
+    }
+
+    /// Whether the tool reads a query buffer or puts something in the window,
+    /// rather than reading the database.
+    pub(crate) fn is_workspace(self) -> bool {
+        matches!(
+            self,
+            Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenQueryTab | Tool::OpenTable
+        )
+    }
+
     pub(crate) fn description(self) -> &'static str {
         match self {
             Tool::ListConnections => {
-                "Lists the DBDelve connections the user has made visible to agents, by name and engine."
-            }
-            Tool::SearchSchema => {
-                "Finds schemas, tables, views, functions and procedures of a named connection whose names match `query`, best match first. The match is fuzzy: the query's characters in order, not necessarily together. Column names are not searched; describe_table gives a relation's columns."
+                "Lists the DBDelve connections the user has shared with agents. Each has its name (the `connection` every other tool takes), engine, access mode (read-only connections refuse every write), state, current database and schema, project, whether it is the one in front, and how many tabs it has open. Call this first."
             }
             Tool::ListDatabases => {
-                "Lists the databases on the server of a named connection and marks which database the connection is currently on."
+                "Lists the databases on a connection's server and marks the one the connection is on. Every other tool works in that current database."
             }
-            Tool::ListSchemas => "Lists the schemas of a named connection, in name order.",
+            Tool::ListSchemas => "Lists a connection's schemas, in name order.",
             Tool::ListTables => {
-                "Lists the tables and views of one schema of a named connection, with each one's kind, its parent when it is a partition, its estimated row count and its size on disk in bytes, either null where the database keeps none."
+                "Lists one schema's tables and views, with each one's kind, the table it is a partition of, its estimated row count and its size in bytes (null where the database keeps none), followed by the schema's functions and procedures with their arguments, result type and language, one row per overload."
+            }
+            Tool::SearchSchema => {
+                "Finds schemas, tables, views, functions and procedures whose names match `query`, best match first, across the whole connection. The match is fuzzy: the query's characters in order, not necessarily together. Column names are not searched; describe_table gives a table's columns."
             }
             Tool::DescribeTable => {
-                "Describes one table or view of a named connection: its columns with type, nullability and default, its primary key, its foreign keys and its indexes."
-            }
-            Tool::ShowDdl => {
-                "Returns the CREATE statement (DDL) for one table or view of a named connection, including view SQL definitions, constraints and table options."
-            }
-            Tool::ListRelationships => {
-                "Lists the foreign keys of one schema of a named connection: for each, the table and columns that hold it and the schema, table and columns it references, columns paired by position."
-            }
-            Tool::ListReferences => {
-                "Lists the single-column foreign keys across schemas that point at one table of a named connection: source schema, source table, source column and referenced column."
-            }
-            Tool::ListRoutines => {
-                "Lists the functions and procedures of one schema of a named connection, with each one's kind, arguments, result type and language. Overloads are listed one per row."
+                "Describes one table or view: its columns with type, nullability and default, its primary key, its foreign keys, its indexes, and the foreign keys in other tables that point at it. With `ddl` true it also returns the CREATE statement, which carries what the sections do not, such as CHECK constraints, a view's query and table options."
             }
             Tool::DescribeRoutine => {
-                "Gives the definition of a function or procedure of a named connection, by schema and name: every overload of that name, each with its arguments, result type, language and body."
+                "Gives the definition of a function or procedure: every overload of that name in the schema, each with its arguments, result type, language and whole body."
             }
             Tool::ExecuteSql => {
-                "Runs one statement on a named connection exactly as written; one statement per call. A read answers at once with the first rows, header first. A statement that changes data, reads a file or URL, or calls a function DBDelve does not list waits until the user approves or denies it in the DBDelve window, and the call returns when they answer. The status is one of executed, rejected, expired, refused_by_gate, refused_by_policy, failed or app_not_running; app_not_running means DBDelve is closed or its agent access is off, and the user has to open it or turn access back on before a retry can succeed. DELETE, DROP, TRUNCATE, most ALTER and more than one statement per call are refused."
+                "Runs one statement exactly as written; DBDelve never adds a LIMIT, so write your own. A read answers at once with at most 100 rows, header first; the first line says whether rows or long cells were left out. A statement that changes data, reads a file or URL, or calls a function DBDelve does not know waits until the user approves or denies it in the DBDelve window, and the call returns when they answer. DELETE, DROP, TRUNCATE, ALTER other than ADD COLUMN, session and transaction statements, and more than one statement per call are always refused: put such a statement in open_query_tab for the user to run instead."
             }
             Tool::ExplainQuery => {
-                "Returns the plan the database would use for one statement of a named connection, findings first and then the plan tree. With `analyze` true it runs the statement to measure it, which only a read may do; without it nothing is run. A statement that needs the user's approval is not run by this tool."
-            }
-            Tool::GetWorkspaceState => {
-                "Returns the current DBDelve workspace state scoped to agent-visible connections: the active connection (null if none or hidden), each visible connection's engine, access mode, connection state, database, project and tab count, and the projects holding visible connections."
+                "Returns the plan the database would use for one statement, findings first and then the plan tree. Pass the statement itself, not wrapped in EXPLAIN. With `analyze` true it runs the statement to measure it, which only a read may do; without it nothing is run."
             }
             Tool::ListTabs => {
-                "Lists the open tabs (query, table/view, structure, diagram, routine, users) of a named visible connection with each tab's `tab_id`, kind, title, active state, dirty flag and binding. Does not return query buffer text; use `read_query_tab` for that."
+                "Lists the tabs open in the DBDelve window on one connection: each tab's `tab_id`, kind, title, whether it is in front, whether it has unsaved changes, its database and schema, and a query tab's state and row count. No query text; read_query_tab gives that."
             }
             Tool::ReadQueryTab => {
-                "Reads the SQL text and status of one open query tab (`tab_id` from `list_tabs`) on a named visible connection. Waits for user approval by default."
-            }
-            Tool::SwitchConnection => {
-                "Brings a named visible connection to the front in the DBDelve window and connects it if idle. Waits for user approval by default."
+                "Reads the SQL text and state of one open query tab, to see what the user is working on. Waits for the user's approval unless they allowed it."
             }
             Tool::OpenQueryTab => {
-                "Opens a brand-new untitled query tab on a named visible connection (optionally prefilled with `sql` and/or bound to `database` and `schema`) and brings it to the front. Never modifies an existing user buffer and never runs the SQL. Waits for user approval by default."
+                "Opens a new query tab in the DBDelve window, optionally holding `sql` and bound to a database and schema, and brings it to the front. The SQL is not run: the user reads it and runs it. Use it to hand the user a statement execute_sql refuses, or a script. Never changes an open tab. Waits for the user's approval unless they allowed it."
             }
             Tool::OpenTable => {
-                "Opens a table or view tab (`schema`, `table`, optional `database`, optional `structure` boolean for Structure view instead of Data preview) on a named visible connection and brings it to the front. Waits for user approval by default."
-            }
-            Tool::OpenDiagram => {
-                "Opens the ER diagram tab for `schema` (optional `database`, optional `table` to centre on) on a named visible connection and brings it to the front. Waits for user approval by default."
-            }
-            Tool::ActivateTab => {
-                "Activates an already-open tab (`tab_id` from `list_tabs`) on a named visible connection and brings that connection to the front. Waits for user approval by default."
-            }
-            Tool::CloseTab => {
-                "Closes a clean open tab (`tab_id` from `list_tabs`) on a named visible connection. Refuses if the tab has unapplied edits, unsaved file changes, or a running statement. Waits for user approval by default."
-            }
-            Tool::SwitchDatabase => {
-                "Switches a named visible connection's active database to `database`. Refuses if a transaction, unapplied edits, import or export are active. Always waits for user approval and hides the connection from agents until the user re-enables it."
-            }
-            Tool::RefreshConnection => {
-                "Refreshes the schema catalog of a named visible connection in the DBDelve UI, or reconnects it if idle or failed. Waits for user approval by default."
-            }
-            Tool::MoveConnectionToProject => {
-                "Moves a named visible connection into `project` (creating the project if needed), or out of its project when `project` is omitted or empty. Waits for user approval by default."
-            }
-            Tool::DisconnectConnection => {
-                "Disconnects a named visible connection in the DBDelve UI. Refuses if unapplied edits, an import or an export are active. Waits for user approval by default."
+                "Shows a table to the user in the DBDelve window: its rows (`view` data, the default), its structure, or its schema's ER diagram centred on it (`view` diagram, where `table` may be left out for the whole schema). Waits for the user's approval unless they allowed it."
             }
         }
     }
 
-    /// The JSON Schema of the arguments the tool takes. None takes more
-    /// than it names, so an argument it does not know is refused up front
-    /// rather than ignored.
+    /// The tool's arguments: each name, whether it is required, its type and
+    /// what it means to this tool. `connection` comes first wherever a tool
+    /// takes it.
+    fn arguments(self) -> &'static [(&'static str, bool, Kind, &'static str)] {
+        const CONNECTION: (&str, bool, Kind, &str) = (
+            "connection",
+            true,
+            Kind::String,
+            "The connection's name, exactly as list_connections gives it.",
+        );
+        const SCHEMA: (&str, bool, Kind, &str) = (
+            "schema",
+            true,
+            Kind::String,
+            "The schema's name, exactly as list_schemas gives it. On MySQL and MariaDB a schema is a database.",
+        );
+        const TABLE: (&str, bool, Kind, &str) = (
+            "table",
+            true,
+            Kind::String,
+            "The table or view's name without its schema, exactly as list_tables gives it.",
+        );
+        match self {
+            Tool::ListConnections => &[],
+            Tool::ListDatabases | Tool::ListSchemas | Tool::ListTabs => &[CONNECTION],
+            Tool::ListTables => &[CONNECTION, SCHEMA],
+            Tool::SearchSchema => &[
+                CONNECTION,
+                (
+                    "query",
+                    true,
+                    Kind::String,
+                    "Part of the name to look for, or a `schema.name` pair.",
+                ),
+            ],
+            Tool::DescribeTable => &[
+                CONNECTION,
+                SCHEMA,
+                TABLE,
+                (
+                    "ddl",
+                    false,
+                    Kind::Boolean,
+                    "Also return the CREATE statement. Default false.",
+                ),
+            ],
+            Tool::DescribeRoutine => &[
+                CONNECTION,
+                SCHEMA,
+                (
+                    "routine",
+                    true,
+                    Kind::String,
+                    "The function or procedure's name, without arguments.",
+                ),
+            ],
+            Tool::ExecuteSql => &[
+                CONNECTION,
+                (
+                    "sql",
+                    true,
+                    Kind::String,
+                    "Exactly one statement, run as written.",
+                ),
+            ],
+            Tool::ExplainQuery => &[
+                CONNECTION,
+                (
+                    "sql",
+                    true,
+                    Kind::String,
+                    "The statement to plan, without EXPLAIN.",
+                ),
+                (
+                    "analyze",
+                    false,
+                    Kind::Boolean,
+                    "Run the statement to measure the plan; reads only. Default false.",
+                ),
+            ],
+            Tool::ReadQueryTab => &[
+                CONNECTION,
+                (
+                    "tab_id",
+                    true,
+                    Kind::String,
+                    "A query tab's `tab_id` from list_tabs.",
+                ),
+            ],
+            Tool::OpenQueryTab => &[
+                CONNECTION,
+                (
+                    "sql",
+                    false,
+                    Kind::String,
+                    "The text to put in the new tab. It is not run.",
+                ),
+                (
+                    "database",
+                    false,
+                    Kind::String,
+                    "The database to bind the tab to. Default: the connection's current one.",
+                ),
+                (
+                    "schema",
+                    false,
+                    Kind::String,
+                    "The schema to bind the tab to.",
+                ),
+            ],
+            Tool::OpenTable => &[
+                CONNECTION,
+                SCHEMA,
+                (
+                    "table",
+                    false,
+                    Kind::String,
+                    "The table or view's name without its schema. Required unless `view` is diagram.",
+                ),
+                (
+                    "view",
+                    false,
+                    Kind::View,
+                    "What to show: data (the default), structure, or diagram.",
+                ),
+                (
+                    "database",
+                    false,
+                    Kind::String,
+                    "The database the table is in. Default: the connection's current one.",
+                ),
+            ],
+        }
+    }
+
+    /// Whether the tool takes `name`, and as what type.
+    fn takes(self, name: &str) -> Option<Kind> {
+        self.arguments()
+            .iter()
+            .find(|(argument, ..)| *argument == name)
+            .map(|(_, _, kind, _)| *kind)
+    }
+
+    /// The JSON Schema of the arguments the tool takes. None takes more than
+    /// it names, so an argument it does not know is refused up front rather
+    /// than ignored.
     pub(crate) fn input_schema(self) -> Map<String, Value> {
+        let mut properties = Map::new();
+        let mut required = Vec::new();
+        for (name, needed, kind, description) in self.arguments() {
+            let property = match kind {
+                Kind::String => json!({ "type": "string", "description": description }),
+                Kind::Boolean => json!({ "type": "boolean", "description": description }),
+                Kind::View => json!({
+                    "type": "string",
+                    "enum": ["data", "structure", "diagram"],
+                    "description": description,
+                }),
+            };
+            properties.insert((*name).to_string(), property);
+            if *needed {
+                required.push(*name);
+            }
+        }
         let mut schema = Map::new();
         schema.insert("type".to_string(), json!("object"));
-        let properties = match self {
-            Tool::ListConnections | Tool::GetWorkspaceState => json!({}),
-            Tool::SearchSchema => {
-                schema.insert("required".to_string(), json!(["connection", "query"]));
-                json!({ "connection": { "type": "string" }, "query": { "type": "string" } })
-            }
-            Tool::ListDatabases
-            | Tool::ListSchemas
-            | Tool::ListTabs
-            | Tool::SwitchConnection
-            | Tool::RefreshConnection
-            | Tool::DisconnectConnection => {
-                schema.insert("required".to_string(), json!(["connection"]));
-                json!({ "connection": { "type": "string" } })
-            }
-            Tool::ListTables | Tool::ListRelationships | Tool::ListRoutines => {
-                schema.insert("required".to_string(), json!(["connection", "schema"]));
-                json!({ "connection": { "type": "string" }, "schema": { "type": "string" } })
-            }
-            Tool::DescribeTable | Tool::ShowDdl | Tool::ListReferences => {
-                schema.insert(
-                    "required".to_string(),
-                    json!(["connection", "schema", "table"]),
-                );
-                json!({
-                    "connection": { "type": "string" },
-                    "schema": { "type": "string" },
-                    "table": { "type": "string" },
-                })
-            }
-            Tool::DescribeRoutine => {
-                schema.insert(
-                    "required".to_string(),
-                    json!(["connection", "schema", "routine"]),
-                );
-                json!({
-                    "connection": { "type": "string" },
-                    "schema": { "type": "string" },
-                    "routine": { "type": "string" },
-                })
-            }
-            Tool::ExecuteSql => {
-                schema.insert("required".to_string(), json!(["connection", "sql"]));
-                json!({ "connection": { "type": "string" }, "sql": { "type": "string" } })
-            }
-            Tool::ExplainQuery => {
-                schema.insert("required".to_string(), json!(["connection", "sql"]));
-                json!({
-                    "connection": { "type": "string" },
-                    "sql": { "type": "string" },
-                    "analyze": { "type": "boolean" },
-                })
-            }
-            Tool::ReadQueryTab | Tool::ActivateTab | Tool::CloseTab => {
-                schema.insert("required".to_string(), json!(["connection", "tab_id"]));
-                json!({
-                    "connection": { "type": "string" },
-                    "tab_id": { "type": "string" },
-                })
-            }
-            Tool::OpenQueryTab => {
-                schema.insert("required".to_string(), json!(["connection"]));
-                json!({
-                    "connection": { "type": "string" },
-                    "sql": { "type": "string" },
-                    "database": { "type": "string" },
-                    "schema": { "type": "string" },
-                })
-            }
-            Tool::OpenTable => {
-                schema.insert(
-                    "required".to_string(),
-                    json!(["connection", "schema", "table"]),
-                );
-                json!({
-                    "connection": { "type": "string" },
-                    "schema": { "type": "string" },
-                    "table": { "type": "string" },
-                    "database": { "type": "string" },
-                    "structure": { "type": "boolean" },
-                })
-            }
-            Tool::OpenDiagram => {
-                schema.insert("required".to_string(), json!(["connection", "schema"]));
-                json!({
-                    "connection": { "type": "string" },
-                    "schema": { "type": "string" },
-                    "database": { "type": "string" },
-                    "table": { "type": "string" },
-                })
-            }
-            Tool::SwitchDatabase => {
-                schema.insert("required".to_string(), json!(["connection", "database"]));
-                json!({
-                    "connection": { "type": "string" },
-                    "database": { "type": "string" },
-                })
-            }
-            Tool::MoveConnectionToProject => {
-                schema.insert("required".to_string(), json!(["connection"]));
-                json!({
-                    "connection": { "type": "string" },
-                    "project": { "type": "string" },
-                })
-            }
-        };
-        schema.insert("properties".to_string(), properties);
+        schema.insert("properties".to_string(), Value::Object(properties));
+        if !required.is_empty() {
+            schema.insert("required".to_string(), json!(required));
+        }
         schema.insert("additionalProperties".to_string(), json!(false));
         schema
+    }
+
+    /// The arguments of a call, checked against [`Tool::input_schema`]: every
+    /// required one present, none it does not name, each of its type. The
+    /// error is a sentence for the agent.
+    pub(crate) fn check(self, arguments: &Map<String, Value>) -> Result<(), String> {
+        for (name, value) in arguments {
+            let Some(kind) = self.takes(name) else {
+                return Err(format!("`{}` takes no argument `{name}`.", self.name()));
+            };
+            let fits = match kind {
+                Kind::String => value.is_string(),
+                Kind::Boolean => value.is_boolean(),
+                Kind::View => value
+                    .as_str()
+                    .is_some_and(|view| matches!(view, "data" | "structure" | "diagram")),
+            };
+            if !fits {
+                let wanted = match kind {
+                    Kind::String => "a string",
+                    Kind::Boolean => "a boolean",
+                    Kind::View => "one of data, structure or diagram",
+                };
+                return Err(format!("`{}`'s `{name}` must be {wanted}.", self.name()));
+            }
+        }
+        for (name, needed, ..) in self.arguments() {
+            if *needed && !arguments.contains_key(*name) {
+                return Err(format!("`{}` needs `{name}`.", self.name()));
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().expect("an object").clone()
+    }
 
     #[test]
     fn a_tool_is_spelled_the_same_in_its_name_and_on_the_wire() {
@@ -348,109 +402,84 @@ mod tests {
             assert_eq!(Tool::from_name(tool.name()), Some(tool));
         }
         assert_eq!(Tool::from_name("List_Connections"), None);
+        assert_eq!(Tool::from_name("show_ddl"), None);
     }
 
     #[test]
-    fn execute_sql_says_a_change_waits_for_the_user() {
+    fn execute_sql_says_a_change_waits_for_the_user_and_what_to_do_instead() {
         let text = Tool::ExecuteSql.description();
-        for word in [
-            "approve",
-            "DBDelve window",
-            "executed",
-            "rejected",
-            "expired",
-            "refused_by_gate",
-            "app_not_running",
-        ] {
+        for word in ["approves", "DBDelve window", "open_query_tab", "LIMIT"] {
             assert!(text.contains(word), "{word}: {text}");
         }
-        assert!(!text.contains("is not run"), "{text}");
     }
 
     #[test]
-    fn no_tool_takes_an_argument_it_does_not_name() {
+    fn every_argument_is_described_and_none_is_taken_unnamed() {
         for tool in Tool::ALL {
             let schema = tool.input_schema();
             assert_eq!(schema["type"], "object");
             assert_eq!(schema["additionalProperties"], false);
+            for (name, property) in schema["properties"].as_object().unwrap() {
+                let described = property["description"].as_str().unwrap_or_default();
+                assert!(!described.is_empty(), "{}.{name}", tool.name());
+            }
+            if tool != Tool::ListConnections {
+                assert_eq!(schema["required"][0], "connection", "{}", tool.name());
+            }
         }
-        assert_eq!(Tool::ALL.len(), 26);
-        for tool in [
-            Tool::ListDatabases,
-            Tool::ListSchemas,
-            Tool::ListTabs,
-            Tool::SwitchConnection,
-            Tool::RefreshConnection,
-            Tool::DisconnectConnection,
+        assert_eq!(
+            Tool::DescribeTable.input_schema()["required"],
+            json!(["connection", "schema", "table"])
+        );
+        assert_eq!(
+            Tool::OpenTable.input_schema()["properties"]["view"]["enum"],
+            json!(["data", "structure", "diagram"])
+        );
+    }
+
+    #[test]
+    fn a_call_is_checked_against_the_schema_it_was_shown() {
+        let describe = Tool::DescribeTable;
+        assert!(
+            describe
+                .check(&object(
+                    json!({"connection": "c", "schema": "s", "table": "t"})
+                ))
+                .is_ok()
+        );
+        assert!(
+            describe
+                .check(&object(
+                    json!({"connection": "c", "schema": "s", "table": "t", "ddl": true})
+                ))
+                .is_ok()
+        );
+        for (arguments, says) in [
+            (json!({"connection": "c", "schema": "s"}), "needs `table`"),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "limit": 1}),
+                "no argument `limit`",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "ddl": "yes"}),
+                "must be a boolean",
+            ),
+            (
+                json!({"connection": 1, "schema": "s", "table": "t"}),
+                "must be a string",
+            ),
         ] {
-            assert_eq!(tool.input_schema()["required"], json!(["connection"]));
+            let error = describe.check(&object(arguments)).unwrap_err();
+            assert!(error.contains(says), "{error}");
         }
-        for tool in [Tool::DescribeTable, Tool::ShowDdl, Tool::ListReferences] {
-            let schema = tool.input_schema();
-            assert_eq!(schema["required"], json!(["connection", "schema", "table"]));
-            assert_eq!(schema["properties"]["table"], json!({"type": "string"}));
-        }
-        let schema = Tool::ListTables.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "schema"]));
-        assert_eq!(schema["properties"]["schema"], json!({"type": "string"}));
-        for tool in [Tool::ListRelationships, Tool::ListRoutines] {
-            assert_eq!(
-                tool.input_schema()["required"],
-                json!(["connection", "schema"])
-            );
-        }
-        let schema = Tool::SearchSchema.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "query"]));
-        let schema = Tool::DescribeRoutine.input_schema();
-        assert_eq!(
-            schema["required"],
-            json!(["connection", "schema", "routine"])
+        assert!(
+            Tool::OpenTable
+                .check(&object(
+                    json!({"connection": "c", "schema": "s", "view": "rows"})
+                ))
+                .unwrap_err()
+                .contains("one of data, structure or diagram")
         );
-        let schema = Tool::ExecuteSql.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "sql"]));
-        assert_eq!(
-            schema["properties"]["connection"],
-            json!({"type": "string"})
-        );
-        assert_eq!(schema["properties"]["sql"], json!({"type": "string"}));
-        // The statement is the only text an agent supplies to an approval.
-        let mut named: Vec<_> = schema["properties"]
-            .as_object()
-            .expect("the properties are an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        named.sort_unstable();
-        assert_eq!(named, ["connection", "sql"]);
-        let schema = Tool::ExplainQuery.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "sql"]));
-        assert_eq!(schema["properties"]["sql"], json!({"type": "string"}));
-        assert_eq!(schema["properties"]["analyze"], json!({"type": "boolean"}));
-        for tool in [Tool::ReadQueryTab, Tool::ActivateTab, Tool::CloseTab] {
-            let schema = tool.input_schema();
-            assert_eq!(schema["required"], json!(["connection", "tab_id"]));
-            assert_eq!(schema["properties"]["tab_id"], json!({"type": "string"}));
-        }
-        let schema = Tool::OpenQueryTab.input_schema();
-        assert_eq!(schema["required"], json!(["connection"]));
-        assert_eq!(schema["properties"]["sql"], json!({"type": "string"}));
-        assert_eq!(schema["properties"]["database"], json!({"type": "string"}));
-        assert_eq!(schema["properties"]["schema"], json!({"type": "string"}));
-        let schema = Tool::OpenTable.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "schema", "table"]));
-        assert_eq!(schema["properties"]["database"], json!({"type": "string"}));
-        assert_eq!(
-            schema["properties"]["structure"],
-            json!({"type": "boolean"})
-        );
-        let schema = Tool::OpenDiagram.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "schema"]));
-        assert_eq!(schema["properties"]["database"], json!({"type": "string"}));
-        assert_eq!(schema["properties"]["table"], json!({"type": "string"}));
-        let schema = Tool::SwitchDatabase.input_schema();
-        assert_eq!(schema["required"], json!(["connection", "database"]));
-        let schema = Tool::MoveConnectionToProject.input_schema();
-        assert_eq!(schema["required"], json!(["connection"]));
-        assert_eq!(schema["properties"]["project"], json!({"type": "string"}));
+        assert!(Tool::ListConnections.check(&Map::new()).is_ok());
     }
 }

@@ -2793,11 +2793,7 @@ impl Workspace {
                 .when(indented, |el| el.pl(px(layout::SPACE_MD)))
                 .child(
                     div()
-                        .font_family(if indented {
-                            fonts(cx).chrome.clone()
-                        } else {
-                            mono.clone()
-                        })
+                        .font_family(fonts(cx).chrome.clone())
                         .text_size(px(layout::chrome(layout::TEXT_XS)))
                         .text_color(if indented { t.text_muted } else { t.text })
                         .child(row.label()),
@@ -2824,7 +2820,7 @@ impl Workspace {
                 )
         };
 
-        let schema_rows: Vec<_> = PolicyRow::SCHEMA_TOOLS
+        let schema_rows: Vec<_> = [PolicyRow::Schema]
             .into_iter()
             .map(|row| policy_row_el(row, false, cx))
             .collect();
@@ -2832,7 +2828,7 @@ impl Workspace {
             .into_iter()
             .map(|row| policy_row_el(row, true, cx))
             .collect();
-        let workspace_rows: Vec<_> = PolicyRow::WORKSPACE_TOOLS
+        let workspace_rows: Vec<_> = [PolicyRow::ReadQueryTab, PolicyRow::OpenTabs]
             .into_iter()
             .map(|row| policy_row_el(row, false, cx))
             .collect();
@@ -3067,8 +3063,8 @@ impl Workspace {
                                                         )))
                                                         .text_color(t.text_faint)
                                                         .child(
-                                                            "Inspect and control tabs, views and visible \
-                                                             connections. Never overwrites existing SQL buffers.",
+                                                            "See your query tabs and open new tabs. \
+                                                             Never changes an open tab.",
                                                         ),
                                                 ),
                                         )
@@ -3508,17 +3504,9 @@ impl Workspace {
                     None => fixed()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text)
-                        .child(if tool == crate::agent::tools::Tool::GetWorkspaceState {
-                            "Workspace"
-                        } else {
-                            "Visible connections"
-                        }),
+                        .child("Visible connections"),
                 };
                 let extra_fact = match tool {
-                    crate::agent::tools::Tool::SwitchDatabase => Some(
-                        "Switching the database resets this connection's session and hides it \
-                         from agents until you re-enable it.",
-                    ),
                     crate::agent::tools::Tool::OpenQueryTab => Some(
                         "Opens a new untitled query tab without modifying existing buffers or \
                          running the SQL.",
@@ -3526,12 +3514,8 @@ impl Workspace {
                     crate::agent::tools::Tool::ReadQueryTab => {
                         Some("Reads the SQL text of the named open query tab.")
                     }
-                    crate::agent::tools::Tool::CloseTab => Some(
-                        "Closes the tab only if it has no running statement, unsaved file \
-                         changes or unapplied edits.",
-                    ),
-                    crate::agent::tools::Tool::DisconnectConnection => {
-                        Some("Closes this connection's active session in DBDelve.")
+                    crate::agent::tools::Tool::OpenTable => {
+                        Some("Opens a new tab and brings it to the front. Nothing is run.")
                     }
                     _ => None,
                 };

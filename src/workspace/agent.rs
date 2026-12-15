@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::agent_read::{self, AgentWork, Approved, Resolved, explain_statement};
-use super::agent_workspace::{self, PendingUiAction};
+use super::agent_workspace::PendingUiAction;
 use super::agent_write;
 use super::*;
 use crate::{
@@ -620,17 +620,11 @@ pub(crate) fn tool_approval_args(tool: Tool, args: &CallArgs) -> Vec<(&'static s
     if tool == Tool::ExplainQuery {
         rows.push(("analyze", args.analyze.unwrap_or(false).to_string()));
     }
-    if tool == Tool::OpenTable && args.structure.is_some() {
-        rows.push(("structure", args.structure.unwrap_or(false).to_string()));
+    if tool == Tool::DescribeTable && args.ddl == Some(true) {
+        rows.push(("ddl", "true".to_string()));
     }
-    if tool == Tool::MoveConnectionToProject {
-        let label = args
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or("(No project)");
-        rows.push(("project", label.to_string()));
+    if tool == Tool::OpenTable {
+        rows.push(("view", args.view.unwrap_or_default().name().to_string()));
     }
     rows
 }
@@ -654,10 +648,7 @@ fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
         Tool::DescribeTable => AgentWork::Structure {
             schema: args.schema.unwrap_or_default(),
             table: args.table.unwrap_or_default(),
-        },
-        Tool::ShowDdl => AgentWork::Ddl {
-            schema: args.schema.unwrap_or_default(),
-            table: args.table.unwrap_or_default(),
+            ddl: args.ddl.unwrap_or(false),
         },
         Tool::ListTables => AgentWork::Catalog {
             schema: Some(args.schema.unwrap_or_default()),
@@ -665,20 +656,9 @@ fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
         Tool::SearchSchema => AgentWork::Search {
             query: args.query.unwrap_or_default(),
         },
-        Tool::ListRelationships => AgentWork::Relationships {
+        Tool::DescribeRoutine => AgentWork::Routine {
             schema: args.schema.unwrap_or_default(),
-        },
-        Tool::ListReferences => AgentWork::References {
-            schema: args.schema.unwrap_or_default(),
-            table: args.table.unwrap_or_default(),
-        },
-        Tool::ListRoutines => AgentWork::Routines {
-            schema: args.schema.unwrap_or_default(),
-            routine: None,
-        },
-        Tool::DescribeRoutine => AgentWork::Routines {
-            schema: args.schema.unwrap_or_default(),
-            routine: Some(args.routine.unwrap_or_default()),
+            routine: args.routine.unwrap_or_default(),
         },
         _ => AgentWork::Catalog { schema: None },
     }
@@ -716,40 +696,6 @@ const DENIED: &str = "The statement was denied in DBDelve and was not run.";
 pub(crate) struct Bridge {
     _listener: crate::agent::Listener,
     _pump: gpui::Task<()>,
-}
-
-/// One entry of `list_connections`: a name and an engine, and nothing that
-/// says where the database is or how to get in.
-#[derive(serde::Serialize)]
-struct Listed<'a> {
-    name: &'a str,
-    engine: &'static str,
-}
-
-/// The `list_connections` answer: the JSON array of `visible`, held to the
-/// reply budget as every other answer is, since a name has no length limit.
-/// When they do not all fit it is an object instead, the connections that fit
-/// and how many were left out, so the agent is told rather than handed a list
-/// it would take for the whole.
-fn listed_text(visible: &[Listed]) -> String {
-    let encoded = |listed: &[Listed]| serde_json::to_string(listed).unwrap_or_default();
-    let whole = encoded(visible);
-    if whole.len() <= crate::agent::result::RESULT_BUDGET {
-        return whole;
-    }
-    let mut fit = visible.len();
-    loop {
-        let text = serde_json::json!({
-            "connections": visible[..fit],
-            "omitted": visible.len() - fit,
-            "note": "Not every connection fits in one answer: their names are too long.",
-        })
-        .to_string();
-        if text.len() <= crate::agent::result::RESULT_BUDGET || fit == 0 {
-            return text;
-        }
-        fit -= 1;
-    }
 }
 
 /// Why a profile name did not resolve for an agent. Two answers only, and
@@ -1433,14 +1379,8 @@ impl Workspace {
                     return;
                 }
                 if tool == Tool::ListConnections {
-                    let visible: Vec<Listed> = self
-                        .agent_reachable_profiles()
-                        .map(|profile| Listed {
-                            name: &profile.name,
-                            engine: profile.config.engine().as_str(),
-                        })
-                        .collect();
-                    let text = listed_text(&visible);
+                    self.adopt_saved_visibility(cx);
+                    let text = self.connections_json();
                     self.agent_answered(
                         id,
                         Tool::ListConnections,
@@ -1456,24 +1396,6 @@ impl Workspace {
                             decision: Some(Decision::Approved),
                             ..CallFacts::default()
                         },
-                    );
-                    self.finish_approval(was_in_front, cx);
-                    return;
-                }
-                if tool == Tool::GetWorkspaceState {
-                    self.adopt_saved_visibility(cx);
-                    self.run_workspace_tool(
-                        id,
-                        tool,
-                        None,
-                        None,
-                        None,
-                        approval.args,
-                        reply,
-                        arrived,
-                        Some(Decision::Approved),
-                        approval.gone,
-                        cx,
                     );
                     self.finish_approval(was_in_front, cx);
                     return;
@@ -1535,7 +1457,7 @@ impl Workspace {
                     self.finish_approval(was_in_front, cx);
                     return;
                 }
-                if agent_workspace::is_workspace_tool(tool) {
+                if tool.is_workspace() {
                     self.run_workspace_tool(
                         id,
                         tool,
@@ -2105,7 +2027,7 @@ impl Workspace {
                 gone,
                 ..
             } => {
-                match self.settings.agent_policy.get(PolicyRow::ListConnections) {
+                match self.settings.agent_policy.get(PolicyRow::Schema) {
                     PolicyLevel::Deny => {
                         self.agent_answered(
                             id,
@@ -2147,14 +2069,7 @@ impl Workspace {
                     PolicyLevel::Auto => {}
                 }
                 self.adopt_saved_visibility(cx);
-                let visible: Vec<Listed> = self
-                    .agent_reachable_profiles()
-                    .map(|profile| Listed {
-                        name: &profile.name,
-                        engine: profile.config.engine().as_str(),
-                    })
-                    .collect();
-                let text = listed_text(&visible);
+                let text = self.connections_json();
                 // The caller may have hung up, and then nobody reads this.
                 let _ = reply.send(Reply {
                     status: Status::Executed,
@@ -2387,7 +2302,7 @@ impl Workspace {
                 reply,
                 gone,
             } => {
-                let policy = self.settings.agent_policy.get(PolicyRow::ExplainQuery);
+                let policy = self.settings.agent_policy.get(PolicyRow::Schema);
                 if policy == PolicyLevel::Deny {
                     self.agent_answered(
                         id,
@@ -2503,10 +2418,6 @@ impl Workspace {
                     | Tool::ListSchemas
                     | Tool::ListTables
                     | Tool::DescribeTable
-                    | Tool::ShowDdl
-                    | Tool::ListRelationships
-                    | Tool::ListReferences
-                    | Tool::ListRoutines
                     | Tool::DescribeRoutine),
                 id,
                 connection,
@@ -2587,82 +2498,8 @@ impl Workspace {
                 self.run_agent_work(id, resolved, work, reply, arrived, cx);
             }
             Inbound::Call {
-                tool: Tool::GetWorkspaceState,
-                id,
-                reply,
-                gone,
-                ..
-            } => {
-                match self.settings.agent_policy.get(PolicyRow::GetWorkspaceState) {
-                    PolicyLevel::Deny => {
-                        self.agent_answered(
-                            id,
-                            Tool::GetWorkspaceState,
-                            None,
-                            None,
-                            &reply,
-                            Reply {
-                                status: Status::RefusedByPolicy,
-                                text: tool_denied_text(Tool::GetWorkspaceState),
-                            },
-                            CallFacts {
-                                elapsed_ms: elapsed_ms(arrived),
-                                ..CallFacts::default()
-                            },
-                        );
-                        return;
-                    }
-                    PolicyLevel::Ask => {
-                        let expiry = self.expiry_of(id, cx);
-                        self.agent.calls.push(PendingCall {
-                            id,
-                            tool: Tool::GetWorkspaceState,
-                            profile_id: None,
-                            profile_name: None,
-                            reply,
-                            arrived,
-                            approval: Approval::Tool(ToolApproval {
-                                args: CallArgs::default(),
-                                config: None,
-                                server_version: None,
-                                gone,
-                            }),
-                            _expiry: expiry,
-                        });
-                        cx.notify();
-                        return;
-                    }
-                    PolicyLevel::Auto => {}
-                }
-                self.adopt_saved_visibility(cx);
-                self.run_workspace_tool(
-                    id,
-                    Tool::GetWorkspaceState,
-                    None,
-                    None,
-                    None,
-                    CallArgs::default(),
-                    reply,
-                    arrived,
-                    None,
-                    gone,
-                    cx,
-                );
-            }
-            Inbound::Call {
                 tool:
-                    tool @ (Tool::ListTabs
-                    | Tool::ReadQueryTab
-                    | Tool::SwitchConnection
-                    | Tool::OpenQueryTab
-                    | Tool::OpenTable
-                    | Tool::OpenDiagram
-                    | Tool::ActivateTab
-                    | Tool::CloseTab
-                    | Tool::SwitchDatabase
-                    | Tool::RefreshConnection
-                    | Tool::MoveConnectionToProject
-                    | Tool::DisconnectConnection),
+                    tool @ (Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenQueryTab | Tool::OpenTable),
                 id,
                 connection,
                 args,
@@ -2720,10 +2557,7 @@ impl Workspace {
                         return;
                     }
                 };
-                // `switch_database` never runs automatically: it resets the
-                // user's session and withdraws agent visibility.
-                let needs_approval = policy == PolicyLevel::Ask || tool == Tool::SwitchDatabase;
-                if needs_approval {
+                if policy == PolicyLevel::Ask {
                     let expiry = self.expiry_of(id, cx);
                     self.agent.calls.push(PendingCall {
                         id,
@@ -2991,38 +2825,6 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use crate::sql::agent_gate;
-
-    #[test]
-    fn a_connection_list_past_the_budget_says_what_it_left_out() {
-        use crate::agent::result::RESULT_BUDGET;
-
-        let short = super::Listed {
-            name: "Orders",
-            engine: "sqlite",
-        };
-        assert_eq!(
-            super::listed_text(&[short]),
-            r#"[{"name":"Orders","engine":"sqlite"}]"#
-        );
-        let long = "n".repeat(RESULT_BUDGET / 3);
-        let many: Vec<_> = (0..5)
-            .map(|_| super::Listed {
-                name: &long,
-                engine: "postgres",
-            })
-            .collect();
-        let text = super::listed_text(&many);
-        assert!(text.len() <= RESULT_BUDGET, "{}", text.len());
-        let read: serde_json::Value = serde_json::from_str(&text).expect("the answer is JSON");
-        assert_eq!(read["connections"].as_array().map(Vec::len), Some(2));
-        assert_eq!(read["omitted"], 3);
-        let huge = "n".repeat(RESULT_BUDGET * 2);
-        let text = super::listed_text(&[super::Listed {
-            name: &huge,
-            engine: "postgres",
-        }]);
-        assert!(text.len() <= RESULT_BUDGET, "{}", text.len());
-    }
 
     use super::*;
 

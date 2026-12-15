@@ -3210,30 +3210,6 @@ impl Connection {
         }
     }
 
-    /// [`Self::schema_graph`] that honours `cancel`.
-    pub fn schema_graph_cancellable(
-        &self,
-        schema: &str,
-        cancel: &CancelToken,
-    ) -> Result<SchemaGraph, DbError> {
-        if cancel.is_asked() {
-            return Err(plain_error(CANCELLED_UNSENT.into()));
-        }
-        match self {
-            Self::Postgres(connection) => connection.schema_graph(schema),
-            Self::MySql(connection) => connection.schema_graph_cancellable(schema, cancel),
-            Self::SqlServer(connection) => connection.schema_graph_cancellable(schema, cancel),
-            Self::Sqlite(connection) => connection.schema_graph(schema),
-            Self::Turso(connection) => connection.schema_graph(schema),
-            Self::DuckDb(connection) => connection.schema_graph(schema),
-            Self::Snowflake(connection) => connection.schema_graph_cancellable(schema, cancel),
-            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
-                "This engine declares no foreign keys to draw.".into(),
-            )),
-            Self::External(connection) => connection.schema_graph(schema),
-        }
-    }
-
     /// The stored functions and procedures, and the sequences of an engine
     /// that lists them, as a catalog holding nothing else, for
     /// [`Catalog::merge`] to fold into the one already on screen, less the
