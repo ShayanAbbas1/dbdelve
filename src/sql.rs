@@ -8160,6 +8160,7 @@ mod tests {
             data_type: "integer".into(),
             nullable: true,
             default: default.map(Into::into),
+            comment: None,
         }
     }
 

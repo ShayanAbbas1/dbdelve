@@ -708,6 +708,7 @@ mod tests {
                     data_type: "string".into(),
                     nullable: false,
                     default: None,
+                    comment: None,
                 })
                 .to_vec(),
             ..Default::default()
