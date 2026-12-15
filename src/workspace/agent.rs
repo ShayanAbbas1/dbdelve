@@ -61,6 +61,16 @@ pub(crate) struct AgentState {
     /// flag is the file's: see
     /// [`Workspace::adopt_saved_visibility`].
     pub(crate) visibility_choices: HashSet<String>,
+    /// Whether this window changed the AI Features switch or a policy row and
+    /// no save has written it yet. Until then the window's own values stand;
+    /// after, the file's do, so a change saved in another window reaches the
+    /// one serving agents.
+    pub(crate) settings_choice: bool,
+    /// Each profile's mode as the file held it at the last read, by id. An
+    /// agent's call is judged under the lower of this and the window's own, so
+    /// a mode lowered in another window holds here without reconnecting
+    /// anything of the user's.
+    pub(crate) saved_modes: HashMap<String, Mode>,
     /// The calls that have ended, newest first, at most [`AUDIT_CAP`].
     pub(crate) log: VecDeque<LogEntry>,
     /// [`store::profiles_stamp`] as [`Workspace::adopt_saved_visibility`] last
@@ -1186,7 +1196,7 @@ impl Workspace {
                             profile.config.engine(),
                             approval.server_version,
                             &approval.sql,
-                            profile.mode,
+                            self.agent_mode(profile),
                         ) != approval.verdict
                             || profile.config != approval.config =>
                     {
@@ -1482,7 +1492,7 @@ impl Workspace {
                         approval.server_version,
                         &sql,
                         approval.args.analyze.unwrap_or(false),
-                        profile.mode,
+                        self.agent_mode(profile),
                     ) {
                         Ok(statement) => AgentWork::Explain { statement },
                         Err(declined) => {
@@ -1675,6 +1685,20 @@ impl Workspace {
             return Vec::new();
         };
         self.agent.visibility_stamp = stamp;
+        if !self.agent.settings_choice {
+            let settings = saved.settings.as_ref();
+            self.settings.ai_features = settings
+                .and_then(|settings| settings.ai_features)
+                .unwrap_or(false);
+            self.settings.agent_policy = crate::agent::policy::AgentPolicy::from_stored(
+                settings.and_then(|settings| settings.agent_policy.as_ref()),
+            );
+        }
+        self.agent.saved_modes = saved
+            .profiles
+            .iter()
+            .map(|stored| (stored.id.clone(), profiles::stored_mode(stored)))
+            .collect();
         let mut hidden = Vec::new();
         for profile in &mut self.profiles {
             if self.agent.visibility_choices.contains(&profile.id) {
@@ -1720,7 +1744,25 @@ impl Workspace {
         let stamp = store::profiles_stamp();
         if stamp.is_none() || stamp != self.agent.visibility_stamp {
             self.adopt_saved_visibility(cx);
+            // Turned off in another window: this one stops serving as if its
+            // own switch were used, without writing what the file already
+            // says.
+            if self.agent.bridge.is_some()
+                && self.agent.access_choice.is_none()
+                && (!self.settings.ai_features || self.saved_agent_access() == Some(false))
+            {
+                self.stop_serving(cx);
+            }
         }
+    }
+
+    /// The mode an agent's call to `profile` is judged under: the lower of the
+    /// window's own and the one the file held at the last read.
+    pub(crate) fn agent_mode(&self, profile: &Profile) -> Mode {
+        self.agent
+            .saved_modes
+            .get(&profile.id)
+            .map_or(profile.mode, |saved| profile.mode.min(*saved))
     }
 
     /// Open the socket and, only once that has worked, save that access is on.
@@ -1730,6 +1772,7 @@ impl Workspace {
         if self.agent.bridge.is_some() {
             if !self.settings.ai_features {
                 self.settings.ai_features = true;
+                self.agent.settings_choice = true;
                 self.remember_profiles(cx);
                 cx.notify();
             }
@@ -1738,6 +1781,7 @@ impl Workspace {
         match self.listen_for_agents(cx) {
             Ok(()) => {
                 self.settings.ai_features = true;
+                self.agent.settings_choice = true;
                 self.agent.access_choice = Some(true);
                 self.remember_profiles(cx);
                 cx.notify();
@@ -1753,6 +1797,7 @@ impl Workspace {
             return;
         }
         self.settings.ai_features = on;
+        self.agent.settings_choice = true;
         if on {
             self.remember_profiles(cx);
             cx.notify();
@@ -1787,6 +1832,7 @@ impl Workspace {
             return;
         }
         self.settings.agent_policy.set(row, level);
+        self.agent.settings_choice = true;
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -1799,6 +1845,7 @@ impl Workspace {
         self.settings
             .agent_policy
             .set(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto);
+        self.agent.settings_choice = true;
         self.remember_profiles(cx);
         self.refocus_front();
         cx.notify();
@@ -1917,23 +1964,7 @@ impl Workspace {
     ///    another window to stop; what it can do is save the choice and say
     ///    that. The notice repeats on every press, since it stays true.
     pub(crate) fn disconnect_agents(&mut self, cx: &mut Context<Self>) {
-        let pending: Vec<CallId> = self.agent.calls.iter().map(|call| call.id).collect();
-        for id in pending {
-            self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
-        }
-        let queued: Vec<CallId> = self
-            .agent
-            .pending_ui_actions
-            .iter()
-            .map(|action| action.id)
-            .collect();
-        for id in queued {
-            self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
-        }
-        let lanes: Vec<String> = self.agent.lanes.keys().cloned().collect();
-        for profile_id in lanes {
-            self.end_lane(&profile_id, Status::Rejected, TURNED_OFF, cx);
-        }
+        self.reject_every_call(cx);
         let was_serving = self.agent.bridge.is_some();
         // Saved while the bridge still holds the serving lock: a launch that
         // takes the lock next reads `false` under it (see
@@ -1957,6 +1988,36 @@ impl Workspace {
         if !was_serving && crate::agent::socket_is_live() {
             self.note(STILL_SERVED_ELSEWHERE.to_string(), cx);
         }
+        cx.notify();
+    }
+
+    /// Every waiting call and queued action answered as turned off, and every
+    /// agent connection closed.
+    fn reject_every_call(&mut self, cx: &mut Context<Self>) {
+        let pending: Vec<CallId> = self.agent.calls.iter().map(|call| call.id).collect();
+        for id in pending {
+            self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
+        }
+        let queued: Vec<CallId> = self
+            .agent
+            .pending_ui_actions
+            .iter()
+            .map(|action| action.id)
+            .collect();
+        for id in queued {
+            self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
+        }
+        let lanes: Vec<String> = self.agent.lanes.keys().cloned().collect();
+        for profile_id in lanes {
+            self.end_lane(&profile_id, Status::Rejected, TURNED_OFF, cx);
+        }
+    }
+
+    /// Stop serving because the file says access is off: what
+    /// [`Self::disconnect_agents`] does, less the save.
+    fn stop_serving(&mut self, cx: &mut Context<Self>) {
+        self.reject_every_call(cx);
+        self.drop_bridge();
         cx.notify();
     }
 
@@ -2100,7 +2161,7 @@ impl Workspace {
                 let found = match connection.as_deref() {
                     Some(name) => self
                         .agent_profile(name)
-                        .map(|profile| (Resolved::of(profile), profile.mode)),
+                        .map(|profile| (Resolved::of(profile), self.agent_mode(profile))),
                     None => Err(AgentLookup::NotAvailable),
                 };
                 let (resolved, mode) = match found {
@@ -2208,7 +2269,7 @@ impl Workspace {
                                             profile.config.engine(),
                                             server_version,
                                             &sql,
-                                            profile.mode,
+                                            self.agent_mode(profile),
                                         ) == verdict
                                 });
                             if !current_ok {
@@ -2327,7 +2388,7 @@ impl Workspace {
                 let found = match connection.as_deref() {
                     Some(name) => self
                         .agent_profile(name)
-                        .map(|profile| (Resolved::of(profile), profile.mode)),
+                        .map(|profile| (Resolved::of(profile), self.agent_mode(profile))),
                     None => Err(AgentLookup::NotAvailable),
                 };
                 let (resolved, mode) = match found {

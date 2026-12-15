@@ -743,7 +743,7 @@ impl Workspace {
         let Some((config, mode)) = self
             .sole_profile(profile_id)
             .filter(|profile| profile.agent_visible)
-            .map(|profile| (profile.config.clone(), profile.mode))
+            .map(|profile| (profile.config.clone(), self.agent_mode(profile)))
         else {
             // A hide or a removal ends the lane in the same turn through
             // `reject_calls_for`, so this is a backstop: if a profile ever did

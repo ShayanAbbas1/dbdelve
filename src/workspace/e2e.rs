@@ -14045,7 +14045,7 @@ fn an_agent_lists_the_visible_connections_by_name_and_engine_over_the_socket(
         let path = crate::agent::tests::short_socket_path();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.settings.ai_features = true;
+                workspace.set_ai_features(true, cx);
                 workspace.start_bridge_at(path.clone(), cx)
             })
             .expect("the socket binds");
@@ -14099,7 +14099,7 @@ fn the_window_holds_a_presence_for_as_long_as_the_connection_is_open(cx: &mut Te
         let path = crate::agent::tests::short_socket_path();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.settings.ai_features = true;
+                workspace.set_ai_features(true, cx);
                 workspace.start_bridge_at(path.clone(), cx)
             })
             .expect("the socket binds");
@@ -14425,7 +14425,7 @@ fn an_approval_after_its_caller_hung_up_starts_nothing(cx: &mut TestAppContext) 
         let path = crate::agent::tests::short_socket_path();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.settings.ai_features = true;
+                workspace.set_ai_features(true, cx);
                 workspace.start_bridge_at(path.clone(), cx)
             })
             .expect("the socket binds");
@@ -14506,7 +14506,7 @@ fn hanging_up_withdraws_the_approval(cx: &mut TestAppContext) {
         let path = crate::agent::tests::short_socket_path();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.settings.ai_features = true;
+                workspace.set_ai_features(true, cx);
                 workspace.start_bridge_at(path.clone(), cx)
             })
             .expect("the socket binds");
@@ -18611,7 +18611,7 @@ fn another_windows_visibility_is_answered_and_kept_and_only_this_windows_own_cho
         let path = crate::agent::tests::short_socket_path();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.settings.ai_features = true;
+                workspace.set_ai_features(true, cx);
                 workspace.start_bridge_at(path.clone(), cx)
             })
             .expect("the socket binds");
@@ -19587,10 +19587,11 @@ fn an_approved_read_of_a_file_runs_read_only_and_answers_rows(cx: &mut TestAppCo
 
     store::tests::with_home(|| {
         let (workspace, cx, user, csv) = agent_duckdb_with_csv(cx);
-        workspace.update(cx, |workspace, _| {
-            workspace.settings.agent_policy.set(
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
                 crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
                 crate::agent::policy::PolicyLevel::Ask,
+                cx,
             );
         });
         let (id, answers) = inject_approval(
@@ -19657,10 +19658,11 @@ fn an_approved_read_that_cannot_be_recorded_does_not_run(cx: &mut TestAppContext
 
     store::tests::with_home(|| {
         let (workspace, cx, user, csv) = agent_duckdb_with_csv(cx);
-        workspace.update(cx, |workspace, _| {
-            workspace.settings.agent_policy.set(
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
                 crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
                 crate::agent::policy::PolicyLevel::Ask,
+                cx,
             );
         });
         // A directory where the file belongs: nothing can be appended to it.
@@ -19711,10 +19713,11 @@ fn a_read_shown_at_read_write_and_lowered_to_read_only_is_not_run(cx: &mut TestA
 
     store::tests::with_home(|| {
         let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
-        workspace.update(cx, |workspace, _| {
-            workspace.settings.agent_policy.set(
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
                 crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
                 crate::agent::policy::PolicyLevel::Ask,
+                cx,
             );
         });
         // An unlisted function asks at Read-write and runs at Read-only, so
@@ -19764,10 +19767,11 @@ fn an_approved_read_waiting_its_turn_is_not_run_once_the_mode_changes(cx: &mut T
     store::tests::with_home(|| {
         let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
         cx.executor().allow_parking();
-        workspace.update(cx, |workspace, _| {
-            workspace.settings.agent_policy.set(
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
                 crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
                 crate::agent::policy::PolicyLevel::Ask,
+                cx,
             );
         });
         // A read that holds the lane, so the approved one waits behind it.
@@ -20168,10 +20172,11 @@ fn an_in_memory_duckdb_profile_refuses_a_read_it_would_hold_before_asking_anyone
     store::tests::with_home(|| {
         let (workspace, cx) = agent_duckdb(cx, "");
         cx.executor().allow_parking();
-        workspace.update(cx, |workspace, _| {
-            workspace.settings.agent_policy.set(
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(
                 crate::agent::policy::PolicyRow::ExecuteSqlSensitiveReads,
                 crate::agent::policy::PolicyLevel::Ask,
+                cx,
             );
         });
         let sql = "SELECT * FROM 'data.csv'";
@@ -20940,7 +20945,7 @@ fn a_running_read_is_not_a_waiting_approval(cx: &mut TestAppContext) {
         let path = crate::agent::tests::short_socket_path();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.settings.ai_features = true;
+                workspace.set_ai_features(true, cx);
                 workspace.start_bridge_at(path.clone(), cx)
             })
             .expect("the socket binds");
@@ -21473,6 +21478,84 @@ fn names_whole_any_case(text: &str, name: &str) -> bool {
 
 /// `profiles.toml` as another window would leave it with profile `id` saved
 /// as agent-visible or not.
+/// `profiles.toml` as another window would save it after `change`.
+fn save_as_another_window(change: impl FnOnce(&mut toml::Table)) {
+    let file = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join("profiles.toml");
+    let mut saved: toml::Table = std::fs::read_to_string(&file)
+        .expect("profiles.toml reads")
+        .parse()
+        .expect("profiles.toml parses");
+    change(&mut saved);
+    std::fs::write(
+        &file,
+        toml::to_string(&saved).expect("profiles.toml serializes"),
+    )
+    .expect("profiles.toml is written");
+}
+
+#[gpui::test]
+fn the_serving_window_takes_on_a_policy_and_a_mode_saved_in_another(cx: &mut TestAppContext) {
+    use crate::agent::{
+        Status,
+        policy::{PolicyLevel, PolicyRow},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_ai_features(true, cx);
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+            workspace.confirm_agent_writes_auto(cx);
+        });
+        settle(cx);
+
+        // Writes set back to Ask elsewhere: the next write waits.
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("agent_policy");
+        });
+        let (_, _answers) = inject_approval(&workspace, cx, "Orders", UPDATE_ONE);
+        settle(cx);
+        assert_eq!(pending_calls(&workspace, cx).len(), 1, "the write waits");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace
+                    .settings
+                    .agent_policy
+                    .get(PolicyRow::ExecuteSqlWrites),
+                PolicyLevel::Ask
+            );
+        });
+        // A save here keeps the other window's choice.
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        let saved =
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap();
+        assert!(!saved.contains("execute_sql_writes"), "{saved}");
+
+        // Lowered to Read-only elsewhere: the next write is refused, though
+        // this window's own badge still says Read-write.
+        save_as_another_window(|saved| {
+            let profile = saved["profiles"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|profile| profile["id"].as_str() == Some("orders"))
+                .and_then(toml::Value::as_table_mut)
+                .unwrap();
+            profile.insert("mode".into(), "read-only".into());
+        });
+        let (_, answers) = inject_update(&workspace, cx, Some("Orders"));
+        assert_eq!(answer_of(cx, &answers).status, Status::RefusedByGate);
+        quit(workspace, cx);
+    });
+}
+
 fn save_visibility_as_another_window(id: &str, visible: bool) {
     let file = store::dbdelve_directory()
         .expect("the test home has a data directory")
@@ -44391,7 +44474,7 @@ fn a_running_write_keeps_the_agent_mark_lit(cx: &mut TestAppContext) {
         let path = crate::agent::tests::short_socket_path();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.settings.ai_features = true;
+                workspace.set_ai_features(true, cx);
                 workspace.start_bridge_at(path.clone(), cx)
             })
             .expect("the socket binds");

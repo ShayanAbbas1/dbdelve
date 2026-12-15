@@ -439,7 +439,7 @@ impl Workspace {
             .map(|profile| ConnectionSummary {
                 name: profile.name.clone(),
                 engine: profile.config.engine().as_str(),
-                mode: profile.mode.label(),
+                mode: self.agent_mode(profile).label(),
                 state: profile_state_str(&profile.state),
                 database: profile.active_database(),
                 schema: profile.active_schema().map(str::to_string),

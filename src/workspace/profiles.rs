@@ -199,6 +199,20 @@ fn catalog_survives_switch(
         && catalog.schemas.iter().any(|schema| schema.name == moved_to)
 }
 
+/// The mode a stored profile is loaded in. No mode at all is a profile written
+/// before modes existed, and Read-write is what it has always been connecting
+/// as. A slug this build cannot read was written by a build that has a mode
+/// this one does not, and it fails closed to Read-only: whatever it named, it
+/// was not a licence this build can vouch for, and the badge says Read-only
+/// where the user can see it and raise it in one click. Either way the profile
+/// loads -- the alternative was every connection in the file becoming
+/// unreadable at once.
+pub(super) fn stored_mode(stored: &store::StoredProfile) -> Mode {
+    stored.mode.as_deref().map_or(Mode::default(), |slug| {
+        Mode::from_slug(slug).unwrap_or(Mode::ReadOnly)
+    })
+}
+
 /// Why a connection save that reconnects is refused.
 const TRANSACTION_BLOCKS_SAVE: &str = "A transaction is open on this connection, and saving \
      reconnects it, which would roll it back. Commit or roll it back first.";
@@ -340,6 +354,7 @@ impl Workspace {
         })?;
         self.agent.visibility_choices.clear();
         self.agent.access_choice = None;
+        self.agent.settings_choice = false;
         Ok(())
     }
 
@@ -349,6 +364,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mode = stored_mode(&stored);
         // No mode at all is a profile written before dbdelve had TLS, and
         // `prefer` is exactly what it was connecting as. A mode this build
         // cannot read is the other case, and it fails closed: whatever was
@@ -469,17 +485,7 @@ impl Workspace {
             // A slug this build cannot read is decoration, so it drops to no
             // colour rather than refusing the profile it was written on.
             color: stored.color.as_deref().and_then(ConnectionColor::from_slug),
-            // No mode at all is a profile written before modes existed, and
-            // Read-write is what it has always been connecting as. A slug this
-            // build cannot read was written by a build that has a mode this one
-            // does not, and it fails closed to Read-only: whatever it named, it
-            // was not a licence this build can vouch for, and the badge says
-            // Read-only where the user can see it and raise it in one click.
-            // Either way the profile loads -- the alternative was every
-            // connection in the file becoming unreadable at once.
-            mode: stored.mode.as_deref().map_or(Mode::default(), |slug| {
-                Mode::from_slug(slug).unwrap_or(Mode::ReadOnly)
-            }),
+            mode,
             // A silenced kind this build cannot read is dropped, which only
             // means that kind still asks.
             // A file is a person's to edit: blanks are dropped and each list is
