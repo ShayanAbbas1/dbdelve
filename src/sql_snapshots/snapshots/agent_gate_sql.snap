@@ -741,7 +741,7 @@ source: src/sql_snapshots.rs
 [duckdb] read, then a hash comment: SELECT 1 # c => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [snowflake] plain select: SELECT a FROM t => |ro=run rw=run full=run|
 [snowflake] scalar function: SELECT lower(a) FROM t => |ro=run rw=run full=run|
-[snowflake] user-defined function: SELECT my_udf(a) FROM t => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
+[snowflake] user-defined function: SELECT my_udf(a) FROM t => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [snowflake] deny-listed call: SELECT system$cancel_all_queries() => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [snowflake] insert: INSERT INTO t (a) VALUES (1) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [snowflake] update: UPDATE t SET a = 1 WHERE id = 1 => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
@@ -842,9 +842,9 @@ source: src/sql_snapshots.rs
 [snowflake] savepoint: SAVEPOINT a => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [snowflake] release a savepoint: RELEASE SAVEPOINT a => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [snowflake] roll back to a savepoint: ROLLBACK TO SAVEPOINT a => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
-[snowflake] read a sequence's current value: SELECT currval('s') => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
-[snowflake] read the last insert id: SELECT last_insert_id() => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
-[snowflake] named argument: SELECT make_interval(days := 10) => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
+[snowflake] read a sequence's current value: SELECT currval('s') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[snowflake] read the last insert id: SELECT last_insert_id() => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[snowflake] named argument: SELECT make_interval(days := 10) => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [snowflake] replace into: REPLACE INTO t (a) VALUES (1) => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [snowflake] insert or replace: INSERT OR REPLACE INTO t (a) VALUES (1) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [snowflake] select for update: SELECT a FROM t FOR UPDATE => |ro=run rw=run full=run|
@@ -987,7 +987,7 @@ source: src/sql_snapshots.rs
 [clickhouse] read, then a hash comment: SELECT 1 # c => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [mssql] plain select: SELECT a FROM t => |ro=run rw=run full=run|
 [mssql] scalar function: SELECT lower(a) FROM t => |ro=run rw=run full=run|
-[mssql] user-defined function: SELECT my_udf(a) FROM t => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
+[mssql] user-defined function: SELECT my_udf(a) FROM t => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [mssql] deny-listed call: SELECT openquery() => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [mssql] insert: INSERT INTO t (a) VALUES (1) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [mssql] update: UPDATE t SET a = 1 WHERE id = 1 => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
@@ -1088,9 +1088,9 @@ source: src/sql_snapshots.rs
 [mssql] savepoint: SAVEPOINT a => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [mssql] release a savepoint: RELEASE SAVEPOINT a => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [mssql] roll back to a savepoint: ROLLBACK TO SAVEPOINT a => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
-[mssql] read a sequence's current value: SELECT currval('s') => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
-[mssql] read the last insert id: SELECT last_insert_id() => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
-[mssql] named argument: SELECT make_interval(days := 10) => |ro=run rw=approve(ReadOnly) full=approve(ReadOnly)|
+[mssql] read a sequence's current value: SELECT currval('s') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[mssql] read the last insert id: SELECT last_insert_id() => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
+[mssql] named argument: SELECT make_interval(days := 10) => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [mssql] replace into: REPLACE INTO t (a) VALUES (1) => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [mssql] insert or replace: INSERT OR REPLACE INTO t (a) VALUES (1) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [mssql] select for update: SELECT a FROM t FOR UPDATE => |ro=run rw=run full=run|

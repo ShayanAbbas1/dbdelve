@@ -1053,6 +1053,13 @@ impl Engine {
         self.spec().sql.read_only_session != ReadOnlySession::None
     }
 
+    /// Whether the agent's read connection is held to reads by the database
+    /// itself: a file engine's is opened read-only, and a server session is
+    /// held where [`Engine::holds_read_only`].
+    pub fn agent_reads_are_held(self) -> bool {
+        matches!(self, Self::Sqlite | Self::Turso | Self::DuckDb) || self.holds_read_only()
+    }
+
     /// Whether only a call to a function on the engine's built-in list is a
     /// read on the human path as well. That is Generic SQL, which has no hold
     /// and no catalog behind its Read-only, so a call it cannot vouch for is
@@ -1753,10 +1760,7 @@ impl ConnectionConfig {
     /// Snowflake, MongoDB and Redis nothing on the server does, and
     /// `sql::agent_gate` is all that holds what an agent sends there.
     pub fn agent_reads_are_held(&self) -> bool {
-        matches!(
-            self,
-            Self::Sqlite { .. } | Self::Turso { .. } | Self::DuckDb { .. }
-        ) || self.engine().holds_read_only()
+        self.engine().agent_reads_are_held()
     }
 
     /// Why an agent's approved write may not run on this profile, when it may

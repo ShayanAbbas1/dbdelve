@@ -765,15 +765,16 @@ pub(crate) fn visibility_facts(
     }
     // MongoDB and Redis have no function call to ask about, and Generic at
     // Read-only refuses one, so neither sentence is true there.
-    if engine.syntax() == db::Syntax::Sql {
-        if mode >= Mode::ReadWrite {
-            facts.push(
-                "Calls to functions DBDelve does not list wait for your approval.".to_string(),
-            );
-        } else if !engine.reads_only_listed_calls() {
-            facts
-                .push("Calls to functions DBDelve does not list run without approval.".to_string());
-        }
+    let read_write = mode >= Mode::ReadWrite;
+    if engine.syntax() == db::Syntax::Sql && (read_write || !engine.reads_only_listed_calls()) {
+        facts.push(
+            if read_write || !engine.agent_reads_are_held() {
+                "Calls to functions DBDelve does not list wait for your approval."
+            } else {
+                "Calls to functions DBDelve does not list run without approval."
+            }
+            .to_string(),
+        );
     }
     match read_can_block_commits {
         Some(true) => facts.push(COMMIT_WAIT.to_string()),

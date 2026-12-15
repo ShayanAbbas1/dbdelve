@@ -319,11 +319,13 @@ pub(crate) fn agent_gate_on(
     // human path, so DBDelve's own file opens stay reads, and DuckDB's quoted
     // paths, which no function name marks, ask in every mode. A call the
     // engine's built-in list does not name asks at Read-write and Full, where
-    // no engine holds; at Read-only the hold, where there is one, stops a write
-    // and a read runs.
+    // no engine holds, and at Read-only on an engine whose agent connection
+    // takes no hold (SQL Server, Snowflake): there nothing but this gate stops
+    // a function that writes. Where the hold is, it stops a write and a read
+    // runs.
     if super::calls_listed(engine, sql, engine.spec().sql.egress_functions, &[])
         || reads_a_bare_path(engine, sql)
-        || (mode >= Mode::ReadWrite
+        || ((mode >= Mode::ReadWrite || !engine.agent_reads_are_held())
             && (read.unlisted_call || calls_a_newer_built_in(engine, version, sql)))
     {
         return AgentVerdict::Approve(verdict, None);
@@ -910,6 +912,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unlisted_function_asks_in_read_only_where_nothing_holds_the_session() {
+        // SQL Server and Snowflake take no server-side hold, so a function the
+        // gate cannot vouch for asks in every mode there.
+        for (engine, text) in [
+            (Engine::Snowflake, "SELECT SYSTEM$PIPE_FORCE_RESUME('p')"),
+            (Engine::SqlServer, "SELECT dbo.my_udf(a) FROM t"),
+        ] {
+            assert!(!engine.agent_reads_are_held(), "{engine:?}");
+            for mode in Mode::ALL.into_iter().filter(|mode| *mode < Mode::Full) {
+                assert!(
+                    matches!(agent_gate(engine, text, mode), AgentVerdict::Approve(..)),
+                    "{engine:?} {mode:?}: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            agent_gate(Engine::Postgres, "SELECT my_udf(a) FROM t", Mode::ReadOnly),
+            AgentVerdict::Run
+        );
+    }
+
+    #[test]
     fn clickhouse_matches_a_function_name_as_spelled() {
         let clickhouse = &Engine::ClickHouse.spec().sql;
         assert!(clickhouse.case_sensitive_functions);
@@ -1098,9 +1122,16 @@ mod tests {
                     }
                     continue;
                 }
+                // At Read-only the hold stops a write where there is one, and
+                // where there is none the call asks as it does above.
+                let read_only = if engine.agent_reads_are_held() {
+                    AgentVerdict::Run
+                } else {
+                    AgentVerdict::Approve(Verdict::READ, None)
+                };
                 assert_eq!(
                     agent_gate(engine, text, Mode::ReadOnly),
-                    AgentVerdict::Run,
+                    read_only,
                     "{engine:?}: {text}"
                 );
                 for mode in [Mode::ReadWrite, Mode::Full] {
