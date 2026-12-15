@@ -145,6 +145,9 @@ pub(crate) struct Settings {
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
+    /// Whether the map under a spatial value may fetch street tiles. Unasked
+    /// until the map's own question or Settings answers it.
+    pub(crate) map_tiles: crate::map::tiles::MapTiles,
 }
 
 impl Settings {
@@ -192,6 +195,7 @@ impl Default for Settings {
             show_counts: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
+            map_tiles: crate::map::tiles::MapTiles::default(),
         }
     }
 }
@@ -586,6 +590,16 @@ impl Workspace {
             }
         })
         .detach();
+        // The map asks and the user answers there; this is where it is kept.
+        let tiles = crate::map::tiles::shared(cx);
+        cx.subscribe(
+            &tiles,
+            |workspace, _, event: &crate::map::tiles::TilesEvent, cx| {
+                let crate::map::tiles::TilesEvent::Consent(choice) = event;
+                workspace.set_map_tiles(*choice, cx);
+            },
+        )
+        .detach();
         let welcome_url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Paste a connection URL")
@@ -872,6 +886,11 @@ impl Workspace {
                 ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
+                workspace.settings.map_tiles =
+                    crate::map::tiles::MapTiles::from_slug(stored_settings.map_tiles.as_deref());
+                let consent = workspace.settings.map_tiles;
+                crate::map::tiles::shared(cx)
+                    .update(cx, |tiles, cx| tiles.set_consent(consent, cx));
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -1625,6 +1644,22 @@ impl Workspace {
             return;
         }
         self.settings.edit_mode = mode;
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    /// The answer to whether street tiles may load, from the map's question or
+    /// from Settings.
+    pub(crate) fn set_map_tiles(
+        &mut self,
+        choice: crate::map::tiles::MapTiles,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.map_tiles == choice {
+            return;
+        }
+        self.settings.map_tiles = choice;
+        crate::map::tiles::shared(cx).update(cx, |tiles, cx| tiles.set_consent(choice, cx));
         self.remember_profiles(cx);
         cx.notify();
     }

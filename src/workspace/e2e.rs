@@ -6297,6 +6297,44 @@ fn ticking_run_once_s_box_runs_the_next_unreadable_statement_unasked(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn the_street_map_answer_is_saved_only_once_given_and_reaches_the_tile_cache(
+    cx: &mut TestAppContext,
+) {
+    use crate::map::tiles::{self, MapTiles};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let saved = || {
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap_or_default()
+        };
+        settle(cx);
+        assert!(!saved().contains("map_tiles"), "nothing was answered");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_map_tiles(MapTiles::Allowed, cx)
+        });
+        settle(cx);
+        assert!(saved().contains("map_tiles = \"allowed\""), "{}", saved());
+        let cache = cx.update(|_, cx| tiles::shared(cx));
+        assert_eq!(
+            cache.read_with(cx, |cache, _| cache.consent()),
+            MapTiles::Allowed
+        );
+
+        // The map's own Not now answers through the cache, and is kept.
+        cache.update(cx, |cache, cx| cache.set_consent(MapTiles::Declined, cx));
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.settings.map_tiles, MapTiles::Declined)
+        });
+        assert!(saved().contains("map_tiles = \"declined\""), "{}", saved());
+
+        quit(workspace, cx);
+    });
+}
+
 /// Birds and the sightings that reference them, with the keyboard on the
 /// first bird's key.
 fn launch_on_a_referenced_key(

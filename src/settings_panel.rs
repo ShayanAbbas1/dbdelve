@@ -113,6 +113,7 @@ enum SettingId {
     DefaultSorting,
     DefaultEditMode,
     ShowColumnTypes,
+    StreetMap,
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
@@ -209,6 +210,27 @@ fn setting_rows() -> Vec<SettingRow> {
             "Show column types",
             "Column headers show each column's type beside its name.",
             &["data type", "header", "grid", "label", "hide"],
+        ),
+        row(
+            SettingId::StreetMap,
+            SettingsTab::General,
+            "Results",
+            "Street map",
+            "Shows a street map under a geometry or geography value in the row \
+             panel. Tiles load from openstreetmap.org, which sees your address \
+             and the area you look at. Nothing is requested until this is on.",
+            &[
+                "map",
+                "tiles",
+                "openstreetmap",
+                "osm",
+                "spatial",
+                "geometry",
+                "geography",
+                "postgis",
+                "privacy",
+                "network",
+            ],
         ),
         row(
             SettingId::QualifyCompletions,
@@ -1027,6 +1049,20 @@ fn render_control(
                 workspace.set_show_column_types(show, cx);
             }))
             .into_any_element(),
+        SettingId::StreetMap => switch(
+            "street-map",
+            settings.map_tiles == crate::map::tiles::MapTiles::Allowed,
+            t,
+        )
+        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+            use crate::map::tiles::MapTiles;
+            let choice = match workspace.settings.map_tiles {
+                MapTiles::Allowed => MapTiles::Declined,
+                MapTiles::Unasked | MapTiles::Declined => MapTiles::Allowed,
+            };
+            workspace.set_map_tiles(choice, cx);
+        }))
+        .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let alias = !workspace.settings.alias_completions;
@@ -1419,6 +1455,13 @@ mod tests {
         assert!(found("version").contains(&SettingId::Version));
         assert!(found("about").contains(&SettingId::Version));
         assert!(found("auto").contains(&SettingId::MatchSystemAppearance));
+    }
+
+    #[test]
+    fn the_street_map_is_found_by_the_words_for_it() {
+        for word in ["map", "openstreetmap", "postgis", "tiles"] {
+            assert!(found(word).contains(&SettingId::StreetMap), "{word}");
+        }
     }
 
     #[test]
