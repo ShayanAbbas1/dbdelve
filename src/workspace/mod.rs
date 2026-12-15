@@ -701,6 +701,7 @@ impl Workspace {
                 focus_input: false,
                 typing: None,
                 revealed: Default::default(),
+                maps: Default::default(),
             },
             plan_copied: false,
             importing: false,
