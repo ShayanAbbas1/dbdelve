@@ -1230,7 +1230,7 @@ impl Workspace {
 
 /// Open the agent's connection to a profile and hold it read-only, with the
 /// strings an error through it must not name.
-fn open_agent(
+pub(super) fn open_agent(
     executor: &gpui::BackgroundExecutor,
     config: ConnectionConfig,
     profile_id: String,

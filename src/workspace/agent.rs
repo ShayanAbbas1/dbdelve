@@ -600,6 +600,32 @@ pub(crate) struct SqlApproval {
     /// the window hears of it. Read at Approve, so a click that lands in that
     /// gap starts nothing.
     pub(crate) gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// How many rows an `UPDATE` matches, counted while it waits. `None` for a
+    /// statement that is not counted.
+    pub(crate) matched: Option<Matched>,
+    /// The count's work, dropped with the call.
+    _counting: Option<gpui::Task<()>>,
+}
+
+/// How many rows a held `UPDATE` would change, as far as is known yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Matched {
+    Counting,
+    Rows(u64),
+    /// The count failed or ran out of time.
+    Unknown,
+}
+
+impl Matched {
+    /// The dialog's line for it.
+    pub(crate) fn fact(self) -> String {
+        match self {
+            Self::Counting => "Counting the rows it matches…".to_string(),
+            Self::Rows(1) => "Matches 1 row now.".to_string(),
+            Self::Rows(rows) => format!("Matches {rows} rows now."),
+            Self::Unknown => "The rows it matches could not be counted.".to_string(),
+        }
+    }
 }
 
 /// A non-`execute_sql` tool call held because its policy row is `Ask`.
@@ -1073,6 +1099,57 @@ impl Workspace {
 
     /// The timer that ends a call nobody answered as `expired`. Dropping it
     /// with the call is what cancels it.
+    /// Count the rows the held `UPDATE` `id` matches, with `count`, on a
+    /// connection of its own held read-only as an agent's reads are, and put
+    /// the answer on the call if it is still waiting.
+    fn count_matched(
+        &self,
+        id: CallId,
+        resolved: &Resolved,
+        count: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<()> {
+        let opening = agent_read::open_agent(
+            cx.background_executor(),
+            resolved.config.clone(),
+            resolved.id.clone(),
+        );
+        cx.spawn(async move |workspace, cx| {
+            let matched = match opening.await {
+                Ok((connection, _)) => {
+                    let counted = spawn_blocking(cx.background_executor(), move || {
+                        connection.query(
+                            &count,
+                            &crate::db::CancelToken::default(),
+                            crate::db::Fetch {
+                                limit: Some(1),
+                                skip_edit_target: true,
+                                ..crate::db::Fetch::default()
+                            },
+                        )
+                    })
+                    .await;
+                    counted
+                        .ok()
+                        .and_then(|result| result.rows.first()?.get(0)?.parse().ok())
+                        .map_or(Matched::Unknown, Matched::Rows)
+                }
+                Err(_) => Matched::Unknown,
+            };
+            _ = workspace.update(cx, |workspace, cx| {
+                let held = workspace.agent.calls.iter_mut().find(|call| call.id == id);
+                if let Some(PendingCall {
+                    approval: Approval::Sql(approval),
+                    ..
+                }) = held
+                {
+                    approval.matched = Some(matched);
+                    cx.notify();
+                }
+            });
+        })
+    }
+
     fn expiry_of(&self, id: CallId, cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             cx.background_executor().timer(EXPIRY).await;
@@ -2248,6 +2325,9 @@ impl Workspace {
                             ),
                             None => {
                                 let expiry = self.expiry_of(id, cx);
+                                let counting =
+                                    crate::sql::matched_rows_sql(engine, server_version, &sql)
+                                        .map(|count| self.count_matched(id, &resolved, count, cx));
                                 self.agent.calls.push(PendingCall {
                                     id,
                                     tool: Tool::ExecuteSql,
@@ -2264,6 +2344,8 @@ impl Workspace {
                                         config: resolved.config,
                                         server_version,
                                         gone,
+                                        matched: counting.as_ref().map(|_| Matched::Counting),
+                                        _counting: counting,
                                     }),
                                     _expiry: expiry,
                                 });

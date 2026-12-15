@@ -426,6 +426,34 @@ pub(crate) fn counts_rows(engine: Engine, sql: &str) -> bool {
     )
 }
 
+/// A `SELECT count(*)` over the rows the `UPDATE` in `sql` would change, for an
+/// approval to say how many there are before anyone approves it: the same
+/// table and the same `WHERE`, written back from the parse. `None` for anything
+/// that is not one `UPDATE` of one table, and for one whose `LIMIT`, `FROM` or
+/// join would make a plain count say the wrong number.
+///
+/// The count is generated SQL, so it passes the agent gate itself and is
+/// answered only when the gate reads it as a read (`AGENTS.md` hard rule 2):
+/// a `WHERE` that calls a function the gate will not run unasked gets no count.
+pub(crate) fn matched_rows_sql(engine: Engine, version: Option<u32>, sql: &str) -> Option<String> {
+    let statements = typed_statements(engine, sql);
+    let [Statement::Update(update)] = statements.as_slice() else {
+        return None;
+    };
+    if !update.table.joins.is_empty()
+        || update.from.is_some()
+        || update.limit.is_some()
+        || !update.order_by.is_empty()
+    {
+        return None;
+    }
+    let count = match &update.selection {
+        Some(selection) => format!("SELECT count(*) FROM {} WHERE {selection}", update.table),
+        None => format!("SELECT count(*) FROM {}", update.table),
+    };
+    (agent_gate_on(engine, version, &count, Mode::ReadOnly) == AgentVerdict::Run).then_some(count)
+}
+
 /// Whether `sql`, on an engine that reads a quoted string in a table position
 /// as a file or a URL (`SELECT * FROM 'data.csv'`), holds a string literal or a
 /// `"`-quoted word with a `.`, `/` or `\` in it. False on every other engine.
@@ -677,6 +705,46 @@ mod tests {
                 "{engine:?}: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn an_update_is_counted_by_its_own_table_and_where() {
+        let count = |engine, sql| matched_rows_sql(engine, None, sql);
+        for engine in [
+            Engine::Postgres,
+            Engine::MySql,
+            Engine::Sqlite,
+            Engine::SqlServer,
+        ] {
+            assert_eq!(
+                count(
+                    engine,
+                    "UPDATE accounts SET active = false WHERE plan = 'free' AND id > 3"
+                )
+                .as_deref(),
+                Some("SELECT count(*) FROM accounts WHERE plan = 'free' AND id > 3"),
+                "{engine:?}"
+            );
+        }
+        assert_eq!(
+            count(Engine::Postgres, "update public.t as x set a = 1").as_deref(),
+            Some("SELECT count(*) FROM public.t AS x")
+        );
+        // A count would be the wrong number, the statement is no UPDATE, or
+        // the WHERE calls what the gate asks about: no count.
+        for sql in [
+            "UPDATE t SET a = 1 WHERE b = 2 LIMIT 1",
+            "UPDATE t SET a = s.a FROM s WHERE t.id = s.id",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1; UPDATE t SET b = 2",
+            "UPDATE t SET a = 1 WHERE pg_terminate_backend(42)",
+        ] {
+            assert_eq!(count(Engine::Postgres, sql), None, "{sql}");
+        }
+        assert_eq!(
+            count(Engine::MySql, "UPDATE t SET a = 1 ORDER BY id LIMIT 3"),
+            None
+        );
     }
 
     #[test]

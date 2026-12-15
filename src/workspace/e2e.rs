@@ -44557,6 +44557,42 @@ fn home_draws_an_agents_approval_and_the_visibility_dialog(cx: &mut TestAppConte
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_held_update_says_how_many_rows_it_matches(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let matched = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                match &workspace.agent.calls[0].approval {
+                    super::agent::Approval::Sql(approval) => approval.matched,
+                    super::agent::Approval::Tool(_) => None,
+                }
+            })
+        };
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        drive_until(cx, |cx| {
+            matched(&workspace, cx) != Some(super::agent::Matched::Counting)
+        });
+        assert_eq!(
+            matched(&workspace, cx),
+            Some(super::agent::Matched::Rows(2))
+        );
+        let facts = cx
+            .debug_bounds("agent-approval-facts")
+            .expect("the approval shows its facts");
+        assert!(facts.size.height > gpui::px(0.));
+        // Nothing was changed by counting.
+        assert_eq!(email_of(2), None);
+    });
+}
+
 /// How long the stand-in write runner holds an approved write before it opens
 /// anything: the test moves the clock to let it start and land.
 #[cfg(unix)]

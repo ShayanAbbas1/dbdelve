@@ -48,7 +48,9 @@ mod agent;
 #[cfg(test)]
 pub(crate) use agent::agent_gate;
 pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_on};
-pub(crate) use agent::{ApprovalKind, approval_kind, counts_rows, creates_index_concurrently};
+pub(crate) use agent::{
+    ApprovalKind, approval_kind, counts_rows, creates_index_concurrently, matched_rows_sql,
+};
 
 /// The runnable statements of a query buffer, as byte ranges into it.
 pub struct Buffer {
