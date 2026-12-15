@@ -19142,6 +19142,37 @@ fn a_catalog_call_for_a_hidden_or_unknown_connection_is_refused_and_opens_nothin
 }
 
 #[gpui::test]
+fn a_misnamed_table_is_answered_with_the_tables_named_like_it(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE order_items (id INTEGER PRIMARY KEY);\
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
+            "",
+        );
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT * FROM order_item");
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Failed, "{}", reply.text);
+        assert!(
+            reply.text.ends_with(
+                "\nhint: no table is named order_item; tables with similar names: \
+                 main.order_items."
+            ),
+            "{}",
+            reply.text
+        );
+        // An error about no table reads no catalog and says nothing more.
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT 1 +");
+        let reply = answer_of(cx, &answers);
+        assert!(!reply.text.contains("hint:"), "{}", reply.text);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
     use crate::agent::Status;
 

@@ -1358,11 +1358,112 @@ fn read_on(
             ..Fetch::default()
         },
     );
+    let result = result
+        .map(|result| shaped(engine, &result))
+        .map_err(|error| with_similar_tables(&connection, sql, error, cancel));
     Ran::Done {
         connection,
         hidden,
-        result: result.map(|result| shaped(engine, &result)),
+        result,
     }
+}
+
+/// `error` with a line naming the tables close to one `sql` used that the
+/// error names, read from the catalog over the agent's own connection, so a
+/// statement that names a table wrong costs the agent no call to find the
+/// right one. Read only when the error names a word of the statement, and left
+/// as it was when the read fails.
+fn with_similar_tables(
+    connection: &Connection,
+    sql: &str,
+    mut error: DbError,
+    cancel: &CancelToken,
+) -> DbError {
+    if mentioned_words(sql, &error.message).is_empty() {
+        return error;
+    }
+    let catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel);
+    if let Some(hint) = catalog
+        .ok()
+        .and_then(|catalog| similar_tables(&catalog, sql, &error.message))
+    {
+        error.message = format!("{}\n{hint}", error.message);
+    }
+    error
+}
+
+/// The words of `sql`, lowercased and at least three characters long, that
+/// `error` names as whole words: the ones a "no such table" error is about.
+fn mentioned_words(sql: &str, error: &str) -> Vec<String> {
+    let error = error.to_lowercase();
+    let mentioned = |word: &str| {
+        error.match_indices(word).any(|(at, _)| {
+            let named = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            named(error[..at].chars().next_back()) && named(error[at + word.len()..].chars().next())
+        })
+    };
+    let mut words: Vec<String> = sql
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .filter(|word| word.chars().count() >= 3)
+        .map(str::to_lowercase)
+        .filter(|word| mentioned(word))
+        .collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// A line naming the tables whose names are close to one the statement used and
+/// the error names, when no table is called that: `order_item` for
+/// `order_items`, `ordrs` for `orders`. `None` when the error names no such
+/// word or nothing is close.
+///
+/// ponytail: tables only, since the catalog holds no columns. Postgres's own
+/// error already suggests a column; the upgrade for the other engines is the
+/// statement's tables' structures, read when the error names a column.
+fn similar_tables(catalog: &Catalog, sql: &str, error: &str) -> Option<String> {
+    let relations: Vec<(&str, &str)> = catalog
+        .schemas
+        .iter()
+        .flat_map(|schema| {
+            schema
+                .relations
+                .iter()
+                .map(move |relation| (schema.name.as_str(), relation.name.as_str()))
+        })
+        .collect();
+    let words: Vec<String> = mentioned_words(sql, error)
+        .into_iter()
+        .filter(|word| {
+            !relations
+                .iter()
+                .any(|(_, name)| name.eq_ignore_ascii_case(word))
+        })
+        .collect();
+    let mut fuzzy = crate::fuzzy::Fuzzy::new();
+    for word in words {
+        let query = crate::fuzzy::Query::new(&word);
+        let mut close: Vec<(u32, String)> = relations
+            .iter()
+            .filter(|(_, name)| name.chars().count() <= word.chars().count() + 3)
+            .filter_map(|(schema, name)| {
+                let score = fuzzy
+                    .score(&query, name)
+                    .or_else(|| fuzzy.score(&crate::fuzzy::Query::new(name), &word))?;
+                Some((score, format!("{schema}.{name}")))
+            })
+            .collect();
+        close.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        close.truncate(3);
+        if !close.is_empty() {
+            let names: Vec<String> = close.into_iter().map(|(_, name)| name).collect();
+            return Some(format!(
+                "hint: no table is named {word}; tables with similar names: {}.",
+                names.join(", ")
+            ));
+        }
+    }
+    None
 }
 
 /// The blocking half of `explain_query`: send the composed EXPLAIN as it is
@@ -1384,10 +1485,13 @@ fn explain_on(
             ..Fetch::default()
         },
     );
+    let result = result
+        .map(|result| shaped_plan(engine, &result))
+        .map_err(|error| with_similar_tables(&connection, statement, error, cancel));
     Ran::Done {
         connection,
         hidden,
-        result: result.map(|result| shaped_plan(engine, &result)),
+        result,
     }
 }
 
@@ -2481,6 +2585,53 @@ mod tests {
         let text = result.expect("the server plans it").text;
         assert!(text.contains("analyzed=yes"), "{text}");
         assert!(text.contains("findings"), "{text}");
+    }
+
+    #[test]
+    fn a_misnamed_table_is_answered_with_the_tables_named_like_it() {
+        let catalog = Catalog {
+            schemas: vec![schema(
+                "public",
+                ["accounts", "orders", "order_items"]
+                    .into_iter()
+                    .map(|name| relation(name, RelationKind::Table, None, None))
+                    .collect(),
+            )],
+            ..Catalog::default()
+        };
+        let hint = |sql: &str, error: &str| similar_tables(&catalog, sql, error);
+        // Each engine's wording, as its server sends it.
+        for error in [
+            "relation \"order_item\" does not exist",
+            "Table 'dbdelve_dev.order_item' doesn't exist",
+            "no such table: order_item",
+            "Invalid object name 'order_item'.",
+            "Catalog Error: Table with name order_item does not exist!",
+        ] {
+            assert_eq!(
+                hint("SELECT * FROM order_item", error).as_deref(),
+                Some(
+                    "hint: no table is named order_item; tables with similar names: \
+                     public.order_items."
+                ),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            hint("select * from ORDRS", "relation \"ordrs\" does not exist").as_deref(),
+            Some("hint: no table is named ordrs; tables with similar names: public.orders.")
+        );
+        // A word the error does not name, a table that exists, and a name
+        // nothing is close to say nothing.
+        assert_eq!(
+            hint(
+                "SELECT acount_id FROM orders",
+                "column \"acount_id\" does not exist"
+            ),
+            None
+        );
+        assert_eq!(hint("SELECT * FROM order_item", "permission denied"), None);
+        assert_eq!(hint("SELECT * FROM zzz", "no such table: zzz"), None);
     }
 
     #[test]
