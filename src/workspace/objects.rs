@@ -785,6 +785,11 @@ impl Workspace {
             NodeAction::CopyName(name) => {
                 views::copy_to_clipboard(ClipboardItem::new_string(name), cx)
             }
+            NodeAction::CopyDdl => {
+                if self.make_front(&node.profile, cx) {
+                    self.copy_routine(node, cx);
+                }
+            }
             NodeAction::ShowDdl => {
                 if !self.make_front(&node.profile, cx) {
                     return;
@@ -1301,6 +1306,49 @@ impl Workspace {
                 .ok();
         })
         .detach();
+    }
+
+    /// Copy the definition of the routine `node` names. The catalog already
+    /// holds it, so nothing is read.
+    fn copy_routine(&mut self, node: &SelectedNode, cx: &mut Context<Self>) {
+        let Some(ExplorerTarget::Routine {
+            schema_index,
+            routine_index,
+        }) = node.leaf.map(|leaf| leaf.target)
+        else {
+            return;
+        };
+        let definition = self
+            .profiles
+            .iter()
+            .find(|found| found.id == node.profile)
+            .and_then(|profile| catalog_in(profile, node.database.as_deref()))
+            .and_then(|catalog| catalog.schemas.get(schema_index))
+            .filter(|schema| Some(&schema.name) == node.schema.as_ref())
+            .and_then(|schema| schema.routines.get(routine_index))
+            // A catalog read since the menu opened can have moved the routines.
+            .filter(|routine| routine.name == node.name)
+            .map(|routine| routine.definition.clone());
+        if let Some(definition) = definition {
+            self.copy_routine_definition(&node.name, definition, cx);
+        }
+    }
+
+    /// Put a routine's definition on the clipboard, or say the server gave
+    /// none, as it does for an encrypted one or a user who may not read it.
+    pub(crate) fn copy_routine_definition(
+        &mut self,
+        name: &str,
+        definition: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_notice();
+        if definition.is_empty() {
+            self.note(format!("The server returned no definition for {name}."), cx);
+            return;
+        }
+        views::copy_to_clipboard(ClipboardItem::new_string(definition), cx);
+        self.confirm("Copied the definition.".into(), cx);
     }
 
     /// Open the `Show DDL` dialog over `schema.relation` of `database` (`None`

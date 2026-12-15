@@ -1433,6 +1433,9 @@ fn render_routine(
         RoutineKind::Procedure => "Procedure",
     };
 
+    let workspace = cx.entity().downgrade();
+    let (name, definition) = (routine.name.clone(), routine.definition.clone());
+
     div()
         .size_full()
         .flex()
@@ -1459,6 +1462,7 @@ fn render_routine(
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(layout::SPACE_LG))
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
@@ -1467,6 +1471,20 @@ fn render_routine(
                         .children(
                             (!routine.result_type.is_empty())
                                 .then(|| div().child(format!("Returns: {}", routine.result_type))),
+                        )
+                        .child(
+                            button("copy-routine", "Copy", Tone::Quiet, Control::Compact, t)
+                                .debug_selector(|| "copy-routine".into())
+                                .disabled(definition.is_empty())
+                                .on_click(move |_, _, cx| {
+                                    _ = workspace.update(cx, |workspace, cx| {
+                                        workspace.copy_routine_definition(
+                                            &name,
+                                            definition.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
                         ),
                 ),
         )

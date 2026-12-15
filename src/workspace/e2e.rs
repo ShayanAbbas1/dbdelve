@@ -2166,6 +2166,88 @@ fn a_sequence_row_opens_nothing_and_shows_its_ddl_from_its_menu(cx: &mut TestApp
     });
 }
 
+/// No engine that runs without a server lists routines, so the catalog is
+/// given some: two overloads, and one whose definition the server withheld.
+#[gpui::test]
+fn a_routines_definition_copies_from_its_menu_and_from_its_tab(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        let routine = |name: &str, arguments: &str, definition: &str| crate::db::Routine {
+            name: name.into(),
+            kind: crate::db::RoutineKind::Function,
+            identity_arguments: arguments.into(),
+            result_type: "integer".into(),
+            language: "sql".into(),
+            definition: definition.into(),
+        };
+        let nodes = workspace.update(cx, |workspace, _| {
+            let id = front_id(workspace);
+            let profile = workspace.profiles.iter_mut().find(|p| p.id == id).unwrap();
+            let CatalogState::Loaded(catalog, _) = &mut profile.catalog else {
+                panic!("the catalog is read");
+            };
+            catalog.schemas[0].routines = vec![
+                routine("twice", "a integer", "CREATE FUNCTION twice(a integer)"),
+                routine("twice", "a text", "CREATE FUNCTION twice(a text)"),
+                routine("hidden", "", ""),
+            ];
+            [0, 1, 2].map(|routine_index| {
+                let leaf = explorer::ExplorerLeaf {
+                    target: explorer::ExplorerTarget::Routine {
+                        schema_index: 0,
+                        routine_index,
+                    },
+                    kind: explorer::ObjectKind::Routine(crate::db::RoutineKind::Function),
+                    size: None,
+                };
+                workspace
+                    .row_node(&id, None, "", Some(leaf))
+                    .expect("the row is a node")
+            })
+        });
+        let [_, overload, hidden] = &nodes;
+        let run = |node: &crate::sidebar::SelectedNode, action, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.run_node_action(node, action, window, cx)
+                })
+            });
+            settle(cx);
+        };
+        let objects = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.objects.len()
+            })
+        };
+
+        run(overload, crate::sidebar::NodeAction::CopyDdl, cx);
+        assert_eq!(clipboard_text(cx), "CREATE FUNCTION twice(a text)");
+        assert_eq!(objects(cx), 0, "copying opens nothing");
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        run(hidden, crate::sidebar::NodeAction::CopyDdl, cx);
+        let mut moved = overload.clone();
+        moved.name = "other".into();
+        run(&moved, crate::sidebar::NodeAction::CopyDdl, cx);
+        assert_eq!(
+            clipboard_text(cx),
+            "before",
+            "neither a withheld definition nor a row the catalog has moved copies"
+        );
+
+        run(overload, crate::sidebar::NodeAction::ShowDdl, cx);
+        assert_eq!(objects(cx), 1);
+        let copy = cx
+            .debug_bounds("copy-routine")
+            .expect("the tab offers a copy")
+            .center();
+        cx.simulate_click(copy, gpui::Modifiers::default());
+        settle(cx);
+        assert_eq!(clipboard_text(cx), "CREATE FUNCTION twice(a text)");
+        quit(workspace, cx);
+    });
+}
+
 /// Runs `sql` in the query tab in front, and waits for the answer.
 fn run_in_front(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, sql: &str) {
     cx.update(|window, cx| {
