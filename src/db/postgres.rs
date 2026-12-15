@@ -2988,7 +2988,6 @@ fn outside_bounds(value: &str, minimum: &str, maximum: &str) -> bool {
     }
 }
 
-/// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
 /// Each column's comment, read from the bytes `STRUCTURE_COLUMNS_SQL` sends:
 /// a byte that is not UTF-8 shows as `�` rather than failing the tab.
 fn comments(columns: &QueryResult) -> Vec<Option<String>> {
@@ -3002,6 +3001,7 @@ fn comments(columns: &QueryResult) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
     super::structure_sql_quoted(template, schema, relation, super::postgres_literal)
 }
