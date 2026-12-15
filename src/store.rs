@@ -1518,6 +1518,29 @@ fn interleaved<'a>(
         .collect()
 }
 
+/// Hold every other DBDelve process off `profiles.toml` until the answer is
+/// dropped, for a window's read, merge and write of it. Every window writes the
+/// file whole, so without it a save landing between another window's read and
+/// its write is written over: a kill switch turned back on, a hidden profile
+/// shown again. The file itself is replaced by a rename on each save, so the
+/// lock is on a file beside it that is never replaced.
+pub fn lock_profiles() -> Result<fs::File, String> {
+    let path = dbdelve_directory()?.join("profiles.lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("Could not lock {}: {error}", path.display()))?;
+    Ok(file)
+}
+
 pub fn save_profiles(list: &ProfileList) -> Result<(), String> {
     write_file(
         &dbdelve_directory()?.join(PROFILES_FILE),
@@ -2967,6 +2990,21 @@ pub(crate) mod tests {
     fn resaved(text: &str) -> String {
         encode_profiles(&decode_profiles(text, &[]).expect("the fixture loads"))
             .expect("the fixture encodes")
+    }
+
+    #[test]
+    fn a_profiles_lock_keeps_every_other_holder_out_until_it_is_dropped() {
+        with_home(|| {
+            let held = lock_profiles().expect("the lock is taken");
+            let path = dbdelve_directory().unwrap().join("profiles.lock");
+            let other = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            assert!(
+                matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock)),
+                "another window waits"
+            );
+            drop(held);
+            other.try_lock().expect("the lock is free once dropped");
+        });
     }
 
     #[test]

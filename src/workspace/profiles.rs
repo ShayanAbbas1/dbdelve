@@ -240,9 +240,10 @@ impl Workspace {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        // One read of the file: the flags it holds are the ones written, and
-        // the calls of every profile it hid are rejected, so no hide is
-        // written without its sweep.
+        // One read of the file under the lock: the flags it holds are the ones
+        // written, and the calls of every profile it hid are rejected, so no
+        // hide is written without its sweep.
+        let _held = store::lock_profiles()?;
         self.adopt_saved_visibility(cx);
         self.write_profiles(cx)?;
         self.profiles_unsaved = false;
@@ -273,6 +274,7 @@ impl Workspace {
         // A quit has no call left to reject, since the bridge goes with the
         // window, but it must still not write a stale flag over another
         // window's choice.
+        let _held = store::lock_profiles()?;
         self.read_saved_visibility();
         self.write_profiles(cx)
     }

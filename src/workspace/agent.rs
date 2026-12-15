@@ -1647,10 +1647,7 @@ impl Workspace {
     /// window's kill switch, or `false` over its turn-on. The choice is read,
     /// not taken: the save clears it only once the file holds it, so a failed
     /// write leaves it for the next save.
-    ///
-    /// ponytail: the read and the write that follows are not one step across
-    /// processes, so two windows saving within the same instant can still
-    /// lose one of the two. The upgrade is a lock around the settings write.
+    /// The save holds [`store::lock_profiles`] from this read to its write.
     pub(crate) fn agent_access_to_save(&self) -> Option<bool> {
         self.agent
             .access_choice
@@ -1665,9 +1662,7 @@ impl Workspace {
     /// And the window serving agents must answer with the hide made in
     /// another one. A profile hidden this way has its waiting calls rejected,
     /// as a hide here does.
-    ///
-    /// ponytail: the read and the write that follows are not one step across
-    /// processes, as for `agent_access`; the upgrade is the same lock.
+    /// The save holds [`store::lock_profiles`] from this read to its write.
     pub(crate) fn adopt_saved_visibility(&mut self, cx: &mut Context<Self>) {
         for id in self.read_saved_visibility() {
             self.reject_calls_for(&id, cx);
