@@ -44624,6 +44624,7 @@ fn a_held_statement_shows_the_agents_reason_and_where_it_runs(cx: &mut TestAppCo
             crate::agent::CallArgs {
                 sql: Some(UPDATE_ONE.to_string()),
                 reason: Some("Fix the email the user reported.".to_string()),
+                client: Some("claude-code\u{7}".to_string()),
                 ..Default::default()
             },
         );
@@ -44633,6 +44634,7 @@ fn a_held_statement_shows_the_agents_reason_and_where_it_runs(cx: &mut TestAppCo
             .debug_bounds("agent-approval-reason")
             .expect("the dialog shows the agent's reason");
         assert!(reason.size.height > gpui::px(0.));
+        assert!(cx.debug_bounds("agent-approval-client").is_some());
         workspace.read_with(cx, |workspace, _| {
             let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
                 panic!("an SQL approval waits");
@@ -44641,6 +44643,7 @@ fn a_held_statement_shows_the_agents_reason_and_where_it_runs(cx: &mut TestAppCo
                 approval.reason.as_deref(),
                 Some("Fix the email the user reported.")
             );
+            assert_eq!(approval.client.as_deref(), Some("claude-code"));
         });
     });
 }

@@ -171,6 +171,11 @@ pub(crate) struct CallArgs {
     /// shown beside a held one and never checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
+    /// The name the agent's program gave in the MCP handshake, such as
+    /// `claude-code`. Set by the shim, never an argument an agent passes:
+    /// [`tools::Tool::check`] refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client: Option<String>,
 }
 
 /// What a connection thread tells the window.

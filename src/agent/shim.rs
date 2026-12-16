@@ -286,7 +286,16 @@ impl ServerHandler for Shim {
     ) -> Result<CallToolResponse, ErrorData> {
         // Resolved before anything is opened: a call that is not one reaches
         // no socket, presence included.
-        let (tool, connection, calls) = resolve(&request)?;
+        let (tool, connection, mut calls) = resolve(&request)?;
+        // Who is asking, as the client named itself at the handshake, for the
+        // window to show beside a held call.
+        let client = context
+            .peer
+            .peer_info()
+            .map(|info| info.client_info.name.clone());
+        for (_, args) in &mut calls {
+            args.client = client.clone();
+        }
         // Encoded before anything is opened, because the app drops a first
         // frame past its limit and the agent would be told the app had closed.
         let mut hellos = Vec::with_capacity(calls.len());
@@ -1720,6 +1729,8 @@ mod tests {
                     frame.get("connection"),
                     expected.remove("connection").as_ref()
                 );
+                // The shim adds the name the client gave at the handshake.
+                expected.insert("client".into(), json!("test"));
                 assert_eq!(frame["args"], Value::Object(expected), "{frame}");
             }
         });

@@ -501,6 +501,10 @@ mod tests {
                 "list of 1 to 10",
             ),
             (
+                json!({"connection": "c", "schema": "s", "table": "t", "client": "x"}),
+                "no argument `client`",
+            ),
+            (
                 json!({"connection": "c", "schema": "s", "tables": ["a", 1]}),
                 "list of 1 to 10",
             ),

@@ -605,6 +605,9 @@ pub(crate) struct SqlApproval {
     pub(crate) matched: Option<Matched>,
     /// The agent's own sentence on why it sent the statement, as it sent it.
     pub(crate) reason: Option<String>,
+    /// The agent's program, as it named itself: cut to 40 characters with
+    /// control characters removed, since the name is the client's to choose.
+    pub(crate) client: Option<String>,
     /// The count's work, stopped on the server when the call ends.
     _counting: Option<Counting>,
 }
@@ -2323,6 +2326,13 @@ impl Workspace {
                 // The schema requires a statement, so only an injected call
                 // has none; it is the empty statement.
                 let reason = args.reason.filter(|reason| !reason.trim().is_empty());
+                let client = args.client.map(|client| {
+                    client
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(40)
+                        .collect::<String>()
+                });
                 let sql = args.sql.unwrap_or_default();
                 let engine = resolved.config.engine();
                 let server_version = self.known_server_version(&resolved.id, &resolved.config);
@@ -2394,6 +2404,7 @@ impl Workspace {
                                         gone,
                                         matched: counting.as_ref().map(|_| Matched::Counting),
                                         reason: reason.clone(),
+                                        client: client.clone(),
                                         _counting: counting,
                                     }),
                                     _expiry: expiry,

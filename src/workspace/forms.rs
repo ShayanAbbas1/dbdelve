@@ -4238,7 +4238,13 @@ impl Workspace {
                     .child(div().text_color(t.text_muted).child(engine.label()))
                     .children(
                         database.map(|database| div().text_color(t.text_muted).child(database)),
-                    );
+                    )
+                    .children(approval.client.clone().map(|client| {
+                        div()
+                            .debug_selector(|| "agent-approval-client".into())
+                            .text_color(t.text_muted)
+                            .child(format!("from {client}"))
+                    }));
                 let facts_div = fixed()
                     .debug_selector(|| "agent-approval-facts".into())
                     .flex()
