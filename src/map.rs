@@ -131,10 +131,17 @@ impl Crs {
         self == Self::LonLat
     }
 
-    fn scale_range(self) -> (f64, f64) {
+    /// How far a view around the world point `around` may zoom. A plane's
+    /// range is relative to how big its numbers are: a pixel finer than the
+    /// coordinates can tell apart draws nothing new, and every grid step past
+    /// that is lost to rounding.
+    fn scale_range(self, around: Vec2) -> (f64, f64) {
         match self {
             Self::LonLat => (TILE_SIZE * MIN_ZOOM.exp2(), TILE_SIZE * MAX_ZOOM.exp2()),
-            Self::Planar => (1e-9, 1e12),
+            Self::Planar => {
+                let magnitude = around.x.abs().max(around.y.abs()).max(1.0);
+                (1e-9 / magnitude, 1e12 / magnitude)
+            }
         }
     }
 }
@@ -159,7 +166,7 @@ impl Viewport {
         let Some(bounds) = Bounds::of(projected) else {
             return Self::world(crs, size);
         };
-        let (min, max) = crs.scale_range();
+        let (min, max) = crs.scale_range(bounds.centre());
         let room = Vec2::new(
             (size.x - 2.0 * margin).max(1.0),
             (size.y - 2.0 * margin).max(1.0),
@@ -234,7 +241,7 @@ impl Viewport {
     /// Zoom by `factor`, keeping the world point under `anchor` where it is.
     pub fn zoom_at(&mut self, crs: Crs, anchor: Vec2, size: Vec2, factor: f64) {
         let under = self.to_world(anchor, size);
-        let (min, max) = crs.scale_range();
+        let (min, max) = crs.scale_range(under);
         self.scale = (self.scale * factor).clamp(min, max);
         self.centre.x = under.x - (anchor.x - size.x / 2.0) / self.scale;
         self.centre.y = under.y - (anchor.y - size.y / 2.0) / self.scale;
@@ -304,6 +311,8 @@ pub struct GridLine {
 
 /// The least a graticule's lines may be apart.
 const GRID_SPACING: f64 = 56.0;
+/// More lines on one axis than any pane is wide in steps.
+const MAX_GRID_LINES: usize = 256;
 
 /// Lines at round numbers of degrees (or units), spaced so none crowd.
 pub fn grid_lines(crs: Crs, viewport: Viewport, size: Vec2) -> Vec<GridLine> {
@@ -332,8 +341,12 @@ pub fn grid_lines(crs: Crs, viewport: Viewport, size: Vec2) -> Vec<GridLine> {
             range.0.min(range.1).max(-limit),
             range.0.max(range.1).min(limit),
         );
-        let mut at = (lo / step).ceil() * step;
-        while at <= hi {
+        let (first, last) = ((lo / step).ceil(), (hi / step).floor());
+        if !(first.is_finite() && last.is_finite()) {
+            return;
+        }
+        for index in (first as i64..=last as i64).take(MAX_GRID_LINES) {
+            let at = index as f64 * step;
             let world = match (crs, vertical) {
                 (Crs::LonLat, true) => Vec2::new((at + 180.0) / 360.0, 0.0),
                 (Crs::LonLat, false) => crs.project(Vec2::new(0.0, at)),
@@ -345,7 +358,6 @@ pub fn grid_lines(crs: Crs, viewport: Viewport, size: Vec2) -> Vec<GridLine> {
                 vertical,
                 at: if vertical { screen.x } else { screen.y },
             });
-            at += step;
         }
     };
     let (x_limit, y_limit) = match crs {
@@ -551,6 +563,30 @@ mod tests {
                 (lo.min(at), hi.max(at))
             });
         assert!(gap.1 > gap.0);
+    }
+
+    #[test]
+    fn a_plane_far_from_its_origin_draws_a_bounded_grid_however_far_it_zooms() {
+        let fitted = |shapes: &[Shape]| {
+            let view = Viewport::fit(Crs::Planar, shapes, PANE, 20.0);
+            assert!(grid_lines(Crs::Planar, view, PANE).len() <= 2 * MAX_GRID_LINES);
+            view
+        };
+        fitted(&[point(1e20, 1e20)]);
+        fitted(&[Shape::Line(vec![
+            Vec2::new(500_000.0, 4_000_000.0),
+            Vec2::new(500_000.000_000_001, 4_000_000.0),
+        ])]);
+
+        let mut view = fitted(&[point(6_250_000.0, 6_250_000.0)]);
+        let centre = Vec2::new(PANE.x / 2.0, PANE.y / 2.0);
+        for _ in 0..100 {
+            view.zoom_at(Crs::Planar, centre, PANE, 10.0);
+        }
+        // A pixel stays coarser than what the coordinates can tell apart.
+        assert!(1.0 / view.scale > 6_250_000.0 * f64::EPSILON);
+        let lines = grid_lines(Crs::Planar, view, PANE);
+        assert!(!lines.is_empty() && lines.len() <= 2 * MAX_GRID_LINES);
     }
 
     #[test]
