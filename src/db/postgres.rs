@@ -3272,11 +3272,32 @@ pub(super) fn format_spatial_row(row: &mut Row, spatial: &[bool]) {
 /// Hex EWKB as WKT, or `None` for anything else -- WKT already, among others.
 pub(super) fn render_spatial(value: &str) -> Option<String> {
     let bytes = hex::decode(value).ok()?;
+    let tag = dimension_tag(&bytes);
     let wkt = Ewkb(bytes).to_wkt_ndim(CoordDimensions::xyzm()).ok()?;
-    Some(readable_wkt(&wkt))
+    Some(readable_wkt(&wkt, tag))
 }
 
-fn readable_wkt(wkt: &str) -> String {
+/// What a value's third and fourth ordinates are, spelled as WKT and PostGIS's
+/// own `ST_AsText` spell it after each type name. geozero writes the numbers
+/// alone, so a Z and an M would read the same, and a WKT reader takes three
+/// untagged numbers for an error.
+fn dimension_tag(ewkb: &[u8]) -> &'static str {
+    let Some(&[order, a, b, c, d]) = ewkb.get(..5) else {
+        return "";
+    };
+    let kind = match order {
+        0 => u32::from_be_bytes([a, b, c, d]),
+        _ => u32::from_le_bytes([a, b, c, d]),
+    };
+    match (kind & 0x8000_0000 != 0, kind & 0x4000_0000 != 0) {
+        (true, true) => " ZM",
+        (true, false) => " Z",
+        (false, true) => " M",
+        (false, false) => "",
+    }
+}
+
+fn readable_wkt(wkt: &str, tag: &str) -> String {
     let mut readable = String::with_capacity(wkt.len() + 8);
     for character in wkt.chars() {
         if character == '('
@@ -3285,6 +3306,7 @@ fn readable_wkt(wkt: &str) -> String {
                 .next_back()
                 .is_some_and(char::is_alphabetic)
         {
+            readable.push_str(tag);
             readable.push(' ');
         }
         readable.push(character);
@@ -5157,6 +5179,17 @@ mod tests {
             )
         );
         assert_eq!(result.rows[0].get(1), Some(ewkb));
+    }
+
+    #[test]
+    fn postgis_z_and_m_are_named_after_every_type_as_st_astext_names_them() {
+        let z = "0107000080010000000101000080000000000000F03F00000000000000400000000000000840";
+        assert_eq!(
+            render_spatial(z).as_deref(),
+            Some("GEOMETRYCOLLECTION Z (POINT Z (1 2 3))")
+        );
+        let m = "0101000040000000000000F03F00000000000000400000000000000840";
+        assert_eq!(render_spatial(m).as_deref(), Some("POINT M (1 2 3)"));
     }
 
     #[test]
