@@ -6357,6 +6357,12 @@ fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut T
         assert_eq!(saved().as_deref(), Some("declined"));
         assert!(cx.debug_bounds("map-allow").is_none(), "asked once");
 
+        // No map on screen when tiles are allowed, so nothing asks for one.
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.row_panel.maps.is_none())
+        });
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.show_settings(window, cx)
         });

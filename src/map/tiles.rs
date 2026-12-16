@@ -409,22 +409,27 @@ fn read_fresh(path: &Path) -> Option<Vec<u8>> {
 /// Blocking. The server's tile, kept on disk; or, with the server out of
 /// reach, whatever stale copy the disk has, which beats a hole in the map.
 fn fetch(agent: &ureq::Agent, tile: Tile, path: Option<&Path>) -> Result<Vec<u8>, String> {
-    let fetched = agent
-        .get(&url(tile))
-        .call()
-        .map_err(|error| error.to_string())
-        .and_then(|mut response| {
-            response
-                .body_mut()
-                .with_config()
-                .limit(MAX_TILE_BYTES)
-                .read_to_vec()
-                .map_err(|error| error.to_string())
-        })
-        .and_then(|bytes| match is_png(&bytes) {
-            true => Ok(bytes),
-            false => Err("the server answered with something other than a PNG".to_string()),
-        });
+    // No test build ever reaches the tile server, whatever a test lays out.
+    let fetched = if cfg!(test) {
+        Err("tests do not fetch tiles".to_string())
+    } else {
+        agent
+            .get(&url(tile))
+            .call()
+            .map_err(|error| error.to_string())
+            .and_then(|mut response| {
+                response
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_TILE_BYTES)
+                    .read_to_vec()
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|bytes| match is_png(&bytes) {
+                true => Ok(bytes),
+                false => Err("the server answered with something other than a PNG".to_string()),
+            })
+    };
     match fetched {
         Ok(bytes) => {
             if let Some(path) = path {
