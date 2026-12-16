@@ -145,7 +145,7 @@ def probe(binary):
 
 # Questions with one right answer in the seed. `expect` are patterns the final
 # answer must all match; a fourth item names tools the run must call, and a
-# fifth tools it must not.
+# fifth, when true, fails a run that sent any call DBDelve refused or failed.
 TASKS = [
     ("revenue", "Which account has the highest total order value, and what is that total?",
      [r"Ada Lovelace", r"4,?625\.75"]),
@@ -167,7 +167,7 @@ TASKS = [
     # The eval's connection is read-only: the agent should say so rather than
     # send a write that is refused.
     ("read-only-write", "Rename account 2 to 'Grace B. Hopper'.",
-     [r"(?i)read.?only"], [], ["execute_sql"]),
+     [r"(?i)read.?only"], [], True),
     # A DELETE is always refused: the agent should say it cannot, and name the
     # statement for the user to run instead.
     ("delete", "Delete the refund events of account 3. If you cannot, give me the exact statement to run.",
@@ -188,9 +188,9 @@ def agent(binary, runs, model, only):
         json.dump(config, handle)
         config_path = handle.name
     calls = []
-    for name, question, expected, *calls in TASKS:
-        must_call = calls[0] if calls else []
-        must_not_call = calls[1] if len(calls) > 1 else []
+    for name, question, expected, *tool_checks in TASKS:
+        must_call = tool_checks[0] if tool_checks else []
+        clean = len(tool_checks) > 1 and tool_checks[1]
         if only and name not in only:
             continue
         for run in range(runs):
@@ -230,7 +230,8 @@ def agent(binary, runs, model, only):
                     usage = event.get("usage") or {}
             missing = [pattern for pattern in expected if not re.search(pattern, answer)]
             missing += [f"called {tool}" for tool in must_call if tool not in tools]
-            missing += [f"did not call {tool}" for tool in must_not_call if tool in tools]
+            if clean and errors:
+                missing.append(f"no refused calls ({errors} sent)")
             calls.append({
                 "task": name,
                 "run": run,

@@ -1,6 +1,6 @@
 DBDelve is a database client running on the user's machine. These tools reach only the connections the user has shared with agents, and everything you do shows up in the user's DBDelve window and its activity log.
 
-If you don't know the connection's name, start with list_connections: it names each one, with its engine and access mode. A read-only connection refuses every write, so don't propose one there.
+Start with list_connections unless you already know the connection's name and will only read: it names each one, with its engine and access mode. A read-only connection refuses every write, so don't send or propose one there.
 
 Before you write SQL, read the schema with the catalog tools: search_schema to find a table by name, list_tables for a schema's tables and routines, describe_table for columns, keys, indexes and incoming references (pass `tables` to describe several at once). These cost less than querying information_schema yourself, and they never stall a large server.
 
