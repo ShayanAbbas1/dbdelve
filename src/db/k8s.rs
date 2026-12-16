@@ -958,8 +958,10 @@ pub(crate) fn test_tunnel() -> K8sTunnel {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     struct TempDirGuard(PathBuf);
 
+    #[cfg(unix)]
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
