@@ -269,19 +269,26 @@ in a `dbdelve-nightly` folder next to DBDelve's `dbdelve` one. DBDelve Nightly
 can import DBDelve's connections, saved passwords, queries and settings. It
 copies them and never writes to DBDelve's data.
 
-## Connecting Claude Code
+## Connecting an agent
 
-On macOS and Linux, Claude Code reaches a running DBDelve through `dbdelve mcp`,
-a small process Claude Code starts and DBDelve answers over a socket only your
-user can open. It is registered once, with one line:
+On macOS and Linux, an agent such as Claude Code, Codex or Antigravity reaches a
+running DBDelve through `dbdelve mcp`, a small process the agent starts and
+DBDelve answers over a socket only your user can open. It is registered once,
+with one line:
 
-1. In DBDelve, open the command palette and choose `Turn agent access on`.
-2. For each connection an agent may use, choose `Make <name> visible to
-   agents…` and confirm. No connection is visible until you do.
-3. Choose `Copy Claude Code registration`.
-4. Paste the line into a terminal.
-5. In Claude Code, check that `list_connections` names the connections you
+1. In DBDelve, open Settings, **AI Features**, and turn on **AI Features** and
+   **MCP server**.
+2. Under **Connections agents can reach**, turn on each connection an agent
+   may use, and confirm. No connection is visible until you do.
+3. Under **What agents may do**, set each kind of call to **Auto**, **Ask** or
+   **Deny**. Ask holds the call until you approve it in DBDelve.
+4. Under **Connect an agent**, pick your agent and copy its line.
+5. Paste the line into a terminal.
+6. In the agent, check that `list_connections` names the connections you
    made visible before asking it to query them.
+
+The command palette has the same steps: `Turn agent access on`, `Make <name>
+visible to agents…` and `Copy Claude Code registration`.
 
 The line is for the DBDelve that copied it. For the macOS app it is
 
@@ -313,9 +320,9 @@ these tools:
 | `list_schemas` | A connection's schemas |
 | `list_tables` | A schema's tables and views, with row estimates and sizes, and its functions and procedures |
 | `search_schema` | Schemas, tables, views and routines whose names match a query |
-| `describe_table` | A table's columns, keys, indexes, the foreign keys pointing at it, and on request its `CREATE` statement |
+| `describe_table` | One or several tables' columns and comments, keys, indexes, the foreign keys pointing at them, and on request their `CREATE` statements |
 | `describe_routine` | A function's or procedure's definition |
-| `execute_sql` | One statement: a read runs at once; a write the connection's access level allows waits for your approval in DBDelve; anything refused (such as `DROP`, `TRUNCATE` or `DELETE`) never runs, approval or not |
+| `execute_sql` | One statement: a read runs at once; a write the connection's access level allows waits for your approval in DBDelve, with the agent's reason beside it; anything refused (such as `DROP`, `TRUNCATE` or `DELETE`) never runs, approval or not |
 | `explain_query` | The plan of one statement |
 | `list_tabs` | The tabs you have open on a connection, without their text |
 | `read_query_tab` | The SQL in one of your query tabs, once you allow it |
@@ -325,7 +332,12 @@ these tools:
 Reads run on a read-only connection of the agent's own, never on yours. A
 statement that changes data, and that the gate admits, waits in DBDelve until
 you approve or deny it; one the gate refuses is answered as refused and is
-never shown for approval.
+never shown for approval. The approval names the agent, the connection and
+its database, and for an `UPDATE` how many rows it matches now.
+
+To see what agents have done, click the MCP mark in the titlebar and choose
+**Activity log**. To stop every agent at once, choose **Disconnect agents**
+there.
 
 With agent access off, or DBDelve closed, every tool answers that DBDelve is
 not running or its agent access is off.

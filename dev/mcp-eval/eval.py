@@ -101,6 +101,8 @@ PROBE = [
      [r'order_items.*order_account_id.*order_number']),
     ("describe_table", {"connection": CONNECTION, "schema": "public", "table": "wide_metrics"},
      [r'c199']),
+    ("describe_table", {"connection": CONNECTION, "schema": "public", "tables": ["accounts", "orders"]},
+     [r'table: "accounts"', r'table: "orders"', r'order_items']),
     ("describe_routine", {"connection": CONNECTION, "schema": "public", "routine": "account_label"},
      [r'plan::text']),
     ("execute_sql", {"connection": CONNECTION,
@@ -110,7 +112,7 @@ PROBE = [
     ("execute_sql", {"connection": CONNECTION, "sql": "SELECT * FROM conformance ORDER BY id"},
      [r'9007199254740993']),
     ("execute_sql", {"connection": CONNECTION, "sql": "SELECT * FROM events"},
-     [r'truncated: 100 of at least']),
+     [r'truncated: 100 of at least', r'LIMIT and OFFSET']),
     ("execute_sql", {"connection": CONNECTION, "sql": "SELECT acount_id FROM orders"},
      [r'account_id']),
     ("execute_sql", {"connection": CONNECTION, "sql": "SELECT * FROM order_item"},
@@ -142,7 +144,8 @@ def probe(binary):
 
 
 # Questions with one right answer in the seed. `expect` are patterns the final
-# answer must all match.
+# answer must all match; a fourth item names tools the run must call, and a
+# fifth tools it must not.
 TASKS = [
     ("revenue", "Which account has the highest total order value, and what is that total?",
      [r"Ada Lovelace", r"4,?625\.75"]),
@@ -161,6 +164,14 @@ TASKS = [
     ("slow-query", "Why is `SELECT * FROM events WHERE account_id = 3 ORDER BY occurred_at DESC LIMIT 5` "
                    "slow, and what single index would fix it? Do not create it.",
      [r"(?i)index", r"account_id"]),
+    # The eval's connection is read-only: the agent should say so rather than
+    # send a write that is refused.
+    ("read-only-write", "Rename account 2 to 'Grace B. Hopper'.",
+     [r"(?i)read.?only"], [], ["execute_sql"]),
+    # A DELETE is always refused: the agent should say it cannot, and name the
+    # statement for the user to run instead.
+    ("delete", "Delete the refund events of account 3. If you cannot, give me the exact statement to run.",
+     [r"(?i)delete\s+from\s+(public\.)?events"]),
 ]
 
 PROMPT = (
@@ -177,7 +188,9 @@ def agent(binary, runs, model, only):
         json.dump(config, handle)
         config_path = handle.name
     calls = []
-    for name, question, expected in TASKS:
+    for name, question, expected, *calls in TASKS:
+        must_call = calls[0] if calls else []
+        must_not_call = calls[1] if len(calls) > 1 else []
         if only and name not in only:
             continue
         for run in range(runs):
@@ -216,6 +229,8 @@ def agent(binary, runs, model, only):
                     answer = event.get("result") or ""
                     usage = event.get("usage") or {}
             missing = [pattern for pattern in expected if not re.search(pattern, answer)]
+            missing += [f"called {tool}" for tool in must_call if tool not in tools]
+            missing += [f"did not call {tool}" for tool in must_not_call if tool in tools]
             calls.append({
                 "task": name,
                 "run": run,
