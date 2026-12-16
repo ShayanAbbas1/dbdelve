@@ -279,7 +279,9 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
   saves it. A load restores it without the event.
 - **The tile server's usage policy is the shape of `map/tiles.rs`.** Two requests
   at a time, a User-Agent naming the app and its repository, only tiles the pane
-  is showing (a pan drops what it left behind), nothing prefetched, a week on
+  is showing (a pan drops what it left behind, and a fetch starts only from a
+  map's `request` after the cache last notified, so a map hidden while still
+  held has nothing more fetched for it), nothing prefetched, a week on
   disk under `store::tile_directory`, and no retry loop: a failed tile leaves
   the graticule and is asked for again after five minutes. "© OpenStreetMap
   contributors" shows whenever the street map is on. No tile coordinates in the

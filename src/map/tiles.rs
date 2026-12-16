@@ -85,17 +85,33 @@ enum Entry {
 #[derive(Default)]
 struct Dispatch {
     /// What each map on screen is showing, by the map's entity.
-    wanted: HashMap<EntityId, Vec<Tile>>,
+    wanted: HashMap<EntityId, Wants>,
     waiting: VecDeque<Tile>,
     in_flight: Vec<Tile>,
+}
+
+struct Wants {
+    tiles: Vec<Tile>,
+    /// Asked since the cache last told the maps to draw again. A map that
+    /// stopped painting (its field filtered out, a staged edit over it, the
+    /// panel showing JSON) never asks again, and nothing only it wants starts.
+    painting: bool,
 }
 
 impl Dispatch {
     /// What the map `requester` shows now. Says which waiting tiles no map
     /// shows any more, which are let go.
     fn want(&mut self, requester: EntityId, tiles: Vec<Tile>) -> Vec<Tile> {
-        self.wanted.insert(requester, tiles);
+        let painting = true;
+        self.wanted.insert(requester, Wants { tiles, painting });
         self.drop_unwanted()
+    }
+
+    /// The maps are about to draw again; until each asks, it is not painting.
+    fn repaint(&mut self) {
+        for wants in self.wanted.values_mut() {
+            wants.painting = false;
+        }
     }
 
     /// A map is gone. Says which waiting tiles only it showed.
@@ -105,7 +121,9 @@ impl Dispatch {
     }
 
     fn is_wanted(&self, tile: Tile) -> bool {
-        self.wanted.values().any(|tiles| tiles.contains(&tile))
+        self.wanted
+            .values()
+            .any(|wants| wants.tiles.contains(&tile))
     }
 
     fn drop_unwanted(&mut self) -> Vec<Tile> {
@@ -122,12 +140,18 @@ impl Dispatch {
         }
     }
 
-    /// The next tile to fetch, if fewer than the limit are on their way.
+    /// The next tile a painting map wants, if fewer than the limit are on
+    /// their way.
     fn next(&mut self) -> Option<Tile> {
         if self.in_flight.len() >= MAX_IN_FLIGHT {
             return None;
         }
-        let tile = self.waiting.pop_front()?;
+        let at = self.waiting.iter().position(|tile| {
+            self.wanted
+                .values()
+                .any(|wants| wants.painting && wants.tiles.contains(tile))
+        })?;
+        let tile = self.waiting.remove(at)?;
         self.in_flight.push(tile);
         Some(tile)
     }
@@ -144,7 +168,12 @@ impl Dispatch {
         let Some(excess) = ready.len().checked_sub(MEMORY_TILES) else {
             return Vec::new();
         };
-        let shown: HashSet<Tile> = self.wanted.values().flatten().copied().collect();
+        let shown: HashSet<Tile> = self
+            .wanted
+            .values()
+            .flat_map(|wants| &wants.tiles)
+            .copied()
+            .collect();
         let mut spare: Vec<_> = ready
             .into_iter()
             .filter(|(_, tile)| !shown.contains(tile))
@@ -270,6 +299,7 @@ impl Tiles {
                 self.look_on_disk(tile, cx);
             }
         }
+        self.pump(cx);
     }
 
     /// Forget a map that is gone, and what only it wanted.
@@ -286,7 +316,6 @@ impl Tiles {
     fn look_on_disk(&mut self, tile: Tile, cx: &mut Context<Self>) {
         let Some(path) = self.path(tile) else {
             self.dispatch.enqueue(tile);
-            self.pump(cx);
             return;
         };
         cx.spawn(async move |tiles, cx| {
@@ -307,7 +336,7 @@ impl Tiles {
                 match (tiles.entries.get(&tile), tiles.dispatch.is_wanted(tile)) {
                     (Some(Entry::Pending), true) => {
                         tiles.dispatch.enqueue(tile);
-                        tiles.pump(cx);
+                        tiles.ask_again(cx);
                     }
                     // Every map moved off it while the disk was read.
                     (Some(Entry::Pending), false) => {
@@ -319,6 +348,14 @@ impl Tiles {
             });
         })
         .detach();
+    }
+
+    /// Fetching goes on only from `request`, which a map calls on every frame
+    /// it paints: so the next tile waits for the maps to draw again, and one
+    /// that no longer draws is not fetched for.
+    fn ask_again(&mut self, cx: &mut Context<Self>) {
+        self.dispatch.repaint();
+        cx.notify();
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
@@ -342,9 +379,8 @@ impl Tiles {
                     };
                     if !installed {
                         tiles.entries.insert(tile, Entry::Failed(Instant::now()));
-                        cx.notify();
                     }
-                    tiles.pump(cx);
+                    tiles.ask_again(cx);
                 });
             })
             .detach();
@@ -487,6 +523,7 @@ mod tests {
     #[test]
     fn at_most_two_fetches_are_in_flight_and_the_next_waits_for_one_to_finish() {
         let mut dispatch = Dispatch::default();
+        dispatch.want(EntityId::from(1), (0..5).map(tile).collect());
         for x in 0..5 {
             dispatch.enqueue(tile(x));
         }
@@ -501,6 +538,7 @@ mod tests {
     #[test]
     fn a_tile_on_its_way_is_not_asked_for_again() {
         let mut dispatch = Dispatch::default();
+        dispatch.want(EntityId::from(1), vec![tile(1)]);
         dispatch.enqueue(tile(1));
         assert_eq!(dispatch.next(), Some(tile(1)));
         dispatch.enqueue(tile(1));
@@ -525,6 +563,31 @@ mod tests {
         assert!(!dispatch.is_wanted(tile(2)));
         assert_eq!(dispatch.next(), Some(tile(1)));
         assert_eq!(dispatch.next(), None);
+    }
+
+    #[test]
+    fn a_map_that_stopped_painting_has_nothing_more_fetched_for_it() {
+        let (hidden, shown) = (EntityId::from(1), EntityId::from(2));
+        let mut dispatch = Dispatch::default();
+        dispatch.want(hidden, vec![tile(0), tile(1), tile(2)]);
+        dispatch.want(shown, vec![tile(3)]);
+        for x in 0..4 {
+            dispatch.enqueue(tile(x));
+        }
+        assert_eq!(dispatch.next(), Some(tile(0)));
+        assert_eq!(dispatch.next(), Some(tile(1)));
+
+        // Tile 0 lands and the maps draw again; only `shown` still paints.
+        dispatch.finished(tile(0));
+        dispatch.repaint();
+        assert_eq!(dispatch.next(), None, "nothing until a map asks");
+        dispatch.want(shown, vec![tile(3)]);
+        assert_eq!(dispatch.next(), Some(tile(3)));
+        dispatch.finished(tile(1));
+        assert_eq!(dispatch.next(), None, "tile 2 waits for its map to paint");
+
+        dispatch.want(hidden, vec![tile(0), tile(1), tile(2)]);
+        assert_eq!(dispatch.next(), Some(tile(2)));
     }
 
     #[test]
