@@ -701,7 +701,7 @@ impl Workspace {
                 focus_input: false,
                 typing: None,
                 revealed: Default::default(),
-                maps: Default::default(),
+                maps: None,
             },
             plan_copied: false,
             importing: false,
@@ -1890,6 +1890,7 @@ impl Render for Workspace {
         self.sync_page_input(window, cx);
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
+        self.sync_row_panel_maps(cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --

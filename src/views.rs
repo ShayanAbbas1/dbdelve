@@ -61,7 +61,6 @@ use crate::{
     explorer::ROW_LIMITS,
     filter::{Conjunction, FilterRow, Operator},
     icons::{icon, saved_query_icon},
-    map::{self, Crs},
     map_view::MapView,
     palette::Command,
     result_grid,
@@ -125,56 +124,32 @@ pub struct RowPanel {
     /// whenever the panel is folded or off screen, so reopening it scrolls
     /// again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
-    /// The maps of the selected row's spatial fields.
-    pub maps: RefCell<RowMaps>,
+    /// The maps of the selected row's spatial fields, built before the frame
+    /// by `sync_row_panel_maps`.
+    pub maps: Option<RowMaps>,
 }
 
-/// One map per spatial field of the selected row, made when the field is
-/// first drawn and dropped when another row, result or tab is selected. A
-/// field whose text cannot be drawn is remembered as `None` so it is parsed
-/// once, not every frame.
-#[derive(Default)]
+/// One map per spatial field of the selected row, drawn from the grid's whole
+/// cell rather than the inspector's clipped copy of it.
 pub struct RowMaps {
-    /// The tab, result and row the maps were made for.
-    of: Option<(String, u64, usize)>,
-    views: HashMap<usize, Option<Entity<MapView>>>,
+    pub grid: Entity<TableState<ResultGrid>>,
+    pub row: usize,
+    /// The grid's `fetched_revision` when these were drawn: an applied edit,
+    /// or a value rendered after it arrived, changes a cell in place.
+    pub revision: (u64, u64),
+    /// One slot per column, empty where the field is not spatial or its text
+    /// does not draw.
+    pub views: Vec<Option<Entity<MapView>>>,
 }
 
-/// The map for one field of the selected row, read from the grid's whole cell
-/// rather than the inspector's clipped copy of it.
-fn field_map(
-    row_panel: &RowPanel,
-    results: &Entity<TableState<ResultGrid>>,
-    scope: &str,
-    (row_ix, col_ix): (usize, usize),
-    data_type: &str,
-    cx: &mut App,
-) -> Option<Entity<MapView>> {
-    let mut maps = row_panel.maps.borrow_mut();
-    let of = (
-        scope.to_owned(),
-        results.read(cx).delegate().rows_id(),
-        row_ix,
-    );
-    if maps.of.as_ref() != Some(&of) {
-        maps.of = Some(of);
-        maps.views.clear();
+impl RowMaps {
+    /// Whether these are still the maps of `row` of `results` as it holds its
+    /// cells now.
+    pub fn of(&self, results: &Entity<TableState<ResultGrid>>, row: usize, cx: &gpui::App) -> bool {
+        self.grid == *results
+            && self.row == row
+            && self.revision == results.read(cx).delegate().fetched_revision()
     }
-    if let Some(view) = maps.views.get(&col_ix) {
-        return view.clone();
-    }
-    let shapes = results
-        .read(cx)
-        .delegate()
-        .cell(row_ix, col_ix)
-        .and_then(map::parse)
-        .filter(|shapes| !shapes.is_empty());
-    let view = shapes.map(|shapes| {
-        let crs = Crs::detect(data_type, &shapes);
-        cx.new(|cx| MapView::new(shapes, crs, cx))
-    });
-    maps.views.insert(col_ix, view.clone());
-    view
 }
 
 /// One row's inputs, rebuilt whenever the grid or the row they were made for
@@ -2749,6 +2724,10 @@ fn render_row_inspector(
         .inputs
         .as_ref()
         .filter(|inputs| editing && inputs.name(results, row_ix, cx));
+    let maps = row_panel
+        .maps
+        .as_ref()
+        .filter(|maps| maps.of(results, row_ix, cx));
     // A selection can outlive the rows it was made against.
     if fields.is_empty() {
         return None;
@@ -2973,22 +2952,9 @@ fn render_row_inspector(
                         });
                         // The stored value, drawn: a staged edit has no map
                         // until it is applied.
-                        let map = field
-                            .data_type
-                            .as_deref()
-                            .filter(|data_type| {
-                                db::is_spatial_type(data_type) && field.edit.is_none()
-                            })
-                            .and_then(|data_type| {
-                                field_map(
-                                    row_panel,
-                                    results,
-                                    scope,
-                                    (row_ix, col_ix),
-                                    data_type,
-                                    cx,
-                                )
-                            });
+                        let map = maps
+                            .filter(|_| field.edit.is_none())
+                            .and_then(|maps| maps.views.get(col_ix)?.clone());
                         let current = active.is_some_and(|(_, col)| col == col_ix);
                         let input = inputs
                             .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())

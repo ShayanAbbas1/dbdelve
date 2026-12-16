@@ -6298,6 +6298,62 @@ fn ticking_run_once_s_box_runs_the_next_unreadable_statement_unasked(cx: &mut Te
 }
 
 #[gpui::test]
+fn the_row_panel_s_map_follows_a_value_rendered_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let grid = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_results()
+                .unwrap()
+                .clone()
+        });
+        // What a fed Postgres row holds until its types arrive: the server's
+        // EWKB, which the map cannot read, rendered to WKT in place after.
+        let ewkb = "0101000020E6100000000000000000F03F0000000000000040";
+        grid.update(cx, |grid, cx| {
+            *grid.delegate_mut() = crate::result_grid::ResultGrid::new(
+                crate::db::QueryResult {
+                    columns: vec![crate::db::Column {
+                        name: "shape".into(),
+                        data_type: Some("geometry".into()),
+                    }],
+                    rows: crate::db::rows(vec![vec![Some(ewkb.into())]]),
+                    ..Default::default()
+                },
+                crate::sql::Mode::ReadOnly,
+            );
+            grid.delegate_mut().select_row(0);
+            cx.notify();
+        });
+        settle(cx);
+        let drawn = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let maps = workspace
+                    .row_panel
+                    .maps
+                    .as_ref()
+                    .expect("a row is selected");
+                maps.views[0].is_some()
+            })
+        };
+        assert!(!drawn(cx));
+
+        grid.update(cx, |grid, cx| {
+            grid.delegate_mut()
+                .apply_rendered(vec![(0, 0, ewkb.into(), "POINT (1 2)".into())]);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(drawn(cx));
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_street_map_answer_is_saved_only_once_given_and_reaches_the_tile_cache(
     cx: &mut TestAppContext,
 ) {
