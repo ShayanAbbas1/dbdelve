@@ -140,6 +140,12 @@ impl Bounds {
         })
     }
 
+    fn reach(self) -> f64 {
+        [self.min.x, self.min.y, self.max.x, self.max.y]
+            .into_iter()
+            .fold(0.0, |reach, at| reach.max(at.abs()))
+    }
+
     fn centre(self) -> Vec2 {
         Vec2::new(
             (self.min.x + self.max.x) / 2.0,
@@ -228,18 +234,33 @@ impl Crs {
     /// range is relative to how big its numbers are: a pixel finer than the
     /// coordinates can tell apart draws nothing new, and every grid step past
     /// that is lost to rounding.
-    fn scale_range(self, around: Vec2) -> (f64, f64) {
+    /// `reach` is the largest absolute world coordinate drawn: a plane's
+    /// zoom stops where that coordinate would land past about 1e12 pixels,
+    /// beyond which clipping it to the pane loses the crossing to rounding.
+    fn scale_range(self, reach: f64) -> (f64, f64) {
         match self {
             Self::LonLat => (
                 TILE_SIZE * MIN_ZOOM.exp2(),
                 TILE_SIZE * f64::from(MAX_ZOOM).exp2(),
             ),
             Self::Planar => {
-                let magnitude = around.x.abs().max(around.y.abs()).max(1.0);
-                (1e-9 / magnitude, 1e12 / magnitude)
+                let reach = reach.max(1.0);
+                (1e-9 / reach, 1e12 / reach)
             }
         }
     }
+}
+
+/// The largest absolute world coordinate among `shapes`, which bounds how far
+/// a plane may be zoomed.
+pub fn reach(crs: Crs, shapes: &[Shape]) -> f64 {
+    Bounds::of(
+        shapes
+            .iter()
+            .flat_map(Shape::coords)
+            .map(|at| crs.project(at)),
+    )
+    .map_or(0.0, Bounds::reach)
 }
 
 /// The part of the world in view: the world point at the middle of the pane
@@ -262,7 +283,7 @@ impl Viewport {
         let Some(bounds) = Bounds::of(projected) else {
             return Self::world(crs, size);
         };
-        let (min, max) = crs.scale_range(bounds.centre());
+        let (min, max) = crs.scale_range(bounds.reach());
         let room = Vec2::new(
             (size.x - 2.0 * margin).max(1.0),
             (size.y - 2.0 * margin).max(1.0),
@@ -320,9 +341,10 @@ impl Viewport {
     }
 
     /// Zoom by `factor`, keeping the world point under `anchor` where it is.
-    pub fn zoom_at(&mut self, crs: Crs, anchor: Vec2, size: Vec2, factor: f64) {
+    /// `reach` is what [`reach`] says of the shapes drawn.
+    pub fn zoom_at(&mut self, crs: Crs, anchor: Vec2, size: Vec2, factor: f64, reach: f64) {
         let under = self.to_world(anchor, size);
-        let (min, max) = crs.scale_range(under);
+        let (min, max) = crs.scale_range(reach.max(under.x.abs()).max(under.y.abs()));
         self.scale = (self.scale * factor).clamp(min, max);
         self.centre.x = under.x - (anchor.x - size.x / 2.0) / self.scale;
         self.centre.y = under.y - (anchor.y - size.y / 2.0) / self.scale;
@@ -743,7 +765,7 @@ mod tests {
         };
         let anchor = Vec2::new(310.0, 80.0);
         let before = view.to_world(anchor, PANE);
-        view.zoom_at(Crs::LonLat, anchor, PANE, 1.7);
+        view.zoom_at(Crs::LonLat, anchor, PANE, 1.7, 0.0);
         let after = view.to_world(anchor, PANE);
         assert!(close(before.x, after.x) && close(before.y, after.y));
         assert!(close(view.scale, 3400.0));
@@ -755,9 +777,9 @@ mod tests {
             centre: Vec2::new(0.5, 0.5),
             scale: 512.0,
         };
-        view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e9);
+        view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e9, 0.0);
         assert!(close(view.scale, TILE_SIZE * f64::from(MAX_ZOOM).exp2()));
-        view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e-12);
+        view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e-12, 0.0);
         assert!(close(view.scale, TILE_SIZE * MIN_ZOOM.exp2()));
     }
 
@@ -865,10 +887,11 @@ mod tests {
             Vec2::new(500_000.000_000_001, 4_000_000.0),
         ])]);
 
-        let mut view = fitted(&[point(6_250_000.0, 6_250_000.0)]);
+        let far = [point(6_250_000.0, 6_250_000.0)];
+        let mut view = fitted(&far);
         let centre = Vec2::new(PANE.x / 2.0, PANE.y / 2.0);
         for _ in 0..100 {
-            view.zoom_at(Crs::Planar, centre, PANE, 10.0);
+            view.zoom_at(Crs::Planar, centre, PANE, 10.0, reach(Crs::Planar, &far));
         }
         // A pixel stays coarser than what the coordinates can tell apart.
         assert!(1.0 / view.scale > 6_250_000.0 * f64::EPSILON);
@@ -909,7 +932,7 @@ mod tests {
         let crs = Crs::Planar;
         let mut view = Viewport::fit(crs, &shapes, pane, 24.0);
         let centre = Vec2::new(pane.x / 2.0, pane.y / 2.0);
-        view.zoom_at(crs, centre, pane, 500.0);
+        view.zoom_at(crs, centre, pane, 500.0, reach(crs, &shapes));
         let screen: Vec<Vec2> = line
             .iter()
             .map(|at| view.to_screen(crs.project(*at), pane))
@@ -922,6 +945,49 @@ mod tests {
         let truth = y_at(&screen, 100.0).unwrap();
         let drawn = y_at(&runs[0], 100.0).unwrap();
         assert!((truth - drawn).abs() < 1e-6, "{truth} {drawn}");
+    }
+
+    #[test]
+    fn a_long_line_across_the_origin_still_crosses_the_pane_at_the_deepest_zoom() {
+        let pane = Vec2::new(400.0, 200.0);
+        let crs = Crs::Planar;
+        let line = vec![Vec2::new(-1e8, 0.0), Vec2::new(1e8, 0.0)];
+        let ring = vec![
+            Vec2::new(-1e8, -1e8),
+            Vec2::new(1e8, -1e8),
+            Vec2::new(1e8, 1e8),
+            Vec2::new(-1e8, 1e8),
+        ];
+        let shapes = [
+            Shape::Line(line.clone()),
+            Shape::Polygon(vec![ring.clone()]),
+        ];
+        let mut view = Viewport::fit(crs, &shapes, pane, 24.0);
+        let centre = Vec2::new(pane.x / 2.0, pane.y / 2.0);
+        for _ in 0..40 {
+            view.zoom_at(crs, centre, pane, 10.0, reach(crs, &shapes));
+        }
+        let on_screen = |coords: &[Vec2]| -> Vec<Vec2> {
+            coords
+                .iter()
+                .map(|at| view.to_screen(crs.project(*at), pane))
+                .collect()
+        };
+        let clip = pane_clip(pane);
+
+        let runs = clip_line(&on_screen(&line), clip);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let (start, end) = (runs[0][0], runs[0][runs[0].len() - 1]);
+        assert!(start.x <= 0.0 && end.x >= pane.x, "{runs:?}");
+
+        let cut = clip_ring(&on_screen(&ring), clip);
+        for at in [
+            Vec2::new(1.0, 1.0),
+            centre,
+            Vec2::new(pane.x - 1.0, pane.y - 1.0),
+        ] {
+            assert!(filled(std::slice::from_ref(&cut), at), "{cut:?}");
+        }
     }
 
     #[test]

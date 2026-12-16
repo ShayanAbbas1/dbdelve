@@ -40,6 +40,8 @@ pub struct MapView {
     id: EntityId,
     shapes: Vec<Shape>,
     crs: Crs,
+    /// The largest absolute coordinate in `shapes`, which bounds the zoom.
+    reach: f64,
     /// `None` until the pane has a size, and again after a double-click, so
     /// the next frame fits.
     viewport: Option<Viewport>,
@@ -62,6 +64,7 @@ impl MapView {
         .detach();
         Self {
             id: cx.entity_id(),
+            reach: map::reach(crs, &shapes),
             shapes,
             crs,
             viewport: None,
@@ -139,9 +142,9 @@ impl MapView {
     }
 
     fn zoom(&mut self, at: gpui::Point<Pixels>, factor: f64, cx: &mut Context<Self>) {
-        let (anchor, pane, crs) = (self.local(at), self.pane(), self.crs);
+        let (anchor, pane, crs, reach) = (self.local(at), self.pane(), self.crs, self.reach);
         if let Some(view) = self.viewport.as_mut() {
-            view.zoom_at(crs, anchor, pane, factor);
+            view.zoom_at(crs, anchor, pane, factor, reach);
             cx.notify();
         }
     }
