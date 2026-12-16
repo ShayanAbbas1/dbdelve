@@ -433,8 +433,7 @@ pub(crate) fn counts_rows(engine: Engine, sql: &str) -> bool {
 /// join would make a plain count say the wrong number.
 ///
 /// The count is generated SQL, so it passes the agent gate itself and is
-/// answered only when the gate reads it as a read (`AGENTS.md` hard rule 2):
-/// a `WHERE` that calls a function the gate will not run unasked gets no count.
+/// answered only when the gate reads it as a read (`AGENTS.md` hard rule 2).
 pub(crate) fn matched_rows_sql(engine: Engine, version: Option<u32>, sql: &str) -> Option<String> {
     let statements = typed_statements(engine, sql);
     let [Statement::Update(update)] = statements.as_slice() else {
@@ -451,7 +450,12 @@ pub(crate) fn matched_rows_sql(engine: Engine, version: Option<u32>, sql: &str) 
         Some(selection) => format!("SELECT count(*) FROM {} WHERE {selection}", update.table),
         None => format!("SELECT count(*) FROM {}", update.table),
     };
-    (agent_gate_on(engine, version, &count, Mode::ReadOnly) == AgentVerdict::Run).then_some(count)
+    // Judged as on a connection nothing holds to reads, and as a read safe to
+    // send again, so a function, a lock hint (`WITH (TABLOCKX)`) or a locking
+    // clause anywhere in the `WHERE` gets no count: the count runs unasked.
+    (agent_gate_on(engine, false, version, &count, Mode::ReadOnly) == AgentVerdict::Run
+        && super::snapshot_read(engine, &count))
+    .then_some(count)
 }
 
 /// Whether `sql`, on an engine that reads a quoted string in a table position
@@ -743,6 +747,25 @@ mod tests {
         }
         assert_eq!(
             count(Engine::MySql, "UPDATE t SET a = 1 ORDER BY id LIMIT 3"),
+            None
+        );
+        // A lock the count would take, or a function it would run unasked.
+        for sql in [
+            "UPDATE t WITH (TABLOCKX) SET a = 1 WHERE b = 2",
+            "UPDATE t SET a = 1 WHERE b IN (SELECT b FROM s WITH (XLOCK, HOLDLOCK))",
+            "UPDATE t SET a = 1 WHERE dbo.my_udf(b) = 1",
+        ] {
+            assert_eq!(count(Engine::SqlServer, sql), None, "{sql}");
+        }
+        assert_eq!(
+            count(
+                Engine::Postgres,
+                "UPDATE t SET a = 1 WHERE b IN (SELECT b FROM s FOR UPDATE)"
+            ),
+            None
+        );
+        assert_eq!(
+            count(Engine::Sqlite, "UPDATE t SET a = 1 WHERE my_udf(b)"),
             None
         );
     }

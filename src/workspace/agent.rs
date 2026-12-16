@@ -603,8 +603,35 @@ pub(crate) struct SqlApproval {
     /// How many rows an `UPDATE` matches, counted while it waits. `None` for a
     /// statement that is not counted.
     pub(crate) matched: Option<Matched>,
-    /// The count's work, dropped with the call.
-    _counting: Option<gpui::Task<()>>,
+    /// The count's work, stopped on the server when the call ends.
+    _counting: Option<Counting>,
+}
+
+/// A running count of the rows a held `UPDATE` matches. Dropped with its call,
+/// however that ends, and the drop stops the statement on the server too, so a
+/// deny, an expiry or an approval never leaves a scan running beside the write.
+struct Counting {
+    _task: gpui::Task<()>,
+    cancel: crate::db::CancelToken,
+    /// The count's connection once it is open.
+    connection: std::sync::Arc<std::sync::Mutex<Option<crate::db::Connection>>>,
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        self.cancel.ask();
+        let open = self.connection.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(connection) = open {
+            let cancel = self.cancel.clone();
+            // ponytail: a thread per stopped count, not the cancel pool, since
+            // a drop has no executor at hand; counts are one per held UPDATE.
+            std::thread::spawn(move || {
+                if let Err(error) = connection.cancel(&cancel) {
+                    tracing::debug!(%error, "stopping a row count failed");
+                }
+            });
+        }
+    }
 }
 
 /// How many rows a held `UPDATE` would change, as far as is known yet.
@@ -1097,8 +1124,6 @@ impl Workspace {
         self.front_approval().map(|call| call.id)
     }
 
-    /// The timer that ends a call nobody answered as `expired`. Dropping it
-    /// with the call is what cancels it.
     /// Count the rows the held `UPDATE` `id` matches, with `count`, on a
     /// connection of its own held read-only as an agent's reads are, and put
     /// the answer on the call if it is still waiting.
@@ -1108,48 +1133,63 @@ impl Workspace {
         resolved: &Resolved,
         count: String,
         cx: &mut Context<Self>,
-    ) -> gpui::Task<()> {
+    ) -> Counting {
         let opening = agent_read::open_agent(
             cx.background_executor(),
             resolved.config.clone(),
             resolved.id.clone(),
         );
-        cx.spawn(async move |workspace, cx| {
-            let matched = match opening.await {
-                Ok((connection, _)) => {
-                    let counted = spawn_blocking(cx.background_executor(), move || {
-                        connection.query(
-                            &count,
-                            &crate::db::CancelToken::default(),
-                            crate::db::Fetch {
-                                limit: Some(1),
-                                skip_edit_target: true,
-                                ..crate::db::Fetch::default()
-                            },
-                        )
-                    })
-                    .await;
-                    counted
-                        .ok()
-                        .and_then(|result| result.rows.first()?.get(0)?.parse().ok())
-                        .map_or(Matched::Unknown, Matched::Rows)
-                }
-                Err(_) => Matched::Unknown,
-            };
-            _ = workspace.update(cx, |workspace, cx| {
-                let held = workspace.agent.calls.iter_mut().find(|call| call.id == id);
-                if let Some(PendingCall {
-                    approval: Approval::Sql(approval),
-                    ..
-                }) = held
-                {
-                    approval.matched = Some(matched);
-                    cx.notify();
-                }
-            });
-        })
+        let cancel = crate::db::CancelToken::default();
+        let connection = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let task = cx.spawn({
+            let (cancel, slot) = (cancel.clone(), connection.clone());
+            async move |workspace, cx| {
+                let matched = match opening.await {
+                    Ok((connection, _)) if !cancel.is_asked() => {
+                        if let Ok(mut held) = slot.lock() {
+                            *held = Some(connection.clone());
+                        }
+                        let counted = spawn_blocking(cx.background_executor(), move || {
+                            connection.query(
+                                &count,
+                                &cancel,
+                                crate::db::Fetch {
+                                    limit: Some(1),
+                                    skip_edit_target: true,
+                                    ..crate::db::Fetch::default()
+                                },
+                            )
+                        })
+                        .await;
+                        counted
+                            .ok()
+                            .and_then(|result| result.rows.first()?.get(0)?.parse().ok())
+                            .map_or(Matched::Unknown, Matched::Rows)
+                    }
+                    _ => Matched::Unknown,
+                };
+                _ = workspace.update(cx, |workspace, cx| {
+                    let held = workspace.agent.calls.iter_mut().find(|call| call.id == id);
+                    if let Some(PendingCall {
+                        approval: Approval::Sql(approval),
+                        ..
+                    }) = held
+                    {
+                        approval.matched = Some(matched);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        Counting {
+            _task: task,
+            cancel,
+            connection,
+        }
     }
 
+    /// The timer that ends a call nobody answered as `expired`. Dropping it
+    /// with the call is what cancels it.
     fn expiry_of(&self, id: CallId, cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             cx.background_executor().timer(EXPIRY).await;
@@ -2325,9 +2365,20 @@ impl Workspace {
                             ),
                             None => {
                                 let expiry = self.expiry_of(id, cx);
-                                let counting =
-                                    crate::sql::matched_rows_sql(engine, server_version, &sql)
-                                        .map(|count| self.count_matched(id, &resolved, count, cx));
+                                // The count is a read the agent did not send, so it
+                                // runs only where the user lets reads run unasked,
+                                // and never on a file whose readers hold up its
+                                // writers: there it would make the approved write
+                                // wait for it.
+                                let counting = (self
+                                    .settings
+                                    .agent_policy
+                                    .get(PolicyRow::ExecuteSqlReads)
+                                    == PolicyLevel::Auto
+                                    && !resolved.config.agent_read_can_block_commits())
+                                .then(|| crate::sql::matched_rows_sql(engine, server_version, &sql))
+                                .flatten()
+                                .map(|count| self.count_matched(id, &resolved, count, cx));
                                 self.agent.calls.push(PendingCall {
                                     id,
                                     tool: Tool::ExecuteSql,

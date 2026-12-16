@@ -401,6 +401,33 @@ fn json_line(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
+/// `json` with the whitespace between its tokens taken out, so a document
+/// stored pretty-printed stays on its row's one line. Inside a string a line
+/// break is always escaped, so only whitespace outside one is dropped, and
+/// every number and string keeps its exact text.
+pub(crate) fn compact_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in json.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if !c.is_ascii_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +437,19 @@ mod tests {
             name: name.to_string(),
             data_type: data_type.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn a_pretty_printed_document_is_sent_on_one_line_with_its_strings_whole() {
+        assert_eq!(
+            compact_json("{\n  \"a\": 1,\n  \"b\": [1,\n2],\n  \"c\": \"x  \\\" y\\n\"\n}"),
+            r#"{"a":1,"b":[1,2],"c":"x  \" y\n"}"#
+        );
+        assert_eq!(compact_json("[\n[1]\n]"), "[[1]]");
+        assert_eq!(
+            compact_json("12345678901234567890.5"),
+            "12345678901234567890.5"
+        );
     }
 
     #[test]

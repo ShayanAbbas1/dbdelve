@@ -44561,7 +44561,9 @@ fn home_draws_an_agents_approval_and_the_visibility_dialog(cx: &mut TestAppConte
 #[gpui::test]
 fn a_held_update_says_how_many_rows_it_matches(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
-        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        // In WAL mode, where a reader holds up no writer.
+        let schema = format!("PRAGMA journal_mode=wal; {ORDERS_SCHEMA}");
+        let (workspace, cx) = agent_sqlite(cx, &schema, "mode = \"read-write\"");
         cx.executor().allow_parking();
         let matched = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, _| {
@@ -44590,6 +44592,27 @@ fn a_held_update_says_how_many_rows_it_matches(cx: &mut TestAppContext) {
         assert!(facts.size.height > gpui::px(0.));
         // Nothing was changed by counting.
         assert_eq!(email_of(2), None);
+    });
+}
+
+#[gpui::test]
+fn a_held_update_is_not_counted_where_the_count_would_hold_up_the_write(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // A rollback-journal file: a reader holds off the writer's commit.
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(approval.matched, None);
+        });
     });
 }
 
