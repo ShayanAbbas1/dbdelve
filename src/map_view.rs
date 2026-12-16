@@ -444,10 +444,13 @@ impl Render for MapView {
         let small = px(layout::chrome(layout::TEXT_XS));
         // The question sits under the map rather than over it, so the shape it
         // is asked about stays in view however narrow the panel is.
+        // Its own mask: the outer one also covers the consent strip, which a
+        // point dragged past the pane's bottom edge would otherwise paint over.
         let pane = div()
             .relative()
             .w_full()
             .h(px(MAP_HEIGHT))
+            .overflow_hidden()
             .child(self.canvas(cx))
             .when(street_map == Some(MapTiles::Allowed), |pane| {
                 pane.child(
