@@ -71,6 +71,7 @@ impl Source {
             Self::DBeaver => dbeaver::read(),
             Self::TablePlus => tableplus::read(),
         }
+        .map(Report::without_aws_keys)
     }
 }
 
@@ -166,6 +167,8 @@ pub(crate) fn already_have<'a>(
                     a.host.eq_ignore_ascii_case(&b.host)
                         && ports_match
                         && (&a.database, &a.user) == (&b.database, &b.user)
+                        // Two AWS identities on one cluster are two logins.
+                        && config.aws_profile() == candidate.aws_profile()
                 }
                 _ => config.endpoint() == candidate.endpoint(),
             }
@@ -220,6 +223,22 @@ pub(super) fn client_certificate(
 }
 
 impl Report {
+    /// A login made with AWS access keys is skipped, not imported without
+    /// them: DBDelve stores no AWS keys, and the default chain is somebody
+    /// else. Here, once every importer has put in the login it found.
+    fn without_aws_keys(mut self) -> Self {
+        let (keyed, imported) = std::mem::take(&mut self.imported)
+            .into_iter()
+            .partition(|imported| imported.config.aws_keys().is_some());
+        self.imported = imported;
+        self.skipped
+            .extend(keyed.into_iter().map(|imported: Imported| Skipped {
+                name: imported.name,
+                reason: "it logs in with AWS access keys, which DBDelve does not store".into(),
+            }));
+        self
+    }
+
     /// One line, because the status bar shows one.
     pub(crate) fn summary(&self, source: Source) -> String {
         let label = source.label();
@@ -313,6 +332,46 @@ mod tests {
             imported(postgres("OTHER.example.com", Some(5432), "app", "alice")),
         ];
         assert_eq!(fresh_count(&[&here], &batch), 1);
+    }
+
+    #[test]
+    fn an_aws_login_is_its_own_connection_and_one_with_keys_is_skipped() {
+        let aws = |profile: &str, user: &str| {
+            let url = "mongodb+srv://cluster.example.net/?authMechanism=MONGODB-AWS";
+            let mut config = mongo_url(url, user, "").unwrap();
+            if let ConnectionConfig::MongoDb(mongo) = &mut config {
+                mongo.aws_profile = profile.into();
+            }
+            config
+        };
+        let plain = mongo_url("mongodb+srv://cluster.example.net/", "", "").unwrap();
+        assert!(already_have([&aws("", "")], &aws("", "")));
+        assert!(!already_have([&aws("dev", "")], &aws("", "")));
+        assert!(!already_have([&plain], &aws("", "")));
+
+        let imported = |name: &str, config| Imported {
+            name: name.into(),
+            config,
+            color: None,
+            notes: Vec::new(),
+        };
+        let report = Report {
+            imported: vec![
+                imported("chain", aws("", "")),
+                imported("keyed", aws("", "AKIA")),
+            ],
+            ..Report::default()
+        }
+        .without_aws_keys();
+        let names = |list: Vec<&str>| list.join(",");
+        assert_eq!(
+            names(report.imported.iter().map(|i| i.name.as_str()).collect()),
+            "chain"
+        );
+        assert_eq!(
+            names(report.skipped.iter().map(|s| s.name.as_str()).collect()),
+            "keyed"
+        );
     }
 
     #[test]

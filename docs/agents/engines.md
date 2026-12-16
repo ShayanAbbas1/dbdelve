@@ -1040,6 +1040,56 @@ Decided, and not to be re-litigated:
   sees one that vanished); a query tab never offers Row. A Row send's read-back
   that fails after its `updateOne` landed is told as written with the read
   failing (`read_back_after_write`), never as a refusal that keeps the edits.
+- **MongoDB's AWS IAM login takes its credentials from a provider per client**
+  (`src/db/aws.rs`), never from the process environment: a profile names its
+  own AWS profile and region (`MongoConfig::aws_profile`, `aws_region`), so two
+  connections on two identities run at once. Neither is a connection-string
+  option and neither reaches the driver's URI. The mechanism itself is written
+  in one place, the Options text (`mongo::uses_aws_iam`): the form's
+  Authentication picker reads it from there and rewrites it there
+  (`with_aws_iam`), so a pasted URL and the picker cannot disagree.
+  - A named profile is resolved by the SDK's profile provider alone, not its
+    default chain, which tries the environment's access keys first and would
+    log the profile in as somebody else. Blank is the default chain.
+  - The driver asks the provider at every login, which is every socket its
+    pool opens, and the SDK's providers do not cache. `aws::Provider` keeps
+    what they return until five minutes before it expires, and that is the
+    whole of the refresh: a `credential_process` runs once per expiry, not once
+    per socket. The SDK's provider is built per resolve, since one kept reads
+    the AWS files once and never again, and each resolve is bounded
+    (`RESOLVE_TIMEOUT`), since it holds the lock later logins wait on.
+    Credentials that carry no expiry are kept five minutes: they
+    may still be temporary ones a file or a process hands out undated.
+  - The login is made over TLS or not at all: it carries a session token and
+    a signed request, so `disable` is refused and `prefer` loses its plaintext
+    retry. Stricter than asked, never weaker. The picker moves a form still on
+    the default mode to `verify-full`; `prefer` and `require` picked by the
+    user stay what they are everywhere, TLS that does not check the server.
+  - No AWS secret is stored. A session token in Options
+    (`authMechanismProperties=AWS_SESSION_TOKEN:…`) is refused by the form, by
+    a pasted URL and at connect (`mongo::aws_secret_in`), since Options is
+    written to `profiles.toml` as typed; a pasted URL with access keys beside
+    the mechanism is refused too, because the form would drop them and log in
+    as whoever the default chain finds.
+  - The AWS SDK's own log lines never reach the log (`logging::no_driver_errors`):
+    it logs the access key ID it loaded, and a failed `credential_process`'s
+    stderr.
+  - It resolves once before the first login (`Provider::check`), because a
+    failure inside the handshake surfaces as a server that did not answer.
+    The driver reports a failed provider as the SDK's one fixed sentence, so
+    the provider keeps why (`failure`) and `Connection::call` shows that for an
+    authentication error on a later socket.
+  - Under AWS IAM the form sends no user and no password and leaves the saved
+    password in the keychain. With no user the URI carries no credentials, so
+    a password restored from the keychain at connect is never read as a secret
+    key. A user beside the mechanism would be an access key the driver signs
+    with, its secret the password: DBDelve keeps no AWS keys, so that is
+    refused at connect and at import (`MongoConfig::aws_keys`) rather than
+    signed with or quietly swapped for the default chain. A login the SDK
+    signs never asks the keychain for a password.
+  - A `credential_process`'s output is never put in an error. The sign-in hint
+    names `aws sso login` because that is the command the AWS SDK's own SSO
+    cache is written by.
 - **A missing field is not a null.** A document may lack a field another has, and
   the grid says so: a missing cell renders empty with no `NULL` label, a null
   renders `NULL`, and a snapshot keeps the difference.

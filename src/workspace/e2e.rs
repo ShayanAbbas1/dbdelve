@@ -12091,6 +12091,184 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
     })
 }
 
+/// A pasted URL that asks for AWS IAM selects it, since the picker reads the
+/// Options field. While it is selected the form sends neither user nor
+/// password, and keeps both for the switch back.
+#[gpui::test]
+fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+            });
+        });
+        settle(cx);
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.url,
+            "mongodb+srv://cluster.example.net/?authSource=%24external\
+             &authMechanism=MONGODB-AWS&retryWrites=true",
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        let mongo = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let form = workspace.read(cx).form.as_ref().unwrap();
+                match form.config(cx).unwrap().1 {
+                    ConnectionConfig::MongoDb(mongo) => (form.uses_aws_iam(cx), mongo),
+                    other => panic!("{other:?}"),
+                }
+            })
+        };
+
+        set_form_value(&workspace, cx, |form| &form.user, "ada");
+        set_form_value(&workspace, cx, |form| &form.password, "stale");
+        set_form_value(&workspace, cx, |form| &form.aws_profile, "sso/Developer");
+        set_form_value(&workspace, cx, |form| &form.aws_region, "eu-west-3");
+        let (aws_iam, config) = mongo(cx);
+        assert!(aws_iam && config.srv);
+        assert_eq!(
+            (config.server.user.as_str(), config.server.password.as_str()),
+            ("", "")
+        );
+        assert_eq!(
+            (config.aws_profile.as_str(), config.aws_region.as_str()),
+            ("sso/Developer", "eu-west-3")
+        );
+
+        // A profile picked from the menu is an identity the last test never
+        // tried, so its result goes.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Passed(None));
+            workspace.pick_aws_profile("other".into(), window, cx);
+            let form = workspace.form.as_ref().unwrap();
+            assert!(form.test.is_none());
+            assert_eq!(form.aws_profile.read(cx).value(), "other");
+        });
+
+        // Focus sent to Password, as leaving a tunnel sends it, lands on a
+        // field that is drawn: Password is not, and nothing focused is no
+        // keyboard at all.
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.needs_focus = Some(form.password.clone());
+            cx.notify();
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            assert!(form.aws_profile.focus_handle(cx).is_focused(window));
+        });
+
+        let options = crate::db::with_aws_iam(&config.options, false);
+        assert_eq!(options, "retryWrites=true");
+        set_form_value(&workspace, cx, |form| &form.options, &options);
+        let (aws_iam, config) = mongo(cx);
+        assert!(!aws_iam);
+        assert_eq!(
+            (config.server.user.as_str(), config.server.password.as_str()),
+            ("ada", "stale")
+        );
+        assert_eq!(
+            (config.aws_profile.as_str(), config.aws_region.as_str()),
+            ("", "")
+        );
+
+        // The picker itself: it puts back the mechanism and source it
+        // replaced, and moves Encryption off a default that checks no
+        // certificate, but not off a mode that was picked.
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.options,
+            "authSource=admin&authMechanism=SCRAM-SHA-256",
+        );
+        let picked = |aws_iam: bool, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.pick_authentication(aws_iam, window, cx);
+                let form = workspace.form.as_ref().unwrap();
+                (form.options.read(cx).value().to_string(), form.sslmode)
+            })
+        };
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_sslmode(crate::db::SslMode::Prefer);
+        });
+        let aws = "authMechanism=MONGODB-AWS&authSource=%24external".to_string();
+        assert_eq!(
+            picked(true, cx),
+            (aws.clone(), crate::db::SslMode::VerifyFull)
+        );
+        // Chosen again, which must not forget what to put back.
+        assert_eq!(picked(true, cx).0, aws);
+        assert_eq!(
+            picked(false, cx).0,
+            "authSource=admin&authMechanism=SCRAM-SHA-256"
+        );
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_sslmode(crate::db::SslMode::Require);
+        });
+        assert_eq!(picked(true, cx), (aws, crate::db::SslMode::Require));
+
+        // Another cluster's URL brings none of this one's identity with it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.options_before_aws = Some("authSource=admin".into());
+            let region = form.aws_region.clone();
+            region.update(cx, |input, cx| input.set_value("eu-west-3", window, cx));
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        cx.update(|_, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            assert_eq!(form.options_before_aws, None);
+            assert_eq!(form.aws_profile.read(cx).value(), "");
+            assert_eq!(form.aws_region.read(cx).value(), "");
+        });
+
+        quit(workspace, cx);
+    });
+}
+
+/// The AWS profile and region survive the save a running app makes, which
+/// writes each profile from its live config rather than from what it read.
+#[gpui::test]
+fn a_saved_mongodb_profile_keeps_its_aws_profile_and_region(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = 'atlas'\nname = 'Atlas'\nengine = 'mongodb'\n\
+             host = 'cluster.example.net'\ndatabase = ''\nuser = ''\nsrv = true\n\
+             options = 'authMechanism=MONGODB-AWS&authSource=%24external'\n\
+             aws_profile = 'company-sso/DeveloperAccess'\naws_region = 'eu-west-3'\n",
+        );
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        let file = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let saved = std::fs::read_to_string(file).unwrap();
+        let aws: Vec<&str> = saved.lines().filter(|line| line.contains("aws_")).collect();
+        assert_eq!(
+            aws,
+            [
+                "aws_profile = \"company-sso/DeveloperAccess\"",
+                "aws_region = \"eu-west-3\""
+            ],
+            "{saved}"
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A new server form starts on the engine's own host, typed in and editable,
 /// and follows the engine, a service and an SRV name only while it still
 /// holds that host. Blank is an error again.

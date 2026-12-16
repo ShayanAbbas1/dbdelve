@@ -203,6 +203,8 @@ struct Running {
 
 impl Connection {
     pub fn open(server: &ServerConfig) -> Result<Self, DbError> {
+        // The driver builds its TLS on rustls's default provider.
+        crate::tls::install_provider();
         database_number(&server.database)?;
         // Before the tunnel, which may have cost a hardware-key touch.
         if server.has_tunnel() && server.sslmode == SslMode::VerifyFull {

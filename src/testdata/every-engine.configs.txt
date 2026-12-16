@@ -248,6 +248,8 @@ mongo MongoDb(
         login_database: Some(
             "admin",
         ),
+        aws_profile: "",
+        aws_region: "",
     },
 )
 redis Redis(

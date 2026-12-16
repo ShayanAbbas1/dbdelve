@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::tls::SslMode;
 
+mod aws;
 mod builtins;
 mod clickhouse;
 #[cfg(test)]
@@ -76,7 +77,8 @@ pub(crate) use snowflake::mock as snowflake_mock;
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
 
-pub use mongo::MongoConfig;
+pub use aws::aws_profiles;
+pub use mongo::{MongoConfig, aws_secret_in, uses_aws_iam, with_aws_iam};
 pub use postgres::PostgresConfig;
 pub use snowflake::{SnowflakeConfig, account_identifier, normalize_host};
 #[cfg(test)]
@@ -1698,6 +1700,29 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether the login is signed with credentials the AWS SDK resolves, so
+    /// a saved password is never read and the keychain is not asked for one.
+    pub fn signs_with_aws(&self) -> bool {
+        matches!(self, Self::MongoDb(mongo) if mongo.signs_with_aws())
+    }
+
+    /// The AWS profile the login is signed with, blank for the default chain,
+    /// and `None` for a login that is not signed with AWS at all.
+    pub fn aws_profile(&self) -> Option<&str> {
+        match self {
+            Self::MongoDb(mongo) if mongo.signs_with_aws() => Some(&mongo.aws_profile),
+            _ => None,
+        }
+    }
+
+    /// Why the profile's login is refused, when it carries AWS access keys.
+    pub fn aws_keys(&self) -> Option<String> {
+        match self {
+            Self::MongoDb(mongo) => mongo.aws_keys(),
+            _ => None,
+        }
+    }
+
     /// The same, for the callers that fill it in from the Keychain or take it
     /// out to save there.
     pub fn password_mut(&mut self) -> Option<&mut String> {
@@ -1933,6 +1958,7 @@ impl ConnectionConfig {
                 mongo.server.user.clone(),
                 mongo.srv.to_string(),
                 mongo::target_options(&mongo.options),
+                mongo.aws_profile.clone(),
             ],
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => vec![path.clone()],
             Self::DuckDb { path, database, .. } => vec![path.clone(), database.clone()],
@@ -6997,7 +7023,7 @@ mod tests {
                 },
                 srv: false,
                 options: options.into(),
-                login_database: None,
+                ..MongoConfig::default()
             })
         };
         let stored = with("replicaSet=rs0&connectTimeoutMS=1000");

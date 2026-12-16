@@ -1102,6 +1102,12 @@ impl Profile {
             srv: mongo.map(|mongo| mongo.srv),
             options: mongo.map(|mongo| mongo.options.clone()),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
+            aws_profile: mongo
+                .map(|mongo| mongo.aws_profile.clone())
+                .filter(|profile| !profile.is_empty()),
+            aws_region: mongo
+                .map(|mongo| mongo.aws_region.clone())
+                .filter(|region| !region.is_empty()),
             schema: self.config.schema().map(str::to_string),
             // App-wide now, in `[settings]`. Kept on the stored shape and left
             // unwritten so the value an older build put here is still there for

@@ -282,6 +282,21 @@ fn read_rows(
         if let Some(url) = stored_url {
             match from_connection_string(&url, &row.user, &imported.config) {
                 Ok(config) => imported.config = config,
+                // Its login is in the string that could not be read, AWS keys
+                // among what makes one unreadable, so without it the row
+                // would log in as whoever the default chain finds.
+                Err(_)
+                    if imported.config.signs_with_aws()
+                        || url
+                            .split_once('?')
+                            .is_some_and(|(_, options)| crate::db::uses_aws_iam(options)) =>
+                {
+                    report.skipped.push(Skipped {
+                        name: imported.name,
+                        reason: "its saved connection string couldn't be read".into(),
+                    });
+                    continue;
+                }
                 Err(_) => imported.notes.push(
                     "the saved connection string couldn't be read, so its login was left off"
                         .into(),
@@ -765,6 +780,24 @@ mod tests {
         assert_eq!(
             imported.notes,
             ["the saved connection string couldn't be read, so its login was left off"]
+        );
+    }
+
+    #[test]
+    fn a_stored_connection_string_with_aws_keys_skips_the_row() {
+        let secret = "mongodb://AKIA:secret@127.0.0.1/?authMechanism=MONGODB-AWS";
+        let report = read(
+            vec![named(
+                "m",
+                "m",
+                mongo_row(json!({ "DatabasePasswordMode": 0 })),
+            )],
+            move |_| Ok(Some(secret.as_bytes().to_vec())),
+        );
+        assert!(report.imported.is_empty());
+        assert_eq!(
+            report.skipped[0].reason,
+            "its saved connection string couldn't be read"
         );
     }
 

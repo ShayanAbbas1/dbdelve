@@ -951,6 +951,8 @@ fn replay(connection: &mut Conn, startup: &[String]) -> Result<(), DbError> {
 
 impl Connection {
     pub fn open(server: &ServerConfig, engine: Engine) -> Result<Self, DbError> {
+        // The driver builds its TLS on rustls's default provider.
+        crate::tls::install_provider();
         // Before the tunnel, which may have cost a hardware-key touch.
         if server.has_tunnel() && server.sslmode == SslMode::VerifyFull {
             return Err(unverifiable_through_a_tunnel(server, engine));

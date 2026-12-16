@@ -1985,6 +1985,10 @@ impl Render for Workspace {
             if input == form.password && form.typed_password_command(cx).is_some() {
                 input = form.password_command.clone();
             }
+            // And is not drawn at all under AWS IAM.
+            if input == form.password && form.uses_aws_iam(cx) {
+                input = form.aws_profile.clone();
+            }
             input.focus_handle(cx).focus(window, cx);
         }
         // Asked for by name rather than read off what holds focus: that is
