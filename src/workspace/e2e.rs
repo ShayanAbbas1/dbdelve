@@ -6297,6 +6297,113 @@ fn ticking_run_once_s_box_runs_the_next_unreadable_statement_unasked(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn the_row_panel_s_map_follows_a_value_rendered_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // What a fed Postgres row holds until its types arrive: the server's
+        // EWKB, which the map cannot read, rendered to WKT in place after.
+        let ewkb = "0101000020E6100000000000000000F03F0000000000000040";
+        show_spatial_row(&workspace, cx, ewkb);
+        let drawn = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let maps = workspace
+                    .row_panel
+                    .maps
+                    .as_ref()
+                    .expect("a row is selected");
+                maps.views[0].is_some()
+            })
+        };
+        assert!(!drawn(cx));
+
+        let grid = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_results()
+                .unwrap()
+                .clone()
+        });
+        grid.update(cx, |grid, cx| {
+            grid.delegate_mut()
+                .apply_rendered(vec![(0, 0, ewkb.into(), "POINT (1 2)".into())]);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(drawn(cx));
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // Tall enough to draw the General tab's rows, which are drawn only
+        // while in view.
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(2000.)));
+        let saved = || {
+            store::peek_profiles(&[])
+                .and_then(|list| list.settings)
+                .and_then(|settings| settings.map_tiles)
+        };
+        show_spatial_row(&workspace, cx, "POINT (2.35 48.85)");
+        assert_eq!(saved(), None, "nothing was answered");
+
+        click_selector(cx, "map-decline");
+        assert_eq!(saved().as_deref(), Some("declined"));
+        assert!(cx.debug_bounds("map-allow").is_none(), "asked once");
+
+        // No map on screen when tiles are allowed, so nothing asks for one.
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.row_panel.maps.is_none())
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_settings(window, cx)
+        });
+        settle(cx);
+        click_selector(cx, "street-map");
+        assert_eq!(saved().as_deref(), Some("allowed"));
+
+        quit(workspace, cx);
+    });
+}
+
+/// One row whose only column is a geometry holding `wkt`, selected, so the
+/// row panel draws its map.
+fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
+    let grid = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .profile()
+            .unwrap()
+            .session
+            .active_results()
+            .unwrap()
+            .clone()
+    });
+    grid.update(cx, |grid, cx| {
+        *grid.delegate_mut() = crate::result_grid::ResultGrid::new(
+            crate::db::QueryResult {
+                columns: vec![crate::db::Column {
+                    name: "shape".into(),
+                    data_type: Some("geometry".into()),
+                }],
+                rows: crate::db::rows(vec![vec![Some(wkt.into())]]),
+                ..Default::default()
+            },
+            crate::sql::Mode::ReadOnly,
+        );
+        grid.delegate_mut().select_row(0);
+        cx.notify();
+    });
+    settle(cx);
+}
+
 /// Birds and the sightings that reference them, with the keyboard on the
 /// first bird's key.
 fn launch_on_a_referenced_key(

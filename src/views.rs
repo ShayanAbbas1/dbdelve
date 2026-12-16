@@ -61,6 +61,7 @@ use crate::{
     explorer::ROW_LIMITS,
     filter::{Conjunction, FilterRow, Operator},
     icons::{icon, saved_query_icon},
+    map_view::MapView,
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
@@ -123,6 +124,32 @@ pub struct RowPanel {
     /// whenever the panel is folded or off screen, so reopening it scrolls
     /// again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// The maps of the selected row's spatial fields, built before the frame
+    /// by `sync_row_panel_maps`.
+    pub maps: Option<RowMaps>,
+}
+
+/// One map per spatial field of the selected row, drawn from the grid's whole
+/// cell rather than the inspector's clipped copy of it.
+pub struct RowMaps {
+    pub grid: Entity<TableState<ResultGrid>>,
+    pub row: usize,
+    /// The grid's `fetched_revision` when these were drawn: an applied edit,
+    /// or a value rendered after it arrived, changes a cell in place.
+    pub revision: (u64, u64),
+    /// One slot per column, empty where the field is not spatial or its text
+    /// does not draw.
+    pub views: Vec<Option<Entity<MapView>>>,
+}
+
+impl RowMaps {
+    /// Whether these are still the maps of `row` of `results` as it holds its
+    /// cells now.
+    pub fn of(&self, results: &Entity<TableState<ResultGrid>>, row: usize, cx: &gpui::App) -> bool {
+        self.grid == *results
+            && self.row == row
+            && self.revision == results.read(cx).delegate().fetched_revision()
+    }
 }
 
 /// One row's inputs, rebuilt whenever the grid or the row they were made for
@@ -2730,6 +2757,10 @@ fn render_row_inspector(
         .inputs
         .as_ref()
         .filter(|inputs| editing && inputs.name(results, row_ix, cx));
+    let maps = row_panel
+        .maps
+        .as_ref()
+        .filter(|maps| maps.of(results, row_ix, cx));
     // A selection can outlive the rows it was made against.
     if fields.is_empty() {
         return None;
@@ -2952,6 +2983,11 @@ fn render_row_inspector(
                                 )
                                 .into_any_element()
                         });
+                        // The stored value, drawn: a staged edit has no map
+                        // until it is applied.
+                        let map = maps
+                            .filter(|_| field.edit.is_none())
+                            .and_then(|maps| maps.views.get(col_ix)?.clone());
                         let current = active.is_some_and(|(_, col)| col == col_ix);
                         let input = inputs
                             .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
@@ -3028,6 +3064,7 @@ fn render_row_inspector(
                                             .children(copy),
                                     ),
                             )
+                            .children(map)
                             .map(|row| match input {
                                 Some(input) => {
                                     let at = order.binary_search_by_key(&ix, |(at, _)| *at).ok();

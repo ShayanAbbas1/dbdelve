@@ -3366,6 +3366,16 @@ pub fn is_numeric_type(data_type: &str) -> bool {
     )
 }
 
+/// Whether a [`Column::data_type`] names a spatial type whose values the
+/// engine renders as well-known text, so a view can draw them on a map without
+/// knowing which engine they came from.
+pub fn is_spatial_type(data_type: &str) -> bool {
+    matches!(
+        data_type.to_ascii_lowercase().as_str(),
+        "geometry" | "geography"
+    )
+}
+
 /// The cell type of a field its document does not have: no value at all,
 /// where a null is a value.
 pub const MISSING: &str = "missing";
@@ -4332,10 +4342,7 @@ impl Feed {
         let mut fed = self.lock();
         fed.awaiting = None;
         if fed.set == 1 && types.len() == fed.columns.len() {
-            let spatial: Vec<bool> = types
-                .iter()
-                .map(|name| postgres::is_spatial(name))
-                .collect();
+            let spatial: Vec<bool> = types.iter().map(|name| is_spatial_type(name)).collect();
             if spatial.contains(&true) {
                 for row in &mut fed.rows {
                     postgres::format_spatial_row(row, &spatial);
@@ -4369,12 +4376,7 @@ pub fn unrendered(engine: Engine, result: &QueryResult) -> Vec<(usize, usize, St
         .columns
         .iter()
         .enumerate()
-        .filter(|(_, column)| {
-            column
-                .data_type
-                .as_deref()
-                .is_some_and(postgres::is_spatial)
-        })
+        .filter(|(_, column)| column.data_type.as_deref().is_some_and(is_spatial_type))
         .map(|(index, _)| index)
         .collect();
     if spatial.is_empty() {
@@ -6773,6 +6775,16 @@ mod tests {
             "timestamp",
         ] {
             assert!(!is_numeric_type(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn spatial_types_are_geometry_and_geography_and_not_their_lookalikes() {
+        for spatial in ["geometry", "geography", "GEOMETRY"] {
+            assert!(is_spatial_type(spatial), "{spatial}");
+        }
+        for other in ["point", "text", "geometry_columns", "box", "jsonb"] {
+            assert!(!is_spatial_type(other), "{other}");
         }
     }
 

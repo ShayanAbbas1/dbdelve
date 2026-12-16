@@ -902,6 +902,12 @@ pub struct StoredSettings {
     /// written while the default is classic. A scalar, above the tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_mode: Option<String>,
+    /// Whether the map under a spatial value may fetch street tiles from
+    /// openstreetmap.org: `allowed` or `declined`. Absent, or a slug this build
+    /// cannot read, is unasked, and nothing is fetched. Not written while it is
+    /// unasked. A scalar, above the tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_tiles: Option<String>,
     /// How the sidebar's Files group orders its rows: `name` or `added`.
     /// Absent, or a slug this build cannot read, reads as name. Not written
     /// while it is name. A scalar, above the tables.
@@ -2670,6 +2676,12 @@ fn rename_query(from: &Path, to: &Path) -> io::Result<()> {
 /// apps, are read from at startup.
 pub(crate) fn theme_directory() -> Result<PathBuf, String> {
     Ok(dbdelve_directory()?.join("themes"))
+}
+
+/// Where map tiles fetched from the tile server are kept between runs. A
+/// cache: deleting it costs a download and nothing else.
+pub(crate) fn tile_directory() -> Result<PathBuf, String> {
+    Ok(dbdelve_directory()?.join("tiles"))
 }
 
 /// Zed's native themes directory, then its Flatpak's on Linux.
@@ -5681,6 +5693,7 @@ open_objects = []
                 grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
+                map_tiles: Some("allowed".into()),
                 files_order: Some("added".into()),
                 custom_keybindings: Some(HashMap::from([(
                     "apply_edits".to_string(),

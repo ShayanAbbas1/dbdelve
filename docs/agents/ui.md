@@ -255,6 +255,44 @@ the model for any other that must.
   persists the arrangement. Put new geometry in `diagram/` with a test, and keep
   the view to drawing it.
 
+## The map
+
+A geometry or geography value in the row panel draws on a map above its text
+(`map_view.rs`, one `MapView` per spatial field of the selected row, held in
+`RowPanel::maps`). `db::is_spatial_type` says which columns, so the panel never
+names an engine. Postgres renders PostGIS to WKT at its boundary; the map reads
+the grid's whole cell (`cell()`), never the clipped `Field::value`.
+
+- **What lives where.** `map.rs` is pure: WKT parsing (the `wkt` crate), the shape
+  model, Web Mercator, fitting a viewport, which tiles and graticule lines lie
+  under it. `map/tiles.rs` is the one app-wide tile cache. `map_view.rs` owns the
+  pointer and the paint, on the pattern of "Painting by hand". Put new geometry
+  in `map.rs` with a test.
+- **Degrees or plane.** Geography is degrees. Geometry is degrees in SRID
+  4326 and a plane in any other; the Postgres render leads the WKT with
+  `SRID=n;`, as `ST_AsEWKT` does, for every SRID but 4326 and none. With no
+  SRID it is degrees while every coordinate fits +-180/+-90, else a plane.
+  Only degrees get tiles; a plane gets a plain grid.
+- **Tiles are opt-in.** `MapTiles` is `Unasked` by default, and nothing leaves the
+  machine until it is `Allowed`. The map asks once in a strip (Allow / No thanks)
+  and Settings flips it. The cache (`Tiles::consent`) is the one owner of the
+  answer: both set it there, and its `Answered` event is how the workspace
+  saves it. A load restores it without the event.
+- **The tile server's usage policy is the shape of `map/tiles.rs`.** Two requests
+  at a time, a User-Agent naming the app and its repository, only tiles the pane
+  is showing (a pan drops what it left behind, and a fetch starts only from a
+  map's `request` after the cache last notified, so a map hidden while still
+  held has nothing more fetched for it), nothing prefetched, a week on
+  disk under `store::tile_directory`, and no retry loop: a failed tile leaves
+  the graticule and is asked for again after five minutes. "© OpenStreetMap
+  contributors" shows whenever the street map is on. No tile coordinates in the
+  log.
+- **Dark themes** draw tiles in greyscale under a veil of the panel's tone.
+- **The wheel zooms only with the secondary key**, as the diagram's does; a
+  plain wheel keeps scrolling the row panel. Drag pans, pinch zooms, a
+  double-click refits.
+- **Nothing animates, takes focus or binds a key.**
+
 ## Animation hazards
 
 The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". The rest:
@@ -286,6 +324,8 @@ curves, and hover states are instant. These things move:
   an unmeasured ceiling, not a solved problem. One case is not transient: a
   preview tab in `QueryState::Idle` shows the same spinner, so a preview that
   never runs spins forever.
+- **The map** (`map_view.rs`) animates nothing: a frame is drawn when a gesture or
+  an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
