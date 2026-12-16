@@ -1763,7 +1763,11 @@ impl Connection {
         let spatial: HashSet<&str> = steps
             .iter()
             .flat_map(|step| &step.before)
-            .filter(|cell| cell.column_type.as_deref().is_some_and(is_spatial))
+            .filter(|cell| {
+                cell.column_type
+                    .as_deref()
+                    .is_some_and(super::is_spatial_type)
+            })
             .map(|cell| cell.column.as_str())
             .collect();
         let mut send = |sql: &str, sending: Sending| {
@@ -3169,7 +3173,10 @@ impl<'a> Assembly<'a> {
                         Some(feed) if self.sets == 1 => {
                             if self.spatial.is_none() {
                                 self.spatial = feed.types().map(|types| {
-                                    types.iter().map(|name| is_spatial(name)).collect()
+                                    types
+                                        .iter()
+                                        .map(|name| super::is_spatial_type(name))
+                                        .collect()
                                 });
                             }
                             self.spatial.as_deref()
@@ -3239,7 +3246,7 @@ fn format_spatial_cells(result: &mut QueryResult) {
     let spatial = result
         .columns
         .iter()
-        .map(|column| is_spatial(column.data_type.as_deref().unwrap_or_default()))
+        .map(|column| super::is_spatial_type(column.data_type.as_deref().unwrap_or_default()))
         .collect::<Vec<_>>();
     if !spatial.contains(&true) {
         return;
@@ -3247,10 +3254,6 @@ fn format_spatial_cells(result: &mut QueryResult) {
     for row in &mut result.rows {
         format_spatial_row(row, &spatial);
     }
-}
-
-pub(super) fn is_spatial(type_name: &str) -> bool {
-    matches!(type_name, "geometry" | "geography")
 }
 
 /// A value that is not hex EWKB is left alone, which is what lets rows already

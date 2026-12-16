@@ -4307,10 +4307,7 @@ impl Feed {
         let mut fed = self.lock();
         fed.awaiting = None;
         if fed.set == 1 && types.len() == fed.columns.len() {
-            let spatial: Vec<bool> = types
-                .iter()
-                .map(|name| postgres::is_spatial(name))
-                .collect();
+            let spatial: Vec<bool> = types.iter().map(|name| is_spatial_type(name)).collect();
             if spatial.contains(&true) {
                 for row in &mut fed.rows {
                     postgres::format_spatial_row(row, &spatial);
@@ -4344,12 +4341,7 @@ pub fn unrendered(engine: Engine, result: &QueryResult) -> Vec<(usize, usize, St
         .columns
         .iter()
         .enumerate()
-        .filter(|(_, column)| {
-            column
-                .data_type
-                .as_deref()
-                .is_some_and(postgres::is_spatial)
-        })
+        .filter(|(_, column)| column.data_type.as_deref().is_some_and(is_spatial_type))
         .map(|(index, _)| index)
         .collect();
     if spatial.is_empty() {
