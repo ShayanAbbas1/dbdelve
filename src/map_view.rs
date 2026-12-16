@@ -32,10 +32,7 @@ const WHEEL_ZOOM: f64 = 1.0 / 200.0;
 const POINT_RADIUS: f32 = 5.0;
 const STROKE: f32 = 2.0;
 /// Screen points closer than this to the last kept are one point to the eye.
-const MIN_POINT_GAP: f32 = 0.75;
-/// Past this a vertex is far off screen whatever it is, and a tessellator
-/// handed coordinates in the millions draws garbage on the way there.
-const OFFSCREEN: f32 = 20_000.0;
+const MIN_POINT_GAP: f64 = 0.75;
 /// How much of the street map's brightness a dark theme keeps.
 const DARK_TILE_DIM: f32 = 0.5;
 
@@ -160,13 +157,8 @@ impl MapView {
         };
         let pane = self.pane();
         let dark = t.appearance == Appearance::Dark;
-        let at = |world: Vec2| {
-            let screen = view.to_screen(world, pane);
-            point(
-                bounds.origin.x + px((screen.x as f32).clamp(-OFFSCREEN, OFFSCREEN)),
-                bounds.origin.y + px((screen.y as f32).clamp(-OFFSCREEN, OFFSCREEN)),
-            )
-        };
+        let crs = self.crs;
+        let screen = |at: Vec2| view.to_screen(crs.project(at), pane);
 
         // A layer per stage: within one, gpui paints every quad before every
         // image, which would put the grid over the tiles and the veil under them.
@@ -213,24 +205,31 @@ impl MapView {
         let accent: Hsla = t.accent.into();
         let wash = accent.opacity(layout::ACCENT_WASH);
         window.paint_layer(bounds, |window| {
-            self.paint_shapes(&at, halo, accent, wash, window)
+            self.paint_shapes(&screen, bounds.origin, halo, accent, wash, window)
         });
     }
 
+    /// `screen` puts a coordinate in the pane, in pixels from its top left.
+    /// Every shape is cut to the pane before it becomes a window position.
     fn paint_shapes(
         &self,
-        at: &impl Fn(Vec2) -> gpui::Point<Pixels>,
+        screen: &impl Fn(Vec2) -> Vec2,
+        origin: gpui::Point<Pixels>,
         halo: Hsla,
         accent: Hsla,
         wash: Hsla,
         window: &mut Window,
     ) {
+        let clip = map::pane_clip(self.pane());
+        let at = |local: Vec2| origin + point(px(local.x as f32), px(local.y as f32));
+        let placed = |points: Vec<Vec2>| points.into_iter().map(at).collect::<Vec<_>>();
+        let thinned = |coords: &[Vec2]| thin(coords.iter().map(|coord| screen(*coord)));
         for shape in &self.shapes {
             match shape {
                 Shape::Polygon(rings) => {
                     let rings: Vec<_> = rings
                         .iter()
-                        .map(|ring| screen_points(ring, self.crs, at))
+                        .map(|ring| placed(map::clip_ring(&thinned(ring), clip)))
                         .filter(|ring| ring.len() >= 3)
                         .collect();
                     if let Some(path) = fill_path(&rings) {
@@ -240,15 +239,17 @@ impl MapView {
                         paint_stroke(ring, true, halo, accent, window);
                     }
                 }
-                Shape::Line(line) => paint_stroke(
-                    &screen_points(line, self.crs, at),
-                    false,
-                    halo,
-                    accent,
-                    window,
-                ),
+                Shape::Line(line) => {
+                    for run in map::clip_line(&thinned(line), clip) {
+                        paint_stroke(&placed(run), false, halo, accent, window);
+                    }
+                }
                 Shape::Point(coord) => {
-                    let centre = at(self.crs.project(*coord));
+                    let local = screen(*coord);
+                    if !clip.contains(local) {
+                        continue;
+                    }
+                    let centre = at(local);
                     let r = px(POINT_RADIUS);
                     window.paint_quad(quad(
                         Bounds::new(centre - point(r, r), size(r * 2.0, r * 2.0)),
@@ -382,22 +383,16 @@ fn paint_grid(crs: Crs, view: Viewport, bounds: Bounds<Pixels>, t: Theme, window
     }
 }
 
-/// A shape's coordinates on screen, thinned to what the eye can tell apart:
-/// a country's border has more vertices than the pane has pixels.
-fn screen_points(
-    coords: &[Vec2],
-    crs: Crs,
-    at: &impl Fn(Vec2) -> gpui::Point<Pixels>,
-) -> Vec<gpui::Point<Pixels>> {
-    let mut kept: Vec<gpui::Point<Pixels>> = Vec::with_capacity(coords.len().min(4096));
-    for (index, coord) in coords.iter().enumerate() {
-        let here = at(crs.project(*coord));
-        let last = index + 1 == coords.len();
+/// Screen points thinned to what the eye can tell apart, the last always
+/// kept: a country's border has more vertices than the pane has pixels.
+fn thin(points: impl ExactSizeIterator<Item = Vec2>) -> Vec<Vec2> {
+    let count = points.len();
+    let mut kept: Vec<Vec2> = Vec::with_capacity(count.min(4096));
+    for (index, here) in points.enumerate() {
         let near = kept.last().is_some_and(|prev| {
-            f32::from((here.x - prev.x).abs()) < MIN_POINT_GAP
-                && f32::from((here.y - prev.y).abs()) < MIN_POINT_GAP
+            (here.x - prev.x).abs() < MIN_POINT_GAP && (here.y - prev.y).abs() < MIN_POINT_GAP
         });
-        if !near || last {
+        if !near || index + 1 == count {
             kept.push(here);
         }
     }

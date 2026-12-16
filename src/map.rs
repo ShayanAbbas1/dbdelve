@@ -131,6 +131,10 @@ impl Bounds {
             (self.min.y + self.max.y) / 2.0,
         )
     }
+
+    pub fn contains(self, at: Vec2) -> bool {
+        (self.min.x..=self.max.x).contains(&at.x) && (self.min.y..=self.max.y).contains(&at.y)
+    }
 }
 
 /// What the numbers mean, which decides whether a street map can sit under
@@ -353,6 +357,119 @@ pub fn visible_tiles(viewport: Viewport, size: Vec2) -> Vec<PlacedTile> {
         }
     }
     placed
+}
+
+/// How far past the pane's edges a shape is cut, in pixels: further than a
+/// stroke or a point reaches, so the cut and the edge it leaves never show.
+const CLIP_MARGIN: f64 = 16.0;
+
+/// What of a pane of `size` a shape is cut to before it is drawn. Uncut, a
+/// vertex deep off screen would reach the tessellator as a coordinate in the
+/// millions, which it draws as garbage.
+pub fn pane_clip(size: Vec2) -> Bounds {
+    Bounds {
+        min: Vec2::new(-CLIP_MARGIN, -CLIP_MARGIN),
+        max: Vec2::new(size.x + CLIP_MARGIN, size.y + CLIP_MARGIN),
+    }
+}
+
+/// The runs of a line that lie inside `clip`, each cut where it crosses the
+/// edge, so what is drawn of a segment lies on the segment.
+pub fn clip_line(points: &[Vec2], clip: Bounds) -> Vec<Vec<Vec2>> {
+    let mut runs = Vec::new();
+    let mut run: Vec<Vec2> = Vec::new();
+    let mut end_run = |run: &mut Vec<Vec2>| {
+        let ended = std::mem::take(run);
+        if ended.len() >= 2 {
+            runs.push(ended);
+        }
+    };
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let Some((enter, leave)) = clip_segment(a, b, clip) else {
+            end_run(&mut run);
+            continue;
+        };
+        if enter > 0.0 {
+            end_run(&mut run);
+        }
+        if run.is_empty() {
+            run.push(lerp(a, b, enter));
+        }
+        run.push(lerp(a, b, leave));
+        if leave < 1.0 {
+            end_run(&mut run);
+        }
+    }
+    end_run(&mut run);
+    runs
+}
+
+/// Liang-Barsky: how far along `a` to `b` the segment enters and leaves
+/// `clip`, or `None` where it misses it.
+fn clip_segment(a: Vec2, b: Vec2, clip: Bounds) -> Option<(f64, f64)> {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (mut enter, mut leave) = (0.0f64, 1.0f64);
+    for (towards, room) in [
+        (-dx, a.x - clip.min.x),
+        (dx, clip.max.x - a.x),
+        (-dy, a.y - clip.min.y),
+        (dy, clip.max.y - a.y),
+    ] {
+        if towards == 0.0 {
+            if room < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let at = room / towards;
+        if towards < 0.0 {
+            enter = enter.max(at);
+        } else {
+            leave = leave.min(at);
+        }
+        if enter > leave {
+            return None;
+        }
+    }
+    Some((enter, leave))
+}
+
+/// Sutherland-Hodgman: a ring cut to `clip`, still one ring. Where it runs
+/// off the pane it follows `clip`'s edge, which lies off screen, so a ring
+/// larger than the pane still fills it and the rings of one polygon still
+/// fill even-odd: a hole cut to the same edge cancels the outer ring there.
+pub fn clip_ring(ring: &[Vec2], clip: Bounds) -> Vec<Vec2> {
+    let mut ring = ring.to_vec();
+    for (vertical, edge, keep_above) in [
+        (true, clip.min.x, true),
+        (true, clip.max.x, false),
+        (false, clip.min.y, true),
+        (false, clip.max.y, false),
+    ] {
+        let along = |at: Vec2| if vertical { at.x } else { at.y };
+        let inside = |at: Vec2| (along(at) >= edge) == keep_above || along(at) == edge;
+        let cross = |a: Vec2, b: Vec2| lerp(a, b, (edge - along(a)) / (along(b) - along(a)));
+        let input = std::mem::take(&mut ring);
+        let Some(&last) = input.last() else {
+            break;
+        };
+        let mut previous = last;
+        for &at in &input {
+            match (inside(previous), inside(at)) {
+                (true, true) => ring.push(at),
+                (true, false) => ring.push(cross(previous, at)),
+                (false, true) => ring.extend([cross(previous, at), at]),
+                (false, false) => {}
+            }
+            previous = at;
+        }
+    }
+    ring
+}
+
+fn lerp(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
 /// A line of the graticule, as a pixel offset from the pane's left or top.
@@ -712,6 +829,105 @@ mod tests {
         assert!(1.0 / view.scale > 6_250_000.0 * f64::EPSILON);
         let lines = grid_lines(Crs::Planar, view, PANE);
         assert!(!lines.is_empty() && lines.len() <= 2 * MAX_GRID_LINES);
+    }
+
+    /// Where a polyline crosses the vertical `x`, if it does.
+    fn y_at(line: &[Vec2], x: f64) -> Option<f64> {
+        line.windows(2).find_map(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            let t = (x - a.x) / (b.x - a.x);
+            (0.0..=1.0).contains(&t).then_some(a.y + (b.y - a.y) * t)
+        })
+    }
+
+    /// Whether `at` is filled by `rings` under the even-odd rule.
+    fn filled(rings: &[Vec<Vec2>], at: Vec2) -> bool {
+        let crossings = rings
+            .iter()
+            .flat_map(|ring| {
+                let closing = ring.last().into_iter().chain(ring.iter());
+                closing.zip(ring.iter())
+            })
+            .filter(|(a, b)| {
+                (a.y > at.y) != (b.y > at.y)
+                    && at.x < a.x + (at.y - a.y) / (b.y - a.y) * (b.x - a.x)
+            })
+            .count();
+        crossings % 2 == 1
+    }
+
+    #[test]
+    fn a_line_cut_at_the_pane_keeps_its_course_however_deep_the_zoom() {
+        let pane = Vec2::new(400.0, 200.0);
+        let line = vec![Vec2::new(-300.0, 200.0), Vec2::new(300.0, -200.0)];
+        let shapes = [Shape::Line(line.clone())];
+        let crs = Crs::Planar;
+        let mut view = Viewport::fit(crs, &shapes, pane, 24.0);
+        let centre = Vec2::new(pane.x / 2.0, pane.y / 2.0);
+        view.zoom_at(crs, centre, pane, 500.0);
+        let screen: Vec<Vec2> = line
+            .iter()
+            .map(|at| view.to_screen(crs.project(*at), pane))
+            .collect();
+
+        let runs = clip_line(&screen, pane_clip(pane));
+        assert_eq!(runs.len(), 1);
+        let clip = pane_clip(pane);
+        assert!(runs[0].iter().all(|at| clip.contains(*at)), "{runs:?}");
+        let truth = y_at(&screen, 100.0).unwrap();
+        let drawn = y_at(&runs[0], 100.0).unwrap();
+        assert!((truth - drawn).abs() < 1e-6, "{truth} {drawn}");
+    }
+
+    #[test]
+    fn a_line_that_leaves_the_pane_and_comes_back_is_two_runs() {
+        let pane = Vec2::new(100.0, 100.0);
+        let line = [
+            Vec2::new(10.0, 50.0),
+            Vec2::new(500.0, 50.0),
+            Vec2::new(500.0, 60.0),
+            Vec2::new(10.0, 60.0),
+        ];
+        let runs = clip_line(&line, pane_clip(pane));
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(
+            clip_line(
+                &[Vec2::new(-500.0, 0.0), Vec2::new(-400.0, 9.0)],
+                pane_clip(pane)
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_polygon_larger_than_the_pane_still_fills_it_and_a_hole_stays_a_hole() {
+        let pane = Vec2::new(400.0, 200.0);
+        let clip = pane_clip(pane);
+        let square = |half: f64, at: Vec2| {
+            vec![
+                Vec2::new(at.x - half, at.y - half),
+                Vec2::new(at.x + half, at.y - half),
+                Vec2::new(at.x + half, at.y + half),
+                Vec2::new(at.x - half, at.y + half),
+                Vec2::new(at.x - half, at.y - half),
+            ]
+        };
+        let centre = Vec2::new(200.0, 100.0);
+        let outer = clip_ring(&square(1e7, centre), clip);
+        assert!(outer.iter().all(|at| clip.contains(*at)));
+        for at in [centre, Vec2::new(1.0, 1.0), Vec2::new(399.0, 199.0)] {
+            assert!(filled(std::slice::from_ref(&outer), at), "{at:?}");
+        }
+
+        // A hole across the pane's left edge, and one larger than the pane.
+        let rings = [
+            outer.clone(),
+            clip_ring(&square(50.0, Vec2::new(0.0, 100.0)), clip),
+        ];
+        assert!(!filled(&rings, Vec2::new(10.0, 100.0)));
+        assert!(filled(&rings, Vec2::new(300.0, 100.0)));
+        let rings = [outer, clip_ring(&square(1e6, centre), clip)];
+        assert!(!filled(&rings, centre));
     }
 
     #[test]
