@@ -22,13 +22,17 @@ use super::welcome::{self, Part, Pose};
 use super::*;
 use crate::actions::{ConfirmDialog, NextDialogButton, PreviousDialogButton, TickDialogBox};
 use crate::agent::result::Total;
-use crate::connection_form::{ConnectionTest, Reported, Transport, dialects, suggested_dialect};
+use crate::connection_form::{
+    ConnectionTest, K8sCache, K8sDiscovery, Reported, Transport, dialects, suggested_dialect,
+};
+use crate::db::K8sResourceKind;
 use crate::db::proxy::ProxyKind;
 use crate::explorer::{
     ExplorerLeaf, FILES_GROUP, FilesOrder, Landing, Member, PINNED_GROUP, Pin, Shortcut,
     ShortcutDatabase, Shortcuts, is_schema_row, landing, relation_copies, saved_query,
 };
 use crate::icons::{queries_group_icon, saved_query_icon};
+use crate::palette::K8sPicker;
 use crate::scroller::{SmoothScrollable, smooth_scoped};
 use crate::session::{Depth, PendingDelete};
 use crate::sidebar::{NodeAction, NodeKind, SelectedNode, SelectionAction, node_actions};
@@ -37,6 +41,13 @@ use crate::ui::{
     Status, button_inked, code_lines, code_lines_visible, dot, raised_card, row_icon_tinted,
     size_fact,
 };
+
+struct K8sLoad<K, T> {
+    key_now: fn(&crate::connection_form::ConnectionForm, &App) -> Option<K>,
+    cache: fn(&mut crate::connection_form::ConnectionForm) -> &mut Option<K8sCache<K, T>>,
+    fetch: fn(&K) -> Result<T, String>,
+    on_loaded: fn(&mut Workspace, &mut Window, &mut Context<Workspace>),
+}
 
 impl Workspace {
     pub(crate) fn render_connection_form(
@@ -117,7 +128,7 @@ impl Workspace {
                                         scope,
                                         cx,
                                     ))
-                                    .child(self.render_form_sections(t, cx)),
+                                    .child(self.render_form_sections(t, window, cx)),
                             )
                             .child(self.render_form_footer(t, cx)),
                     ),
@@ -232,7 +243,12 @@ impl Workspace {
 
     /// Where the connection goes, how it gets there safely, and what it may
     /// do once there: each a well of rows.
-    fn render_form_sections(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form_sections(
+        &self,
+        t: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let form = self.form.as_ref().expect("drawn only on the form");
         let mono = fonts(cx).family(FontSlot::Editor).clone();
         let mono_field = |input: &Entity<InputState>| bare(input).font_family(mono.clone());
@@ -529,7 +545,7 @@ impl Workspace {
             // Host and Port are the far end of the forward, which is easy to
             // read as this machine's view of the network.
             let socket = form.target().reaches_socket_over_ssh();
-            let hint = match form.transport {
+            let hint = match form.active_transport() {
                 Transport::Ssm => {
                     "Connect through an AWS managed instance. Database host and port are as that \
                      instance sees them. AWS credentials come from the CLI; sign in first when \
@@ -542,6 +558,10 @@ impl Workspace {
                 Transport::Proxy => {
                     "Connect through a SOCKS5 or HTTP proxy. Database host and port are as the \
                      proxy sees them, and the host name is resolved by the proxy, not here."
+                }
+                Transport::Kubernetes => {
+                    "Forward a local ephemeral port to a Kubernetes resource through kubectl. \
+                     Host and Port identify the database for login and TLS."
                 }
                 Transport::Direct => "Connect directly to the database.",
             };
@@ -559,7 +579,7 @@ impl Workspace {
                 .filter(|(_, transport)| transport.offered(form.target()))
                 .map(|(index, transport)| {
                     let label = transport.label();
-                    let selected = form.transport == transport;
+                    let selected = form.active_transport() == transport;
                     ui::segmented_choice(("tunnel-kind", index), label, selected, true, t)
                         .debug_selector(move || {
                             if transport == Transport::Ssh {
@@ -570,6 +590,7 @@ impl Workspace {
                         })
                         .on_click(cx.listener(move |workspace, _, _, cx| {
                             if let Some(form) = &mut workspace.form {
+                                let prev = form.active_transport();
                                 form.transport = transport;
                                 form.error = None;
                                 form.test = None;
@@ -577,9 +598,14 @@ impl Workspace {
                                     Transport::Ssh => form.ssh_host.clone(),
                                     Transport::Ssm => form.ssm_target.clone(),
                                     Transport::Proxy => form.proxy_host.clone(),
+                                    Transport::Kubernetes => form.k8s_context.clone(),
                                     Transport::Direct => {
                                         if form.target().fields() == Fields::Server {
-                                            form.password.clone()
+                                            if prev == Transport::Kubernetes {
+                                                form.host.clone()
+                                            } else {
+                                                form.password.clone()
+                                            }
                                         } else {
                                             form.connection.clone()
                                         }
@@ -602,7 +628,7 @@ impl Workspace {
                     .child(help(hint))
                     .into_any_element(),
             );
-            if form.transport == Transport::Ssm {
+            if form.active_transport() == Transport::Ssm {
                 if form.ssm_dependencies.is_none() && !form.ssm_checking {
                     let workspace = cx.entity().downgrade();
                     cx.defer(move |cx| {
@@ -714,7 +740,7 @@ impl Workspace {
                     security.push(help("Paths are optional. Leave blank to use PATH. After installing, choose the executable here if the desktop app cannot find it.").pt(px(layout::SPACE_MD)).into_any_element());
                 }
             }
-            if form.transport == Transport::Ssh {
+            if form.active_transport() == Transport::Ssh {
                 let reveal = !cx.reduce_motion();
                 let nested = |id: &'static str,
                               label: &'static str,
@@ -766,7 +792,7 @@ impl Workspace {
                         .map(|(index, row)| revealed(row, "ssh-reveal", index, reveal)),
                 );
             }
-            if form.transport == Transport::Proxy {
+            if form.active_transport() == Transport::Proxy {
                 let kinds = [
                     (ProxyKind::Socks5, "SOCKS5"),
                     (ProxyKind::HttpConnect, "HTTP"),
@@ -840,6 +866,316 @@ impl Workspace {
                     rows.into_iter()
                         .enumerate()
                         .map(|(index, row)| revealed(row, "proxy-reveal", index, reveal)),
+                );
+            }
+            if form.active_transport() == Transport::Kubernetes {
+                let need_contexts = form.k8s_contexts_state(cx).is_none();
+                let need_namespaces =
+                    form.k8s_namespace_key(cx).is_some() && form.k8s_namespaces_state(cx).is_none();
+                let need_resources =
+                    form.k8s_resource_key(cx).is_some() && form.k8s_resources_state(cx).is_none();
+                if need_contexts || need_namespaces || need_resources {
+                    cx.defer_in(window, |workspace, window, cx| {
+                        workspace.sync_k8s_discovery(true, None, window, cx);
+                    });
+                }
+
+                let reveal = !cx.reduce_motion();
+                let nested = |id: &'static str,
+                              label: &'static str,
+                              input: &Entity<InputState>,
+                              control: Input| {
+                    nested_field_row(layout::SPACE_MD, id, label, input, control, t)
+                };
+
+                let context_row = nested(
+                    "k8s-context",
+                    "Cluster",
+                    &form.k8s_context,
+                    bare(&form.k8s_context),
+                )
+                .child(
+                    icon_button(
+                        "k8s-pick-context",
+                        icon::CHEVRON_DOWN,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .ml(px(layout::SPACE_SM))
+                    .tooltip("Choose kube context")
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.sync_k8s_discovery(false, Some(K8sPicker::Context), window, cx);
+                        workspace.open_palette(PaletteMode::K8s(K8sPicker::Context), window, cx);
+                    })),
+                );
+
+                let namespace_row = nested(
+                    "k8s-namespace",
+                    "Namespace",
+                    &form.k8s_namespace,
+                    bare(&form.k8s_namespace),
+                )
+                .child(
+                    icon_button(
+                        "k8s-pick-namespace",
+                        icon::CHEVRON_DOWN,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .ml(px(layout::SPACE_SM))
+                    .tooltip("Choose namespace")
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.sync_k8s_discovery(false, Some(K8sPicker::Namespace), window, cx);
+                        workspace.open_palette(PaletteMode::K8s(K8sPicker::Namespace), window, cx);
+                    })),
+                );
+
+                let kinds = K8sResourceKind::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, kind)| {
+                        ui::segmented_choice(
+                            ("k8s-kind", index),
+                            kind.label(),
+                            form.k8s_resource_kind == kind,
+                            true,
+                            t,
+                        )
+                        .debug_selector(move || format!("k8s-kind-{index}"))
+                        .on_click(cx.listener(
+                            move |workspace, _, window, cx| {
+                                let changed = if let Some(form) = &mut workspace.form
+                                    && form.k8s_resource_kind != kind
+                                {
+                                    form.k8s_resource_kind = kind;
+                                    form.error = None;
+                                    form.test = None;
+                                    true
+                                } else {
+                                    false
+                                };
+                                if changed {
+                                    workspace.sync_k8s_discovery(false, None, window, cx);
+                                }
+                                cx.notify();
+                            },
+                        ))
+                    });
+                let kind_row = div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(layout::chrome(layout::FORM_ROW_HEIGHT)))
+                    .px(px(layout::SPACE_LG))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(layout::FORM_LABEL_WIDTH))
+                            .pl(px(layout::SPACE_MD))
+                            .text_color(t.text_muted)
+                            .child("Resource type"),
+                    )
+                    .child(ui::segmented(t).children(kinds));
+
+                let resource_row = nested(
+                    "k8s-resource",
+                    form.k8s_resource_kind.label(),
+                    &form.k8s_resource,
+                    bare(&form.k8s_resource),
+                )
+                .child(
+                    div()
+                        .ml(px(layout::SPACE_SM))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            button(
+                                "k8s-explore-resources",
+                                "Explore…",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "k8s-explore-resources".into())
+                            .on_click(cx.listener(
+                                |workspace, _, window, cx| {
+                                    workspace.sync_k8s_discovery(
+                                        false,
+                                        Some(K8sPicker::Resource),
+                                        window,
+                                        cx,
+                                    );
+                                    workspace.open_palette(
+                                        PaletteMode::K8s(K8sPicker::Resource),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                );
+
+                let exposed_ports = form.k8s_exposed_ports(cx);
+                let typed_port = form.k8s_port.read(cx).value();
+                let typed_port = typed_port.trim();
+                let mut port_row = div().flex().flex_col().child(nested(
+                    "k8s-port",
+                    "Container port",
+                    &form.k8s_port,
+                    bare(&form.k8s_port),
+                ));
+                if !exposed_ports.is_empty() {
+                    let exact_match = !typed_port.is_empty()
+                        && exposed_ports
+                            .iter()
+                            .any(|port| port.port.to_string() == typed_port);
+                    let typed_lower = typed_port.to_ascii_lowercase();
+                    let matching_ports: Vec<_> = exposed_ports
+                        .iter()
+                        .filter(|port| {
+                            typed_port.is_empty()
+                                || exact_match
+                                || port.port.to_string().contains(typed_port)
+                                || port.name.as_deref().is_some_and(|name| {
+                                    name.to_ascii_lowercase().contains(&typed_lower)
+                                })
+                        })
+                        .collect();
+                    if !matching_ports.is_empty() {
+                        let chips = matching_ports.into_iter().enumerate().map(|(index, port)| {
+                            let port_num = port.port;
+                            let selected = typed_port == port_num.to_string();
+                            let label = match &port.name {
+                                Some(name) => format!("{port_num} ({name})"),
+                                None => port_num.to_string(),
+                            };
+                            div()
+                                .rounded(px(layout::RADIUS_CONTROL))
+                                .border_1()
+                                .border_color(if selected {
+                                    t.accent.opaque()
+                                } else {
+                                    t.border
+                                })
+                                .when(selected, |chip| chip.bg(t.element_active))
+                                .child(
+                                    button(
+                                        ("k8s-port-chip", index),
+                                        label,
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(move || format!("k8s-port-chip-{index}"))
+                                    .on_click(cx.listener(
+                                        move |workspace, _, window, cx| {
+                                            if let Some(form) = &mut workspace.form {
+                                                form.k8s_port.update(cx, |input, cx| {
+                                                    input.set_value(
+                                                        port_num.to_string(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                                form.needs_focus = Some(form.k8s_port.clone());
+                                                form.error = None;
+                                                form.test = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                        });
+                        port_row = port_row.child(
+                            div()
+                                .px(px(layout::SPACE_LG))
+                                .pl(px(layout::SPACE_LG + layout::FORM_LABEL_WIDTH))
+                                .pb(px(layout::SPACE_SM))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(layout::SPACE_XS))
+                                .children(chips),
+                        );
+                    }
+                }
+
+                let mut rows = vec![context_row, namespace_row, kind_row, resource_row, port_row];
+                rows.push(
+                    div()
+                        .flex()
+                        .px(px(layout::SPACE_LG))
+                        .py(px(layout::SPACE_SM))
+                        .child(
+                            button(
+                                "k8s-advanced",
+                                if form.k8s_advanced {
+                                    "▾ Advanced"
+                                } else {
+                                    "▸ Advanced"
+                                },
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .px(px(layout::SPACE_XS))
+                            .debug_selector(|| "k8s-advanced".into())
+                            .on_click(cx.listener(
+                                |workspace, _, _, cx| {
+                                    if let Some(form) = &mut workspace.form {
+                                        form.k8s_advanced = !form.k8s_advanced;
+                                        if !form.k8s_advanced {
+                                            form.needs_focus = Some(form.k8s_context.clone());
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        ),
+                );
+                if form.k8s_advanced {
+                    rows.push(
+                        nested(
+                            "k8s-kubeconfig",
+                            "Kubeconfig",
+                            &form.k8s_kubeconfig,
+                            mono_field(&form.k8s_kubeconfig),
+                        )
+                        .child(browse_button(
+                            "browse-k8s-kubeconfig",
+                            &form.k8s_kubeconfig,
+                            t,
+                            cx,
+                        )),
+                    );
+                    rows.push(
+                        nested(
+                            "k8s-kubectl",
+                            "kubectl path",
+                            &form.k8s_kubectl,
+                            mono_field(&form.k8s_kubectl),
+                        )
+                        .child(browse_button(
+                            "browse-k8s-kubectl",
+                            &form.k8s_kubectl,
+                            t,
+                            cx,
+                        )),
+                    );
+                    rows.push(
+                        help(
+                            "Paths are optional. Leave blank to use KUBECONFIG and kubectl on \
+                             PATH.",
+                        )
+                        .pt(px(layout::SPACE_MD)),
+                    );
+                }
+                security.extend(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(index, row)| revealed(row, "k8s-reveal", index, reveal)),
                 );
             }
         }
@@ -1231,7 +1567,7 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        if form.transport != Transport::Ssm || form.ssm_checking {
+        if form.active_transport() != Transport::Ssm || form.ssm_checking {
             return;
         }
         form.ssm_checking = true;
@@ -1253,7 +1589,7 @@ impl Workspace {
                     if form.ssm_aws_cli != input {
                         return false;
                     }
-                    if form.transport != Transport::Ssm
+                    if form.active_transport() != Transport::Ssm
                         || form.ssm_aws_cli.read(cx).value().trim() != paths[0]
                         || form.ssm_plugin.read(cx).value().trim() != paths[1]
                     {
@@ -1291,6 +1627,287 @@ impl Workspace {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn spawn_k8s_load<K, T>(
+        &mut self,
+        key: K,
+        debounce: bool,
+        spec: K8sLoad<K, T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        K: Clone + PartialEq + Send + 'static,
+        T: Send + 'static,
+    {
+        let K8sLoad {
+            key_now,
+            cache,
+            fetch,
+            on_loaded,
+        } = spec;
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        // A key can recur (Pod → Service → Pod) while its first fetch is still in flight.
+        let request = Rc::new(());
+        let slot = cache(form);
+        if let Some(entry) = slot
+            && entry.key == key
+        {
+            entry.pending = Some(request.clone());
+            if matches!(entry.state, K8sDiscovery::Failed(_)) {
+                entry.state = K8sDiscovery::Loading;
+            }
+        } else {
+            *slot = Some(K8sCache {
+                key: key.clone(),
+                state: K8sDiscovery::Loading,
+                pending: Some(request.clone()),
+            });
+        }
+        let executor = cx.background_executor().clone();
+        let task_key = key.clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let current = |workspace: &mut Workspace, cx: &mut Context<Workspace>| {
+                let Some(form) = &mut workspace.form else {
+                    return false;
+                };
+                if !cache(form)
+                    .as_ref()
+                    .and_then(|entry| entry.pending.as_ref())
+                    .is_some_and(|id| Rc::ptr_eq(id, &request))
+                {
+                    return false;
+                }
+                if form.active_transport() != Transport::Kubernetes
+                    || key_now(form, cx).as_ref() != Some(&key)
+                {
+                    *cache(form) = None;
+                    cx.notify();
+                    return false;
+                }
+                true
+            };
+            if debounce {
+                executor.timer(Duration::from_millis(400)).await;
+                if !workspace.update(cx, current).unwrap_or(false) {
+                    return;
+                }
+            }
+            let result = spawn_blocking(&executor, move || fetch(&task_key)).await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                if !current(workspace, cx) {
+                    return;
+                }
+                let Some(form) = &mut workspace.form else {
+                    return;
+                };
+                let namespace = form.effective_k8s_namespace(cx);
+                let ok = result.is_ok();
+                let state = match result {
+                    Ok(value) => K8sDiscovery::Loaded(value),
+                    Err(error) => K8sDiscovery::Failed(error),
+                };
+                *cache(form) = Some(K8sCache {
+                    key: key.clone(),
+                    state,
+                    pending: None,
+                });
+                if namespace != form.effective_k8s_namespace(cx) {
+                    form.test = None;
+                    workspace.sync_k8s_discovery(false, None, window, cx);
+                }
+                if ok {
+                    on_loaded(workspace, window, cx);
+                }
+                workspace.refresh_k8s_palette(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_k8s_discovery(
+        &mut self,
+        debounce: bool,
+        refresh: Option<K8sPicker>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &self.form else {
+            return;
+        };
+        if form.active_transport() != Transport::Kubernetes {
+            return;
+        }
+        fn stale<K: PartialEq, T>(cache: &Option<K8sCache<K, T>>, key: &K, refresh: bool) -> bool {
+            cache
+                .as_ref()
+                .is_none_or(|entry| entry.key != *key || (refresh && entry.pending.is_none()))
+        }
+        let tools_key = form.k8s_tools_key(cx);
+        let ns_key = form.k8s_namespace_key(cx);
+        let res_key = form.k8s_resource_key(cx);
+        let load_contexts = stale(
+            &form.k8s_contexts,
+            &tools_key,
+            refresh == Some(K8sPicker::Context),
+        );
+        let load_namespaces = ns_key.as_ref().is_some_and(|key| {
+            stale(
+                &form.k8s_namespaces,
+                key,
+                refresh == Some(K8sPicker::Namespace),
+            )
+        });
+        let load_resources = res_key.as_ref().is_some_and(|key| {
+            stale(
+                &form.k8s_resources,
+                key,
+                refresh == Some(K8sPicker::Resource),
+            )
+        });
+
+        if load_contexts {
+            self.spawn_k8s_load(
+                tools_key,
+                debounce,
+                K8sLoad {
+                    key_now: |form: &crate::connection_form::ConnectionForm, cx: &App| {
+                        Some(form.k8s_tools_key(cx))
+                    },
+                    cache: |form| &mut form.k8s_contexts,
+                    fetch: |(kubeconfig, kubectl)| {
+                        crate::db::k8s::list_contexts(
+                            (!kubectl.is_empty()).then(|| Path::new(kubectl)),
+                            (!kubeconfig.is_empty()).then(|| Path::new(kubeconfig)),
+                        )
+                    },
+                    on_loaded: |workspace, window, cx| {
+                        let Some(form) = &mut workspace.form else {
+                            return;
+                        };
+                        if !form.k8s_context.read(cx).value().trim().is_empty() {
+                            return;
+                        }
+                        let Some(K8sDiscovery::Loaded(summary)) = form.k8s_contexts_state(cx)
+                        else {
+                            return;
+                        };
+                        let Some(picked) = summary
+                            .current_context
+                            .clone()
+                            .or_else(|| summary.contexts.first().map(|c| c.name.clone()))
+                        else {
+                            return;
+                        };
+                        form.k8s_context
+                            .update(cx, |input, cx| input.set_value(picked, window, cx));
+                        workspace.sync_k8s_discovery(false, None, window, cx);
+                    },
+                },
+                window,
+                cx,
+            );
+        }
+        if load_namespaces && let Some(ns_key) = ns_key {
+            self.spawn_k8s_load(
+                ns_key,
+                debounce,
+                K8sLoad {
+                    key_now: crate::connection_form::ConnectionForm::k8s_namespace_key,
+                    cache: |form| &mut form.k8s_namespaces,
+                    fetch: |(kubeconfig, kubectl, context)| {
+                        crate::db::k8s::list_namespaces(
+                            (!kubectl.is_empty()).then(|| Path::new(kubectl)),
+                            (!kubeconfig.is_empty()).then(|| Path::new(kubeconfig)),
+                            context,
+                        )
+                    },
+                    on_loaded: |_, _, _| {},
+                },
+                window,
+                cx,
+            );
+        }
+        if load_resources && let Some(res_key) = res_key {
+            self.spawn_k8s_load(
+                res_key,
+                debounce,
+                K8sLoad {
+                    key_now: crate::connection_form::ConnectionForm::k8s_resource_key,
+                    cache: |form| &mut form.k8s_resources,
+                    fetch: |(kubeconfig, kubectl, context, namespace, kind)| {
+                        crate::db::k8s::list_resources(
+                            (!kubectl.is_empty()).then(|| Path::new(kubectl)),
+                            (!kubeconfig.is_empty()).then(|| Path::new(kubeconfig)),
+                            context,
+                            namespace,
+                            *kind,
+                        )
+                    },
+                    on_loaded: |_, _, _| {},
+                },
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn pick_k8s_context(
+        &mut self,
+        context: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.k8s_context
+            .update(cx, |input, cx| input.set_value(context, window, cx));
+        form.error = None;
+        form.test = None;
+        self.sync_k8s_discovery(false, None, window, cx);
+    }
+
+    pub(crate) fn pick_k8s_namespace(
+        &mut self,
+        namespace: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.k8s_namespace
+            .update(cx, |input, cx| input.set_value(namespace, window, cx));
+        form.error = None;
+        form.test = None;
+        self.sync_k8s_discovery(false, None, window, cx);
+    }
+
+    pub(crate) fn pick_k8s_resource(
+        &mut self,
+        resource: String,
+        port: Option<u16>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.k8s_resource
+            .update(cx, |input, cx| input.set_value(resource, window, cx));
+        if let Some(port) = port {
+            form.k8s_port.update(cx, |input, cx| {
+                input.set_value(port.to_string(), window, cx)
+            });
+        }
+        form.error = None;
+        form.test = None;
         cx.notify();
     }
 
@@ -6339,6 +6956,7 @@ fn nested_field_row(
         .child(
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .flex_shrink_0()
                 .w(px(layout::FORM_LABEL_WIDTH))
                 .pl(px(indent))
@@ -6406,11 +7024,14 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             if fields == Fields::Server && form.shows_client_certificate() {
                 shown.extend([&form.client_certificate, &form.client_key]);
             }
-            if form.transport == Transport::Ssh {
+            if form.active_transport() == Transport::Ssh {
                 shown.push(&form.ssh_identity_file);
             }
-            if form.transport == Transport::Ssm && form.ssm_advanced {
+            if form.active_transport() == Transport::Ssm && form.ssm_advanced {
                 shown.extend([&form.ssm_aws_cli, &form.ssm_plugin]);
+            }
+            if form.active_transport() == Transport::Kubernetes && form.k8s_advanced {
+                shown.extend([&form.k8s_kubeconfig, &form.k8s_kubectl]);
             }
             shown
         }

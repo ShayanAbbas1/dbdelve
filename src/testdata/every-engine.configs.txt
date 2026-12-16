@@ -17,6 +17,7 @@ legacy Postgres(
             ssh: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -62,6 +63,7 @@ pg Postgres(
             ),
             ssm: None,
             proxy: None,
+            kubernetes: None,
             schema: Some(
                 "billing",
             ),
@@ -92,6 +94,7 @@ alias Postgres(
             ssh: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -123,6 +126,7 @@ mysql MySql(
         ssh: None,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -150,6 +154,7 @@ maria MariaDb(
         ssh: None,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -214,6 +219,7 @@ mssql SqlServer(
         ssh: None,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         schema: Some(
             "dbo",
         ),
@@ -242,6 +248,7 @@ mongo MongoDb(
             ssh: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -275,6 +282,7 @@ redis Redis(
         ssh: None,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -313,6 +321,7 @@ clk ClickHouse(
         ),
         ssm: None,
         proxy: None,
+        kubernetes: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -348,6 +357,7 @@ proxied MySql(
                 ..
             },
         ),
+        kubernetes: None,
         schema: None,
         time_zone: None,
         properties: Properties {

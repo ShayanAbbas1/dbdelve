@@ -430,6 +430,8 @@ pub(crate) struct Workspace {
     /// tick the way `row_panel.copied` does. One flag rather than a keyed
     /// slot: only one plan pane is ever on screen at a time.
     pub(crate) plan_copied: bool,
+    /// The app's street map tiles, which own whether they may load.
+    pub(crate) tiles: Entity<crate::map::tiles::Tiles>,
     /// An import's read is still out, so a second click doesn't start another
     /// round of Keychain prompts whose summary would say all were duplicates.
     pub(crate) importing: bool,
@@ -638,6 +640,16 @@ impl Workspace {
             }
         })
         .detach();
+        // A map or Settings answers; this is where the answer is kept.
+        let tiles = crate::map::tiles::shared(cx);
+        cx.subscribe(
+            &tiles,
+            |workspace, _, _: &crate::map::tiles::Answered, cx| {
+                workspace.remember_profiles(cx);
+                cx.notify();
+            },
+        )
+        .detach();
         let welcome_url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Paste a connection URL")
@@ -739,8 +751,10 @@ impl Workspace {
                 focus_input: false,
                 typing: None,
                 revealed: Default::default(),
+                maps: None,
             },
             plan_copied: false,
+            tiles,
             importing: false,
             pending_import: None,
             importable: crate::import::Source::ALL
@@ -945,6 +959,11 @@ impl Workspace {
                 ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
+                let consent =
+                    crate::map::tiles::MapTiles::from_slug(stored_settings.map_tiles.as_deref());
+                workspace
+                    .tiles
+                    .update(cx, |tiles, _| tiles.restore(consent));
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -2029,6 +2048,7 @@ impl Render for Workspace {
         self.sync_page_input(window, cx);
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
+        self.sync_row_panel_maps(cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --
@@ -3760,6 +3780,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
         }))
         .unwrap();

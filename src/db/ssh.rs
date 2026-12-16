@@ -34,7 +34,7 @@ const KEPT_LINES: usize = 20;
 const SHOWN_LINES: usize = 3;
 
 /// The longest line read whole; a longer one arrives in pieces.
-const LINE_LIMIT: usize = 1024;
+pub(super) const LINE_LIMIT: usize = 1024;
 
 /// What `-v` prints once every forward is bound, `ExitOnForwardFailure`
 /// having exited ssh before this for any that could not be. "Local forwarding
@@ -993,7 +993,7 @@ fn drain(mut stderr: ChildStderr, said: Arc<Mutex<Said>>, port: Option<u16>) -> 
 
 /// Where the first line in `raw` ends: past its newline, at `LINE_LIMIT`, or,
 /// once stderr has closed, wherever it stops.
-fn line_end(raw: &[u8], closed: bool) -> Option<usize> {
+pub(super) fn line_end(raw: &[u8], closed: bool) -> Option<usize> {
     let limit = raw.len().min(LINE_LIMIT);
     match raw[..limit].iter().position(|&byte| byte == b'\n') {
         Some(at) => Some(at + 1),
@@ -1044,7 +1044,7 @@ fn chatter(line: &str) -> bool {
 /// ssh alone gets the stderr pipe, as fd 4, so the shell's own job reports
 /// ("Terminated") never reach an error.
 #[cfg(unix)]
-const WATCHDOG: &str = "exec 3<&0 4>&2 2>/dev/null; \
+pub(super) const WATCHDOG: &str = "exec 3<&0 4>&2 2>/dev/null; \
     \"$@\" </dev/null 2>&4 3<&- 4>&- & pid=$!; \
     (read _ <&3; kill $pid) >/dev/null 4>&- & watcher=$!; \
     wait $pid; status=$?; kill $watcher; exit $status";

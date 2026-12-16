@@ -27,6 +27,7 @@ use crate::{
     fuzzy::{Fuzzy, Query},
     icons::icon,
     keybindings::{self, KeybindingSpec},
+    map::tiles::MapTiles,
     palette::Mode as PaletteMode,
     scroller::{SmoothScrollable, smooth},
     session::EditMode,
@@ -132,6 +133,7 @@ enum SettingId {
     DefaultSorting,
     DefaultEditMode,
     ShowColumnTypes,
+    StreetMap,
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
@@ -232,6 +234,27 @@ fn setting_rows() -> Vec<SettingRow> {
             "Show column types",
             "Column headers show each column's type beside its name.",
             &["data type", "header", "grid", "label", "hide"],
+        ),
+        row(
+            SettingId::StreetMap,
+            SettingsTab::General,
+            "Results",
+            "Street map",
+            "Shows a street map under a geometry or geography value in the row \
+             panel. Tiles load from openstreetmap.org, which sees your address \
+             and the area you look at. Nothing is requested until this is on.",
+            &[
+                "map",
+                "tiles",
+                "openstreetmap",
+                "osm",
+                "spatial",
+                "geometry",
+                "geography",
+                "postgis",
+                "privacy",
+                "network",
+            ],
         ),
         row(
             SettingId::QualifyCompletions,
@@ -1116,6 +1139,22 @@ fn render_control(
                 workspace.set_show_column_types(show, cx);
             }))
             .into_any_element(),
+        SettingId::StreetMap => switch(
+            "street-map",
+            workspace.tiles.read(cx).consent() == MapTiles::Allowed,
+            t,
+        )
+        .debug_selector(|| "street-map".into())
+        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+            workspace.tiles.update(cx, |tiles, cx| {
+                let choice = match tiles.consent() {
+                    MapTiles::Allowed => MapTiles::Declined,
+                    MapTiles::Unasked | MapTiles::Declined => MapTiles::Allowed,
+                };
+                tiles.set_consent(choice, cx);
+            });
+        }))
+        .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let alias = !workspace.settings.alias_completions;
@@ -1866,7 +1905,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 30);
+        assert_eq!(found("!keyboard").len(), 31);
     }
 
     #[test]

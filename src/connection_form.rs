@@ -16,9 +16,9 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use crate::{
     Workspace,
     db::{
-        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, MongoConfig, PasswordCommand,
-        Plugin, PostgresConfig, Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode,
-        SsmTunnel, Target, check_time_zone, odbc_string,
+        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, K8sResourceKind, K8sTunnel,
+        MongoConfig, PasswordCommand, Plugin, PostgresConfig, Properties, ServerConfig,
+        SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target, check_time_zone, k8s, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -27,6 +27,24 @@ use crate::{
     theme::ConnectionColor,
     ui::Status,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum K8sDiscovery<T> {
+    Loading,
+    Loaded(T),
+    Failed(String),
+}
+
+pub(crate) type K8sToolsKey = (String, String);
+pub(crate) type K8sNamespaceKey = (String, String, String);
+pub(crate) type K8sResourceKey = (String, String, String, String, K8sResourceKind);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct K8sCache<K, T> {
+    pub(crate) key: K,
+    pub(crate) state: K8sDiscovery<T>,
+    pub(crate) pending: Option<std::rc::Rc<()>>,
+}
 
 pub(crate) struct ConnectionForm {
     pub(crate) url: Entity<InputState>,
@@ -95,6 +113,18 @@ pub(crate) struct ConnectionForm {
     /// Kept in the Keychain and never read back onto an edited profile's
     /// screen, as the key passphrase is.
     pub(crate) proxy_password: Entity<InputState>,
+    pub(crate) k8s_context: Entity<InputState>,
+    pub(crate) k8s_namespace: Entity<InputState>,
+    k8s_namespace_hint: String,
+    pub(crate) k8s_resource_kind: K8sResourceKind,
+    pub(crate) k8s_resource: Entity<InputState>,
+    pub(crate) k8s_port: Entity<InputState>,
+    pub(crate) k8s_kubeconfig: Entity<InputState>,
+    pub(crate) k8s_kubectl: Entity<InputState>,
+    pub(crate) k8s_advanced: bool,
+    pub(crate) k8s_contexts: Option<K8sCache<K8sToolsKey, k8s::KubeConfigSummary>>,
+    pub(crate) k8s_namespaces: Option<K8sCache<K8sNamespaceKey, Vec<String>>>,
+    pub(crate) k8s_resources: Option<K8sCache<K8sResourceKey, Vec<k8s::K8sResource>>>,
     /// What an account has that a server does not. `host`, `database` and
     /// `user` are shared with the server fields: they mean the same thing, and
     /// sharing them is what keeps a value typed under one engine there under the
@@ -191,11 +221,18 @@ pub(crate) enum Transport {
     Ssh,
     Ssm,
     Proxy,
+    Kubernetes,
 }
 
 impl Transport {
     /// In the selector's order, which its segments' ids are numbered by.
-    pub(crate) const ALL: [Self; 4] = [Self::Direct, Self::Ssh, Self::Ssm, Self::Proxy];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Direct,
+        Self::Ssh,
+        Self::Ssm,
+        Self::Proxy,
+        Self::Kubernetes,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -203,6 +240,7 @@ impl Transport {
             Self::Ssh => "SSH",
             Self::Ssm => "AWS SSM",
             Self::Proxy => "Proxy",
+            Self::Kubernetes => "Kubernetes",
         }
     }
 
@@ -211,6 +249,7 @@ impl Transport {
             Self::Direct | Self::Ssh => true,
             Self::Ssm => target.takes_ssm_tunnel(),
             Self::Proxy => target.takes_proxy(),
+            Self::Kubernetes => target.takes_k8s_tunnel(),
         }
     }
 
@@ -221,6 +260,8 @@ impl Transport {
             Self::Ssh
         } else if config.proxy().is_some() {
             Self::Proxy
+        } else if config.kubernetes().is_some() {
+            Self::Kubernetes
         } else {
             Self::Direct
         }
@@ -242,6 +283,14 @@ impl ConnectionForm {
             Fields::File => self.path.clone(),
             Fields::Account => self.account.clone(),
             Fields::ConnectionString => self.connection.clone(),
+        }
+    }
+
+    pub(crate) fn active_transport(&self) -> Transport {
+        if self.transport.offered(self.target()) {
+            self.transport
+        } else {
+            Transport::Direct
         }
     }
 
@@ -345,6 +394,7 @@ impl ConnectionForm {
                 .default_value(value(external.map(|external| external.connection.as_str())))
         });
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
+        let command = server.and_then(|server| server.password_command.as_ref());
         let auto_host = config
             .is_none()
             .then(|| prefilled_host(Target::built_in(engine), false, false));
@@ -394,7 +444,6 @@ impl ConnectionForm {
                 .masked(true)
         });
 
-        let command = server.and_then(|server| server.password_command.as_ref());
         let password_command = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("May use %HOSTNAME% %PORT% %USERNAME%")
@@ -470,6 +519,37 @@ impl ConnectionForm {
         let proxy_host = input("Host name or address", proxy_host);
         let proxy_port = input("Required", proxy_port);
         let proxy_user = input("Optional", proxy_user);
+        let kubernetes = config
+            .and_then(ConnectionConfig::kubernetes)
+            .cloned()
+            .unwrap_or_default();
+        let k8s_resource_kind = kubernetes.resource_kind;
+        let k8s_context = input("Select or type a kube context", kubernetes.context);
+        let k8s_namespace = input("Context namespace", kubernetes.namespace);
+        let k8s_resource = input("Resource name", kubernetes.resource);
+        let k8s_port = input(
+            "Required",
+            match kubernetes.remote_port {
+                0 => String::new(),
+                port => port.to_string(),
+            },
+        );
+        let k8s_kubeconfig = input(
+            "Default ($KUBECONFIG or ~/.kube/config)",
+            kubernetes
+                .kubeconfig
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
+        let k8s_kubectl = input(
+            "From PATH",
+            kubernetes
+                .kubectl
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
         let ssh_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
@@ -596,6 +676,12 @@ impl ConnectionForm {
             &proxy_port,
             &proxy_user,
             &proxy_password,
+            &k8s_context,
+            &k8s_namespace,
+            &k8s_resource,
+            &k8s_port,
+            &k8s_kubeconfig,
+            &k8s_kubectl,
             &account_name,
             &private_key,
             &warehouse,
@@ -675,6 +761,18 @@ impl ConnectionForm {
             proxy_port,
             proxy_user,
             proxy_password,
+            k8s_context,
+            k8s_namespace,
+            k8s_namespace_hint: "Context namespace".into(),
+            k8s_resource_kind,
+            k8s_resource,
+            k8s_port,
+            k8s_kubeconfig,
+            k8s_kubectl,
+            k8s_advanced: false,
+            k8s_contexts: None,
+            k8s_namespaces: None,
+            k8s_resources: None,
             account: account_name,
             private_key,
             warehouse,
@@ -942,16 +1040,14 @@ impl ConnectionForm {
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
+            kubernetes: self.k8s_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
         })
     }
 
     fn ssm_tunnel(&self, cx: &App) -> Result<Option<SsmTunnel>, String> {
-        if self.transport != Transport::Ssm {
+        if self.active_transport() != Transport::Ssm {
             return Ok(None);
-        }
-        if !self.target().takes_ssm_tunnel() {
-            return Err("SSM is not supported for this database driver.".into());
         }
         let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
         let optional = |field: &Entity<InputState>| {
@@ -973,7 +1069,7 @@ impl ConnectionForm {
     fn ssh_tunnel(&self, cx: &App) -> Result<Option<SshTunnel>, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let tunnel = ssh_tunnel(
-            self.transport == Transport::Ssh,
+            self.active_transport() == Transport::Ssh,
             self.target().reaches_socket_over_ssh(),
             [
                 read(&self.ssh_host),
@@ -993,7 +1089,7 @@ impl ConnectionForm {
     fn proxy_tunnel(&self, cx: &App) -> Result<Option<Proxy>, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         proxy_tunnel(
-            self.transport == Transport::Proxy,
+            self.active_transport() == Transport::Proxy,
             self.proxy_kind,
             [
                 read(&self.proxy_host),
@@ -1005,13 +1101,147 @@ impl ConnectionForm {
         )
     }
 
+    pub(crate) fn k8s_tools_key(&self, cx: &App) -> K8sToolsKey {
+        (
+            self.k8s_kubeconfig.read(cx).value().trim().to_string(),
+            self.k8s_kubectl.read(cx).value().trim().to_string(),
+        )
+    }
+
+    pub(crate) fn k8s_namespace_key(&self, cx: &App) -> Option<K8sNamespaceKey> {
+        let context = self.k8s_context.read(cx).value().trim().to_string();
+        if context.is_empty() {
+            return None;
+        }
+        let (kubeconfig, kubectl) = self.k8s_tools_key(cx);
+        Some((kubeconfig, kubectl, context))
+    }
+
+    pub(crate) fn k8s_resource_key(&self, cx: &App) -> Option<K8sResourceKey> {
+        let (kubeconfig, kubectl, context) = self.k8s_namespace_key(cx)?;
+        let namespace = self.effective_k8s_namespace(cx)?;
+        Some((
+            kubeconfig,
+            kubectl,
+            context,
+            namespace,
+            self.k8s_resource_kind,
+        ))
+    }
+
+    pub(crate) fn k8s_contexts_state(
+        &self,
+        cx: &App,
+    ) -> Option<&K8sDiscovery<k8s::KubeConfigSummary>> {
+        let key = self.k8s_tools_key(cx);
+        self.k8s_contexts
+            .as_ref()
+            .filter(|cache| cache.key == key)
+            .map(|cache| &cache.state)
+    }
+
+    pub(crate) fn k8s_namespaces_state(&self, cx: &App) -> Option<&K8sDiscovery<Vec<String>>> {
+        let key = self.k8s_namespace_key(cx)?;
+        self.k8s_namespaces
+            .as_ref()
+            .filter(|cache| cache.key == key)
+            .map(|cache| &cache.state)
+    }
+
+    pub(crate) fn k8s_resources_state(
+        &self,
+        cx: &App,
+    ) -> Option<&K8sDiscovery<Vec<k8s::K8sResource>>> {
+        let key = self.k8s_resource_key(cx)?;
+        self.k8s_resources
+            .as_ref()
+            .filter(|cache| cache.key == key)
+            .map(|cache| &cache.state)
+    }
+
+    // Only explicit overrides belong in the input. A blank follows the current context.
+    pub(crate) fn k8s_default_namespace(&self, cx: &App) -> Option<&str> {
+        let context = self.k8s_context.read(cx).value();
+        let Some(K8sDiscovery::Loaded(summary)) = self.k8s_contexts_state(cx) else {
+            return None;
+        };
+        summary
+            .contexts
+            .iter()
+            .find(|ctx| ctx.name == context.trim())
+            .map(|ctx| ctx.namespace.as_deref().unwrap_or("default"))
+    }
+
+    pub(crate) fn effective_k8s_namespace(&self, cx: &App) -> Option<String> {
+        let namespace = self.k8s_namespace.read(cx).value();
+        if namespace.trim().is_empty() {
+            self.k8s_default_namespace(cx).map(str::to_owned)
+        } else {
+            Some(namespace.trim().to_owned())
+        }
+    }
+
+    pub(crate) fn k8s_exposed_ports(&self, cx: &App) -> Vec<k8s::K8sPort> {
+        let name = self.k8s_resource.read(cx).value();
+        let name = name.trim();
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let Some(K8sDiscovery::Loaded(resources)) = self.k8s_resources_state(cx) else {
+            return Vec::new();
+        };
+        resources
+            .iter()
+            .find(|resource| resource.name == name)
+            .map(|resource| resource.ports.clone())
+            .unwrap_or_default()
+    }
+
+    fn k8s_tunnel(&self, cx: &App) -> Result<Option<K8sTunnel>, String> {
+        if self.active_transport() != Transport::Kubernetes {
+            return Ok(None);
+        }
+        let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
+        let optional = |field: &Entity<InputState>| {
+            let value = read(field);
+            (!value.is_empty()).then_some(value.into())
+        };
+        let remote_port = parse_port("Container port", &read(&self.k8s_port))?
+            .ok_or_else(|| "Container port is required.".to_string())?;
+        let config = K8sTunnel {
+            context: read(&self.k8s_context),
+            namespace: self
+                .effective_k8s_namespace(cx)
+                .ok_or("Enter a namespace or wait for the context namespace.")?,
+            resource_kind: self.k8s_resource_kind,
+            resource: read(&self.k8s_resource),
+            remote_port,
+            kubeconfig: optional(&self.k8s_kubeconfig),
+            kubectl: optional(&self.k8s_kubectl),
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
+
     /// What the tunnel will do to the connection string, while it is on and
     /// the string has been started.
     pub(crate) fn tunnel_line(&self, cx: &App) -> Option<Result<String, String>> {
         let connection = self.connection.read(cx).value();
         let connection = connection.trim();
-        (self.transport != Transport::Direct && !connection.is_empty())
-            .then(|| tunnel_line(connection))
+        if self.active_transport() == Transport::Direct || connection.is_empty() {
+            return None;
+        }
+        if self.active_transport() == Transport::Kubernetes {
+            return Some(
+                odbc_string::endpoint(connection)
+                    .map(|endpoint| {
+                        let keys = endpoint_keys_phrase(&endpoint.keys);
+                        format!("{keys} pointed at the Kubernetes port forward when connecting.")
+                    })
+                    .map_err(|refusal| refusal.0),
+            );
+        }
+        Some(tunnel_line(connection))
     }
 
     /// The placeholders that say what a blank field means, which is the
@@ -1025,6 +1255,17 @@ impl ConnectionForm {
             .is_some_and(|written| self.host.read(cx).value().trim() != written)
         {
             self.auto_host = None;
+        }
+        if self.active_transport() == Transport::Kubernetes {
+            let hint = self
+                .k8s_default_namespace(cx)
+                .unwrap_or("Context namespace");
+            if hint != self.k8s_namespace_hint {
+                self.k8s_namespace_hint = hint.to_owned();
+                self.k8s_namespace.update(cx, |input, cx| {
+                    input.set_placeholder(self.k8s_namespace_hint.clone(), window, cx)
+                });
+            }
         }
         let beside_a_service = self.typed_service(cx).is_some();
         let root_certificate = root_certificate_placeholder(self.sslmode, beside_a_service);
@@ -1040,10 +1281,6 @@ impl ConnectionForm {
             password,
             srv_name,
         );
-        if self.placeholders_for == Some(written) {
-            return;
-        }
-        self.placeholders_for = Some(written);
         let host = prefilled_host(self.target(), beside_a_service, srv_name);
         if let Some(written_host) = self.auto_host
             && written_host != host
@@ -1053,6 +1290,10 @@ impl ConnectionForm {
             self.host
                 .update(cx, |input, cx| input.set_value(host, window, cx));
         }
+        if self.placeholders_for == Some(written) {
+            return;
+        }
+        self.placeholders_for = Some(written);
         let blank = if beside_a_service {
             from_the_service(placeholders(self.target()))
         } else if self.target().fields() == Fields::Server {
@@ -1122,11 +1363,22 @@ impl ConnectionForm {
     /// Where the form points, for the line under its title.
     pub(crate) fn summary(&self, cx: &App) -> Option<String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let tunnel = match self.transport {
+        let transport = self.active_transport();
+        let tunnel = match transport {
             Transport::Ssh => Some(read(&self.ssh_host)),
             Transport::Proxy => Some(read(&self.proxy_host)),
+            Transport::Kubernetes => Some(read(&self.k8s_context)),
             Transport::Direct | Transport::Ssm => None,
         };
+        let k8s_place = (transport == Transport::Kubernetes).then(|| {
+            k8s::format_endpoint(
+                self.effective_k8s_namespace(cx)
+                    .as_deref()
+                    .unwrap_or_default(),
+                &read(&self.k8s_resource),
+                &read(&self.k8s_port),
+            )
+        });
         let service = self.typed_service(cx);
         summary(
             self.target(),
@@ -1141,6 +1393,7 @@ impl ConnectionForm {
                 account: &read(&self.account),
                 service: service.as_deref(),
                 tunnel: tunnel.as_deref(),
+                k8s_place: k8s_place.as_deref(),
             },
         )
     }
@@ -1213,10 +1466,11 @@ impl ConnectionForm {
     /// authentication is an ordinary one there.
     fn server_requiring(&self, required: &[&str], cx: &App) -> Result<ServerConfig, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let kubernetes = self.k8s_tunnel(cx)?;
         let host = read(&self.host);
+        let port = parse_port("Port", &read(&self.port))?;
         let database = read(&self.database);
         let user = read(&self.user);
-        let port = read(&self.port);
         let service = self.typed_service(cx);
 
         // Blank database is the one the server signs the login into, which is
@@ -1228,8 +1482,6 @@ impl ConnectionForm {
                 return Err(format!("{label} is required."));
             }
         }
-
-        let port = parse_port("Port", &port)?;
 
         // Kept only where it is consulted. A path left behind by switching down
         // to `require` would be stored and shown as though it were in force.
@@ -1267,6 +1519,7 @@ impl ConnectionForm {
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
+            kubernetes,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
             time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
@@ -1463,6 +1716,7 @@ pub(crate) struct Typed<'a> {
     pub(crate) service: Option<&'a str>,
     /// The SSH or proxy host, while that one is picked.
     pub(crate) tunnel: Option<&'a str>,
+    pub(crate) k8s_place: Option<&'a str>,
 }
 
 /// Where a form points, in one line: `user@host:port/database` and the SSH
@@ -1486,6 +1740,9 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
     };
     match target.fields() {
         Fields::ConnectionString => {
+            if let Some(place) = typed.k8s_place {
+                return (!place.is_empty()).then(|| tunnelled(signed_in(place.to_string())));
+            }
             let place = match typed.connection {
                 "" => return None,
                 dsn if !dsn.contains('=') => dsn.to_string(),
@@ -1501,6 +1758,12 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
             (!typed.account.is_empty()).then(|| signed_in(database(typed.account.to_string())))
         }
         Fields::Server => {
+            if let Some(place) = typed.k8s_place {
+                if place.is_empty() {
+                    return None;
+                }
+                return Some(tunnelled(signed_in(database(place.to_string()))));
+            }
             if typed.host.is_empty() && typed.service.is_none() {
                 return None;
             }
@@ -1543,7 +1806,11 @@ fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
         return Err("DSN or connection string is required.".into());
     }
     odbc_string::storable(&config.connection).map_err(|refusal| refusal.0)?;
-    if config.ssh.is_some() || config.ssm.is_some() || config.proxy.is_some() {
+    if config.ssh.is_some()
+        || config.ssm.is_some()
+        || config.proxy.is_some()
+        || config.kubernetes.is_some()
+    {
         odbc_string::endpoint(&config.connection).map_err(|refusal| refusal.0)?;
     }
     Ok(config)
@@ -1552,15 +1819,19 @@ fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
 /// What the tunnel will do to `connection` when connecting, or why it cannot.
 pub(crate) fn tunnel_line(connection: &str) -> Result<String, String> {
     let endpoint = odbc_string::endpoint(connection).map_err(|refusal| refusal.0)?;
-    let keys = match endpoint.keys.as_slice() {
-        [key] => format!("{key} is"),
-        [leading @ .., last] => format!("{} and {last} are", leading.join(", ")),
-        [] => unreachable!("an endpoint is found in at least one key"),
-    };
+    let keys = endpoint_keys_phrase(&endpoint.keys);
     Ok(format!(
         "The tunnel forwards to {}:{}; {keys} pointed at it when connecting.",
         endpoint.host, endpoint.port
     ))
+}
+
+fn endpoint_keys_phrase(keys: &[String]) -> String {
+    match keys {
+        [key] => format!("{key} is"),
+        [leading @ .., last] => format!("{} and {last} are", leading.join(", ")),
+        [] => unreachable!("an endpoint is found in at least one key"),
+    }
 }
 
 /// The built-in dialect the driver's reported DBMS belongs to, when it is not
@@ -1819,7 +2090,10 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::SqlServer(server)
         | ConnectionConfig::ClickHouse(server)
         | ConnectionConfig::MongoDb(MongoConfig { server, .. }) => if server.database.is_empty() {
-            config.service().unwrap_or(&server.host)
+            config
+                .service()
+                .or_else(|| server.kubernetes.as_ref().map(|k| k.resource.as_str()))
+                .unwrap_or(&server.host)
         } else {
             server.database.as_str()
         }
@@ -1832,7 +2106,11 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::DuckDb { path, .. } => file_stem(path).to_string(),
         ConnectionConfig::Snowflake(account) => account.database.clone(),
         // A database there is a number, which names nothing.
-        ConnectionConfig::Redis(server) => server.host.clone(),
+        ConnectionConfig::Redis(server) => server
+            .kubernetes
+            .as_ref()
+            .map(|k| k.resource.clone())
+            .unwrap_or_else(|| server.host.clone()),
         ConnectionConfig::External(external) => external_name(external.plugin, external.speaks),
     }
 }
@@ -2577,6 +2855,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -2738,6 +3017,7 @@ mod tests {
                 statement_timeout: 0,
                 ssm: None,
                 proxy: None,
+                kubernetes: None,
                 ssh: None,
             })
         };
@@ -2769,6 +3049,7 @@ mod tests {
             ssh,
             ssm: None,
             proxy: None,
+            kubernetes: None,
         }
     }
 
@@ -3027,6 +3308,93 @@ mod tests {
         assert_eq!(
             default_profile_name(&ConnectionConfig::SqlServer(server)),
             "db.example"
+        );
+    }
+
+    #[test]
+    fn kubernetes_summary_default_name_and_external_checks_use_resource() {
+        let k8s_summary = summary(
+            Target::built_in(Engine::Postgres),
+            false,
+            &Typed {
+                user: "ada",
+                database: "orders",
+                tunnel: Some("prod"),
+                k8s_place: Some("db/pg-rw:5432"),
+                ..Typed::default()
+            },
+        );
+        assert_eq!(
+            k8s_summary.as_deref(),
+            Some("ada@db/pg-rw:5432/orders via prod")
+        );
+        assert_eq!(
+            summary(
+                Target::built_in(Engine::Postgres),
+                false,
+                &Typed {
+                    user: "ada",
+                    k8s_place: Some(""),
+                    ..Typed::default()
+                }
+            ),
+            None
+        );
+
+        let k8s = k8s::test_tunnel();
+        assert_eq!(
+            default_profile_name(&ConnectionConfig::postgres(ServerConfig {
+                host: "localhost".into(),
+                kubernetes: Some(k8s.clone()),
+                ..Default::default()
+            })),
+            "pg-rw"
+        );
+        assert_eq!(
+            default_profile_name(&ConnectionConfig::Redis(ServerConfig {
+                host: "localhost".into(),
+                database: "0".into(),
+                kubernetes: Some(k8s.clone()),
+                ..Default::default()
+            })),
+            "pg-rw"
+        );
+
+        assert!(Transport::Kubernetes.offered(Target::built_in(Engine::Postgres)));
+        assert!(!Transport::Kubernetes.offered(Target::built_in(Engine::MongoDb)));
+
+        let k8s_odbc = ExternalConfig {
+            kubernetes: Some(k8s),
+            ..odbc_config("DRIVER=Db2;HOSTNAME=localhost;PORT=50000", None)
+        };
+        assert_eq!(
+            summary(
+                Target {
+                    engine: k8s_odbc.speaks,
+                    driver: Driver::Plugin(k8s_odbc.plugin)
+                },
+                false,
+                &Typed {
+                    connection: &k8s_odbc.connection,
+                    tunnel: Some("prod"),
+                    k8s_place: Some("db/db2:50001"),
+                    ..Typed::default()
+                },
+            )
+            .as_deref(),
+            Some("db/db2:50001 via prod")
+        );
+        assert!(checked_external(k8s_odbc).is_ok());
+        assert!(
+            checked_external(ExternalConfig {
+                kubernetes: Some(K8sTunnel {
+                    resource: "db2".into(),
+                    remote_port: 50000,
+                    ..k8s::test_tunnel()
+                }),
+                ..odbc_config("Db2Dev", None)
+            })
+            .is_err()
         );
     }
 }

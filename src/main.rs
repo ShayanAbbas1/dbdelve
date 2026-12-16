@@ -19,6 +19,8 @@ mod import;
 mod import_rows;
 mod instance;
 mod key_tree;
+mod map;
+mod map_view;
 // Nothing calls it until the MongoDB engine is wired in (phase 1b).
 #[cfg_attr(not(test), allow(dead_code))]
 mod mql;
@@ -214,6 +216,7 @@ fn connection_config_from(
         statement_timeout: 0,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         ssh: None,
         schema: None,
         time_zone: None,

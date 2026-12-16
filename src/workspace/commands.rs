@@ -10,6 +10,7 @@ use crate::actions::{
 };
 use crate::channel::{self, Channel};
 use crate::keybindings;
+use crate::palette::{K8sChoice, K8sPicker};
 use crate::ui::Status;
 
 pub(super) const CHECKING: &str = "Checking for updates\u{2026}";
@@ -484,6 +485,7 @@ impl Workspace {
                     .position(|name| Some(name) == databases.current.as_ref())
             }),
             PaletteMode::Engine => crate::palette::active_engine_row(self),
+            PaletteMode::K8s(picker) => crate::palette::active_k8s_row(self, picker, cx),
             PaletteMode::RowLimit => self
                 .profile()
                 .and_then(crate::palette::active_row_limit_row),
@@ -647,8 +649,9 @@ impl Workspace {
         let Some(palette) = self.palette.take() else {
             return false;
         };
+        let mode = palette.read(cx).mode();
         let picks_setting = matches!(
-            palette.read(cx).mode(),
+            mode,
             PaletteMode::Theme(_) | PaletteMode::ImportTheme(..) | PaletteMode::Font(_)
         );
         self.end_theme_preview(window, cx);
@@ -656,7 +659,18 @@ impl Workspace {
             && self.settings_open
             && (picks_setting || !confirmed);
         if let Some(form) = self.form.as_mut() {
-            form.needs_focus = Some(form.lead_field());
+            form.needs_focus = Some(match mode {
+                PaletteMode::K8s(K8sPicker::Context) => form.k8s_context.clone(),
+                PaletteMode::K8s(K8sPicker::Namespace) => form.k8s_namespace.clone(),
+                PaletteMode::K8s(K8sPicker::Resource) => {
+                    if confirmed {
+                        form.k8s_port.clone()
+                    } else {
+                        form.k8s_resource.clone()
+                    }
+                }
+                _ => form.lead_field(),
+            });
         } else if to_settings {
             self.settings_search_needs_focus = true;
         } else {
@@ -1007,6 +1021,13 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            Command::SetK8s(choice) => match choice {
+                K8sChoice::Context(context) => self.pick_k8s_context(context, window, cx),
+                K8sChoice::Namespace(namespace) => self.pick_k8s_namespace(namespace, window, cx),
+                K8sChoice::Resource { name, port } => {
+                    self.pick_k8s_resource(name, port, window, cx)
+                }
+            },
             Command::SelectSchema => self.select_schema(window, cx),
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
@@ -1148,6 +1169,16 @@ impl Workspace {
             Command::RestartIntoUpdate(installed) => {
                 self.leave(Leaving::Restart(Some(installed)), cx)
             }
+        }
+    }
+
+    pub(crate) fn refresh_k8s_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.clone() else {
+            return;
+        };
+        let is_k8s = matches!(palette.read(cx).mode(), PaletteMode::K8s(_));
+        if is_k8s {
+            palette.update(cx, |palette, cx| palette.k8s_changed(self, cx));
         }
     }
 }

@@ -2406,6 +2406,7 @@ mod tests {
             client_certificate: None,
             client_key: None,
             proxy: None,
+            kubernetes: None,
             statement_timeout: 0,
             ssh: None,
             ssm: None,
