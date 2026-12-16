@@ -297,8 +297,9 @@ impl Workspace {
                 .filter(|dismissed| *dismissed),
             edit_mode: (self.settings.edit_mode != EditMode::default())
                 .then(|| self.settings.edit_mode.slug().into()),
-            map_tiles: (self.settings.map_tiles != crate::map::tiles::MapTiles::default())
-                .then(|| self.settings.map_tiles.slug().into()),
+            map_tiles: Some(self.tiles.read(cx).consent())
+                .filter(|consent| *consent != crate::map::tiles::MapTiles::default())
+                .map(|consent| consent.slug().into()),
             files_order: (self.settings.files_order != explorer::FilesOrder::default())
                 .then(|| self.settings.files_order.slug().into()),
             custom_keybindings: Some(self.settings.custom_keybindings.clone()),

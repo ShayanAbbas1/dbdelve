@@ -273,9 +273,10 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
   so carrying it is the upgrade. Only degrees get tiles; a plane gets a plain
   grid.
 - **Tiles are opt-in.** `MapTiles` is `Unasked` by default, and nothing leaves the
-  machine until it is `Allowed`. The map asks once in a strip (Allow / No thanks),
-  Settings flips it, and the cache's `TilesEvent::Consent` is how the workspace
-  saves an answer given on a map.
+  machine until it is `Allowed`. The map asks once in a strip (Allow / No thanks)
+  and Settings flips it. The cache (`Tiles::consent`) is the one owner of the
+  answer: both set it there, and its `Answered` event is how the workspace
+  saves it. A load restores it without the event.
 - **The tile server's usage policy is the shape of `map/tiles.rs`.** Two requests
   at a time, a User-Agent naming the app and its repository, only tiles the pane
   is showing (a pan drops what it left behind), nothing prefetched, a week on

@@ -493,6 +493,7 @@ impl Render for MapView {
                                         Control::Inline,
                                         t,
                                     )
+                                    .debug_selector(|| "map-allow".into())
                                     .on_click(cx.listener(
                                         |map, _, _, cx| map.answer(MapTiles::Allowed, cx),
                                     )),
@@ -505,6 +506,7 @@ impl Render for MapView {
                                         Control::Inline,
                                         t,
                                     )
+                                    .debug_selector(|| "map-decline".into())
                                     .on_click(cx.listener(
                                         |map, _, _, cx| map.answer(MapTiles::Declined, cx),
                                     )),

@@ -114,10 +114,9 @@ impl Dispatch {
     }
 }
 
-pub enum TilesEvent {
-    /// The user answered, from a map or from Settings. The workspace saves it.
-    Consent(MapTiles),
-}
+/// The user answered whether tiles may load, from a map or from Settings.
+/// The workspace saves it.
+pub struct Answered;
 
 pub struct Tiles {
     consent: MapTiles,
@@ -128,7 +127,7 @@ pub struct Tiles {
     directory: Option<PathBuf>,
 }
 
-impl EventEmitter<TilesEvent> for Tiles {}
+impl EventEmitter<Answered> for Tiles {}
 
 struct Shared(Entity<Tiles>);
 
@@ -169,6 +168,11 @@ impl Tiles {
         self.consent
     }
 
+    /// The answer saved by an earlier run: not given now, so not saved again.
+    pub fn restore(&mut self, consent: MapTiles) {
+        self.consent = consent;
+    }
+
     pub fn set_consent(&mut self, consent: MapTiles, cx: &mut Context<Self>) {
         if self.consent == consent {
             return;
@@ -179,7 +183,7 @@ impl Tiles {
             self.entries
                 .retain(|_, entry| !matches!(entry, Entry::Pending));
         }
-        cx.emit(TilesEvent::Consent(consent));
+        cx.emit(Answered);
         cx.notify();
     }
 

@@ -22,6 +22,7 @@ use crate::{
     fuzzy::{Fuzzy, Query},
     icons::icon,
     keybindings::{self, KeybindingSpec},
+    map::tiles::MapTiles,
     palette::Mode as PaletteMode,
     scroller::{SmoothScrollable, smooth},
     session::EditMode,
@@ -1051,16 +1052,18 @@ fn render_control(
             .into_any_element(),
         SettingId::StreetMap => switch(
             "street-map",
-            settings.map_tiles == crate::map::tiles::MapTiles::Allowed,
+            workspace.tiles.read(cx).consent() == MapTiles::Allowed,
             t,
         )
+        .debug_selector(|| "street-map".into())
         .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-            use crate::map::tiles::MapTiles;
-            let choice = match workspace.settings.map_tiles {
-                MapTiles::Allowed => MapTiles::Declined,
-                MapTiles::Unasked | MapTiles::Declined => MapTiles::Allowed,
-            };
-            workspace.set_map_tiles(choice, cx);
+            workspace.tiles.update(cx, |tiles, cx| {
+                let choice = match tiles.consent() {
+                    MapTiles::Allowed => MapTiles::Declined,
+                    MapTiles::Unasked | MapTiles::Declined => MapTiles::Allowed,
+                };
+                tiles.set_consent(choice, cx);
+            });
         }))
         .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
