@@ -148,6 +148,7 @@ impl MapView {
             return;
         };
         let pane = self.pane();
+        let dark = t.appearance == Appearance::Dark;
         let at = |world: Vec2| {
             let screen = view.to_screen(world, pane);
             point(
@@ -156,13 +157,41 @@ impl MapView {
             )
         };
 
-        paint_grid(self.crs, view, bounds, t, window);
+        // A layer per stage: within one, gpui paints every quad before every
+        // image, which would put the grid over the tiles and the veil under them.
+        window.paint_layer(bounds, |window| {
+            paint_grid(self.crs, view, bounds, t, window)
+        });
         if self.crs.has_tiles() && self.tiles.read(cx).consent() == MapTiles::Allowed {
-            for placed in map::visible_tiles(view, pane) {
-                let image = self.tiles.update(cx, |tiles, _| tiles.image(placed.tile));
-                if let Some(image) = image {
-                    paint_tile(placed, image, bounds, t, window);
+            let placed: Vec<_> = map::visible_tiles(view, pane)
+                .into_iter()
+                .filter_map(|placed| {
+                    let image = self.tiles.update(cx, |tiles, _| tiles.image(placed.tile))?;
+                    Some((tile_bounds(placed, bounds), image))
+                })
+                .collect();
+            window.paint_layer(bounds, |window| {
+                for (tile, image) in &placed {
+                    _ = window.paint_image(
+                        *tile,
+                        *tile,
+                        Corners::default(),
+                        image.clone(),
+                        0,
+                        dark,
+                    );
                 }
+            });
+            // Street maps are drawn for daylight: a dark theme gets them without
+            // their colour and under a veil of its own plane, so the map sits in
+            // the window rather than glaring out of it.
+            if dark {
+                let veil = Hsla::from(t.panel.alpha(DARK_TILE_DIM));
+                window.paint_layer(bounds, |window| {
+                    for (tile, _) in &placed {
+                        window.paint_quad(gpui::fill(*tile, veil));
+                    }
+                });
             }
         }
         // A beat of the panel's own tone under every stroke, so a line reads
@@ -170,12 +199,25 @@ impl MapView {
         let halo: Hsla = t.panel.alpha(0.7).into();
         let accent: Hsla = t.accent.into();
         let wash = accent.opacity(layout::ACCENT_WASH);
+        window.paint_layer(bounds, |window| {
+            self.paint_shapes(&at, halo, accent, wash, window)
+        });
+    }
+
+    fn paint_shapes(
+        &self,
+        at: &impl Fn(Vec2) -> gpui::Point<Pixels>,
+        halo: Hsla,
+        accent: Hsla,
+        wash: Hsla,
+        window: &mut Window,
+    ) {
         for shape in &self.shapes {
             match shape {
                 Shape::Polygon(rings) => {
                     let rings: Vec<_> = rings
                         .iter()
-                        .map(|ring| screen_points(ring, self.crs, &at))
+                        .map(|ring| screen_points(ring, self.crs, at))
                         .filter(|ring| ring.len() >= 3)
                         .collect();
                     if let Some(path) = fill_path(&rings) {
@@ -186,7 +228,7 @@ impl MapView {
                     }
                 }
                 Shape::Line(line) => paint_stroke(
-                    &screen_points(line, self.crs, &at),
+                    &screen_points(line, self.crs, at),
                     false,
                     halo,
                     accent,
@@ -289,31 +331,17 @@ fn listen(view: &Entity<MapView>, hitbox: &Hitbox, window: &mut Window) {
 }
 
 /// Whole pixels, so neighbouring tiles meet without a seam.
-fn paint_tile(
-    placed: PlacedTile,
-    image: std::sync::Arc<gpui::RenderImage>,
-    bounds: Bounds<Pixels>,
-    t: Theme,
-    window: &mut Window,
-) {
+fn tile_bounds(placed: PlacedTile, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     let edge = |along: f64| px(along.round() as f32);
     let left = edge(placed.origin.x);
     let top = edge(placed.origin.y);
-    let tile = Bounds::new(
+    Bounds::new(
         bounds.origin + point(left, top),
         size(
             edge(placed.origin.x + placed.size) - left,
             edge(placed.origin.y + placed.size) - top,
         ),
-    );
-    let dark = t.appearance == Appearance::Dark;
-    // Street maps are drawn for daylight: a dark theme gets them without their
-    // colour and under a veil of its own plane, so the map sits in the window
-    // rather than glaring out of it.
-    _ = window.paint_image(tile, tile, Corners::default(), image, 0, dark);
-    if dark {
-        window.paint_quad(gpui::fill(tile, Hsla::from(t.panel.alpha(DARK_TILE_DIM))));
-    }
+    )
 }
 
 /// Lines at round numbers, one pixel wide in the border's own tone.
@@ -400,26 +428,42 @@ impl Render for MapView {
         let consent = self.tiles.read(cx).consent();
         let streets = self.crs.has_tiles();
         let small = px(layout::chrome(layout::TEXT_XS));
-        div()
-            .id("map")
+        // The question sits under the map rather than over it, so the shape it
+        // is asked about stays in view however narrow the panel is.
+        let pane = div()
             .relative()
             .w_full()
             .h(px(MAP_HEIGHT))
+            .child(self.canvas(cx))
+            .when(streets && consent == MapTiles::Allowed, |pane| {
+                pane.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
+                        .px(px(layout::SPACE_XS))
+                        .rounded_tl(px(layout::RADIUS_KEYCAP))
+                        .bg(t.overlay.alpha(0.8))
+                        .text_size(small)
+                        .text_color(t.text_muted)
+                        .child("© OpenStreetMap contributors"),
+                )
+            });
+        div()
+            .id("map")
+            .w_full()
             .flex_shrink_0()
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .rounded(px(layout::RADIUS_CONTROL))
             .border_1()
             .border_color(t.border)
             .bg(t.panel_glass())
-            .child(self.canvas(cx))
+            .child(pane)
             .when(streets && consent == MapTiles::Unasked, |map| {
                 map.child(
-                    ui::frosted_card(div(), t)
-                        .occlude()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
+                    div()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -466,20 +510,6 @@ impl Render for MapView {
                                     )),
                                 ),
                         ),
-                )
-            })
-            .when(streets && consent == MapTiles::Allowed, |map| {
-                map.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .right_0()
-                        .px(px(layout::SPACE_XS))
-                        .rounded_tl(px(layout::RADIUS_KEYCAP))
-                        .bg(t.overlay.alpha(0.8))
-                        .text_size(small)
-                        .text_color(t.text_muted)
-                        .child("© OpenStreetMap contributors"),
                 )
             })
     }
