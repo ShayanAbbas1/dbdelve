@@ -152,6 +152,10 @@ pub(crate) struct CallArgs {
     /// Which view `open_table` opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) view: Option<tools::TableView>,
+    /// The agent's own sentence on why it sends an `execute_sql` statement,
+    /// shown beside a held one and never checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
 }
 
 /// What a connection thread tells the window.

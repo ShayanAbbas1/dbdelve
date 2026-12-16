@@ -626,8 +626,16 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
 fn shaped(engine: Engine, result: &QueryResult) -> Shaped {
     let table = table_of(engine, result);
     let total = table.total;
+    let more = match total {
+        result::Total::Exact(total) => total > table.rows.len(),
+        result::Total::AtLeast(_) => true,
+    };
+    let note = more.then_some(
+        "More rows match than were sent. Narrow the read with WHERE, aggregate it, or page \
+         it with your own LIMIT and OFFSET.",
+    );
     // The rows the byte budget dropped were not sent, so they are not counted.
-    let (text, shown) = result::text_shown(&[table], result.rest.len(), None);
+    let (text, shown) = result::text_shown(&[table], result.rest.len(), note);
     Shaped {
         text,
         rows: Some((shown, total)),

@@ -4184,7 +4184,6 @@ impl Workspace {
                 let size = size_fact(&approval.sql);
                 let facts = approval_facts(
                     engine,
-                    self.agent_mode(profile),
                     &approval.verdict,
                     &approval.sql,
                     approval.locks_the_file,
@@ -4192,21 +4191,49 @@ impl Workspace {
                 )
                 .into_iter()
                 .filter(|fact| *fact != size)
-                .chain(approval.matched.map(agent::Matched::fact))
                 .map(|fact| div().child(fact));
+                // A count of none usually means a WHERE that misses, so it is
+                // drawn as a warning rather than one more fact.
+                let matched = approval.matched.map(|matched| {
+                    let line = div().child(matched.fact());
+                    if matched == agent::Matched::Rows(0) {
+                        line.text_color(t.danger)
+                    } else {
+                        line
+                    }
+                });
+                let reason = approval.reason.clone().map(|reason| {
+                    div()
+                        .debug_selector(|| "agent-approval-reason".into())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_color(t.text_muted)
+                                .child("The agent's note, not checked"),
+                        )
+                        .child(div().text_color(t.text).child(reason))
+                });
+                let database = approval.config.database_name();
                 let header = fixed()
                     .flex()
                     .gap(px(layout::SPACE_SM))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .child(div().text_color(t.text).child(profile.name.clone()))
-                    .child(div().text_color(t.text_muted).child(engine.label()));
+                    .child(div().text_color(t.text_muted).child(engine.label()))
+                    .children(
+                        database.map(|database| div().text_color(t.text_muted).child(database)),
+                    );
                 let facts_div = fixed()
                     .debug_selector(|| "agent-approval-facts".into())
                     .flex()
                     .flex_col()
+                    .gap(px(layout::SPACE_XS))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .children(facts);
+                    .children(reason)
+                    .children(facts)
+                    .children(matched);
                 let block = div()
                     .id("agent-approval-sql")
                     .debug_selector(|| "agent-approval-sql".into())

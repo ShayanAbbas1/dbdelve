@@ -14527,7 +14527,7 @@ fn an_unanswered_approval_expires_after_the_fixed_wait(cx: &mut TestAppContext) 
             answers.try_recv().ok(),
             Some(Reply {
                 status: Status::Expired,
-                text: "Nobody answered the approval in DBDelve within 5 minutes; the statement was not run."
+                text: "Nobody answered the approval in DBDelve within 5 minutes; the statement was not run. Ask the user before sending it again."
                     .to_string(),
             })
         );
@@ -16308,7 +16308,7 @@ fn front_approval_id(
 fn denied() -> crate::agent::Reply {
     crate::agent::Reply {
         status: crate::agent::Status::Rejected,
-        text: "The statement was denied in DBDelve and was not run.".to_string(),
+        text: "The statement was denied in DBDelve and was not run. Don't send it again; ask the user what they want instead.".to_string(),
     }
 }
 
@@ -19198,8 +19198,9 @@ fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
         let long = read("SELECT id FROM t ORDER BY id");
         assert_eq!(long.status, Status::Executed, "{}", long.text);
         assert!(
-            long.text
-                .starts_with("truncated: 100 of at least 100 rows shown (row cap)\ncolumns: "),
+            long.text.starts_with(
+                "truncated: 100 of at least 100 rows shown (row cap)\nnote: More rows"
+            ),
             "{}",
             long.text
         );
@@ -44592,6 +44593,39 @@ fn a_held_update_says_how_many_rows_it_matches(cx: &mut TestAppContext) {
         assert!(facts.size.height > gpui::px(0.));
         // Nothing was changed by counting.
         assert_eq!(email_of(2), None);
+    });
+}
+
+#[gpui::test]
+fn a_held_statement_shows_the_agents_reason_and_where_it_runs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, _answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some(UPDATE_ONE.to_string()),
+                reason: Some("Fix the email the user reported.".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pending_calls(&workspace, cx), [id], "the call is held");
+        settle(cx);
+        let reason = cx
+            .debug_bounds("agent-approval-reason")
+            .expect("the dialog shows the agent's reason");
+        assert!(reason.size.height > gpui::px(0.));
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(
+                approval.reason.as_deref(),
+                Some("Fix the email the user reported.")
+            );
+        });
     });
 }
 

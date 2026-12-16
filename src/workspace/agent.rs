@@ -603,6 +603,8 @@ pub(crate) struct SqlApproval {
     /// How many rows an `UPDATE` matches, counted while it waits. `None` for a
     /// statement that is not counted.
     pub(crate) matched: Option<Matched>,
+    /// The agent's own sentence on why it sent the statement, as it sent it.
+    pub(crate) reason: Option<String>,
     /// The count's work, stopped on the server when the call ends.
     _counting: Option<Counting>,
 }
@@ -648,6 +650,7 @@ impl Matched {
     pub(crate) fn fact(self) -> String {
         match self {
             Self::Counting => "Counting the rows it matches…".to_string(),
+            Self::Rows(0) => "Matches no rows now: check its WHERE.".to_string(),
             Self::Rows(1) => "Matches 1 row now.".to_string(),
             Self::Rows(rows) => format!("Matches {rows} rows now."),
             Self::Unknown => "The rows it matches could not be counted.".to_string(),
@@ -754,14 +757,16 @@ pub(super) const NO_LONGER_AVAILABLE: &str = "The connection is no longer availa
 /// What an unanswered approval is told. The wait it names is [`EXPIRY`] itself.
 fn expired_text() -> String {
     format!(
-        "Nobody answered the approval in DBDelve within {} minutes; the statement was not run.",
+        "Nobody answered the approval in DBDelve within {} minutes; the statement was not run. \
+         Ask the user before sending it again.",
         EXPIRY.as_secs() / 60
     )
 }
 
 /// What a denied call is told: the person read the statement and said no, and
 /// nothing ran.
-const DENIED: &str = "The statement was denied in DBDelve and was not run.";
+const DENIED: &str = "The statement was denied in DBDelve and was not run. Don't send it \
+     again; ask the user what they want instead.";
 
 /// A running bridge. Neither field is read: holding them is the point.
 pub(crate) struct Bridge {
@@ -869,7 +874,6 @@ const COMMIT_WAIT_IF_JOURNALED: &str = "This file is in WAL mode now. If it is s
                                         locked\".";
 
 /// What the approval says of where the statement runs.
-pub(crate) const OWN_CONNECTION: &str = "Runs on DBDelve's own connection, not yours.";
 /// What the approval says of a concurrent index build.
 pub(crate) const INVALID_INDEX: &str =
     "A concurrent index build that stops can leave an invalid index of that name on the server.";
@@ -892,19 +896,15 @@ pub(crate) const NOT_HELD_TO_READS: &str = "Nothing on the server holds it to re
 /// to reads is the engine's.
 pub(crate) fn approval_facts(
     engine: Engine,
-    mode: Mode,
     verdict: &AgentVerdict,
     sql: &str,
     locks_the_file: bool,
     reads_held: bool,
 ) -> Vec<String> {
     match verdict {
+        // Only what the statement itself does not show: what it reads from,
+        // what holds it, and what approving it costs.
         AgentVerdict::Run => vec![
-            format!(
-                "This connection's access level is {}; the statement needs {}.",
-                mode.label(),
-                Mode::ReadOnly.label()
-            ),
             "It reads data.".to_string(),
             if reads_held {
                 HELD_TO_READS
@@ -912,24 +912,21 @@ pub(crate) fn approval_facts(
                 NOT_HELD_TO_READS
             }
             .to_string(),
-            OWN_CONNECTION.to_string(),
             size_fact(sql),
         ],
         AgentVerdict::Approve(held, expiry) => {
             let kind = approval_kind(engine, sql, held);
-            let mut facts = vec![
-                format!(
-                    "This connection's access level is {}; the statement needs {}.",
-                    mode.label(),
-                    held.mode.label()
-                ),
+            let mut facts = Vec::new();
+            facts.extend(
                 match kind {
-                    ApprovalKind::Write => "It changes data.",
-                    ApprovalKind::EgressRead => "It reads a file, a URL or another server.",
-                    ApprovalKind::UnlistedCall => "It calls a function DBDelve does not list.",
+                    ApprovalKind::Write => None,
+                    ApprovalKind::EgressRead => Some("It reads a file, a URL or another server."),
+                    ApprovalKind::UnlistedCall => {
+                        Some("It calls a function DBDelve does not list.")
+                    }
                 }
-                .to_string(),
-            ];
+                .map(str::to_string),
+            );
             if kind != ApprovalKind::Write {
                 facts.push(
                     if reads_held {
@@ -947,7 +944,6 @@ pub(crate) fn approval_facts(
             if locks_the_file && kind == ApprovalKind::Write {
                 facts.push(LOCKS_THE_FILE.to_string());
             }
-            facts.push(OWN_CONNECTION.to_string());
             facts.push(size_fact(sql));
             facts
         }
@@ -2326,6 +2322,7 @@ impl Workspace {
                 };
                 // The schema requires a statement, so only an injected call
                 // has none; it is the empty statement.
+                let reason = args.reason.filter(|reason| !reason.trim().is_empty());
                 let sql = args.sql.unwrap_or_default();
                 let engine = resolved.config.engine();
                 let server_version = self.known_server_version(&resolved.id, &resolved.config);
@@ -2396,6 +2393,7 @@ impl Workspace {
                                         server_version,
                                         gone,
                                         matched: counting.as_ref().map(|_| Matched::Counting),
+                                        reason: reason.clone(),
                                         _counting: counting,
                                     }),
                                     _expiry: expiry,
@@ -3074,22 +3072,11 @@ mod tests {
                         continue;
                     };
                     seen += 1;
-                    let facts = approval_facts(engine, mode, &verdict, sql, true, true);
+                    let facts = approval_facts(engine, &verdict, sql, true, true);
                     let at = format!("{engine:?} {mode:?} {sql}");
                     let count = |fact: &str| facts.iter().filter(|each| *each == fact).count();
-                    assert_eq!(count(OWN_CONNECTION), 1, "{at}: {facts:?}");
-                    assert_eq!(
-                        count(&format!(
-                            "This connection's access level is {}; the statement needs {}.",
-                            mode.label(),
-                            held.mode.label()
-                        )),
-                        1,
-                        "{at}: {facts:?}"
-                    );
                     assert_eq!(count(&crate::ui::size_fact(sql)), 1, "{at}: {facts:?}");
                     let kinds = [
-                        (ApprovalKind::Write, "It changes data."),
                         (
                             ApprovalKind::EgressRead,
                             "It reads a file, a URL or another server.",
@@ -3129,7 +3116,7 @@ mod tests {
         let facts = |engine, sql: &str, locks| {
             let verdict = agent_gate(engine, sql, Mode::ReadWrite);
             assert!(matches!(verdict, AgentVerdict::Approve(..)), "{sql}");
-            approval_facts(engine, Mode::ReadWrite, &verdict, sql, locks, true)
+            approval_facts(engine, &verdict, sql, locks, true)
         };
         let count =
             |facts: &[String], fact: &str| facts.iter().filter(|each| *each == fact).count();
@@ -3223,7 +3210,7 @@ mod tests {
                 "{engine:?} {sql}"
             );
             for held in [true, false] {
-                let facts = approval_facts(engine, Mode::ReadWrite, &verdict, sql, false, held);
+                let facts = approval_facts(engine, &verdict, sql, false, held);
                 let says = |fact: &str| facts.iter().any(|each| each == fact);
                 assert_eq!(says(HELD_TO_READS), held, "{engine:?} {held}: {facts:?}");
                 assert_eq!(
@@ -3236,7 +3223,6 @@ mod tests {
         let verdict = agent_gate(Engine::SqlServer, "UPDATE t SET a = 1", Mode::ReadWrite);
         let write = approval_facts(
             Engine::SqlServer,
-            Mode::ReadWrite,
             &verdict,
             "UPDATE t SET a = 1",
             false,
