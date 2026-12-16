@@ -8,7 +8,7 @@
 //! asked for again.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -134,6 +134,27 @@ impl Dispatch {
 
     fn finished(&mut self, tile: Tile) {
         self.in_flight.retain(|flying| *flying != tile);
+    }
+
+    /// Which of the decoded tiles, with when each was last used, to let go so
+    /// no more than `MEMORY_TILES` are held, oldest first. A tile a map shows
+    /// is never one: dropping it would only read it back for the next frame,
+    /// so while the maps show more than that, all they show is held.
+    fn evict(&self, ready: Vec<(u64, Tile)>) -> Vec<Tile> {
+        let Some(excess) = ready.len().checked_sub(MEMORY_TILES) else {
+            return Vec::new();
+        };
+        let shown: HashSet<Tile> = self.wanted.values().flatten().copied().collect();
+        let mut spare: Vec<_> = ready
+            .into_iter()
+            .filter(|(_, tile)| !shown.contains(tile))
+            .collect();
+        spare.sort_unstable_by_key(|(used, _)| *used);
+        spare
+            .into_iter()
+            .take(excess)
+            .map(|(_, tile)| tile)
+            .collect()
     }
 }
 
@@ -354,7 +375,7 @@ impl Tiles {
     }
 
     fn evict(&mut self, cx: &mut Context<Self>) {
-        let mut ready: Vec<(u64, Tile)> = self
+        let ready: Vec<(u64, Tile)> = self
             .entries
             .iter()
             .filter_map(|(tile, entry)| match entry {
@@ -362,11 +383,7 @@ impl Tiles {
                 Entry::Pending | Entry::Failed(_) => None,
             })
             .collect();
-        let Some(excess) = ready.len().checked_sub(MEMORY_TILES) else {
-            return;
-        };
-        ready.sort_unstable_by_key(|(used, _)| *used);
-        for (_, tile) in ready.into_iter().take(excess) {
+        for tile in self.dispatch.evict(ready) {
             if let Some(Entry::Ready { image, .. }) = self.entries.remove(&tile) {
                 cx.drop_image(image, None);
             }
@@ -508,6 +525,27 @@ mod tests {
         assert!(!dispatch.is_wanted(tile(2)));
         assert_eq!(dispatch.next(), Some(tile(1)));
         assert_eq!(dispatch.next(), None);
+    }
+
+    #[test]
+    fn a_tile_a_map_shows_is_never_evicted_however_many_are_held() {
+        let map = EntityId::from(1);
+        let mut dispatch = Dispatch::default();
+        let held = MEMORY_TILES as u32 + 12;
+        // The maps show more than the cache holds, and the oldest of them.
+        dispatch.want(map, (0..MEMORY_TILES as u32 + 6).map(tile).collect());
+        let ready = (0..held).map(|x| (u64::from(x), tile(x))).collect();
+        let evicted = dispatch.evict(ready);
+        assert_eq!(
+            evicted,
+            (MEMORY_TILES as u32 + 6..held)
+                .map(tile)
+                .collect::<Vec<_>>()
+        );
+
+        dispatch.release(map);
+        let ready = (0..held).map(|x| (u64::from(x), tile(x))).collect();
+        assert_eq!(dispatch.evict(ready), (0..12).map(tile).collect::<Vec<_>>());
     }
 
     #[test]
