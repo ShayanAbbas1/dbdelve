@@ -13881,7 +13881,7 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut TestAppContext) {
+fn kubernetes_form_keeps_login_separate_from_forward_and_reopens(cx: &mut TestAppContext) {
     use crate::connection_form::{K8sCache, K8sDiscovery};
 
     store::tests::with_home(|| {
@@ -13951,7 +13951,7 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
             cx.notify();
         });
         settle(cx);
-        assert!(cx.debug_bounds("host").is_none());
+        assert!(cx.debug_bounds("host").is_some());
         let k8s_context = cx.update(|_, cx| {
             workspace
                 .read(cx)
@@ -13970,7 +13970,7 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
             assert_eq!(form.k8s_resource_key(cx).unwrap().3, "db");
             form.k8s_context
                 .update(cx, |i, cx| i.set_value("other", window, cx));
-            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "default");
+            assert!(form.k8s_resource_key(cx).is_none());
             form.k8s_namespace
                 .update(cx, |i, cx| i.set_value("custom", window, cx));
             form.k8s_context
@@ -14068,15 +14068,6 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
             workspace.form.as_ref().unwrap().k8s_resources_state(cx),
             Some(K8sDiscovery::Loaded(_))
         )));
-        select(cx, "k8s-explore-resources");
-        assert!(workspace.read_with(cx, |workspace, cx| matches!(
-            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
-            Some(K8sDiscovery::Failed(_))
-        )));
-        cx.simulate_keystrokes("escape");
-        settle(cx);
-        assert!(cx.update(|window, cx| resource.focus_handle(cx).is_focused(window)));
-
         workspace.update_in(cx, |workspace, window, cx| {
             let form = workspace.form.as_mut().unwrap();
             form.k8s_port
@@ -14085,6 +14076,15 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
         });
         settle(cx);
         assert!(cx.debug_bounds("k8s-port-chip-0").is_none());
+
+        select(cx, "k8s-explore-resources");
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Failed(_))
+        )));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.update(|window, cx| resource.focus_handle(cx).is_focused(window)));
 
         workspace.update(cx, |workspace, cx| {
             let form = workspace.form.as_mut().unwrap();
@@ -14103,7 +14103,7 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
         });
         let server = built.1.server().unwrap();
         assert_eq!(server.host, "localhost");
-        assert_eq!(server.port, Some(15432));
+        assert_eq!(server.port, None);
         let k8s = server.kubernetes.as_ref().unwrap();
         assert_eq!(k8s.context, "prod");
         assert_eq!(k8s.namespace, "db");
@@ -14168,8 +14168,11 @@ fn kubernetes_form_hides_host_port_autocompletes_ports_and_reopens(cx: &mut Test
                 cx,
             );
             let profile = workspace.profiles.last().unwrap();
-            let form = ConnectionForm::editing(profile, window, cx);
-            assert_eq!(form.transport, Transport::Kubernetes);
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.set_target(crate::db::Target::built_in(Engine::MongoDb));
+            assert_eq!(form.active_transport(), Transport::Direct);
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+            assert_eq!(form.active_transport(), Transport::Kubernetes);
             let (_, restored) = form.config(cx).unwrap();
             assert_eq!(restored.kubernetes(), Some(&saved_k8s));
             assert_eq!(restored.server().unwrap().host, "db.example.test");

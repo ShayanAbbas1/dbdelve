@@ -286,6 +286,14 @@ impl ConnectionForm {
         }
     }
 
+    pub(crate) fn active_transport(&self) -> Transport {
+        if self.transport.offered(self.target()) {
+            self.transport
+        } else {
+            Transport::Direct
+        }
+    }
+
     pub(crate) fn set_target(&mut self, target: Target) {
         // The plugin's tile picked again keeps the dialect already chosen
         // under it, which the tile itself would reset to Generic SQL.
@@ -296,16 +304,8 @@ impl ConnectionForm {
         // the same fields, so a switch between them leaves focus where the
         // palette hands it back (the lead field). Only a change of field set
         // moves it, to the new set's first field.
-        if !self.transport.offered(target) {
-            self.transport = Transport::Direct;
-        }
         if self.target().fields() != target.fields() {
             self.needs_focus = Some(match target.fields() {
-                Fields::Server
-                    if self.transport == Transport::Kubernetes && target.takes_k8s_tunnel() =>
-                {
-                    self.k8s_context.clone()
-                }
                 Fields::Server => self.host.clone(),
                 Fields::File => self.path.clone(),
                 Fields::Account => self.account.clone(),
@@ -403,11 +403,6 @@ impl ConnectionForm {
                 || {
                     value(
                         server
-                            .filter(|s| {
-                                s.kubernetes.is_none()
-                                    || s.host != "localhost"
-                                    || command.is_some_and(|c| c.command.contains("%HOSTNAME%"))
-                            })
                             .map(|server| server.host.as_str())
                             .or_else(|| account.and_then(|account| account.host.as_deref())),
                     )
@@ -530,7 +525,7 @@ impl ConnectionForm {
             .unwrap_or_default();
         let k8s_resource_kind = kubernetes.resource_kind;
         let k8s_context = input("Select or type a kube context", kubernetes.context);
-        let k8s_namespace = input("default", kubernetes.namespace);
+        let k8s_namespace = input("Context namespace", kubernetes.namespace);
         let k8s_resource = input("Resource name", kubernetes.resource);
         let k8s_port = input(
             "Required",
@@ -768,7 +763,7 @@ impl ConnectionForm {
             proxy_password,
             k8s_context,
             k8s_namespace,
-            k8s_namespace_hint: "default".into(),
+            k8s_namespace_hint: "Context namespace".into(),
             k8s_resource_kind,
             k8s_resource,
             k8s_port,
@@ -1051,11 +1046,8 @@ impl ConnectionForm {
     }
 
     fn ssm_tunnel(&self, cx: &App) -> Result<Option<SsmTunnel>, String> {
-        if self.transport != Transport::Ssm {
+        if self.active_transport() != Transport::Ssm {
             return Ok(None);
-        }
-        if !self.target().takes_ssm_tunnel() {
-            return Err("SSM is not supported for this database driver.".into());
         }
         let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
         let optional = |field: &Entity<InputState>| {
@@ -1077,7 +1069,7 @@ impl ConnectionForm {
     fn ssh_tunnel(&self, cx: &App) -> Result<Option<SshTunnel>, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let tunnel = ssh_tunnel(
-            self.transport == Transport::Ssh,
+            self.active_transport() == Transport::Ssh,
             self.target().reaches_socket_over_ssh(),
             [
                 read(&self.ssh_host),
@@ -1097,7 +1089,7 @@ impl ConnectionForm {
     fn proxy_tunnel(&self, cx: &App) -> Result<Option<Proxy>, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         proxy_tunnel(
-            self.transport == Transport::Proxy,
+            self.active_transport() == Transport::Proxy,
             self.proxy_kind,
             [
                 read(&self.proxy_host),
@@ -1127,7 +1119,7 @@ impl ConnectionForm {
 
     pub(crate) fn k8s_resource_key(&self, cx: &App) -> Option<K8sResourceKey> {
         let (kubeconfig, kubectl, context) = self.k8s_namespace_key(cx)?;
-        let namespace = self.effective_k8s_namespace(cx);
+        let namespace = self.effective_k8s_namespace(cx)?;
         Some((
             kubeconfig,
             kubectl,
@@ -1168,25 +1160,24 @@ impl ConnectionForm {
     }
 
     // Only explicit overrides belong in the input. A blank follows the current context.
-    pub(crate) fn k8s_default_namespace(&self, cx: &App) -> &str {
+    pub(crate) fn k8s_default_namespace(&self, cx: &App) -> Option<&str> {
         let context = self.k8s_context.read(cx).value();
         let Some(K8sDiscovery::Loaded(summary)) = self.k8s_contexts_state(cx) else {
-            return "default";
+            return None;
         };
         summary
             .contexts
             .iter()
             .find(|ctx| ctx.name == context.trim())
-            .and_then(|ctx| ctx.namespace.as_deref())
-            .unwrap_or("default")
+            .map(|ctx| ctx.namespace.as_deref().unwrap_or("default"))
     }
 
-    pub(crate) fn effective_k8s_namespace(&self, cx: &App) -> String {
+    pub(crate) fn effective_k8s_namespace(&self, cx: &App) -> Option<String> {
         let namespace = self.k8s_namespace.read(cx).value();
         if namespace.trim().is_empty() {
-            self.k8s_default_namespace(cx).to_owned()
+            self.k8s_default_namespace(cx).map(str::to_owned)
         } else {
-            namespace.trim().to_owned()
+            Some(namespace.trim().to_owned())
         }
     }
 
@@ -1207,13 +1198,8 @@ impl ConnectionForm {
     }
 
     fn k8s_tunnel(&self, cx: &App) -> Result<Option<K8sTunnel>, String> {
-        if self.transport != Transport::Kubernetes {
+        if self.active_transport() != Transport::Kubernetes {
             return Ok(None);
-        }
-        if !self.target().takes_k8s_tunnel() {
-            return Err(
-                "Kubernetes port forwarding is not supported for this database driver.".into(),
-            );
         }
         let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
         let optional = |field: &Entity<InputState>| {
@@ -1224,7 +1210,9 @@ impl ConnectionForm {
             .ok_or_else(|| "Container port is required.".to_string())?;
         let config = K8sTunnel {
             context: read(&self.k8s_context),
-            namespace: self.effective_k8s_namespace(cx),
+            namespace: self
+                .effective_k8s_namespace(cx)
+                .ok_or("Enter a namespace or wait for the context namespace.")?,
             resource_kind: self.k8s_resource_kind,
             resource: read(&self.k8s_resource),
             remote_port,
@@ -1240,10 +1228,10 @@ impl ConnectionForm {
     pub(crate) fn tunnel_line(&self, cx: &App) -> Option<Result<String, String>> {
         let connection = self.connection.read(cx).value();
         let connection = connection.trim();
-        if self.transport == Transport::Direct || connection.is_empty() {
+        if self.active_transport() == Transport::Direct || connection.is_empty() {
             return None;
         }
-        if self.transport == Transport::Kubernetes {
+        if self.active_transport() == Transport::Kubernetes {
             return Some(
                 odbc_string::endpoint(connection)
                     .map(|endpoint| {
@@ -1268,8 +1256,10 @@ impl ConnectionForm {
         {
             self.auto_host = None;
         }
-        if self.transport == Transport::Kubernetes {
-            let hint = self.k8s_default_namespace(cx);
+        if self.active_transport() == Transport::Kubernetes {
+            let hint = self
+                .k8s_default_namespace(cx)
+                .unwrap_or("Context namespace");
             if hint != self.k8s_namespace_hint {
                 self.k8s_namespace_hint = hint.to_owned();
                 self.k8s_namespace.update(cx, |input, cx| {
@@ -1291,11 +1281,7 @@ impl ConnectionForm {
             password,
             srv_name,
         );
-        let host = prefilled_host(
-            self.target(),
-            beside_a_service || self.k8s_needs_host(cx),
-            srv_name,
-        );
+        let host = prefilled_host(self.target(), beside_a_service, srv_name);
         if let Some(written_host) = self.auto_host
             && written_host != host
             && self.host.read(cx).value().trim() == written_host
@@ -1377,17 +1363,18 @@ impl ConnectionForm {
     /// Where the form points, for the line under its title.
     pub(crate) fn summary(&self, cx: &App) -> Option<String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let k8s_active =
-            self.transport == Transport::Kubernetes && self.target().takes_k8s_tunnel();
-        let tunnel = match self.transport {
+        let transport = self.active_transport();
+        let tunnel = match transport {
             Transport::Ssh => Some(read(&self.ssh_host)),
             Transport::Proxy => Some(read(&self.proxy_host)),
-            Transport::Kubernetes if k8s_active => Some(read(&self.k8s_context)),
-            Transport::Direct | Transport::Ssm | Transport::Kubernetes => None,
+            Transport::Kubernetes => Some(read(&self.k8s_context)),
+            Transport::Direct | Transport::Ssm => None,
         };
-        let k8s_place = k8s_active.then(|| {
+        let k8s_place = (transport == Transport::Kubernetes).then(|| {
             k8s::format_endpoint(
-                &self.effective_k8s_namespace(cx),
+                self.effective_k8s_namespace(cx)
+                    .as_deref()
+                    .unwrap_or_default(),
                 &read(&self.k8s_resource),
                 &read(&self.k8s_port),
             )
@@ -1470,16 +1457,6 @@ impl ConnectionForm {
         self.srv && self.engine.resolves_srv()
     }
 
-    pub(crate) fn k8s_needs_host(&self, cx: &App) -> bool {
-        self.transport == Transport::Kubernetes
-            && self.target().takes_password_command()
-            && self
-                .password_command
-                .read(cx)
-                .value()
-                .contains("%HOSTNAME%")
-    }
-
     pub(crate) fn server(&self, cx: &App) -> Result<ServerConfig, String> {
         self.server_requiring(&["Username"], cx)
     }
@@ -1490,23 +1467,8 @@ impl ConnectionForm {
     fn server_requiring(&self, required: &[&str], cx: &App) -> Result<ServerConfig, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let kubernetes = self.k8s_tunnel(cx)?;
-        let (host, port) = if let Some(k8s) = &kubernetes {
-            // The tunnel owns the dial address. A host-bound token still names the database.
-            let host = if self.k8s_needs_host(cx) {
-                let host = read(&self.host);
-                if host.is_empty() || self.auto_host == Some(host.as_str()) {
-                    return Err(
-                        "Enter the database host for %HOSTNAME% in the password command.".into(),
-                    );
-                }
-                host
-            } else {
-                "localhost".to_string()
-            };
-            (host, Some(k8s.remote_port))
-        } else {
-            (read(&self.host), parse_port("Port", &read(&self.port))?)
-        };
+        let host = read(&self.host);
+        let port = parse_port("Port", &read(&self.port))?;
         let database = read(&self.database);
         let user = read(&self.user);
         let service = self.typed_service(cx);
@@ -1515,7 +1477,7 @@ impl ConnectionForm {
         // what a profile that moves between databases starts on. A service
         // answers for the rest, and says so on connect if it does not.
         for (label, value) in [("Host", &host), ("Username", &user)] {
-            let needed = (label == "Host" && kubernetes.is_none()) || required.contains(&label);
+            let needed = label == "Host" || required.contains(&label);
             if value.is_empty() && needed && service.is_none() {
                 return Err(format!("{label} is required."));
             }

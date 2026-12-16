@@ -317,20 +317,14 @@ impl Workspace {
                 }
             }
             Fields::Server => {
-                let k8s_hidden =
-                    form.transport == Transport::Kubernetes && form.target().takes_k8s_tunnel();
                 // An SRV name takes no port: its records name each server's
                 // own.
                 let srv = form.srv && form.engine.resolves_srv();
-                if !k8s_hidden || form.k8s_needs_host(cx) {
-                    connection.push(
-                        field_row("host", "Host", &form.host, bare(&form.host), t)
-                            .when(!srv && !k8s_hidden, |row| {
-                                row.child(port_field(&form.port, t))
-                            })
-                            .into_any_element(),
-                    );
-                }
+                connection.push(
+                    field_row("host", "Host", &form.host, bare(&form.host), t)
+                        .when(!srv, |row| row.child(port_field(&form.port, t)))
+                        .into_any_element(),
+                );
                 if form.engine.resolves_srv() {
                     connection.push(
                         ui::option_row(
@@ -545,7 +539,7 @@ impl Workspace {
             // Host and Port are the far end of the forward, which is easy to
             // read as this machine's view of the network.
             let socket = form.target().reaches_socket_over_ssh();
-            let hint = match form.transport {
+            let hint = match form.active_transport() {
                 Transport::Ssm => {
                     "Connect through an AWS managed instance. Database host and port are as that \
                      instance sees them. AWS credentials come from the CLI; sign in first when \
@@ -561,8 +555,7 @@ impl Workspace {
                 }
                 Transport::Kubernetes => {
                     "Forward a local ephemeral port to a Kubernetes resource through kubectl. \
-                     DBDelve connects to localhost. Contexts and resources come from your \
-                     kubeconfig."
+                     Host and Port identify the database for login and TLS."
                 }
                 Transport::Direct => "Connect directly to the database.",
             };
@@ -580,7 +573,7 @@ impl Workspace {
                 .filter(|(_, transport)| transport.offered(form.target()))
                 .map(|(index, transport)| {
                     let label = transport.label();
-                    let selected = form.transport == transport;
+                    let selected = form.active_transport() == transport;
                     ui::segmented_choice(("tunnel-kind", index), label, selected, true, t)
                         .debug_selector(move || {
                             if transport == Transport::Ssh {
@@ -591,7 +584,7 @@ impl Workspace {
                         })
                         .on_click(cx.listener(move |workspace, _, _, cx| {
                             if let Some(form) = &mut workspace.form {
-                                let prev = form.transport;
+                                let prev = form.active_transport();
                                 form.transport = transport;
                                 form.error = None;
                                 form.test = None;
@@ -629,7 +622,7 @@ impl Workspace {
                     .child(help(hint))
                     .into_any_element(),
             );
-            if form.transport == Transport::Ssm {
+            if form.active_transport() == Transport::Ssm {
                 if form.ssm_dependencies.is_none() && !form.ssm_checking {
                     let workspace = cx.entity().downgrade();
                     cx.defer(move |cx| {
@@ -741,7 +734,7 @@ impl Workspace {
                     security.push(help("Paths are optional. Leave blank to use PATH. After installing, choose the executable here if the desktop app cannot find it.").pt(px(layout::SPACE_MD)).into_any_element());
                 }
             }
-            if form.transport == Transport::Ssh {
+            if form.active_transport() == Transport::Ssh {
                 let reveal = !cx.reduce_motion();
                 let nested = |id: &'static str,
                               label: &'static str,
@@ -793,7 +786,7 @@ impl Workspace {
                         .map(|(index, row)| revealed(row, "ssh-reveal", index, reveal)),
                 );
             }
-            if form.transport == Transport::Proxy {
+            if form.active_transport() == Transport::Proxy {
                 let kinds = [
                     (ProxyKind::Socks5, "SOCKS5"),
                     (ProxyKind::HttpConnect, "HTTP"),
@@ -869,7 +862,7 @@ impl Workspace {
                         .map(|(index, row)| revealed(row, "proxy-reveal", index, reveal)),
                 );
             }
-            if form.transport == Transport::Kubernetes && form.target().takes_k8s_tunnel() {
+            if form.active_transport() == Transport::Kubernetes {
                 let need_contexts = form.k8s_contexts_state(cx).is_none();
                 let need_namespaces =
                     form.k8s_namespace_key(cx).is_some() && form.k8s_namespaces_state(cx).is_none();
@@ -1568,7 +1561,7 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        if form.transport != Transport::Ssm || form.ssm_checking {
+        if form.active_transport() != Transport::Ssm || form.ssm_checking {
             return;
         }
         form.ssm_checking = true;
@@ -1590,7 +1583,7 @@ impl Workspace {
                     if form.ssm_aws_cli != input {
                         return false;
                     }
-                    if form.transport != Transport::Ssm
+                    if form.active_transport() != Transport::Ssm
                         || form.ssm_aws_cli.read(cx).value().trim() != paths[0]
                         || form.ssm_plugin.read(cx).value().trim() != paths[1]
                     {
@@ -1682,8 +1675,7 @@ impl Workspace {
                 {
                     return false;
                 }
-                if form.transport != Transport::Kubernetes
-                    || !form.target().takes_k8s_tunnel()
+                if form.active_transport() != Transport::Kubernetes
                     || key_now(form, cx).as_ref() != Some(&key)
                 {
                     *cache(form) = None;
@@ -1706,6 +1698,7 @@ impl Workspace {
                 let Some(form) = &mut workspace.form else {
                     return;
                 };
+                let namespace = form.effective_k8s_namespace(cx);
                 let ok = result.is_ok();
                 let state = match result {
                     Ok(value) => K8sDiscovery::Loaded(value),
@@ -1716,6 +1709,10 @@ impl Workspace {
                     state,
                     pending: None,
                 });
+                if namespace != form.effective_k8s_namespace(cx) {
+                    form.test = None;
+                    workspace.sync_k8s_discovery(false, None, window, cx);
+                }
                 if ok {
                     on_loaded(workspace, window, cx);
                 }
@@ -1736,7 +1733,7 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
-        if form.transport != Transport::Kubernetes || !form.target().takes_k8s_tunnel() {
+        if form.active_transport() != Transport::Kubernetes {
             return;
         }
         fn stale<K: PartialEq, T>(cache: &Option<K8sCache<K, T>>, key: &K, refresh: bool) -> bool {
@@ -1786,9 +1783,7 @@ impl Workspace {
                         let Some(form) = &mut workspace.form else {
                             return;
                         };
-                        if form.transport != Transport::Kubernetes
-                            || !form.k8s_context.read(cx).value().trim().is_empty()
-                        {
+                        if !form.k8s_context.read(cx).value().trim().is_empty() {
                             return;
                         }
                         let Some(K8sDiscovery::Loaded(summary)) = form.k8s_contexts_state(cx)
@@ -5785,13 +5780,13 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             if fields == Fields::Server && form.shows_client_certificate() {
                 shown.extend([&form.client_certificate, &form.client_key]);
             }
-            if form.transport == Transport::Ssh {
+            if form.active_transport() == Transport::Ssh {
                 shown.push(&form.ssh_identity_file);
             }
-            if form.transport == Transport::Ssm && form.ssm_advanced {
+            if form.active_transport() == Transport::Ssm && form.ssm_advanced {
                 shown.extend([&form.ssm_aws_cli, &form.ssm_plugin]);
             }
-            if form.transport == Transport::Kubernetes && form.k8s_advanced {
+            if form.active_transport() == Transport::Kubernetes && form.k8s_advanced {
                 shown.extend([&form.k8s_kubeconfig, &form.k8s_kubectl]);
             }
             shown

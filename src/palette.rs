@@ -1425,7 +1425,10 @@ impl Palette {
         self.k8s_status = k8s_status_for(self.mode, workspace, cx);
         self.rearrange();
         let index = match selected {
-            Some(label) => self.items.iter().position(|item| item.label == label),
+            Some(label) => {
+                self.selected = None;
+                self.items.iter().position(|item| item.label == label)
+            }
             None => configured_k8s_item(workspace, picker, &self.items, cx),
         };
         if let Some(index) = index
@@ -3555,7 +3558,7 @@ fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
             namespaces
                 .iter()
                 .map(|ns| {
-                    let hint = if context_ns == ns {
+                    let hint = if context_ns == Some(ns.as_str()) {
                         "context default"
                     } else {
                         ""
@@ -3630,7 +3633,7 @@ fn configured_k8s_item(
             items.iter().position(|item| item.label == current.trim())
         }
         K8sPicker::Namespace => {
-            let current = form.effective_k8s_namespace(cx);
+            let current = form.effective_k8s_namespace(cx)?;
             items.iter().position(|item| item.label == current)
         }
         K8sPicker::Resource => {
