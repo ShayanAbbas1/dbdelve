@@ -416,7 +416,13 @@ fn no_longer_admitted(
         .approved()
         .map_or(known, |approved| approved.server_version);
     let approved = waiting.work.approved().map(|approved| approved.verdict);
-    let now = AuditVerdict::held_by(agent_gate_on(config.engine(), version, sql, mode));
+    let now = AuditVerdict::held_by(agent_gate_on(
+        config.engine(),
+        config.agent_reads_are_held(),
+        version,
+        sql,
+        mode,
+    ));
     match (approved, now) {
         (Some(AuditVerdict::Run), None) => None,
         (was, now) if was == now => None,
@@ -1777,6 +1783,7 @@ impl Declined {
 /// is what is sent.
 pub(crate) fn explain_statement(
     engine: Engine,
+    held: bool,
     server_version: Option<u32>,
     sql: &str,
     analyze: bool,
@@ -1802,7 +1809,7 @@ pub(crate) fn explain_statement(
     if let Err(message) = crate::sql::explainable(engine, sql) {
         return Err(Declined::said(Status::RefusedByGate, message));
     }
-    let verdict = agent_gate_on(engine, server_version, &composed, mode);
+    let verdict = agent_gate_on(engine, held, server_version, &composed, mode);
     // What an approval would show is not for the agent.
     let text = match &verdict {
         AgentVerdict::Run => return Ok(composed),
@@ -2128,17 +2135,26 @@ mod tests {
     #[test]
     fn a_statement_is_sent_only_as_the_composed_explain_the_gate_ran() {
         let select = "SELECT * FROM t";
-        let composed = explain_statement(Engine::Postgres, None, select, false, Mode::ReadOnly)
-            .expect("a plain plan of a read runs");
+        let composed =
+            explain_statement(Engine::Postgres, true, None, select, false, Mode::ReadOnly)
+                .expect("a plain plan of a read runs");
         assert_eq!(composed, "EXPLAIN SELECT * FROM t");
-        let composed = explain_statement(Engine::Postgres, None, select, true, Mode::ReadOnly)
-            .expect("an analyzed plan of a read runs");
+        let composed =
+            explain_statement(Engine::Postgres, true, None, select, true, Mode::ReadOnly)
+                .expect("an analyzed plan of a read runs");
         assert_eq!(composed, "EXPLAIN ANALYZE SELECT * FROM t");
 
         // An ANALYZE of a write is never sent, and says what the gate judged.
         for mode in Mode::ALL {
-            let held = explain_statement(Engine::Postgres, None, "UPDATE t SET a = 1", true, mode)
-                .expect_err("an analyzed update is not run");
+            let held = explain_statement(
+                Engine::Postgres,
+                true,
+                None,
+                "UPDATE t SET a = 1",
+                true,
+                mode,
+            )
+            .expect_err("an analyzed update is not run");
             assert_eq!(held.status, Status::RefusedByGate);
             assert_eq!(
                 held.sql.as_deref(),
@@ -2146,12 +2162,14 @@ mod tests {
             );
             assert!(held.verdict.is_some());
             assert_ne!(held.text, "");
-            let removed = explain_statement(Engine::Postgres, None, "DELETE FROM t", true, mode)
-                .expect_err("an analyzed delete is not run");
+            let removed =
+                explain_statement(Engine::Postgres, true, None, "DELETE FROM t", true, mode)
+                    .expect_err("an analyzed delete is not run");
             assert_eq!(removed.status, Status::RefusedByGate);
         }
         let held = explain_statement(
             Engine::Postgres,
+            true,
             None,
             "UPDATE t SET a = 1",
             true,
@@ -2168,12 +2186,14 @@ mod tests {
     #[test]
     fn explain_analyze_follows_the_wrapped_statement() {
         let mode = Mode::ReadWrite;
-        let composed = explain_statement(Engine::Postgres, None, "SELECT a FROM t", true, mode)
-            .expect("an analyzed read runs");
+        let composed =
+            explain_statement(Engine::Postgres, true, None, "SELECT a FROM t", true, mode)
+                .expect("an analyzed read runs");
         assert_eq!(composed, "EXPLAIN ANALYZE SELECT a FROM t");
 
         let held = explain_statement(
             Engine::Postgres,
+            true,
             None,
             "UPDATE t SET a = 1 WHERE id = 1",
             true,
@@ -2185,6 +2205,7 @@ mod tests {
 
         let removed = explain_statement(
             Engine::Postgres,
+            true,
             None,
             "DELETE FROM t WHERE id = 1",
             true,
@@ -2200,13 +2221,20 @@ mod tests {
         // A leading keyword says nothing: this reads as a SELECT and deletes.
         let writable = "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM d";
         for mode in Mode::ALL {
-            let refused = explain_statement(Engine::Postgres, None, writable, true, mode)
+            let refused = explain_statement(Engine::Postgres, true, None, writable, true, mode)
                 .expect_err("an analyzed writable CTE is never run");
             assert_eq!(refused.status, Status::RefusedByGate);
         }
 
-        let refused = explain_statement(Engine::MongoDb, None, "db.c.deleteMany({})", true, mode)
-            .expect_err("a delete is not explained");
+        let refused = explain_statement(
+            Engine::MongoDb,
+            Engine::MongoDb.agent_reads_are_held(),
+            None,
+            "db.c.deleteMany({})",
+            true,
+            mode,
+        )
+        .expect_err("a delete is not explained");
         assert_eq!(refused.status, Status::RefusedByGate);
         assert_eq!(
             Err(refused.text),
@@ -2217,7 +2245,14 @@ mod tests {
     #[test]
     fn explain_defaults_to_the_plain_plan_and_never_downgrades_analyze() {
         for engine in Engine::ALL {
-            let plain = explain_statement(engine, None, "SELECT 1", false, Mode::ReadOnly);
+            let plain = explain_statement(
+                engine,
+                engine.agent_reads_are_held(),
+                None,
+                "SELECT 1",
+                false,
+                Mode::ReadOnly,
+            );
             match engine.explain_prefix(ExplainMode::Plan) {
                 Some(_) => {
                     // Mongo and SQL alike: whatever is sent is what the engine
@@ -2232,7 +2267,14 @@ mod tests {
                 None => assert!(plain.is_err(), "{engine:?} has no plan to ask for"),
             }
 
-            let analyzed = explain_statement(engine, None, "SELECT 1", true, Mode::ReadOnly);
+            let analyzed = explain_statement(
+                engine,
+                engine.agent_reads_are_held(),
+                None,
+                "SELECT 1",
+                true,
+                Mode::ReadOnly,
+            );
             if matches!(engine, Engine::Postgres | Engine::MySql | Engine::MariaDb) {
                 assert!(plain.is_ok() && analyzed.is_ok(), "{engine:?} runs a read");
             }
@@ -2260,8 +2302,15 @@ mod tests {
         }
         // Not left to the loop above: it must have found these two.
         for engine in [Engine::Sqlite, Engine::ClickHouse] {
-            let said = explain_statement(engine, None, "SELECT 1", true, Mode::Full)
-                .expect_err("neither measures a plan");
+            let said = explain_statement(
+                engine,
+                engine.agent_reads_are_held(),
+                None,
+                "SELECT 1",
+                true,
+                Mode::Full,
+            )
+            .expect_err("neither measures a plan");
             assert_eq!(said.status, Status::Executed);
             assert_eq!(
                 said.text,
@@ -2284,8 +2333,15 @@ mod tests {
             Engine::Generic,
         ] {
             for analyze in [false, true] {
-                let said = explain_statement(engine, None, "SELECT 1", analyze, Mode::Full)
-                    .expect_err("there is no plan to ask for");
+                let said = explain_statement(
+                    engine,
+                    engine.agent_reads_are_held(),
+                    None,
+                    "SELECT 1",
+                    analyze,
+                    Mode::Full,
+                )
+                .expect_err("there is no plan to ask for");
                 assert_eq!(said.status, Status::Executed, "{engine:?}");
                 assert_eq!(
                     said.text,
@@ -2303,8 +2359,15 @@ mod tests {
             (Engine::MongoDb, r#"db.c.find({}).explain("queryPlanner")"#),
         ] {
             for analyze in [false, true] {
-                let refused = explain_statement(engine, None, sql, analyze, Mode::Full)
-                    .expect_err("an explanation is not explained again");
+                let refused = explain_statement(
+                    engine,
+                    engine.agent_reads_are_held(),
+                    None,
+                    sql,
+                    analyze,
+                    Mode::Full,
+                )
+                .expect_err("an explanation is not explained again");
                 assert_eq!(refused.status, Status::RefusedByGate, "{engine:?}");
                 assert_eq!(refused.text, "the statement is already an EXPLAIN");
             }
@@ -2361,6 +2424,7 @@ mod tests {
         let connection = live_agent_connection();
         let statement = explain_statement(
             Engine::Postgres,
+            true,
             None,
             "SELECT * FROM accounts",
             true,

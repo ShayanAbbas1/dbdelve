@@ -1054,8 +1054,12 @@ impl Engine {
     }
 
     /// Whether the agent's read connection is held to reads by the database
-    /// itself: a file engine's is opened read-only, and a server session is
-    /// held where [`Engine::holds_read_only`].
+    /// itself when the engine's own driver opens it: a file engine's is opened
+    /// read-only, and a server session is held where
+    /// [`Engine::holds_read_only`]. A profile's answer is
+    /// [`ConnectionConfig::agent_reads_are_held`], which also knows a plugin's;
+    /// this is the tests' stand-in for a built-in profile.
+    #[cfg(test)]
     pub fn agent_reads_are_held(self) -> bool {
         matches!(self, Self::Sqlite | Self::Turso | Self::DuckDb) || self.holds_read_only()
     }
@@ -1759,8 +1763,15 @@ impl ConnectionConfig {
     /// session is held where [`Engine::holds_read_only`]. On SQL Server,
     /// Snowflake, MongoDB and Redis nothing on the server does, and
     /// `sql::agent_gate` is all that holds what an agent sends there.
+    ///
+    /// A plugin profile that speaks SQLite, Turso or DuckDB opens through its
+    /// plugin, which takes no read-only hold, so only the built-in profiles
+    /// count; [`Engine::agent_reads_are_held`] would say yes for its dialect.
     pub fn agent_reads_are_held(&self) -> bool {
-        self.engine().agent_reads_are_held()
+        matches!(
+            self,
+            Self::Sqlite { .. } | Self::Turso { .. } | Self::DuckDb { .. }
+        ) || self.engine().holds_read_only()
     }
 
     /// Why an agent's approved write may not run on this profile, when it may
@@ -9725,6 +9736,21 @@ mod tests {
                     | Engine::Generic
             );
             assert_eq!(config.agent_reads_are_held(), expected, "{engine:?}");
+        }
+        // A plugin opens these dialects with no read-only hold of its own.
+        for speaks in [Engine::Sqlite, Engine::Turso, Engine::DuckDb] {
+            let config = ConnectionConfig::External(ExternalConfig {
+                plugin: crate::store::tests::odbc_plugin(),
+                speaks,
+                connection: "Driver={SQLite3};Database=/tmp/a.db".into(),
+                user: String::new(),
+                password: String::new(),
+                statement_timeout: 0,
+                ssh: None,
+                ssm: None,
+                proxy: None,
+            });
+            assert!(!config.agent_reads_are_held(), "{speaks:?}");
         }
     }
 

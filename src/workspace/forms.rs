@@ -2687,7 +2687,8 @@ impl Workspace {
         let profile = self.profiles.iter().find(|profile| profile.id == id)?;
         let facts = visibility_facts(
             profile.config.engine(),
-            profile.mode,
+            profile.config.agent_reads_are_held(),
+            self.agent_mode(profile),
             self.agent_visibility_blocks_commits,
             self.agent_privileged_warning(profile).is_some(),
         );
@@ -3566,7 +3567,7 @@ impl Workspace {
                 let size = size_fact(&approval.sql);
                 let facts = approval_facts(
                     engine,
-                    profile.mode,
+                    self.agent_mode(profile),
                     &approval.verdict,
                     &approval.sql,
                     approval.locks_the_file,

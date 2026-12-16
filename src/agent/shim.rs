@@ -373,11 +373,10 @@ fn served_by(stream: &UnixStream, expected: u32) -> bool {
         .is_ok_and(|credentials| credentials.uid() == expected)
 }
 
-/// The connection ended with no answer on it, which is all the shim saw.
-#[cfg(unix)]
 /// The call reached DBDelve and no answer came back: the app quit, or crashed,
 /// with it in hand. A write may have run, so the agent is told to look before
 /// it sends one again rather than that the app is not running.
+#[cfg(unix)]
 fn closed_without_answering() -> CallToolResult {
     answer(Status::NoAnswer, NO_ANSWER)
 }

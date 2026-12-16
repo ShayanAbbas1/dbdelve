@@ -21476,8 +21476,6 @@ fn names_whole_any_case(text: &str, name: &str) -> bool {
     })
 }
 
-/// `profiles.toml` as another window would leave it with profile `id` saved
-/// as agent-visible or not.
 /// `profiles.toml` as another window would save it after `change`.
 fn save_as_another_window(change: impl FnOnce(&mut toml::Table)) {
     let file = store::dbdelve_directory()
@@ -21556,6 +21554,87 @@ fn the_serving_window_takes_on_a_policy_and_a_mode_saved_in_another(cx: &mut Tes
     });
 }
 
+#[gpui::test]
+fn a_save_here_writes_only_what_this_window_changed(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_ai_features(true, cx);
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+            workspace.confirm_agent_writes_auto(cx);
+        });
+        settle(cx);
+        let saved = || {
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap()
+        };
+
+        // Writes set back to Ask elsewhere, and before any call reads that, one
+        // other row changed here: the save keeps the other window's Ask.
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("agent_policy");
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Deny, cx);
+        });
+        let file = saved();
+        assert!(!file.contains("execute_sql_writes"), "{file}");
+        assert!(file.contains("open_tabs = \"deny\""), "{file}");
+
+        // Lowered to Read-only elsewhere, then a save here for another reason:
+        // the file keeps Read-only.
+        save_as_another_window(|saved| {
+            let profile = saved["profiles"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|profile| profile["id"].as_str() == Some("orders"))
+                .and_then(toml::Value::as_table_mut)
+                .unwrap();
+            profile.insert("mode".into(), "read-only".into());
+        });
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        let file = saved();
+        assert!(file.contains("mode = \"read-only\""), "{file}");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_call_that_finds_access_turned_off_elsewhere_is_answered_so(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()));
+
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("ai_features");
+        });
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |_| held.is_finished());
+        assert_eq!(
+            held.join().expect("the client thread finished").trim_end(),
+            r#"{"status":"rejected","text":"Agent access was turned off in DBDelve."}"#
+        );
+        assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+    });
+}
+
+/// `profiles.toml` as another window would leave it with profile `id` saved
+/// as agent-visible or not.
 fn save_visibility_as_another_window(id: &str, visible: bool) {
     let file = store::dbdelve_directory()
         .expect("the test home has a data directory")

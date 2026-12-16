@@ -293,7 +293,17 @@ impl Workspace {
         let profiles = self
             .profiles
             .iter()
-            .map(|profile| profile.stored(cx))
+            .map(|profile| {
+                let mut stored = profile.stored(cx);
+                // A mode set in another window stands until this one sets its
+                // own: see `AgentState::saved_modes`.
+                if !self.agent.mode_choices.contains(&profile.id)
+                    && let Some(saved) = self.agent.saved_modes.get(&profile.id)
+                {
+                    stored.mode = Some(saved.slug().to_string());
+                }
+                stored
+            })
             .collect::<Vec<_>>();
         let active = self.profile().map(|profile| profile.id.clone());
         let agent_access = self.agent_access_to_save();
@@ -356,7 +366,9 @@ impl Workspace {
         })?;
         self.agent.visibility_choices.clear();
         self.agent.access_choice = None;
-        self.agent.settings_choice = false;
+        self.agent.ai_features_choice = None;
+        self.agent.policy_choices.clear();
+        self.agent.mode_choices.clear();
         Ok(())
     }
 

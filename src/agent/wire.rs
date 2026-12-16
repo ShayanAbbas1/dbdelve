@@ -79,13 +79,13 @@ pub(super) fn read_frame(reader: &mut impl BufRead, limit: u64) -> io::Result<Op
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a frame was not UTF-8"))
 }
 
-/// Whether `line` is a frame that names a protocol version other than
-/// [`PROTOCOL_VERSION`], whatever else it holds.
-pub(super) fn speaks_another_version(line: &str) -> bool {
+/// Whether `line` is a JSON frame that says it is a call, whatever else it
+/// holds: one [`decode_hello`] refused came from a shim of another build, a
+/// version or a tool apart, which is waiting for an answer.
+pub(super) fn is_a_call(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line)
         .ok()
-        .and_then(|frame| frame.get("v")?.as_u64())
-        .is_some_and(|v| v != u64::from(PROTOCOL_VERSION))
+        .is_some_and(|frame| frame.get("kind").and_then(|kind| kind.as_str()) == Some("call"))
 }
 
 /// Read a first frame, refusing an unknown field, kind or tool and any

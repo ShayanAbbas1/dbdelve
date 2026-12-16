@@ -208,16 +208,18 @@ impl fmt::Display for Refusal {
 /// [`agent_gate_on`] on a server whose version is not known.
 #[cfg(test)]
 pub(crate) fn agent_gate(engine: Engine, sql: &str, mode: Mode) -> AgentVerdict {
-    agent_gate_on(engine, None, sql, mode)
+    agent_gate_on(engine, engine.agent_reads_are_held(), None, sql, mode)
 }
 
 /// The answer for `sql` as an agent originates it on a profile whose mode is
 /// `mode`, on a server that reported `version` (Postgres's
 /// `server_version_num`). See the module header for the order the reasons
 /// are asked in. The version is data the caller read when it connected, so
-/// the gate stays pure; `None` counts as the oldest release.
+/// the gate stays pure; `None` counts as the oldest release. `held` is
+/// [`crate::db::ConnectionConfig::agent_reads_are_held`] for the profile.
 pub(crate) fn agent_gate_on(
     engine: Engine,
+    held: bool,
     version: Option<u32>,
     sql: &str,
     mode: Mode,
@@ -325,7 +327,7 @@ pub(crate) fn agent_gate_on(
     // runs.
     if super::calls_listed(engine, sql, engine.spec().sql.egress_functions, &[])
         || reads_a_bare_path(engine, sql)
-        || ((mode >= Mode::ReadWrite || !engine.agent_reads_are_held())
+        || ((mode >= Mode::ReadWrite || !held)
             && (read.unlisted_call || calls_a_newer_built_in(engine, version, sql)))
     {
         return AgentVerdict::Approve(verdict, None);
@@ -829,12 +831,24 @@ mod tests {
         ] {
             let sql = "SELECT uuidv7()";
             assert_eq!(
-                agent_gate_on(Engine::Postgres, version, sql, Mode::ReadWrite),
+                agent_gate_on(
+                    Engine::Postgres,
+                    Engine::Postgres.agent_reads_are_held(),
+                    version,
+                    sql,
+                    Mode::ReadWrite
+                ),
                 expected,
                 "{version:?}"
             );
             assert_eq!(
-                agent_gate_on(Engine::Postgres, version, sql, Mode::ReadOnly),
+                agent_gate_on(
+                    Engine::Postgres,
+                    Engine::Postgres.agent_reads_are_held(),
+                    version,
+                    sql,
+                    Mode::ReadOnly
+                ),
                 AgentVerdict::Run,
                 "{version:?}"
             );
@@ -843,6 +857,7 @@ mod tests {
         assert_eq!(
             agent_gate_on(
                 Engine::Postgres,
+                Engine::Postgres.agent_reads_are_held(),
                 None,
                 "SELECT lower(a) FROM t",
                 Mode::ReadWrite
@@ -852,11 +867,23 @@ mod tests {
         // Grammar added in 17 is a plain call before it.
         let scalar = "SELECT json_scalar(1)";
         assert_eq!(
-            agent_gate_on(Engine::Postgres, Some(160_000), scalar, Mode::ReadWrite),
+            agent_gate_on(
+                Engine::Postgres,
+                Engine::Postgres.agent_reads_are_held(),
+                Some(160_000),
+                scalar,
+                Mode::ReadWrite
+            ),
             AgentVerdict::Approve(Verdict::READ, None)
         );
         assert_eq!(
-            agent_gate_on(Engine::Postgres, Some(170_000), scalar, Mode::ReadWrite),
+            agent_gate_on(
+                Engine::Postgres,
+                Engine::Postgres.agent_reads_are_held(),
+                Some(170_000),
+                scalar,
+                Mode::ReadWrite
+            ),
             AgentVerdict::Run
         );
     }
@@ -931,6 +958,17 @@ mod tests {
             agent_gate(Engine::Postgres, "SELECT my_udf(a) FROM t", Mode::ReadOnly),
             AgentVerdict::Run
         );
+        // A SQLite file a plugin opens is not held to reads either.
+        assert!(matches!(
+            agent_gate_on(
+                Engine::Sqlite,
+                false,
+                None,
+                "SELECT my_udf(a) FROM t",
+                Mode::ReadOnly
+            ),
+            AgentVerdict::Approve(..)
+        ));
     }
 
     #[test]
@@ -2324,7 +2362,13 @@ mod tests {
             ] {
                 // On a server new enough for each name: `make_interval` is 9.4's.
                 assert_eq!(
-                    agent_gate_on(engine, Some(180_000), sql, mode),
+                    agent_gate_on(
+                        engine,
+                        engine.agent_reads_are_held(),
+                        Some(180_000),
+                        sql,
+                        mode
+                    ),
                     AgentVerdict::Run,
                     "{engine:?} {mode:?}: {sql}"
                 );

@@ -61,16 +61,24 @@ pub(crate) struct AgentState {
     /// flag is the file's: see
     /// [`Workspace::adopt_saved_visibility`].
     pub(crate) visibility_choices: HashSet<String>,
-    /// Whether this window changed the AI Features switch or a policy row and
-    /// no save has written it yet. Until then the window's own values stand;
-    /// after, the file's do, so a change saved in another window reaches the
-    /// one serving agents.
-    pub(crate) settings_choice: bool,
+    /// The AI Features switch as this window set it, while no save has
+    /// written it yet. Every read of the file takes on the file's switch and
+    /// then this, so a change saved in another window reaches the one serving
+    /// agents and a save here writes only what this window changed.
+    pub(crate) ai_features_choice: Option<bool>,
+    /// The policy rows this window set and no save has written yet, applied
+    /// over the file's policy as [`Self::ai_features_choice`] is: one row
+    /// changed here never writes back another window's other rows.
+    pub(crate) policy_choices: Vec<(PolicyRow, PolicyLevel)>,
     /// Each profile's mode as the file held it at the last read, by id. An
     /// agent's call is judged under the lower of this and the window's own, so
     /// a mode lowered in another window holds here without reconnecting
-    /// anything of the user's.
+    /// anything of the user's, and a save writes it back unless
+    /// [`Self::mode_choices`] names the profile.
     pub(crate) saved_modes: HashMap<String, Mode>,
+    /// The profiles, by id, whose mode this window set and no save has written
+    /// yet.
+    pub(crate) mode_choices: HashSet<String>,
     /// The calls that have ended, newest first, at most [`AUDIT_CAP`].
     pub(crate) log: VecDeque<LogEntry>,
     /// [`store::profiles_stamp`] as [`Workspace::adopt_saved_visibility`] last
@@ -761,6 +769,7 @@ pub(crate) const PRIVILEGED_ACCOUNT_WARNING: &str = "This profile logs in as roo
 /// so this stays pure.
 pub(crate) fn visibility_facts(
     engine: Engine,
+    held: bool,
     mode: Mode,
     read_can_block_commits: Option<bool>,
     privileged_account: bool,
@@ -778,7 +787,7 @@ pub(crate) fn visibility_facts(
     let read_write = mode >= Mode::ReadWrite;
     if engine.syntax() == db::Syntax::Sql && (read_write || !engine.reads_only_listed_calls()) {
         facts.push(
-            if read_write || !engine.agent_reads_are_held() {
+            if read_write || !held {
                 "Calls to functions DBDelve does not list wait for your approval."
             } else {
                 "Calls to functions DBDelve does not list run without approval."
@@ -1194,6 +1203,7 @@ impl Workspace {
                     Some(profile)
                         if agent_gate_on(
                             profile.config.engine(),
+                            profile.config.agent_reads_are_held(),
                             approval.server_version,
                             &approval.sql,
                             self.agent_mode(profile),
@@ -1489,6 +1499,7 @@ impl Workspace {
                     let sql = approval.args.sql.unwrap_or_default();
                     match explain_statement(
                         config.engine(),
+                        config.agent_reads_are_held(),
                         approval.server_version,
                         &sql,
                         approval.args.analyze.unwrap_or(false),
@@ -1680,14 +1691,17 @@ impl Workspace {
             return Vec::new();
         };
         self.agent.visibility_stamp = stamp;
-        if !self.agent.settings_choice {
-            let settings = saved.settings.as_ref();
-            self.settings.ai_features = settings
+        let settings = saved.settings.as_ref();
+        self.settings.ai_features = self.agent.ai_features_choice.unwrap_or_else(|| {
+            settings
                 .and_then(|settings| settings.ai_features)
-                .unwrap_or(false);
-            self.settings.agent_policy = crate::agent::policy::AgentPolicy::from_stored(
-                settings.and_then(|settings| settings.agent_policy.as_ref()),
-            );
+                .unwrap_or(false)
+        });
+        self.settings.agent_policy = crate::agent::policy::AgentPolicy::from_stored(
+            settings.and_then(|settings| settings.agent_policy.as_ref()),
+        );
+        for (row, level) in &self.agent.policy_choices {
+            self.settings.agent_policy.set(*row, *level);
         }
         self.agent.saved_modes = saved
             .profiles
@@ -1735,20 +1749,24 @@ impl Workspace {
     /// ponytail: a save that keeps the length within the file system's time
     /// resolution reads as unchanged; that resolution is nanoseconds on APFS
     /// and ext4 and 100 ns on NTFS, and a visibility flip changes the length.
-    pub(super) fn adopt_saved_visibility_for_read(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Returns whether access was found turned off in another window, which
+    /// stopped this one serving.
+    pub(super) fn adopt_saved_visibility_for_read(&mut self, cx: &mut Context<Self>) -> bool {
         let stamp = store::profiles_stamp();
-        if stamp.is_none() || stamp != self.agent.visibility_stamp {
-            self.adopt_saved_visibility(cx);
-            // Turned off in another window: this one stops serving as if its
-            // own switch were used, without writing what the file already
-            // says.
-            if self.agent.bridge.is_some()
-                && self.agent.access_choice.is_none()
-                && (!self.settings.ai_features || self.saved_agent_access() == Some(false))
-            {
-                self.stop_serving(cx);
-            }
+        if stamp.is_some() && stamp == self.agent.visibility_stamp {
+            return false;
         }
+        self.adopt_saved_visibility(cx);
+        // Turned off in another window: this one stops serving as if its own
+        // switch were used, without writing what the file already says.
+        let turned_off = self.agent.bridge.is_some()
+            && self.agent.access_choice.is_none()
+            && (!self.settings.ai_features || self.saved_agent_access() == Some(false));
+        if turned_off {
+            self.stop_serving(cx);
+        }
+        turned_off
     }
 
     /// The mode an agent's call to `profile` is judged under: the lower of the
@@ -1767,7 +1785,7 @@ impl Workspace {
         if self.agent.bridge.is_some() {
             if !self.settings.ai_features {
                 self.settings.ai_features = true;
-                self.agent.settings_choice = true;
+                self.agent.ai_features_choice = Some(true);
                 self.remember_profiles(cx);
                 cx.notify();
             }
@@ -1776,7 +1794,7 @@ impl Workspace {
         match self.listen_for_agents(cx) {
             Ok(()) => {
                 self.settings.ai_features = true;
-                self.agent.settings_choice = true;
+                self.agent.ai_features_choice = Some(true);
                 self.agent.access_choice = Some(true);
                 self.remember_profiles(cx);
                 cx.notify();
@@ -1792,7 +1810,7 @@ impl Workspace {
             return;
         }
         self.settings.ai_features = on;
-        self.agent.settings_choice = true;
+        self.agent.ai_features_choice = Some(on);
         if on {
             self.remember_profiles(cx);
             cx.notify();
@@ -1826,8 +1844,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.settings.agent_policy.set(row, level);
-        self.agent.settings_choice = true;
+        self.choose_agent_policy(row, level);
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -1837,13 +1854,18 @@ impl Workspace {
         if !std::mem::take(&mut self.agent_writes_auto_prompt) {
             return;
         }
-        self.settings
-            .agent_policy
-            .set(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto);
-        self.agent.settings_choice = true;
+        self.choose_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto);
         self.remember_profiles(cx);
         self.refocus_front();
         cx.notify();
+    }
+
+    fn choose_agent_policy(&mut self, row: PolicyRow, level: PolicyLevel) {
+        self.settings.agent_policy.set(row, level);
+        self.agent
+            .policy_choices
+            .retain(|(chosen, _)| *chosen != row);
+        self.agent.policy_choices.push((row, level));
     }
 
     /// Close the Writes-Auto confirmation dialog without changing the policy.
@@ -2044,9 +2066,15 @@ impl Workspace {
     /// work: the answer is read from the profile list as it stands.
     pub(crate) fn on_agent_message(&mut self, message: Inbound, cx: &mut Context<Self>) {
         let arrived = Instant::now();
-        // The kill switch was used and its save has not landed: the socket is
-        // kept only so the lock is, and nothing it hears is taken on.
-        if self.agent.access_choice == Some(false)
+        // A call is judged under what the file says now: the policy saved in
+        // another window, and its switch. One that finds access turned off
+        // there is answered so, not run or held on a bridge that is gone.
+        let turned_off_elsewhere =
+            matches!(message, Inbound::Call { .. }) && self.adopt_saved_visibility_for_read(cx);
+        // The kill switch was used and its save has not landed, or access was
+        // turned off in another window: the socket is kept only so the lock
+        // is, and nothing it hears is taken on.
+        if (self.agent.access_choice == Some(false) || turned_off_elsewhere)
             && let Inbound::Call {
                 id, tool, reply, ..
             } = &message
@@ -2152,7 +2180,6 @@ impl Workspace {
                 reply,
                 gone,
             } => {
-                self.adopt_saved_visibility_for_read(cx);
                 let found = match connection.as_deref() {
                     Some(name) => self
                         .agent_profile(name)
@@ -2185,7 +2212,13 @@ impl Workspace {
                 let sql = args.sql.unwrap_or_default();
                 let engine = resolved.config.engine();
                 let server_version = self.known_server_version(&resolved.id, &resolved.config);
-                let verdict = agent_gate_on(engine, server_version, &sql, mode);
+                let verdict = agent_gate_on(
+                    engine,
+                    resolved.config.agent_reads_are_held(),
+                    server_version,
+                    &sql,
+                    mode,
+                );
                 let decision = resolve_sql(&self.settings.agent_policy, &verdict);
                 let (status, refused, audited) = match decision {
                     SqlPolicyDecision::RunRead => {
@@ -2262,6 +2295,7 @@ impl Workspace {
                                     profile.config == resolved.config
                                         && agent_gate_on(
                                             profile.config.engine(),
+                                            profile.config.agent_reads_are_held(),
                                             server_version,
                                             &sql,
                                             self.agent_mode(profile),
@@ -2379,7 +2413,6 @@ impl Workspace {
                     );
                     return;
                 }
-                self.adopt_saved_visibility_for_read(cx);
                 let found = match connection.as_deref() {
                     Some(name) => self
                         .agent_profile(name)
@@ -2414,6 +2447,7 @@ impl Workspace {
                 let server_version = self.known_server_version(&resolved.id, &resolved.config);
                 match explain_statement(
                     engine,
+                    resolved.config.agent_reads_are_held(),
                     server_version,
                     &sql,
                     args.analyze.unwrap_or(false),
@@ -2505,7 +2539,6 @@ impl Workspace {
                     );
                     return;
                 }
-                self.adopt_saved_visibility_for_read(cx);
                 let resolved = match connection.as_deref() {
                     Some(name) => self.agent_profile(name).map(Resolved::of),
                     None => Err(AgentLookup::NotAvailable),
@@ -2587,7 +2620,6 @@ impl Workspace {
                     );
                     return;
                 }
-                self.adopt_saved_visibility_for_read(cx);
                 let resolved = match connection.as_deref() {
                     Some(name) => self.agent_profile(name).map(Resolved::of),
                     None => Err(AgentLookup::NotAvailable),
@@ -3154,7 +3186,8 @@ mod tests {
     fn the_dialog_states_the_engines_hold_and_that_rows_leave_the_machine() {
         for engine in Engine::ALL {
             for mode in Mode::ALL {
-                let facts = visibility_facts(engine, mode, None, false);
+                let facts =
+                    visibility_facts(engine, engine.agent_reads_are_held(), mode, None, false);
                 assert!(facts.iter().any(|fact| fact == engine.read_only_hold()));
                 assert!(
                     facts
@@ -3168,7 +3201,8 @@ mod tests {
                         assert!(!fact.contains(word), "{engine:?} {mode:?}: {fact}");
                     }
                 }
-                let warned = visibility_facts(engine, mode, None, true);
+                let warned =
+                    visibility_facts(engine, engine.agent_reads_are_held(), mode, None, true);
                 assert!(warned.iter().any(|fact| fact == PRIVILEGED_ACCOUNT_WARNING));
             }
         }
@@ -3189,7 +3223,8 @@ mod tests {
                     AgentVerdict::Approve(..) => (Some(WAITS), RUNS),
                     AgentVerdict::Refuse(_) => (None, ""),
                 };
-                let facts = visibility_facts(engine, mode, None, false);
+                let facts =
+                    visibility_facts(engine, engine.agent_reads_are_held(), mode, None, false);
                 let count = |sentence: &str| facts.iter().filter(|fact| *fact == sentence).count();
                 match stated {
                     Some(stated) => {
@@ -3215,21 +3250,34 @@ mod tests {
                 let count = |facts: &[String], said: &str| {
                     facts.iter().filter(|fact| *fact == said).count()
                 };
-                let blocked = visibility_facts(engine, mode, Some(true), false);
+                let blocked = visibility_facts(
+                    engine,
+                    engine.agent_reads_are_held(),
+                    mode,
+                    Some(true),
+                    false,
+                );
                 assert_eq!(
                     count(&blocked, COMMIT_WAIT),
                     1,
                     "{engine:?} {mode:?}: {blocked:?}"
                 );
                 // A WAL file is still told what a journal switched back brings.
-                let wal = visibility_facts(engine, mode, Some(false), false);
+                let wal = visibility_facts(
+                    engine,
+                    engine.agent_reads_are_held(),
+                    mode,
+                    Some(false),
+                    false,
+                );
                 assert_eq!(count(&wal, COMMIT_WAIT), 0, "{engine:?} {mode:?}: {wal:?}");
                 assert_eq!(
                     count(&wal, COMMIT_WAIT_IF_JOURNALED),
                     1,
                     "{engine:?} {mode:?}: {wal:?}"
                 );
-                let free = visibility_facts(engine, mode, None, false);
+                let free =
+                    visibility_facts(engine, engine.agent_reads_are_held(), mode, None, false);
                 assert_eq!(
                     count(&free, COMMIT_WAIT),
                     0,
