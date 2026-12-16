@@ -1486,10 +1486,110 @@ fn interleaved<'a>(
 }
 
 pub fn save_profiles(list: &ProfileList) -> Result<(), String> {
-    write_file(
-        &dbdelve_directory()?.join(PROFILES_FILE),
-        &encode_profiles(list)?,
-    )
+    let path = dbdelve_directory()?.join(PROFILES_FILE);
+    let encoded = encode_profiles(list)?;
+    // What a newer build saved that this one has no field for is written back
+    // as the file holds it now, so switching builds never wipes a newer
+    // build's settings.
+    let encoded = match fs::read_to_string(&path) {
+        Ok(saved) => keeping_unknown_keys(&saved, &encoded),
+        Err(_) => encoded,
+    };
+    write_file(&path, &encoded)
+}
+
+/// The keys of `[settings]`, and of each profile, that `saved` holds and this
+/// build reads no field from.
+#[derive(Default)]
+struct UnknownKeys {
+    settings: toml::Table,
+    /// By profile id, for an id the file holds once.
+    profiles: HashMap<String, toml::Table>,
+}
+
+/// A table read as `T`, with what `T` did not take set aside. Serde hands a
+/// flattened struct its own fields first, so `rest` holds only the others.
+#[derive(Deserialize)]
+struct Rest<T> {
+    #[serde(flatten)]
+    _known: T,
+    #[serde(flatten)]
+    rest: toml::Table,
+}
+
+#[derive(Deserialize)]
+struct SavedFile {
+    #[serde(default)]
+    settings: Option<Rest<StoredSettings>>,
+    #[serde(default)]
+    profiles: Vec<toml::Table>,
+}
+
+fn unknown_keys(saved: &str) -> UnknownKeys {
+    let Ok(file) = toml::from_str::<SavedFile>(saved) else {
+        return UnknownKeys::default();
+    };
+    let mut profiles: HashMap<String, Option<toml::Table>> = HashMap::new();
+    for table in file.profiles {
+        let Some(id) = table
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let rest = toml::Value::Table(table)
+            .try_into::<Rest<StoredProfile>>()
+            .ok()
+            .map(|read| read.rest);
+        profiles
+            .entry(id)
+            // A repeated id cannot say which entry a key was saved on.
+            .and_modify(|seen| *seen = None)
+            .or_insert(rest);
+    }
+    UnknownKeys {
+        settings: file.settings.map(|read| read.rest).unwrap_or_default(),
+        profiles: profiles
+            .into_iter()
+            .filter_map(|(id, rest)| Some((id, rest?)))
+            .filter(|(_, rest)| !rest.is_empty())
+            .collect(),
+    }
+}
+
+/// `encoded` with the keys only `saved` knows put back: into `[settings]`, and
+/// into the profile of the same id. `encoded` as it is when there are none, or
+/// when it cannot be read back.
+fn keeping_unknown_keys(saved: &str, encoded: &str) -> String {
+    let unknown = unknown_keys(saved);
+    if unknown.settings.is_empty() && unknown.profiles.is_empty() {
+        return encoded.to_string();
+    }
+    let Ok(mut file) = toml::from_str::<toml::Table>(encoded) else {
+        return encoded.to_string();
+    };
+    if !unknown.settings.is_empty() {
+        let settings = file
+            .entry("settings")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(settings) = settings.as_table_mut() {
+            for (key, value) in unknown.settings {
+                settings.entry(key).or_insert(value);
+            }
+        }
+    }
+    if let Some(profiles) = file.get_mut("profiles").and_then(toml::Value::as_array_mut) {
+        for profile in profiles.iter_mut().filter_map(toml::Value::as_table_mut) {
+            let id = profile.get("id").and_then(toml::Value::as_str);
+            if let Some(rest) = id.and_then(|id| unknown.profiles.get(id)) {
+                for (key, value) in rest {
+                    profile.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    toml::to_string_pretty(&file).unwrap_or_else(|_| encoded.to_string())
 }
 
 pub fn profile_id(name: &str, existing: &[String]) -> String {
@@ -2903,6 +3003,59 @@ pub(crate) mod tests {
         format!(
             "[[profiles]]\nid = 'a'\nname = 'A'\nhost = 'h'\ndatabase = 'd'\nuser = 'u'\n{engine}{extra}\n"
         )
+    }
+
+    #[test]
+    fn a_save_keeps_what_a_newer_build_saved_and_this_one_does_not_read() {
+        let saved = format!(
+            "[settings]\ntheme = 'Old'\nai_features = true\n\n\
+             [settings.agent_policy]\nexecute_sql_writes = 'ask'\n\n{}",
+            supported_stub(None, "agent_visible = true\n")
+        );
+        // This window's own list: a theme changed here, and nothing of the
+        // keys it has no field for.
+        let mut list = decode_profiles(&saved, &[]).expect("the file loads");
+        list.settings.as_mut().expect("settings").theme = Some("New".to_string());
+        let written: toml::Table = toml::from_str(&keeping_unknown_keys(
+            &saved,
+            &encode_profiles(&list).unwrap(),
+        ))
+        .expect("the save is TOML");
+        let settings = written["settings"].as_table().expect("settings");
+        assert_eq!(
+            settings["theme"].as_str(),
+            Some("New"),
+            "this build's own value"
+        );
+        assert_eq!(settings["ai_features"].as_bool(), Some(true));
+        assert_eq!(
+            settings["agent_policy"]["execute_sql_writes"].as_str(),
+            Some("ask")
+        );
+        let profile = &written["profiles"][0];
+        assert_eq!(profile["agent_visible"].as_bool(), Some(true));
+        assert_eq!(profile["name"].as_str(), Some("A"));
+        // Reads back as it did, and saving again changes nothing more.
+        let again = toml::to_string_pretty(&written).unwrap();
+        assert_eq!(
+            decode_profiles(&again, &[]).unwrap(),
+            decode_profiles(&encode_profiles(&list).unwrap(), &[]).unwrap()
+        );
+        assert_eq!(
+            keeping_unknown_keys(&again, &encode_profiles(&list).unwrap()),
+            again
+        );
+
+        // A file with nothing unknown is written exactly as encoded.
+        let plain = encode_profiles(&list).unwrap();
+        assert_eq!(keeping_unknown_keys(&plain, &plain), plain);
+        // A repeated id cannot say which entry a key belongs to.
+        let twice = format!(
+            "{}{}",
+            supported_stub(None, "agent_visible = true\n"),
+            supported_stub(None, "")
+        );
+        assert!(unknown_keys(&twice).profiles.is_empty());
     }
 
     #[test]
