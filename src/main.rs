@@ -213,6 +213,7 @@ fn connection_config_from(
         statement_timeout: 0,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         ssh: None,
         schema: None,
         time_zone: None,

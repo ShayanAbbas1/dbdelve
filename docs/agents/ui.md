@@ -306,7 +306,7 @@ curves, and hover states are instant. These things move:
   same contours, which fade in only when the welcome surface was not already
   showing them (`ConnectionForm::backdrop_shown`). It stops asking for frames
   at `form_entrance_ms`, and `reduce_motion` skips it. Its tunnel rows (SSH,
-  AWS SSM, Proxy) settle in once over 220ms when a transport is picked
+  AWS SSM, Proxy, Kubernetes) settle in once over 220ms when a transport is picked
   (`revealed`, keyed by transport and row, so switching transports replays
   the entrance). Neither repeats.
 

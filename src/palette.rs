@@ -175,6 +175,7 @@ pub enum Mode {
     RowLimit,
     /// Every engine, to pick the connection form's.
     Engine,
+    K8s(K8sPicker),
     /// Where the connections an import is asking about go.
     ImportProject,
     /// The relations holding rows that reference the key in the active cell,
@@ -197,6 +198,20 @@ pub enum Mode {
     /// The one row that removes a connection or deletes a project, so a
     /// keystroke aimed at something else never does.
     Confirm(Target),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum K8sPicker {
+    Context,
+    Namespace,
+    Resource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum K8sChoice {
+    Context(String),
+    Namespace(String),
+    Resource { name: String, port: Option<u16> },
 }
 
 /// What a confirmation is about, by index into the profiles, the projects or
@@ -236,6 +251,9 @@ impl Mode {
             Mode::Columns => "Go to a column…",
             Mode::RowLimit => "Set the row limit…",
             Mode::Engine => "Pick an engine…",
+            Mode::K8s(K8sPicker::Context) => "Pick a kube context…",
+            Mode::K8s(K8sPicker::Namespace) => "Pick a namespace…",
+            Mode::K8s(K8sPicker::Resource) => "Explore resources and ports…",
             Mode::ImportProject => "Choose the project they join…",
             Mode::References => "Open a referencing table…",
             Mode::ConnectionActions(_) | Mode::ProjectActions(_) => "Pick an action…",
@@ -267,6 +285,9 @@ impl Mode {
             Mode::Columns => "Columns",
             Mode::RowLimit => "Row limit",
             Mode::Engine => "Engines",
+            Mode::K8s(K8sPicker::Context) => "Kube contexts",
+            Mode::K8s(K8sPicker::Namespace) => "Namespaces",
+            Mode::K8s(K8sPicker::Resource) => "Kubernetes resources",
             Mode::ImportProject => "Project",
             Mode::References => "Referenced by",
             Mode::DeleteQuery => "Delete query",
@@ -322,6 +343,7 @@ pub enum Command {
     /// Pick a folder and move every saved query into it.
     MoveSavedQueries,
     SetTarget(crate::db::Target),
+    SetK8s(K8sChoice),
     OpenScratch,
     NewQuery,
     RunQuery,
@@ -1234,6 +1256,7 @@ pub struct Palette {
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
     catalog_loading: bool,
+    k8s_status: Option<(String, String)>,
     /// Whether an import was asking where its connections go as the palette
     /// opened, which leaves the Connections scope empty.
     import_pending: bool,
@@ -1290,6 +1313,7 @@ impl Palette {
             (Mode::RowLimit, Some(profile)) => row_limit_items(&profile.session),
             (Mode::Search(_), None) => welcome_items(workspace),
             (Mode::Engine, _) => engine_items(workspace),
+            (Mode::K8s(picker), _) => k8s_items(picker, workspace, cx),
             (Mode::ImportProject, _) => import_project_items(workspace),
             (Mode::References, _) => reference_items(workspace),
             (_, None) => Vec::new(),
@@ -1351,6 +1375,7 @@ impl Palette {
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
+            k8s_status: k8s_status_for(mode, workspace, cx),
             import_pending,
             input,
             scroll: VirtualListScrollHandle::new(),
@@ -1393,6 +1418,33 @@ impl Palette {
             input.set_placeholder(scope.placeholder(), window, cx)
         });
         self.rearrange();
+        cx.notify();
+    }
+
+    pub fn k8s_changed(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
+        let Mode::K8s(picker) = self.mode else {
+            return;
+        };
+        let selected = self.selected.and_then(|row| match self.rows.get(row) {
+            Some(&Row::Item(index)) => Some(self.items[index].label.clone()),
+            _ => None,
+        });
+        self.items = k8s_items(picker, workspace, cx);
+        self.k8s_status = k8s_status_for(self.mode, workspace, cx);
+        self.rearrange();
+        let index = match selected {
+            Some(label) => {
+                self.selected = None;
+                self.items.iter().position(|item| item.label == label)
+            }
+            None => configured_k8s_item(workspace, picker, &self.items, cx),
+        };
+        if let Some(index) = index
+            && let Some(row) = self.rows.iter().position(|row| *row == Row::Item(index))
+        {
+            self.selected = Some(row);
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
         cx.notify();
     }
 
@@ -2076,6 +2128,12 @@ impl Palette {
                     None => format!("{} has no themes on this machine.", source.name()),
                 },
             ),
+            Mode::K8s(_) if self.items.is_empty() => self.k8s_status.clone().unwrap_or_else(|| {
+                (
+                    "No results".to_string(),
+                    "Type a value in the form directly.".to_string(),
+                )
+            }),
             Mode::Search(Scope::Objects) if self.catalog_loading => (
                 "Loading database objects…".to_string(),
                 "They are listed here as soon as they arrive.".to_string(),
@@ -2534,6 +2592,7 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
         Mode::Theme(_)
         | Mode::ImportTheme(..)
         | Mode::Engine
+        | Mode::K8s(_)
         | Mode::Font(_)
         | Mode::ImportProject => Some(mode),
         Mode::Search(Scope::Commands | Scope::All | Scope::Connections) if profiles => Some(mode),
@@ -3385,6 +3444,227 @@ pub(crate) fn active_engine_row(workspace: &Workspace) -> Option<usize> {
     engine_items(workspace)
         .iter()
         .position(|item| item.hint.as_ref() == "current")
+}
+
+fn k8s_empty_status<T>(
+    state: Option<&crate::connection_form::K8sDiscovery<T>>,
+    loading: (String, String),
+    fail_title: String,
+    empty: (String, String),
+    is_empty: impl FnOnce(&T) -> bool,
+) -> Option<(String, String)> {
+    use crate::connection_form::K8sDiscovery;
+    match state {
+        None | Some(K8sDiscovery::Loading) => Some(loading),
+        Some(K8sDiscovery::Failed(error)) => Some((fail_title, error.clone())),
+        Some(K8sDiscovery::Loaded(value)) if is_empty(value) => Some(empty),
+        Some(K8sDiscovery::Loaded(_)) => None,
+    }
+}
+
+fn k8s_status_for(mode: Mode, workspace: &Workspace, cx: &App) -> Option<(String, String)> {
+    let Mode::K8s(picker) = mode else {
+        return None;
+    };
+    let form = workspace.form.as_ref()?;
+    if picker != K8sPicker::Context && form.k8s_namespace_key(cx).is_none() {
+        return Some((
+            "Cluster Required".into(),
+            "Select or type a kube context in Cluster.".into(),
+        ));
+    }
+    match picker {
+        K8sPicker::Context => k8s_empty_status(
+            form.k8s_contexts_state(cx),
+            (
+                "Loading kube contexts…".into(),
+                "Reading your kubeconfig.".into(),
+            ),
+            "Could not load kube contexts".into(),
+            (
+                "No kube contexts found".into(),
+                "Check your kubeconfig or type a context directly.".into(),
+            ),
+            |summary| summary.contexts.is_empty(),
+        ),
+        K8sPicker::Namespace => k8s_empty_status(
+            form.k8s_namespaces_state(cx),
+            (
+                "Loading namespaces…".into(),
+                "Asking the cluster for namespaces.".into(),
+            ),
+            "Could not list namespaces".into(),
+            (
+                "No namespaces found".into(),
+                "Type a namespace in the form directly.".into(),
+            ),
+            Vec::is_empty,
+        ),
+        K8sPicker::Resource => {
+            let noun = format!("{}s", form.k8s_resource_kind.prefix());
+            k8s_empty_status(
+                form.k8s_resources_state(cx),
+                (
+                    format!("Loading {noun}…"),
+                    "Fetching resources and exposed ports.".into(),
+                ),
+                format!("Could not list {noun}"),
+                (
+                    format!("No {noun} found"),
+                    "Type a resource name in the form directly.".into(),
+                ),
+                Vec::is_empty,
+            )
+        }
+    }
+}
+
+fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
+    use crate::connection_form::K8sDiscovery;
+    let Some(form) = workspace.form.as_ref() else {
+        return Vec::new();
+    };
+    match picker {
+        K8sPicker::Context => {
+            let Some(K8sDiscovery::Loaded(summary)) = form.k8s_contexts_state(cx) else {
+                return Vec::new();
+            };
+            summary
+                .contexts
+                .iter()
+                .map(|ctx| {
+                    let current = summary.current_context.as_deref() == Some(ctx.name.as_str());
+                    let mut hint_parts = Vec::new();
+                    if current {
+                        hint_parts.push("current");
+                    }
+                    if let Some(ns) = &ctx.namespace {
+                        hint_parts.push(ns.as_str());
+                    }
+                    if !ctx.cluster.is_empty() && ctx.cluster != ctx.name {
+                        hint_parts.push(ctx.cluster.as_str());
+                    }
+                    let also = (!ctx.cluster.is_empty())
+                        .then(|| ctx.cluster.clone())
+                        .into_iter()
+                        .collect();
+                    Item::new(
+                        ctx.name.clone(),
+                        icon::PARTITIONED_TABLE,
+                        Command::SetK8s(K8sChoice::Context(ctx.name.clone())),
+                    )
+                    .hint(hint_parts.join(" · "))
+                    .also(also)
+                })
+                .collect()
+        }
+        K8sPicker::Namespace => {
+            let Some(K8sDiscovery::Loaded(namespaces)) = form.k8s_namespaces_state(cx) else {
+                return Vec::new();
+            };
+            let context_ns = form.k8s_default_namespace(cx);
+            namespaces
+                .iter()
+                .map(|ns| {
+                    let hint = if context_ns == Some(ns.as_str()) {
+                        "context default"
+                    } else {
+                        ""
+                    };
+                    Item::new(
+                        ns.clone(),
+                        icon::SCHEMA,
+                        Command::SetK8s(K8sChoice::Namespace(ns.clone())),
+                    )
+                    .hint(hint)
+                })
+                .collect()
+        }
+        K8sPicker::Resource => {
+            let Some(K8sDiscovery::Loaded(resources)) = form.k8s_resources_state(cx) else {
+                return Vec::new();
+            };
+            let mut items = Vec::new();
+            for resource in resources {
+                if resource.ports.is_empty() {
+                    items.push(
+                        Item::new(
+                            resource.name.clone(),
+                            icon::DIAGRAM,
+                            Command::SetK8s(K8sChoice::Resource {
+                                name: resource.name.clone(),
+                                port: None,
+                            }),
+                        )
+                        .hint("no declared ports"),
+                    );
+                    continue;
+                }
+                for port in &resource.ports {
+                    let mut also = vec![port.port.to_string()];
+                    if let Some(name) = &port.name {
+                        also.push(name.clone());
+                    }
+                    items.push(
+                        Item::new(
+                            format!("{} : {}", resource.name, port.port),
+                            icon::DIAGRAM,
+                            Command::SetK8s(K8sChoice::Resource {
+                                name: resource.name.clone(),
+                                port: Some(port.port),
+                            }),
+                        )
+                        .hint(port.name.as_deref().unwrap_or(""))
+                        .also(also),
+                    );
+                }
+            }
+            items
+        }
+    }
+}
+
+pub(crate) fn active_k8s_row(workspace: &Workspace, picker: K8sPicker, cx: &App) -> Option<usize> {
+    configured_k8s_item(workspace, picker, &k8s_items(picker, workspace, cx), cx)
+}
+
+fn configured_k8s_item(
+    workspace: &Workspace,
+    picker: K8sPicker,
+    items: &[Item],
+    cx: &App,
+) -> Option<usize> {
+    let form = workspace.form.as_ref()?;
+    match picker {
+        K8sPicker::Context => {
+            let current = form.k8s_context.read(cx).value();
+            items.iter().position(|item| item.label == current.trim())
+        }
+        K8sPicker::Namespace => {
+            let current = form.effective_k8s_namespace(cx)?;
+            items.iter().position(|item| item.label == current)
+        }
+        K8sPicker::Resource => {
+            let resource = form.k8s_resource.read(cx).value();
+            let resource = resource.trim();
+            let port = form.k8s_port.read(cx).value().trim().parse::<u16>().ok();
+            let mut first = None;
+            for (index, item) in items.iter().enumerate() {
+                if let Command::SetK8s(K8sChoice::Resource {
+                    name,
+                    port: exposed,
+                }) = &item.command
+                    && name == resource
+                {
+                    if *exposed == port {
+                        return Some(index);
+                    }
+                    first.get_or_insert(index);
+                }
+            }
+            first
+        }
+    }
 }
 
 /// Where [`schema_items`] lists the active schema, for the palette to open on.
