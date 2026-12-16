@@ -268,10 +268,11 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
   under it. `map/tiles.rs` is the one app-wide tile cache. `map_view.rs` owns the
   pointer and the paint, on the pattern of "Painting by hand". Put new geometry
   in `map.rs` with a test.
-- **Degrees or plane.** Geography is degrees. Geometry is degrees while every
-  coordinate fits +-180/+-90, else a plane; the Postgres render drops the SRID,
-  so carrying it is the upgrade. Only degrees get tiles; a plane gets a plain
-  grid.
+- **Degrees or plane.** Geography is degrees. Geometry is degrees in SRID
+  4326 and a plane in any other; the Postgres render leads the WKT with
+  `SRID=n;`, as `ST_AsEWKT` does, for every SRID but 4326 and none. With no
+  SRID it is degrees while every coordinate fits +-180/+-90, else a plane.
+  Only degrees get tiles; a plane gets a plain grid.
 - **Tiles are opt-in.** `MapTiles` is `Unasked` by default, and nothing leaves the
   machine until it is `Allowed`. The map asks once in a strip (Allow / No thanks)
   and Settings flips it. The cache (`Tiles::consent`) is the one owner of the

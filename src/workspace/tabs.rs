@@ -438,8 +438,9 @@ impl Workspace {
                         .data_type
                         .as_deref()
                         .filter(|data_type| db::is_spatial_type(data_type))?;
-                    let shapes = map::parse(grid.cell(row, col)?)?;
-                    (!shapes.is_empty()).then(|| (Crs::detect(data_type, &shapes), shapes))
+                    let geometry = map::parse(grid.cell(row, col)?)?;
+                    let crs = Crs::detect(data_type, &geometry);
+                    (!geometry.shapes.is_empty()).then_some((crs, geometry.shapes))
                 })
                 .collect();
             (grid.fetched_revision(), shapes)

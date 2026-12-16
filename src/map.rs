@@ -11,11 +11,26 @@ pub mod tiles;
 /// own, so a hostile value much deeper would take the stack with it.
 const MAX_NESTING: usize = 32;
 
+/// A value as the map reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Geometry {
+    /// From a leading `SRID=n;`, as PostGIS's `ST_AsEWKT` writes it.
+    pub srid: Option<u32>,
+    pub shapes: Vec<Shape>,
+}
+
 /// The pieces a geometry draws as, or `None` for text that is not a geometry
 /// this map can draw (a curve type, a typo, a clipped value). An empty
-/// geometry draws as nothing, which is `Some` of no pieces. Z and M are
-/// dropped: the map is flat.
-pub fn parse(text: &str) -> Option<Vec<Shape>> {
+/// geometry draws as nothing, which is no pieces. Z and M are dropped: the
+/// map is flat.
+pub fn parse(text: &str) -> Option<Geometry> {
+    let (srid, text) = match text.strip_prefix("SRID=") {
+        Some(tagged) => {
+            let (srid, text) = tagged.split_once(';')?;
+            (Some(srid.parse().ok()?), text)
+        }
+        None => (None, text),
+    };
     let deepest = text
         .bytes()
         .scan(0usize, |depth, byte| {
@@ -37,7 +52,7 @@ pub fn parse(text: &str) -> Option<Vec<Shape>> {
         .iter()
         .flat_map(Shape::coords)
         .all(|at| at.x.is_finite() && at.y.is_finite());
-    finite.then_some(shapes)
+    finite.then_some(Geometry { srid, shapes })
 }
 
 fn flatten(geometry: wkt::Wkt<f64>, out: &mut Vec<Shape>) {
@@ -160,16 +175,25 @@ const POINT_SCALE: f64 = TILE_SIZE * (1u32 << 14) as f64;
 const MAX_LATITUDE: f64 = 85.051_128_779_806_59;
 
 impl Crs {
-    /// Geography is always degrees. Geometry says nothing, and the Postgres
-    /// render drops its SRID, so degrees is a guess that holds while every
-    /// coordinate fits on the globe.
-    // ponytail: a projected geometry that happens to sit inside +-180/+-90
-    // reads as degrees. Carrying the SRID from the db boundary is the upgrade.
-    pub fn detect(data_type: &str, shapes: &[Shape]) -> Self {
+    /// Geography is always degrees, and so is geometry in SRID 4326; any
+    /// other SRID is a plane. With none (the Postgres render leaves 4326 off,
+    /// and other engines write none), degrees is a guess that holds while
+    /// every coordinate fits on the globe.
+    // ponytail: every SRID but 4326 draws as a plane, so a geographic one
+    // (4269, 4258) gets no street map, and 3857, which is the street map's own
+    // projection, gets none either. Asking `spatial_ref_sys` which SRIDs are
+    // geographic, and drawing 3857 straight onto the tiles, is the upgrade.
+    pub fn detect(data_type: &str, geometry: &Geometry) -> Self {
         if data_type.eq_ignore_ascii_case("geography") {
             return Self::LonLat;
         }
-        let on_globe = shapes
+        match geometry.srid {
+            Some(4326) => return Self::LonLat,
+            Some(srid) if srid != 0 => return Self::Planar,
+            _ => {}
+        }
+        let on_globe = geometry
+            .shapes
             .iter()
             .flat_map(Shape::coords)
             .all(|at| at.x.abs() <= 180.0 && at.y.abs() <= 90.0);
@@ -587,19 +611,22 @@ mod tests {
             ("GEOMETRYCOLLECTION Z (POINT Z (1 2 3))", 1),
         ] {
             assert_eq!(
-                parse(text).map(|shapes| shapes.len()),
+                parse(text).map(|geometry| geometry.shapes.len()),
                 Some(pieces),
                 "{text}"
             );
         }
-        let Some(shapes) = parse("POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))") else {
+        let Some(Geometry { shapes, .. }) =
+            parse("POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))")
+        else {
             panic!("polygon did not parse");
         };
         let [Shape::Polygon(rings)] = shapes.as_slice() else {
             panic!("{shapes:?}");
         };
         assert_eq!(rings[1][1], Vec2::new(2.0, 1.0));
-        assert_eq!(parse("POINT Z (1 2 3)"), Some(vec![point(1.0, 2.0)]));
+        let shapes = |text| parse(text).map(|geometry| geometry.shapes);
+        assert_eq!(shapes("POINT Z (1 2 3)"), Some(vec![point(1.0, 2.0)]));
     }
 
     #[test]
@@ -612,7 +639,11 @@ mod tests {
             "GEOMETRYCOLLECTION EMPTY",
             "POINT Z EMPTY",
         ] {
-            assert_eq!(parse(text), Some(Vec::new()), "{text}");
+            assert_eq!(
+                parse(text).map(|geometry| geometry.shapes),
+                Some(Vec::new()),
+                "{text}"
+            );
         }
     }
 
@@ -629,6 +660,9 @@ mod tests {
             "POINT (NaN 1)",
             "POINT (inf 1)",
             "POINT (1e999 2)",
+            "SRID=;POINT (1 2)",
+            "SRID=3857 POINT (1 2)",
+            "SRID=-1;POINT (1 2)",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
@@ -642,11 +676,22 @@ mod tests {
 
     #[test]
     fn geography_is_always_degrees_and_geometry_only_while_it_fits_the_globe() {
-        let far = [point(500_000.0, 4_000_000.0)];
-        assert_eq!(Crs::detect("geography", &far), Crs::LonLat);
-        assert_eq!(Crs::detect("geometry", &far), Crs::Planar);
-        assert_eq!(Crs::detect("geometry", &[point(-122.4, 37.8)]), Crs::LonLat);
-        assert_eq!(Crs::detect("geometry", &[point(10.0, 91.0)]), Crs::Planar);
+        let detect = |data_type, text| Crs::detect(data_type, &parse(text).unwrap());
+        let far = "POINT (500000 4000000)";
+        assert_eq!(detect("geography", far), Crs::LonLat);
+        assert_eq!(detect("geometry", far), Crs::Planar);
+        assert_eq!(detect("geometry", "POINT (-122.4 37.8)"), Crs::LonLat);
+        assert_eq!(detect("geometry", "POINT (10 91)"), Crs::Planar);
+    }
+
+    #[test]
+    fn a_geometry_s_srid_decides_before_its_numbers_do() {
+        let detect = |text| Crs::detect("geometry", &parse(text).unwrap());
+        assert_eq!(parse("SRID=3857;POINT (10 20)").unwrap().srid, Some(3857));
+        assert_eq!(detect("SRID=3857;POINT (10 20)"), Crs::Planar);
+        assert_eq!(detect("SRID=4326;POINT (10 20)"), Crs::LonLat);
+        assert_eq!(detect("SRID=0;POINT (10 20)"), Crs::LonLat);
+        assert_eq!(detect("POINT (10 20)"), Crs::LonLat);
     }
 
     #[test]

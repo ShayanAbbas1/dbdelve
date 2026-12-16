@@ -826,7 +826,7 @@ Decided, and not to be re-litigated:
     `xml`, `point` and `polygon` (no `=`
     of their own: `operator does not exist`), `box`, `circle` and `path` (an
     `=` that compares size, so a row is found with others it is not), `line`
-    and `lseg`, the PostGIS types (the grid shows a WKT with no SRID),
+    and `lseg`, the PostGIS types (the grid's WKT leaves an SRID of 4326 off),
     `cidr`, and every array, range, enum and domain. Only an ordinary table
     qualifies; a view or a foreign table has no rows to write back.
   - DuckDB lists `TINYINT` to `UHUGEINT`, `BOOLEAN`, `VARCHAR`, `FLOAT`,
