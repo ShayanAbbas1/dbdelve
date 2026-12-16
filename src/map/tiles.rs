@@ -16,7 +16,8 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, Global, Image, ImageFormat, RenderImage,
+    App, AppContext, Context, Entity, EntityId, EventEmitter, Global, Image, ImageFormat,
+    RenderImage,
 };
 
 use super::Tile;
@@ -79,38 +80,56 @@ enum Entry {
 /// socket so it can be tested.
 #[derive(Default)]
 struct Dispatch {
+    /// What each map on screen is showing, by the map's entity.
+    wanted: HashMap<EntityId, Vec<Tile>>,
     waiting: VecDeque<Tile>,
-    in_flight: usize,
+    in_flight: Vec<Tile>,
 }
 
 impl Dispatch {
-    fn enqueue(&mut self, tile: Tile) {
-        if !self.waiting.contains(&tile) {
-            self.waiting.push_back(tile);
-        }
+    /// What the map `requester` shows now. Says which waiting tiles no map
+    /// shows any more, which are let go.
+    fn want(&mut self, requester: EntityId, tiles: Vec<Tile>) -> Vec<Tile> {
+        self.wanted.insert(requester, tiles);
+        self.drop_unwanted()
     }
 
-    /// Forget the waiting tiles that are no longer wanted, and say which.
-    fn drop_unwanted(&mut self, wanted: &[Tile]) -> Vec<Tile> {
+    /// A map is gone. Says which waiting tiles only it showed.
+    fn release(&mut self, requester: EntityId) -> Vec<Tile> {
+        self.wanted.remove(&requester);
+        self.drop_unwanted()
+    }
+
+    fn is_wanted(&self, tile: Tile) -> bool {
+        self.wanted.values().any(|tiles| tiles.contains(&tile))
+    }
+
+    fn drop_unwanted(&mut self) -> Vec<Tile> {
         let (keep, dropped) = std::mem::take(&mut self.waiting)
             .into_iter()
-            .partition(|tile| wanted.contains(tile));
+            .partition(|tile| self.is_wanted(*tile));
         self.waiting = keep;
         dropped.into()
     }
 
+    fn enqueue(&mut self, tile: Tile) {
+        if !self.waiting.contains(&tile) && !self.in_flight.contains(&tile) {
+            self.waiting.push_back(tile);
+        }
+    }
+
     /// The next tile to fetch, if fewer than the limit are on their way.
     fn next(&mut self) -> Option<Tile> {
-        if self.in_flight >= MAX_IN_FLIGHT {
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
             return None;
         }
         let tile = self.waiting.pop_front()?;
-        self.in_flight += 1;
+        self.in_flight.push(tile);
         Some(tile)
     }
 
-    fn finished(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
+    fn finished(&mut self, tile: Tile) {
+        self.in_flight.retain(|flying| *flying != tile);
     }
 }
 
@@ -179,7 +198,10 @@ impl Tiles {
         }
         self.consent = consent;
         if consent != MapTiles::Allowed {
-            self.dispatch.waiting.clear();
+            self.dispatch = Dispatch {
+                in_flight: std::mem::take(&mut self.dispatch.in_flight),
+                ..Dispatch::default()
+            };
             self.entries
                 .retain(|_, entry| !matches!(entry, Entry::Pending));
         }
@@ -202,16 +224,16 @@ impl Tiles {
         }
     }
 
-    /// Ask for what a pane is showing, which is all that is ever asked for.
-    /// What an earlier call queued and the pane has since moved off is let go.
-    pub fn request(&mut self, wanted: &[Tile], cx: &mut Context<Self>) {
+    /// Ask for what the map `requester` is showing, which is all that is ever
+    /// asked for. What it queued before and no map shows now is let go.
+    pub fn request(&mut self, requester: EntityId, wanted: Vec<Tile>, cx: &mut Context<Self>) {
         if self.consent != MapTiles::Allowed {
             return;
         }
-        for tile in self.dispatch.drop_unwanted(wanted) {
+        for tile in self.dispatch.want(requester, wanted.clone()) {
             self.entries.remove(&tile);
         }
-        for &tile in wanted {
+        for tile in wanted {
             let missing = match self.entries.get(&tile) {
                 None => true,
                 Some(Entry::Failed(at)) => at.elapsed() >= RETRY_AFTER,
@@ -221,6 +243,13 @@ impl Tiles {
                 self.entries.insert(tile, Entry::Pending);
                 self.look_on_disk(tile, cx);
             }
+        }
+    }
+
+    /// Forget a map that is gone, and what only it wanted.
+    pub fn release(&mut self, requester: EntityId) {
+        for tile in self.dispatch.release(requester) {
+            self.entries.remove(&tile);
         }
     }
 
@@ -238,8 +267,12 @@ impl Tiles {
             let found = spawn_blocking(cx.background_executor(), move || read_fresh(&path)).await;
             _ = tiles.update(cx, |tiles, cx| match found {
                 Some(bytes) => tiles.install(tile, bytes, cx),
-                // Dropped while the disk was read: it is not wanted any more.
+                // Consent withdrawn while the disk was read.
                 None if !matches!(tiles.entries.get(&tile), Some(Entry::Pending)) => {}
+                // Every map moved off it while the disk was read.
+                None if !tiles.dispatch.is_wanted(tile) => {
+                    tiles.entries.remove(&tile);
+                }
                 None => {
                     tiles.dispatch.enqueue(tile);
                     tiles.pump(cx);
@@ -259,7 +292,7 @@ impl Tiles {
                 })
                 .await;
                 _ = tiles.update(cx, |tiles, cx| {
-                    tiles.dispatch.finished();
+                    tiles.dispatch.finished(tile);
                     match fetched {
                         Ok(bytes) => tiles.install(tile, bytes, cx),
                         Err(error) => {
@@ -417,32 +450,38 @@ mod tests {
         assert_eq!(dispatch.next(), Some(tile(0)));
         assert_eq!(dispatch.next(), Some(tile(1)));
         assert_eq!(dispatch.next(), None);
-        dispatch.finished();
+        dispatch.finished(tile(0));
         assert_eq!(dispatch.next(), Some(tile(2)));
         assert_eq!(dispatch.next(), None);
     }
 
     #[test]
-    fn a_tile_asked_for_twice_is_fetched_once() {
+    fn a_tile_on_its_way_is_not_asked_for_again() {
         let mut dispatch = Dispatch::default();
-        dispatch.enqueue(tile(1));
         dispatch.enqueue(tile(1));
         assert_eq!(dispatch.next(), Some(tile(1)));
+        dispatch.enqueue(tile(1));
         assert_eq!(dispatch.next(), None);
     }
 
     #[test]
-    fn tiles_the_pane_moved_off_are_not_fetched() {
+    fn two_maps_keep_each_other_s_tiles_and_only_what_none_shows_is_dropped() {
+        let (shape, geo) = (EntityId::from(1), EntityId::from(2));
         let mut dispatch = Dispatch::default();
-        for x in 0..4 {
+        assert_eq!(dispatch.want(shape, vec![tile(0), tile(1)]), []);
+        assert_eq!(dispatch.want(geo, vec![tile(2)]), []);
+        for x in 0..3 {
             dispatch.enqueue(tile(x));
         }
-        assert_eq!(
-            dispatch.drop_unwanted(&[tile(2), tile(3)]),
-            [tile(0), tile(1)]
-        );
-        assert_eq!(dispatch.next(), Some(tile(2)));
-        assert_eq!(dispatch.next(), Some(tile(3)));
+        // Each map asks every frame; neither cancels the other's.
+        assert_eq!(dispatch.want(shape, vec![tile(0), tile(1)]), []);
+        assert_eq!(dispatch.want(geo, vec![tile(2)]), []);
+
+        assert_eq!(dispatch.want(shape, vec![tile(1)]), [tile(0)]);
+        assert_eq!(dispatch.release(geo), [tile(2)]);
+        assert!(!dispatch.is_wanted(tile(2)));
+        assert_eq!(dispatch.next(), Some(tile(1)));
+        assert_eq!(dispatch.next(), None);
     }
 
     #[test]

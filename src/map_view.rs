@@ -8,11 +8,11 @@
 //! binds no keys, so putting one on a panel leaves the keyboard where it was.
 
 use gpui::{
-    BorderStyle, Bounds, Context, Corners, CursorStyle, DispatchPhase, Edges, Entity, FillOptions,
-    FillRule, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path, PathBuilder, PathStyle,
-    PinchEvent, Pixels, Render, ScrollWheelEvent, Styled, Subscription, Window, canvas, div, point,
-    prelude::FluentBuilder, px, quad, size,
+    BorderStyle, Bounds, Context, Corners, CursorStyle, DispatchPhase, Edges, Entity, EntityId,
+    FillOptions, FillRule, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path, PathBuilder,
+    PathStyle, PinchEvent, Pixels, Render, ScrollWheelEvent, Styled, Subscription, Window, canvas,
+    div, point, prelude::FluentBuilder, px, quad, size,
 };
 
 use crate::map::{
@@ -40,6 +40,7 @@ const OFFSCREEN: f32 = 20_000.0;
 const DARK_TILE_DIM: f32 = 0.5;
 
 pub struct MapView {
+    id: EntityId,
     shapes: Vec<Shape>,
     crs: Crs,
     /// `None` until the pane has a size, and again after a double-click, so
@@ -56,7 +57,13 @@ impl MapView {
     /// same view.
     pub fn new(shapes: Vec<Shape>, crs: Crs, cx: &mut Context<Self>) -> Self {
         let tiles = map::tiles::shared(cx);
+        cx.on_release(|map, cx| {
+            let id = map.id;
+            map.tiles.update(cx, |tiles, _| tiles.release(id));
+        })
+        .detach();
         Self {
+            id: cx.entity_id(),
             shapes,
             crs,
             viewport: None,
@@ -82,8 +89,10 @@ impl MapView {
     }
 
     /// Takes the canvas's bounds as laid out, fits on the first frame, and
-    /// asks the cache for the tiles in view.
-    fn place(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    /// asks the cache for the tiles in view. `clipped` is the part of the
+    /// window the canvas may paint in: a map scrolled out of the row panel is
+    /// still laid out, and asks for nothing.
+    fn place(&mut self, bounds: Bounds<Pixels>, clipped: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.bounds = bounds;
         let pane = self.pane();
         if pane.x < 1.0 || pane.y < 1.0 {
@@ -93,12 +102,16 @@ impl MapView {
             .viewport
             .get_or_insert_with(|| Viewport::fit(self.crs, &self.shapes, pane, MARGIN));
         if self.crs.has_tiles() {
-            let wanted: Vec<_> = map::visible_tiles(view, pane)
-                .into_iter()
-                .map(|placed| placed.tile)
-                .collect();
+            let wanted = match bounds.intersects(&clipped) {
+                true => map::visible_tiles(view, pane)
+                    .into_iter()
+                    .map(|placed| placed.tile)
+                    .collect(),
+                false => Vec::new(),
+            };
+            let id = self.id;
             self.tiles
-                .update(cx, |tiles, cx| tiles.request(&wanted, cx));
+                .update(cx, |tiles, cx| tiles.request(id, wanted, cx));
         }
     }
 
@@ -255,7 +268,8 @@ impl MapView {
         let placed = view.clone();
         canvas(
             move |bounds, window, cx| {
-                placed.update(cx, |map, cx| map.place(bounds, cx));
+                let clipped = window.content_mask().bounds;
+                placed.update(cx, |map, cx| map.place(bounds, clipped, cx));
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
             move |bounds, hitbox: Hitbox, window, cx| {
