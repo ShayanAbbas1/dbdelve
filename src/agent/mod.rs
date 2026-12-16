@@ -92,6 +92,21 @@ impl Status {
             Status::Failed => "failed",
         }
     }
+
+    /// How a person reads the outcome, in the window's activity log.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Status::Executed => "ran",
+            Status::Rejected => "denied",
+            Status::RefusedByGate => "blocked by DBDelve's safety rules",
+            Status::RefusedByPolicy => "blocked by your AI settings",
+            Status::Cancelled => "cancelled by the agent",
+            Status::Expired => "nobody answered",
+            Status::AppNotRunning => "not running",
+            Status::NoAnswer => "outcome not known",
+            Status::Failed => "failed",
+        }
+    }
 }
 
 /// The one answer frame a call gets: a status and one sentence.

@@ -150,7 +150,7 @@ impl Tool {
                 "Lists the DBDelve connections the user has shared with agents. Each has its name (the `connection` every other tool takes), engine, access mode (read-only connections refuse every write), state, current database and schema, project, whether it is the one in front, and how many tabs it has open. Call it first unless you already know the connection's name."
             }
             Tool::ListDatabases => {
-                "Lists the databases on a connection's server and marks the one the connection is on. Every other tool works in that current database."
+                "Lists the databases on a connection's server and marks the one the connection is on. The catalog tools and execute_sql read only that current database; pass another one's name as `database` to open_query_tab or open_table to show it to the user."
             }
             Tool::ListSchemas => "Lists a connection's schemas, in name order.",
             Tool::ListTables => {

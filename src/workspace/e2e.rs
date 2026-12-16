@@ -18251,7 +18251,7 @@ fn an_answer_nobody_was_waiting_for_is_logged_as_having_no_requester(cx: &mut Te
 }
 
 #[test]
-fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
+fn a_log_line_reads_age_tool_connection_outcome_and_whether_anyone_was_waiting() {
     use super::{agent::LogEntry, agent_log_label};
     use crate::agent::{CallId, Status, tools::Tool};
 
@@ -18273,7 +18273,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000 + 125_000),
-        "2m ago \u{b7} execute_sql \u{b7} asked for \"Nope\" \u{b7} refused_by_gate"
+        "2m ago \u{b7} Run SQL \u{b7} asked for \"Nope\" \u{b7} blocked by DBDelve's safety rules"
     );
     let entry = LogEntry {
         resolved: Some("Orders".to_string()),
@@ -18284,7 +18284,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} execute_sql \u{b7} Orders \u{b7} executed \u{b7} no requester"
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran \u{b7} the agent had left"
     );
     let entry = LogEntry {
         resolved: None,
@@ -18294,7 +18294,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} list_connections \u{b7} executed"
+        "moments ago \u{b7} List connections \u{b7} ran"
     );
     let entry = LogEntry {
         resolved: Some("Orders".to_string()),
@@ -18304,7 +18304,26 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} execute_sql \u{b7} Orders \u{b7} executed \u{b7} approved"
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} you approved \u{b7} ran"
+    );
+    let entry = LogEntry {
+        decision: None,
+        shown: Some(12),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran, 12 rows"
+    );
+    let entry = LogEntry {
+        status: Status::Failed,
+        shown: None,
+        error: Some("relation \"order_item\" does not exist\nhint: …".to_string()),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} failed: relation \"order_item\" does not exist"
     );
 }
 
@@ -19011,12 +19030,9 @@ fn an_agent_describes_a_table_through_the_shim(cx: &mut TestAppContext) {
             &lines[at + 1..]
         };
         let columns = after("columns");
-        assert_eq!(columns[0], "[\"id\",\"INTEGER\",\"false\",null]", "{text}");
-        assert_eq!(
-            columns[1], "[\"email\",\"TEXT\",\"false\",\"'x'\"]",
-            "{text}"
-        );
-        assert_eq!(columns[2], "[\"team\",\"INTEGER\",\"true\",null]", "{text}");
+        assert_eq!(columns[0], "[\"id\",\"INTEGER\",false,null]", "{text}");
+        assert_eq!(columns[1], "[\"email\",\"TEXT\",false,\"'x'\"]", "{text}");
+        assert_eq!(columns[2], "[\"team\",\"INTEGER\",true,null]", "{text}");
         assert_eq!(after("primary_key")[0], "[\"id\"]", "{text}");
         assert_eq!(
             after("foreign_keys")[0],
@@ -45191,6 +45207,42 @@ fn ai_features_settings_tab_renders_and_switches_act(cx: &mut TestAppContext) {
         assert!(!workspace.read_with(cx, |w, _| w.settings.ai_features));
         assert!(!listening(&workspace, cx));
         assert!(!agent_mark_drawn(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_ai_settings_tab_sets_what_agents_may_do(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        workspace.update(cx, |workspace, cx| workspace.set_ai_features(true, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_ai_settings(window, cx);
+        });
+        settle(cx);
+        for row in PolicyRow::ALL {
+            for level in row.choices() {
+                let selector: &'static str =
+                    format!("settings-policy-{}-{}", row.slug(), level.slug()).leak();
+                assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+            }
+        }
+        let deny = cx
+            .debug_bounds("settings-policy-open_tabs-deny")
+            .expect("the Open tabs row offers Deny");
+        cx.simulate_click(deny.center(), gpui::Modifiers::default());
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.settings.agent_policy.get(PolicyRow::OpenTabs),
+                PolicyLevel::Deny
+            );
+        });
         quit(workspace, cx);
     });
 }

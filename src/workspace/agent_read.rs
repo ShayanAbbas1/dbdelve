@@ -2090,18 +2090,40 @@ fn structure_text(described: &Described, note: Option<&str>) -> (String, usize) 
         table.label = label;
         table
     };
-    let columns = structure
+    // Comments are the schema's own documentation, so they come along, but
+    // only a table that has any spends a column on them.
+    let commented = structure
         .columns
         .iter()
-        .map(|column| {
-            vec![
-                Some(column.name.clone()),
-                Some(column.data_type.clone()),
-                Some(column.nullable.to_string()),
-                column.default.clone(),
-            ]
-        })
-        .collect();
+        .any(|column| column.comment.is_some());
+    let mut column_heads = vec!["name", "type", "nullable", "default"];
+    if commented {
+        column_heads.push("comment");
+    }
+    let mut columns = labelled(
+        "columns",
+        &column_heads,
+        structure
+            .columns
+            .iter()
+            .map(|column| {
+                let mut row = vec![
+                    Some(column.name.clone()),
+                    Some(column.data_type.clone()),
+                    None,
+                    column.default.clone(),
+                ];
+                if commented {
+                    row.push(column.comment.clone());
+                }
+                row
+            })
+            .collect(),
+    );
+    // `nullable` is a JSON boolean, as a query's booleans are.
+    for (row, column) in columns.rows.iter_mut().zip(&structure.columns) {
+        row[2] = Some(result::Cell::Json(column.nullable.to_string()));
+    }
     let primary_key = structure
         .primary_key()
         .into_iter()
@@ -2157,7 +2179,7 @@ fn structure_text(described: &Described, note: Option<&str>) -> (String, usize) 
     };
     let (mut text, kept) = result::text_kept(
         &[
-            labelled("columns", &["name", "type", "nullable", "default"], columns),
+            columns,
             labelled("primary_key", &["column"], primary_key),
             labelled(
                 "foreign_keys",
@@ -2752,6 +2774,36 @@ mod tests {
     }
 
     #[test]
+    fn column_comments_come_along_only_where_a_column_has_one() {
+        let mut commented = column("id", "integer", false, None);
+        commented.comment = Some("The account's own key.".to_string());
+        let described = |columns| {
+            structure_text(
+                &read(Structure {
+                    columns,
+                    ..Structure::default()
+                }),
+                None,
+            )
+            .0
+        };
+        let with = described(vec![commented, column("email", "text", true, None)]);
+        assert!(
+            with.contains(
+                "columns: [\"name\",\"type\",\"nullable\",\"default\",\"comment\"]\n\
+                 [\"id\",\"integer\",false,null,\"The account's own key.\"]\n\
+                 [\"email\",\"text\",true,null,null]\n"
+            ),
+            "{with}"
+        );
+        let without = described(vec![column("id", "integer", false, None)]);
+        assert!(
+            without.contains("columns: [\"name\",\"type\",\"nullable\",\"default\"]\n"),
+            "{without}"
+        );
+    }
+
+    #[test]
     fn a_structure_is_described_in_five_labelled_tables() {
         let structure = Structure {
             columns: vec![
@@ -2827,8 +2879,8 @@ mod tests {
         assert_eq!(
             section(&text, "columns")[1..],
             [
-                "[\"id\",\"integer\",\"false\",null]",
-                "[\"email\",\"text\",\"true\",\"'x'\"]"
+                "[\"id\",\"integer\",false,null]",
+                "[\"email\",\"text\",true,\"'x'\"]"
             ]
         );
         assert_eq!(section(&text, "primary_key")[1..], ["[\"id\"]"]);

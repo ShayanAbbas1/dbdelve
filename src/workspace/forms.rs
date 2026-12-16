@@ -3494,6 +3494,55 @@ impl Workspace {
         )
     }
 
+    /// One AI Features policy row: its label and a choice of its levels, in the
+    /// titlebar popover and in Settings alike. `id` keeps the two surfaces'
+    /// buttons apart; the debug selectors are the popover's.
+    pub(crate) fn render_policy_row(
+        &self,
+        row: crate::agent::policy::PolicyRow,
+        indented: bool,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = popup_theme(cx);
+        let current = self.settings.agent_policy.get(row);
+        let choices = row.choices();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(layout::SPACE_SM))
+            .when(indented, |el| el.pl(px(layout::SPACE_MD)))
+            .child(
+                div()
+                    .font_family(fonts(cx).chrome.clone())
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(if indented { t.text_muted } else { t.text })
+                    .child(row.label()),
+            )
+            .child(
+                ui::segmented(t).children(choices.iter().copied().map(|level| {
+                    let selected = level == current;
+                    let selector = format!("{id}-{}-{}", row.slug(), level.slug())
+                        .replace("agent-policy-", "policy-");
+                    div().debug_selector(move || selector.clone()).child(
+                        ui::segmented_choice(
+                            (id, row as usize * 3 + level as usize),
+                            level.label(),
+                            selected,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &gpui::ClickEvent, _, cx| {
+                                workspace.set_agent_policy(row, level, cx);
+                            },
+                        )),
+                    )
+                })),
+            )
+    }
+
     /// The titlebar MCP popover: status, waiting calls with Review, per-tool
     /// and per-class policy rows, registration command, Activity log, AI
     /// settings and Disconnect agents.
@@ -3525,41 +3574,7 @@ impl Workspace {
             .unwrap_or_else(|| "claude mcp add dbdelve -- dbdelve mcp".to_string());
 
         let policy_row_el = |row: PolicyRow, indented: bool, cx: &mut Context<Self>| {
-            let current = self.settings.agent_policy.get(row);
-            let choices = row.choices();
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(layout::SPACE_SM))
-                .when(indented, |el| el.pl(px(layout::SPACE_MD)))
-                .child(
-                    div()
-                        .font_family(fonts(cx).chrome.clone())
-                        .text_size(px(layout::chrome(layout::TEXT_XS)))
-                        .text_color(if indented { t.text_muted } else { t.text })
-                        .child(row.label()),
-                )
-                .child(
-                    ui::segmented(t).children(choices.iter().copied().map(|level| {
-                        let selected = level == current;
-                        let selector = format!("policy-{}-{}", row.slug(), level.slug());
-                        div().debug_selector(move || selector.clone()).child(
-                            ui::segmented_choice(
-                                ("agent-policy", row as usize * 3 + level as usize),
-                                level.label(),
-                                selected,
-                                true,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |workspace, _: &gpui::ClickEvent, _, cx| {
-                                    workspace.set_agent_policy(row, level, cx);
-                                },
-                            )),
-                        )
-                    })),
-                )
+            self.render_policy_row(row, indented, "agent-policy", cx)
         };
 
         let schema_rows: Vec<_> = [PolicyRow::Schema]
