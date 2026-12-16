@@ -336,8 +336,13 @@ impl Viewport {
     }
 
     pub fn pan(&mut self, delta: Vec2) {
-        self.centre.x -= delta.x / self.scale;
-        self.centre.y -= delta.y / self.scale;
+        self.settle(Self {
+            centre: Vec2::new(
+                self.centre.x - delta.x / self.scale,
+                self.centre.y - delta.y / self.scale,
+            ),
+            scale: self.scale,
+        });
     }
 
     /// Zoom by `factor`, keeping the world point under `anchor` where it is.
@@ -345,9 +350,26 @@ impl Viewport {
     pub fn zoom_at(&mut self, crs: Crs, anchor: Vec2, size: Vec2, factor: f64, reach: f64) {
         let under = self.to_world(anchor, size);
         let (min, max) = crs.scale_range(reach.max(under.x.abs()).max(under.y.abs()));
-        self.scale = (self.scale * factor).clamp(min, max);
-        self.centre.x = under.x - (anchor.x - size.x / 2.0) / self.scale;
-        self.centre.y = under.y - (anchor.y - size.y / 2.0) / self.scale;
+        let scale = (self.scale * factor).clamp(min, max);
+        self.settle(Self {
+            centre: Vec2::new(
+                under.x - (anchor.x - size.x / 2.0) / scale,
+                under.y - (anchor.y - size.y / 2.0) / scale,
+            ),
+            scale,
+        });
+    }
+
+    /// Takes `next` only if every number in it is one: at coordinates near
+    /// f64's limits a pan or zoom can overflow, and a view that has gone
+    /// infinite cannot be dragged back.
+    fn settle(&mut self, next: Self) {
+        let finite = [next.centre.x, next.centre.y, next.scale]
+            .iter()
+            .all(|at| at.is_finite());
+        if finite && next.scale > 0.0 {
+            *self = next;
+        }
     }
 }
 
@@ -945,6 +967,28 @@ mod tests {
         let truth = y_at(&screen, 100.0).unwrap();
         let drawn = y_at(&runs[0], 100.0).unwrap();
         assert!((truth - drawn).abs() < 1e-6, "{truth} {drawn}");
+    }
+
+    #[test]
+    fn a_plane_at_the_limits_of_f64_stays_finite_however_it_is_dragged_and_zoomed() {
+        let crs = Crs::Planar;
+        let shapes = [Shape::Line(vec![
+            Vec2::new(-1e300, 0.0),
+            Vec2::new(1e300, 0.0),
+        ])];
+        let mut view = Viewport::fit(crs, &shapes, PANE, 20.0);
+        let centre = Vec2::new(PANE.x / 2.0, PANE.y / 2.0);
+        for _ in 0..40 {
+            view.zoom_at(crs, centre, PANE, 0.1, reach(crs, &shapes));
+        }
+        view.pan(Vec2::new(1.0, 1.0));
+        view.zoom_at(crs, Vec2::new(10.0, 10.0), PANE, 0.1, reach(crs, &shapes));
+        view.zoom_at(crs, Vec2::new(10.0, 10.0), PANE, 10.0, reach(crs, &shapes));
+        assert!(
+            view.centre.x.is_finite() && view.centre.y.is_finite(),
+            "{view:?}"
+        );
+        assert!(view.scale.is_finite() && view.scale > 0.0, "{view:?}");
     }
 
     #[test]
