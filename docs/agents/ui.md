@@ -263,7 +263,7 @@ A geometry or geography value in the row panel draws on a map above its text
 names an engine. Postgres renders PostGIS to WKT at its boundary; the map reads
 the grid's whole cell (`cell()`), never the clipped `Field::value`.
 
-- **What lives where.** `map.rs` is pure: WKT parsing (`map/wkt.rs`), the shape
+- **What lives where.** `map.rs` is pure: WKT parsing (the `wkt` crate), the shape
   model, Web Mercator, fitting a viewport, which tiles and graticule lines lie
   under it. `map/tiles.rs` is the one app-wide tile cache. `map_view.rs` owns the
   pointer and the paint, on the pattern of "Painting by hand". Put new geometry

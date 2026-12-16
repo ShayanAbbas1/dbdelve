@@ -141,6 +141,9 @@ mysql = { version = "28", default-features = false, features = [
 # but receives readable WKT rather than binary rendered as hexadecimal.
 geozero = { version = "=0.15.1", default-features = false, features = ["with-wkb"] }
 hex = "=0.4.3"
+# The row panel's map reads the WKT the boundary renders. The version geozero
+# already compiles, with the features it already turns on.
+wkt = "=0.14.0"
 
 # TLS. The driver ships none of its own -- `Client::connect` takes a connector,
 # and `NoTls` is a real type that refuses -- so this is what makes `sslmode`

@@ -5,9 +5,71 @@
 //! pictures.
 
 pub mod tiles;
-mod wkt;
 
-pub use wkt::parse;
+/// How deep a value's parentheses may nest. Real geometry stops at three, a
+/// multipolygon's; the wkt crate recurses once a level with no limit of its
+/// own, so a hostile value much deeper would take the stack with it.
+const MAX_NESTING: usize = 32;
+
+/// The pieces a geometry draws as, or `None` for text that is not a geometry
+/// this map can draw (a curve type, a typo, a clipped value). An empty
+/// geometry draws as nothing, which is `Some` of no pieces. Z and M are
+/// dropped: the map is flat.
+pub fn parse(text: &str) -> Option<Vec<Shape>> {
+    let deepest = text
+        .bytes()
+        .scan(0usize, |depth, byte| {
+            match byte {
+                b'(' => *depth += 1,
+                b')' => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            Some(*depth)
+        })
+        .max();
+    if deepest > Some(MAX_NESTING) {
+        return None;
+    }
+    let mut shapes = Vec::new();
+    flatten(text.parse().ok()?, &mut shapes);
+    shapes.retain(|shape| shape.coords().next().is_some());
+    let finite = shapes
+        .iter()
+        .flat_map(Shape::coords)
+        .all(|at| at.x.is_finite() && at.y.is_finite());
+    finite.then_some(shapes)
+}
+
+fn flatten(geometry: wkt::Wkt<f64>, out: &mut Vec<Shape>) {
+    use wkt::{
+        Wkt,
+        types::{Coord, LineString, Point, Polygon},
+    };
+    let point = |point: &Point<f64>| point.coord().map(|at| Shape::Point(Vec2::new(at.x, at.y)));
+    let line = |line: &LineString<f64>| {
+        line.coords()
+            .iter()
+            .map(|at: &Coord<f64>| Vec2::new(at.x, at.y))
+            .collect::<Vec<_>>()
+    };
+    let polygon =
+        |polygon: &Polygon<f64>| Shape::Polygon(polygon.rings().iter().map(line).collect());
+    match geometry {
+        Wkt::Point(one) => out.extend(point(&one)),
+        Wkt::LineString(one) => out.push(Shape::Line(line(&one))),
+        Wkt::Polygon(one) => out.push(polygon(&one)),
+        Wkt::MultiPoint(many) => out.extend(many.points().iter().filter_map(point)),
+        Wkt::MultiLineString(many) => {
+            out.extend(many.line_strings().iter().map(|one| Shape::Line(line(one))))
+        }
+        Wkt::MultiPolygon(many) => out.extend(many.polygons().iter().map(polygon)),
+        Wkt::GeometryCollection(many) => {
+            for member in many.into_inner().0 {
+                flatten(member, out);
+            }
+        }
+    }
+}
 
 /// A pair of numbers: a coordinate as stored, a point in world units, or a
 /// size or position in pixels. Which one is the caller's to say.
@@ -396,6 +458,78 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn every_kind_the_postgres_render_writes_is_drawn() {
+        for (text, pieces) in [
+            ("POINT (1 2)", 1),
+            ("LINESTRING (0 0, 1 1.5, -20 3)", 1),
+            ("POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))", 1),
+            ("MULTIPOINT (1 2, 3 4)", 2),
+            ("MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))", 2),
+            (
+                "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))",
+                2,
+            ),
+            ("GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))", 2),
+            ("POINT Z (1 2 3)", 1),
+            ("POINT M (1 2 3)", 1),
+            ("LINESTRING ZM (0 0 5 1, 1 1 6 1)", 1),
+            ("GEOMETRYCOLLECTION Z (POINT Z (1 2 3))", 1),
+        ] {
+            assert_eq!(
+                parse(text).map(|shapes| shapes.len()),
+                Some(pieces),
+                "{text}"
+            );
+        }
+        let Some(shapes) = parse("POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))") else {
+            panic!("polygon did not parse");
+        };
+        let [Shape::Polygon(rings)] = shapes.as_slice() else {
+            panic!("{shapes:?}");
+        };
+        assert_eq!(rings[1][1], Vec2::new(2.0, 1.0));
+        assert_eq!(parse("POINT Z (1 2 3)"), Some(vec![point(1.0, 2.0)]));
+    }
+
+    #[test]
+    fn empty_geometries_draw_as_nothing() {
+        for text in [
+            "POINT EMPTY",
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY",
+            "POINT Z EMPTY",
+        ] {
+            assert_eq!(parse(text), Some(Vec::new()), "{text}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_a_drawable_geometry_is_refused() {
+        for text in [
+            "",
+            "NULL",
+            "hello",
+            "POINT (1)",
+            "POINT (1 2",
+            "LINESTRING (0 0, 1",
+            "CIRCULARSTRING (0 0, 1 1, 2 0)",
+            "POINT (NaN 1)",
+            "POINT (inf 1)",
+            "POINT (1e999 2)",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn nesting_without_end_does_not_overflow_the_stack() {
+        let deep = "GEOMETRYCOLLECTION (".repeat(100_000);
+        assert_eq!(parse(&deep), None);
     }
 
     #[test]
