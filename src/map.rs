@@ -147,11 +147,10 @@ pub enum Crs {
 /// `z` makes the world `256 * 2^z` pixels across.
 const TILE_SIZE: f64 = 256.0;
 const MIN_ZOOM: f64 = -1.0;
-const MAX_ZOOM: f64 = 19.0;
-/// Where a lone point is shown: a neighbourhood, not the whole planet.
-const POINT_ZOOM: f64 = 14.0;
-/// The OSM tile server serves no deeper than this.
-const MAX_TILE_ZOOM: i32 = 19;
+/// The OSM tile server serves no deeper than this, so a view goes no deeper.
+const MAX_ZOOM: u8 = 19;
+/// Where a lone point is shown, zoom 14: a neighbourhood, not the whole planet.
+const POINT_SCALE: f64 = TILE_SIZE * (1u32 << 14) as f64;
 
 /// Latitudes past this do not exist on Web Mercator's square.
 const MAX_LATITUDE: f64 = 85.051_128_779_806_59;
@@ -175,6 +174,10 @@ impl Crs {
 
     /// A coordinate in world units: Web Mercator's unit square, north up, for
     /// degrees; the plane with y flipped to screen order otherwise.
+    // ponytail: longitudes are projected as stored, so a shape across the
+    // antimeridian (179 to -179) is fitted and drawn the long way round the
+    // world. Unwrapping each shape's longitudes against its first before
+    // projecting is the upgrade.
     pub fn project(self, at: Vec2) -> Vec2 {
         match self {
             Self::LonLat => {
@@ -199,7 +202,10 @@ impl Crs {
     /// that is lost to rounding.
     fn scale_range(self, around: Vec2) -> (f64, f64) {
         match self {
-            Self::LonLat => (TILE_SIZE * MIN_ZOOM.exp2(), TILE_SIZE * MAX_ZOOM.exp2()),
+            Self::LonLat => (
+                TILE_SIZE * MIN_ZOOM.exp2(),
+                TILE_SIZE * f64::from(MAX_ZOOM).exp2(),
+            ),
             Self::Planar => {
                 let magnitude = around.x.abs().max(around.y.abs()).max(1.0);
                 (1e-9 / magnitude, 1e12 / magnitude)
@@ -234,30 +240,16 @@ impl Viewport {
             (size.y - 2.0 * margin).max(1.0),
         );
         let extent = Vec2::new(bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y);
-        let wanted = f64::min(
-            if extent.x > 0.0 {
-                room.x / extent.x
-            } else {
-                f64::INFINITY
-            },
-            if extent.y > 0.0 {
-                room.y / extent.y
-            } else {
-                f64::INFINITY
-            },
-        );
-        let scale = if wanted.is_finite() {
-            wanted
-        } else {
-            match crs {
-                Crs::LonLat => TILE_SIZE * POINT_ZOOM.exp2(),
-                Crs::Planar => 1.0,
-            }
+        let fill = |room: f64, extent: f64| match extent > 0.0 {
+            true => room / extent,
+            false => f64::INFINITY,
         };
+        let wanted = fill(room.x, extent.x).min(fill(room.y, extent.y));
         let scale = match crs {
             // Zooming in past a street is no better a picture of one shape.
-            Crs::LonLat => scale.min(TILE_SIZE * POINT_ZOOM.exp2()),
-            Crs::Planar => scale,
+            Crs::LonLat => wanted.min(POINT_SCALE),
+            Crs::Planar if wanted.is_finite() => wanted,
+            Crs::Planar => 1.0,
         };
         Self {
             centre: bounds.centre(),
@@ -294,7 +286,6 @@ impl Viewport {
         )
     }
 
-    /// Drag the map by `delta` pixels.
     pub fn pan(&mut self, delta: Vec2) {
         self.centre.x -= delta.x / self.scale;
         self.centre.y -= delta.y / self.scale;
@@ -333,7 +324,7 @@ pub fn visible_tiles(viewport: Viewport, size: Vec2) -> Vec<PlacedTile> {
     let z = (viewport.scale / TILE_SIZE)
         .log2()
         .round()
-        .clamp(0.0, f64::from(MAX_TILE_ZOOM)) as u8;
+        .clamp(0.0, f64::from(MAX_ZOOM)) as u8;
     let across = f64::from(1u32 << z);
     let tile_px = viewport.scale / across;
 
@@ -574,7 +565,7 @@ mod tests {
     #[test]
     fn a_lone_point_gets_a_neighbourhood_not_an_infinite_zoom() {
         let view = Viewport::fit(Crs::LonLat, &[point(2.35, 48.85)], PANE, 20.0);
-        assert!(close(view.scale, TILE_SIZE * POINT_ZOOM.exp2()));
+        assert!(close(view.scale, POINT_SCALE));
         let at = view.to_screen(Crs::LonLat.project(Vec2::new(2.35, 48.85)), PANE);
         assert!(close(at.x, PANE.x / 2.0) && close(at.y, PANE.y / 2.0));
 
@@ -603,7 +594,7 @@ mod tests {
             scale: 512.0,
         };
         view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e9);
-        assert!(close(view.scale, TILE_SIZE * MAX_ZOOM.exp2()));
+        assert!(close(view.scale, TILE_SIZE * f64::from(MAX_ZOOM).exp2()));
         view.zoom_at(Crs::LonLat, Vec2::new(200.0, 150.0), PANE, 1e-12);
         assert!(close(view.scale, TILE_SIZE * MIN_ZOOM.exp2()));
     }

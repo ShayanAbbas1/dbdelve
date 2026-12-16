@@ -8,8 +8,8 @@
 //! binds no keys, so putting one on a panel leaves the keyboard where it was.
 
 use gpui::{
-    BorderStyle, Bounds, Context, Corners, CursorStyle, DispatchPhase, Edges, Entity, EntityId,
-    FillOptions, FillRule, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
+    App, BorderStyle, Bounds, Context, Corners, CursorStyle, DispatchPhase, Edges, Entity,
+    EntityId, FillOptions, FillRule, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path, PathBuilder,
     PathStyle, PinchEvent, Pixels, Render, ScrollWheelEvent, Styled, Subscription, Window, canvas,
     div, point, prelude::FluentBuilder, px, quad, size,
@@ -47,14 +47,15 @@ pub struct MapView {
     /// the next frame fits.
     viewport: Option<Viewport>,
     bounds: Bounds<Pixels>,
+    /// The street map's tiles under the pane as `place` last laid them out,
+    /// which paint draws.
+    placed: Vec<PlacedTile>,
     dragging: Option<gpui::Point<Pixels>>,
     tiles: Entity<Tiles>,
     _tiles_changed: Subscription,
 }
 
 impl MapView {
-    /// Takes a list of shapes, not one: what a result's rows add up to is the
-    /// same view.
     pub fn new(shapes: Vec<Shape>, crs: Crs, cx: &mut Context<Self>) -> Self {
         let tiles = map::tiles::shared(cx);
         cx.on_release(|map, cx| {
@@ -68,6 +69,7 @@ impl MapView {
             crs,
             viewport: None,
             bounds: Bounds::default(),
+            placed: Vec::new(),
             dragging: None,
             _tiles_changed: cx.observe(&tiles, |_, _, cx| cx.notify()),
             tiles,
@@ -75,17 +77,16 @@ impl MapView {
     }
 
     fn pane(&self) -> Vec2 {
-        Vec2::new(
-            f64::from(f32::from(self.bounds.size.width)),
-            f64::from(f32::from(self.bounds.size.height)),
-        )
+        vec2(point(self.bounds.size.width, self.bounds.size.height))
     }
 
     fn local(&self, position: gpui::Point<Pixels>) -> Vec2 {
-        Vec2::new(
-            f64::from(f32::from(position.x - self.bounds.origin.x)),
-            f64::from(f32::from(position.y - self.bounds.origin.y)),
-        )
+        vec2(position - self.bounds.origin)
+    }
+
+    /// What the street map is, or `None` where it cannot be under the shapes.
+    fn street_map(&self, cx: &App) -> Option<MapTiles> {
+        self.crs.has_tiles().then(|| self.tiles.read(cx).consent())
     }
 
     /// Takes the canvas's bounds as laid out, fits on the first frame, and
@@ -94,6 +95,7 @@ impl MapView {
     /// still laid out, and asks for nothing.
     fn place(&mut self, bounds: Bounds<Pixels>, clipped: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.bounds = bounds;
+        self.placed.clear();
         let pane = self.pane();
         if pane.x < 1.0 || pane.y < 1.0 {
             return;
@@ -102,14 +104,13 @@ impl MapView {
             .viewport
             .get_or_insert_with(|| Viewport::fit(self.crs, &self.shapes, pane, MARGIN));
         if self.crs.has_tiles() {
-            let wanted = match bounds.intersects(&clipped) {
-                true => map::visible_tiles(view, pane)
-                    .into_iter()
-                    .map(|placed| placed.tile)
-                    .collect(),
-                false => Vec::new(),
-            };
-            let id = self.id;
+            if bounds.intersects(&clipped) {
+                self.placed = map::visible_tiles(view, pane);
+            }
+            let (id, wanted) = (
+                self.id,
+                self.placed.iter().map(|placed| placed.tile).collect(),
+            );
             self.tiles
                 .update(cx, |tiles, cx| tiles.request(id, wanted, cx));
         }
@@ -129,10 +130,7 @@ impl MapView {
         let (Some(from), Some(view)) = (self.dragging, self.viewport.as_mut()) else {
             return;
         };
-        view.pan(Vec2::new(
-            f64::from(f32::from(to.x - from.x)),
-            f64::from(f32::from(to.y - from.y)),
-        ));
+        view.pan(vec2(to - from));
         self.dragging = Some(to);
         cx.notify();
     }
@@ -175,14 +173,16 @@ impl MapView {
         window.paint_layer(bounds, |window| {
             paint_grid(self.crs, view, bounds, t, window)
         });
-        if self.crs.has_tiles() && self.tiles.read(cx).consent() == MapTiles::Allowed {
-            let placed: Vec<_> = map::visible_tiles(view, pane)
-                .into_iter()
+        let placed: Vec<_> = {
+            let tiles = self.tiles.read(cx);
+            self.placed
+                .iter()
                 .filter_map(|placed| {
-                    let image = self.tiles.update(cx, |tiles, _| tiles.image(placed.tile))?;
-                    Some((tile_bounds(placed, bounds), image))
+                    Some((tile_bounds(*placed, bounds), tiles.image(placed.tile)?))
                 })
-                .collect();
+                .collect()
+        };
+        if !placed.is_empty() {
             window.paint_layer(bounds, |window| {
                 for (tile, image) in &placed {
                     _ = window.paint_image(
@@ -344,6 +344,10 @@ fn listen(view: &Entity<MapView>, hitbox: &Hitbox, window: &mut Window) {
     });
 }
 
+fn vec2(at: gpui::Point<Pixels>) -> Vec2 {
+    Vec2::new(f64::from(f32::from(at.x)), f64::from(f32::from(at.y)))
+}
+
 /// Whole pixels, so neighbouring tiles meet without a seam.
 fn tile_bounds(placed: PlacedTile, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     let edge = |along: f64| px(along.round() as f32);
@@ -360,10 +364,7 @@ fn tile_bounds(placed: PlacedTile, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
 
 /// Lines at round numbers, one pixel wide in the border's own tone.
 fn paint_grid(crs: Crs, view: Viewport, bounds: Bounds<Pixels>, t: Theme, window: &mut Window) {
-    let pane = Vec2::new(
-        f64::from(f32::from(bounds.size.width)),
-        f64::from(f32::from(bounds.size.height)),
-    );
+    let pane = vec2(point(bounds.size.width, bounds.size.height));
     let ink: Hsla = t.border.into();
     for line in map::grid_lines(crs, view, pane) {
         let at = px(line.at.floor() as f32);
@@ -439,8 +440,7 @@ fn fill_path(rings: &[Vec<gpui::Point<Pixels>>]) -> Option<Path<Pixels>> {
 impl Render for MapView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
-        let consent = self.tiles.read(cx).consent();
-        let streets = self.crs.has_tiles();
+        let street_map = self.street_map(cx);
         let small = px(layout::chrome(layout::TEXT_XS));
         // The question sits under the map rather than over it, so the shape it
         // is asked about stays in view however narrow the panel is.
@@ -449,7 +449,7 @@ impl Render for MapView {
             .w_full()
             .h(px(MAP_HEIGHT))
             .child(self.canvas(cx))
-            .when(streets && consent == MapTiles::Allowed, |pane| {
+            .when(street_map == Some(MapTiles::Allowed), |pane| {
                 pane.child(
                     div()
                         .absolute()
@@ -475,7 +475,7 @@ impl Render for MapView {
             .border_color(t.border)
             .bg(t.panel_glass())
             .child(pane)
-            .when(streets && consent == MapTiles::Unasked, |map| {
+            .when(street_map == Some(MapTiles::Unasked), |map| {
                 map.child(
                     div()
                         .flex()

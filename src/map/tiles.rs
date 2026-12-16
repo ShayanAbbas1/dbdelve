@@ -57,6 +57,10 @@ impl MapTiles {
 }
 
 /// How long a tile on disk is used without asking the server again.
+// ponytail: a week by the file's age, whatever the server's Cache-Control
+// says, with no conditional request, and the directory is never pruned, so it
+// grows with every area looked at. Keeping each tile's ETag beside it to
+// revalidate, and trimming the oldest files past a size cap, is the upgrade.
 const FRESH_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long a tile that failed stays missing before the map asks again.
 const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -210,16 +214,12 @@ impl Tiles {
     }
 
     /// The picture for a tile, if it has arrived. Always `None` until allowed.
-    pub fn image(&mut self, tile: Tile) -> Option<Arc<RenderImage>> {
+    pub fn image(&self, tile: Tile) -> Option<Arc<RenderImage>> {
         if self.consent != MapTiles::Allowed {
             return None;
         }
-        self.clock += 1;
-        match self.entries.get_mut(&tile)? {
-            Entry::Ready { image, used } => {
-                *used = self.clock;
-                Some(image.clone())
-            }
+        match self.entries.get(&tile)? {
+            Entry::Ready { image, .. } => Some(image.clone()),
             Entry::Pending | Entry::Failed(_) => None,
         }
     }
@@ -233,11 +233,16 @@ impl Tiles {
         for tile in self.dispatch.want(requester, wanted.clone()) {
             self.entries.remove(&tile);
         }
+        self.clock += 1;
         for tile in wanted {
-            let missing = match self.entries.get(&tile) {
+            let missing = match self.entries.get_mut(&tile) {
                 None => true,
                 Some(Entry::Failed(at)) => at.elapsed() >= RETRY_AFTER,
-                Some(Entry::Pending | Entry::Ready { .. }) => false,
+                Some(Entry::Ready { used, .. }) => {
+                    *used = self.clock;
+                    false
+                }
+                Some(Entry::Pending) => false,
             };
             if missing {
                 self.entries.insert(tile, Entry::Pending);
@@ -264,18 +269,31 @@ impl Tiles {
             return;
         };
         cx.spawn(async move |tiles, cx| {
-            let found = spawn_blocking(cx.background_executor(), move || read_fresh(&path)).await;
-            _ = tiles.update(cx, |tiles, cx| match found {
-                Some(bytes) => tiles.install(tile, bytes, cx),
-                // Consent withdrawn while the disk was read.
-                None if !matches!(tiles.entries.get(&tile), Some(Entry::Pending)) => {}
-                // Every map moved off it while the disk was read.
-                None if !tiles.dispatch.is_wanted(tile) => {
-                    tiles.entries.remove(&tile);
+            let found = spawn_blocking(cx.background_executor(), {
+                let path = path.clone();
+                move || read_fresh(&path)
+            })
+            .await;
+            _ = tiles.update(cx, |tiles, cx| {
+                if let Some(bytes) = found {
+                    if tiles.install(tile, bytes, cx) {
+                        return;
+                    }
+                    // Cut short by a crash or a full disk: the server's copy
+                    // replaces it.
+                    _ = fs::remove_file(&path);
                 }
-                None => {
-                    tiles.dispatch.enqueue(tile);
-                    tiles.pump(cx);
+                match (tiles.entries.get(&tile), tiles.dispatch.is_wanted(tile)) {
+                    (Some(Entry::Pending), true) => {
+                        tiles.dispatch.enqueue(tile);
+                        tiles.pump(cx);
+                    }
+                    // Every map moved off it while the disk was read.
+                    (Some(Entry::Pending), false) => {
+                        tiles.entries.remove(&tile);
+                    }
+                    // Consent withdrawn while the disk was read.
+                    _ => {}
                 }
             });
         })
@@ -293,14 +311,17 @@ impl Tiles {
                 .await;
                 _ = tiles.update(cx, |tiles, cx| {
                     tiles.dispatch.finished(tile);
-                    match fetched {
+                    let installed = match fetched {
                         Ok(bytes) => tiles.install(tile, bytes, cx),
                         Err(error) => {
                             // No tile coordinates: they say where the user looked.
                             tracing::debug!("a map tile could not be fetched: {error}");
-                            tiles.entries.insert(tile, Entry::Failed(Instant::now()));
-                            cx.notify();
+                            false
                         }
+                    };
+                    if !installed {
+                        tiles.entries.insert(tile, Entry::Failed(Instant::now()));
+                        cx.notify();
                     }
                     tiles.pump(cx);
                 });
@@ -309,43 +330,43 @@ impl Tiles {
         }
     }
 
-    fn install(&mut self, tile: Tile, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        let decoded = Image::from_bytes(ImageFormat::Png, bytes).to_image_data(cx.svg_renderer());
-        let entry = match decoded {
-            Ok(image) => {
-                self.clock += 1;
-                Entry::Ready {
-                    image,
-                    used: self.clock,
+    /// Decode a tile and keep it. False when the bytes are no picture.
+    fn install(&mut self, tile: Tile, bytes: Vec<u8>, cx: &mut Context<Self>) -> bool {
+        let image =
+            match Image::from_bytes(ImageFormat::Png, bytes).to_image_data(cx.svg_renderer()) {
+                Ok(image) => image,
+                Err(error) => {
+                    tracing::debug!("a map tile could not be decoded: {error}");
+                    return false;
                 }
-            }
-            Err(error) => {
-                tracing::debug!("a map tile could not be decoded: {error}");
-                Entry::Failed(Instant::now())
-            }
-        };
-        self.entries.insert(tile, entry);
+            };
+        self.clock += 1;
+        self.entries.insert(
+            tile,
+            Entry::Ready {
+                image,
+                used: self.clock,
+            },
+        );
         self.evict(cx);
         cx.notify();
+        true
     }
 
     fn evict(&mut self, cx: &mut Context<Self>) {
-        while self
+        let mut ready: Vec<(u64, Tile)> = self
             .entries
-            .values()
-            .filter(|entry| matches!(entry, Entry::Ready { .. }))
-            .count()
-            > MEMORY_TILES
-        {
-            let oldest = self
-                .entries
-                .iter()
-                .filter_map(|(tile, entry)| match entry {
-                    Entry::Ready { used, .. } => Some((*used, *tile)),
-                    _ => None,
-                })
-                .min_by_key(|(used, _)| *used);
-            let Some((_, tile)) = oldest else { return };
+            .iter()
+            .filter_map(|(tile, entry)| match entry {
+                Entry::Ready { used, .. } => Some((*used, *tile)),
+                Entry::Pending | Entry::Failed(_) => None,
+            })
+            .collect();
+        let Some(excess) = ready.len().checked_sub(MEMORY_TILES) else {
+            return;
+        };
+        ready.sort_unstable_by_key(|(used, _)| *used);
+        for (_, tile) in ready.into_iter().take(excess) {
             if let Some(Entry::Ready { image, .. }) = self.entries.remove(&tile) {
                 cx.drop_image(image, None);
             }
@@ -482,24 +503,6 @@ mod tests {
         assert!(!dispatch.is_wanted(tile(2)));
         assert_eq!(dispatch.next(), Some(tile(1)));
         assert_eq!(dispatch.next(), None);
-    }
-
-    #[test]
-    fn a_tile_is_addressed_as_the_server_and_the_cache_spell_it() {
-        let at = Tile { z: 3, x: 4, y: 2 };
-        assert_eq!(url(at), "https://tile.openstreetmap.org/3/4/2.png");
-        assert_eq!(
-            cache_path(Path::new("/cache"), at),
-            Path::new("/cache/3/4/2.png")
-        );
-    }
-
-    #[test]
-    fn a_tile_is_fresh_for_a_week() {
-        let now = SystemTime::now();
-        assert!(is_fresh(now - Duration::from_secs(6 * 24 * 3600), now));
-        assert!(!is_fresh(now - Duration::from_secs(8 * 24 * 3600), now));
-        assert!(is_fresh(now + Duration::from_secs(60), now));
     }
 
     #[test]

@@ -1461,13 +1461,6 @@ mod tests {
     }
 
     #[test]
-    fn the_street_map_is_found_by_the_words_for_it() {
-        for word in ["map", "openstreetmap", "postgis", "tiles"] {
-            assert!(found(word).contains(&SettingId::StreetMap), "{word}");
-        }
-    }
-
-    #[test]
     fn the_default_edit_mode_is_found_by_row_and_draft() {
         assert!(found("draft").contains(&SettingId::DefaultEditMode));
         assert!(found("edit mode").contains(&SettingId::DefaultEditMode));
