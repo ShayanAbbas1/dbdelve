@@ -1226,8 +1226,10 @@ fn open_agent(
     spawn_blocking(executor, move || {
         let mut config = agent_config(&config);
         // A file engine has nothing to authenticate to, so it never reaches
-        // the keychain.
-        if let Some(slot) = config.password_mut()
+        // the keychain. Nor does an AWS IAM login, which a password left from before
+        // it would get refused.
+        if !config.signs_with_aws()
+            && let Some(slot) = config.password_mut()
             && slot.is_empty()
         {
             match store::password(&profile_id) {
