@@ -6807,6 +6807,91 @@ fn result_map_view(
     })
 }
 
+/// A click and the frame after it, with no task run in between, as a user
+/// faster than a parse would make them.
+fn click_and_draw_unsettled(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    cx.update(|window, cx| {
+        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.simulate_next_frame(cx);
+    });
+}
+
+/// Until the layer of the column wanted lands, the map shows neither the
+/// one drawn before nor its count, and a choice taken back before its parse
+/// lands never replaces what is drawn.
+#[gpui::test]
+fn the_result_map_shows_only_the_layer_of_the_column_wanted(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, paris geometry, york geometry);
+             insert into places values
+                 (1, 'POINT (2.30 48.85)', 'POINT (-73.98 40.75)'),
+                 (2, 'POINT (2.40 48.88)', 'POINT (-74.00 40.70)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-loading").is_some());
+        assert!(
+            cx.debug_bounds("map-pane").is_none(),
+            "paris is not shown while york is read"
+        );
+        assert!(cx.debug_bounds("map-count").is_none());
+        settle(cx);
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(cx.debug_bounds("map-count").is_some());
+
+        // Pan york, then pick paris and york again before paris is read.
+        let view = result_map_view(&workspace, cx);
+        let at = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        let to = at + gpui::point(gpui::px(40.), gpui::px(30.));
+        cx.simulate_mouse_down(at, left, none);
+        cx.simulate_mouse_move(to, left, none);
+        cx.simulate_mouse_up(to, left, none);
+        settle(cx);
+        let panned = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        assert_ne!(panned, at, "the drag pans the map");
+        let paris = cx.debug_bounds("map-column-1").unwrap().center();
+
+        click_and_draw_unsettled(cx, paris);
+        // The count is gone while paris is read, which moves the buttons.
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-pane").is_some(), "york is shown again");
+        settle(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.window_position_of(0).unwrap()),
+            panned,
+            "paris never landed over york, so york keeps its place"
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A press begun on one layer and let go on another picks nothing: the row
 /// under it there is another row.
 #[gpui::test]

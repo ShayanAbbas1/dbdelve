@@ -103,6 +103,21 @@ fn drawn_column(grid: &ResultGrid, chosen: Option<&Chosen>) -> Option<usize> {
     )
 }
 
+/// What the map of the result in front should draw now.
+fn wanted(session: &Session, cx: &App) -> Option<Drawn> {
+    let results = session.active_results()?;
+    let grid = results.read(cx).delegate();
+    let chosen = session
+        .result_views()
+        .and_then(|views| views.map.as_ref())
+        .and_then(|map| map.chosen.as_ref());
+    Some(Drawn {
+        grid: results.entity_id(),
+        column: drawn_column(grid, chosen)?,
+        revision: grid.fetched_revision(),
+    })
+}
+
 impl Workspace {
     /// Give the Map view in front the layer of its result, before the frame
     /// so render only reads it, and keep its selection on the grid's row.
@@ -113,23 +128,14 @@ impl Workspace {
         if session.shown_view(cx) != ResultView::Map {
             return;
         }
-        let Some(results) = session.active_results().cloned() else {
+        let (Some(results), Some(source)) =
+            (session.active_results().cloned(), wanted(session, cx))
+        else {
             return;
         };
         let tab = session.active;
-        let chosen = session
-            .result_views()
-            .and_then(|views| views.map.as_ref())
-            .and_then(|map| map.chosen.clone());
+        let col = source.column;
         let grid = results.read(cx).delegate();
-        let Some(col) = drawn_column(grid, chosen.as_ref()) else {
-            return;
-        };
-        let source = Drawn {
-            grid: results.entity_id(),
-            column: col,
-            revision: grid.fetched_revision(),
-        };
         let selected = grid.selected_row();
         let data_type = grid.columns()[col].data_type.clone().unwrap_or_default();
         let result = grid.shared_result();
@@ -143,6 +149,9 @@ impl Workspace {
         if let Some(view) = &map.view
             && map.drawn.is_some_and(|(drawn, _)| drawn == source)
         {
+            // Back on the column drawn before another's parse landed: that
+            // parse is for a column no longer wanted.
+            map.asked = None;
             view.update(cx, |view, cx| view.select(selected, cx));
             return;
         }
@@ -185,6 +194,11 @@ impl Workspace {
         count: Count,
         cx: &mut Context<Self>,
     ) {
+        // A choice made since the parse was asked for, before a sync could
+        // replace it, wants another layer.
+        let still_wanted = self.profile().is_some_and(|profile| {
+            profile.session.active == tab && wanted(&profile.session, cx) == Some(source)
+        });
         let Some(map) = self
             .profile_mut()
             .and_then(|profile| profile.session.result_views_mut(tab))
@@ -198,6 +212,9 @@ impl Workspace {
             return;
         };
         map.asked = None;
+        if !still_wanted {
+            return;
+        }
         map.drawn = Some((source, count));
         match &map.view {
             Some(view) => view.update(cx, |view, cx| view.show(layer, cx)),
@@ -221,16 +238,13 @@ impl Workspace {
         let Some(results) = session.active_results().cloned() else {
             return;
         };
-        // A pick on a layer a newer result has outdated names a row of rows
-        // that are gone.
+        // A pick on a layer a newer result or another column has outdated
+        // names a row of another layer.
         let current = session
             .result_views()
             .and_then(|views| views.map.as_ref())
             .and_then(|map| map.drawn)
-            .is_some_and(|(drawn, _)| {
-                drawn.grid == results.entity_id()
-                    && drawn.revision == results.read(cx).delegate().fetched_revision()
-            });
+            .is_some_and(|(drawn, _)| Some(drawn) == wanted(session, cx));
         if current {
             results.update(cx, |table, cx| table.set_selected_row(row, cx));
         }
@@ -258,14 +272,24 @@ pub(crate) fn render_result_map(
     cx: &mut Context<Workspace>,
 ) -> (Div, Div) {
     let map = session.result_views().and_then(|views| views.map.as_ref());
+    let source = wanted(session, cx);
+    // Only a layer of what is wanted now is shown or counted; until it lands
+    // the view is kept, for `show` to hold its place over the same ground.
+    let current = map
+        .and_then(|map| map.drawn)
+        .filter(|(drawn, _)| Some(*drawn) == source)
+        .and_then(|(_, count)| Some((map?.view.as_ref()?, count)));
     let grid = results.read(cx).delegate();
-    let drawn = drawn_column(grid, map.and_then(|map| map.chosen.as_ref()));
     let spatial: Vec<(usize, String)> = grid
         .spatial_columns()
         .map(|col| (col, grid.columns()[col].name.clone()))
         .collect();
-    let pane = render_pane(grid, map, t);
-    (render_chrome(spatial, drawn, map, t, cx), pane)
+    let pane = render_pane(grid, source, current, t);
+    let count = current.map(|(_, count)| count);
+    (
+        render_chrome(spatial, source.map(|source| source.column), count, t, cx),
+        pane,
+    )
 }
 
 /// Which spatial column the map draws, where there is more than one, and
@@ -273,7 +297,7 @@ pub(crate) fn render_result_map(
 fn render_chrome(
     spatial: Vec<(usize, String)>,
     drawn: Option<usize>,
-    map: Option<&ResultMap>,
+    count: Option<Count>,
     t: Theme,
     cx: &mut Context<Workspace>,
 ) -> Div {
@@ -292,15 +316,12 @@ fn render_chrome(
                     }))
             }))
     });
-    let count = map
-        .and_then(|map| map.drawn)
-        .filter(|(source, _)| Some(source.column) == drawn)
-        .map(|(_, count)| {
-            div()
-                .text_color(t.text_faint)
-                .debug_selector(|| "map-count".into())
-                .child(count.label())
-        });
+    let count = count.map(|count| {
+        div()
+            .text_color(t.text_faint)
+            .debug_selector(|| "map-count".into())
+            .child(count.label())
+    });
     div()
         .flex()
         .items_center()
@@ -309,15 +330,17 @@ fn render_chrome(
         .children(count)
 }
 
-/// The map itself, or why there is nothing on it. Blank while the first
+/// The map itself, or why there is nothing on it. Blank while the wanted
 /// layer is read, which takes a moment only on a very large result.
-fn render_pane(grid: &ResultGrid, map: Option<&ResultMap>, t: Theme) -> Div {
+fn render_pane(
+    grid: &ResultGrid,
+    source: Option<Drawn>,
+    current: Option<(&Entity<MapView>, Count)>,
+    t: Theme,
+) -> Div {
     let pane = div().size_full().min_h_0().min_w_0().flex().flex_col();
-    let Some(map) = map else {
-        return pane;
-    };
-    match (&map.view, map.drawn) {
-        (Some(_), Some((source, count))) if count.drawn == 0 => pane
+    match (source, current) {
+        (Some(source), Some((_, count))) if count.drawn == 0 => pane
             .items_center()
             .justify_center()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
@@ -328,10 +351,11 @@ fn render_pane(grid: &ResultGrid, map: Option<&ResultMap>, t: Theme) -> Div {
                     .get(source.column)
                     .map_or("", |column| column.name.as_str())
             )),
-        (Some(view), _) => pane
+        (_, Some((view, _))) => pane
             .debug_selector(|| "map-pane".into())
             .child(view.clone()),
-        (None, _) => pane,
+        (Some(_), None) => pane.debug_selector(|| "map-loading".into()),
+        (None, None) => pane,
     }
 }
 
