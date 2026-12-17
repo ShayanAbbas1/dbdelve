@@ -4142,6 +4142,10 @@ fn render_tab_strip(
     let session = &front.session;
     let runnable = session.editor(session.active).is_some();
     let complex = mode == ViewMode::Complex;
+    // The sidebar's selected row (`list_active` is `selection`), over the
+    // chrome the strip sits on, so the tab in front is marked the way the
+    // table it shows is.
+    let selected = t.selection.flatten(t.surface);
 
     let chip = |active: bool, tint: Option<ConnectionColor>| {
         div()
@@ -4156,7 +4160,7 @@ fn render_tab_strip(
                     // The band's own flattening, as its legibility test reads
                     // it: `t.text` over this stays above the floor in every
                     // theme (`a_tinted_tab_chip_reads_in_every_theme`).
-                    let ground = tint.map_or(t.panel, |color| color.band(t).flatten(t.panel));
+                    let ground = tint.map_or(selected, |color| color.band(t).flatten(t.panel));
                     tab.bg(ground).text_color(t.text)
                 } else {
                     tab.text_color(t.text_muted)

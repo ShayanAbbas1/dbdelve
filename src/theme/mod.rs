@@ -2602,6 +2602,10 @@ mod tests {
                 let ground = color.band(t).flatten(t.panel);
                 check(t, "a tinted chip's label", t.text, ground, AA_TEXT);
             }
+            // An untinted chip in front takes the sidebar's selected row,
+            // over the chrome the strip sits on.
+            let selected = t.selection.flatten(t.surface);
+            check(t, "the front chip's label", t.text, selected, AA_TEXT);
             // A chip behind the front one sits on the chrome, its name and
             // its connection's in the muted ink.
             check(
