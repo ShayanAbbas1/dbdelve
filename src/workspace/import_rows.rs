@@ -183,7 +183,7 @@ impl Workspace {
         let found = self.profiles.iter().find(|found| found.id == profile)?;
         let dialog = found.session.import_rows.as_ref()?;
         matches!(dialog.phase, ImportPhase::Running { .. })
-            .then(|| format!("`{}.{}`", dialog.schema, dialog.table))
+            .then(|| format!("`{}`", dialog.target_name()))
     }
 
     /// Ask for a file to import into `schema.table`. A dismissed picker does
@@ -867,7 +867,7 @@ impl Workspace {
             return None;
         };
         let stopped = stopped_note(
-            &format!("`{}.{}`", dialog.schema, dialog.table),
+            &format!("`{}`", dialog.target_name()),
             plan.begin.is_some(),
             run.inserted(),
             plan.chunks.iter().map(|chunk| chunk.len()).sum(),

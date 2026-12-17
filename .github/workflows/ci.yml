@@ -93,6 +93,7 @@ jobs:
       dbdelve_MONGO_URL: mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
       dbdelve_REDIS_URL: redis://dbdelve:dbdelve@127.0.0.1:56379/0
       dbdelve_CLICKHOUSE_URL: clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable
+      dbdelve_SPANNER_ENDPOINT: grpc://127.0.0.1:59015
       dbdelve_SQLITE_PATH: ${{ github.workspace }}/dev/dbdelve_dev.db
       # For the live_ssh_ tests, and the live_proxy_ tests' `ssh -D`;
       # dev/ssh/setup.sh writes it.

@@ -116,6 +116,17 @@ pub(crate) struct TableScope {
     pub(crate) elsewhere: Option<String>,
 }
 
+impl TableScope {
+    /// How the dialog names this schema in prose: Spanner's default schema is
+    /// `""`, which reads as "the default schema" rather than a trailing space.
+    fn label(&self) -> &str {
+        match self.schema.is_empty() {
+            true => "the default schema",
+            false => &self.schema,
+        }
+    }
+}
+
 /// The table mode's state: what it edits, and the kind of each name it lists.
 struct TablesOf {
     scope: TableScope,
@@ -433,7 +444,7 @@ impl FilterPicker {
             (Which::Databases, _) => "database".to_string(),
             (Which::Schemas, Some(database)) => format!("schema in {database}"),
             (Which::Schemas, None) => "schema".to_string(),
-            (Which::Tables, _) => format!("table in {}", self.tables.as_ref()?.scope.schema),
+            (Which::Tables, _) => format!("table in {}", self.tables.as_ref()?.scope.label()),
         };
         unmatched_line(&noun, &section.patterns, names)
     }
@@ -468,7 +479,7 @@ impl FilterPicker {
                     None => "No schemas.".into(),
                 },
                 Which::Tables => match &self.tables {
-                    Some(tables) => format!("No tables in {}.", tables.scope.schema),
+                    Some(tables) => format!("No tables in {}.", tables.scope.label()),
                     None => "No tables.".into(),
                 },
             },
@@ -501,7 +512,7 @@ impl FilterPicker {
         let scope = &self.tables.as_ref()?.scope;
         Some(format!(
             "Tables of {}, with its views and other relations.",
-            scope.schema
+            scope.label()
         ))
     }
 
@@ -607,7 +618,7 @@ impl FilterPicker {
             Which::Tables => self
                 .tables
                 .as_ref()
-                .map(|tables| format!(" in {}", tables.scope.schema))
+                .map(|tables| format!(" in {}", tables.scope.label()))
                 .unwrap_or_default(),
             Which::Schemas => self
                 .own_database
