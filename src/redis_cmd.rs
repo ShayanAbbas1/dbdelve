@@ -526,14 +526,23 @@ fn options(command: &Command) -> &[Vec<u8>] {
         // The ID is `*` or `<ms>`, `<ms>-<seq>` or `<ms>-*`; the options are
         // what comes before the first word shaped like one. A `MAXLEN` or
         // `MINID` threshold can be shaped like one too, but it follows the
-        // word that makes the command a trim, which is kept.
+        // word that makes the command a trim, which is kept. `IDMP`'s two
+        // ids and `IDMPAUTO`'s one can be digits, so they are stepped over.
         "XADD" => {
             let options = from(2);
-            let id = options
-                .iter()
-                .position(|word| entry_id(word))
-                .unwrap_or(options.len());
-            &options[..id]
+            let mut at = 0;
+            while let Some(word) = options.get(at) {
+                at += if word.eq_ignore_ascii_case(b"IDMP") {
+                    3
+                } else if word.eq_ignore_ascii_case(b"IDMPAUTO") {
+                    2
+                } else if entry_id(word) {
+                    break;
+                } else {
+                    1
+                };
+            }
+            &options[..at.min(options.len())]
         }
         _ => from(1),
     }
@@ -1609,6 +1618,10 @@ mod tests {
             "XADD s KEEPREF MINID 1-0 1-1 f v",
             // No ID found: the whole line is options, which fails safe.
             "XADD s MAXLEN",
+            // Redis 8.6's idempotence ids are digits too, and come before the trim.
+            "XADD s IDMP 123 456 MAXLEN 0 * f v",
+            "XADD s idmpauto 5 MAXLEN 0 * f v",
+            "XADD s IDMP p 7 MINID 1 1-1 f v",
         ] {
             assert!(removes(text), "{text}");
         }

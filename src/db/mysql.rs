@@ -244,19 +244,6 @@ fn uses_show_metadata(engine: Engine, version: (u16, u16, u16)) -> bool {
     engine == Engine::MySql && version < (8, 0, 0)
 }
 
-/// Exact-match `LIKE` literal for `SHOW TABLE STATUS … LIKE …`: escapes LIKE
-/// wildcards (`\`, `%`, `_`) before quoting as a MySQL string literal.
-fn like_literal(name: &str) -> String {
-    let mut escaped = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    Engine::MySql.quote_literal(&escaped)
-}
-
 fn show_tables_sql(schema: &str) -> String {
     format!(
         "SHOW FULL TABLES FROM {}",
@@ -281,7 +268,12 @@ fn show_index_sql(schema: &str, relation: &str) -> String {
 fn show_table_status_sql(schema: &str, relation: Option<&str>) -> String {
     let db = Engine::MySql.quote_identifier(schema);
     match relation {
-        Some(table) => format!("SHOW TABLE STATUS FROM {db} LIKE {}", like_literal(table)),
+        // `=` on a hex literal: a `LIKE` needs `\` escapes for `_` and `%`, and
+        // the server's NO_BACKSLASH_ESCAPES decides how a literal's `\` reads.
+        Some(table) => format!(
+            "SHOW TABLE STATUS FROM {db} WHERE Name = _utf8 X'{}'",
+            hex::encode_upper(table)
+        ),
         None => format!("SHOW TABLE STATUS FROM {db}"),
     }
 }
@@ -5363,7 +5355,10 @@ ORDER BY 1, 2
             assert_eq!(indexes, "SHOW INDEX FROM `shop`.`orders`");
 
             let status = table_engine_query(engine, version, "shop", "orders");
-            assert_eq!(status, "SHOW TABLE STATUS FROM `shop` LIKE 'orders'");
+            assert_eq!(
+                status,
+                "SHOW TABLE STATUS FROM `shop` WHERE Name = _utf8 X'6F7264657273'"
+            );
         }
 
         for (engine, version) in info_schema_cases {
@@ -5393,7 +5388,8 @@ ORDER BY 1, 2
             );
         }
 
-        // Backticks inside identifiers are doubled, and LIKE wildcards escaped.
+        // Backticks inside identifiers are doubled, and the table is named by
+        // its bytes: a backslash reads differently under NO_BACKSLASH_ESCAPES.
         assert_eq!(show_tables_sql("my`db"), "SHOW FULL TABLES FROM `my``db`");
         assert_eq!(
             show_columns_sql("my`db", "a`b"),
@@ -5405,7 +5401,7 @@ ORDER BY 1, 2
         );
         assert_eq!(
             show_table_status_sql("my`db", Some("a_b%c\\d'e")),
-            "SHOW TABLE STATUS FROM `my``db` LIKE 'a\\\\_b\\\\%c\\\\\\\\d''e'"
+            "SHOW TABLE STATUS FROM `my``db` WHERE Name = _utf8 X'615F6225635C642765'"
         );
     }
 
