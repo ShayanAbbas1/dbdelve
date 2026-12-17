@@ -73,6 +73,7 @@ impl Workspace {
         for grid in grids {
             grid.update(cx, |table, _| table.delegate_mut().set_mode(mode));
         }
+        self.agent.mode_choices.insert(id);
         self.remember_profiles(cx);
         cx.notify();
 

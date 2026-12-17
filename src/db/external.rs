@@ -39,8 +39,8 @@ use super::odbc_string::{self, Refusal};
 use super::plugin::Plugin;
 use super::tunnel::Tunnel;
 use super::{
-    CancelToken, Cancelling, Catalog, ColumnDefinition, DbError, Engine, Fetch, ForeignKey, Index,
-    IndexKind, NamedDefinition, QueryResult, Reference, Relation, RelationKind, Schema,
+    CancelToken, Cancelling, Catalog, ColumnDefinition, DbError, Engine, Fetch, ForeignKey,
+    IncomingKey, Index, IndexKind, NamedDefinition, QueryResult, Relation, RelationKind, Schema,
     SchemaGraph, SshTunnel, Stopped, Structure, assemble_schema_graph, named,
 };
 use crate::sql;
@@ -650,7 +650,7 @@ impl Connection {
 
     /// Empty when the plugin did not offer `references`: nothing is sent it
     /// never listed.
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         if !self.opened.optional.iter().any(|name| name == REFERENCES) {
             return Ok(Vec::new());
         }
@@ -661,11 +661,11 @@ impl Connection {
         match self.call(request)? {
             Response::References { references } => Ok(references
                 .into_iter()
-                .map(|wire| Reference {
+                .map(|wire| IncomingKey {
                     schema: wire.schema,
                     table: wire.table,
-                    column: wire.column,
-                    referenced_column: wire.referenced_column,
+                    columns: vec![wire.column],
+                    referenced_columns: vec![wire.referenced_column],
                 })
                 .collect()),
             _ => Err(self
@@ -802,7 +802,14 @@ impl Connection {
                     if fails_ended && kind == ErrorKind::Server && !lost {
                         self.host.in_transaction.store(false, Ordering::Relaxed);
                     }
-                    return Err(self.plugin_error(kind, message, position, lost));
+                    let error = self.plugin_error(kind, message, position, lost);
+                    // The driver's connection failed (SQLSTATE class `08`)
+                    // under a statement, rather than the server answering:
+                    // the statement may have run.
+                    return Err(match lost && kind != ErrorKind::Cancelled {
+                        true => super::lost_reply(&error.message),
+                        false => error,
+                    });
                 }
                 Routed::Control(_) => {
                     return Err(self.host.violated(
@@ -2005,11 +2012,13 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            error.message.starts_with("The Echo plugin stopped ("),
+            error.message.contains("The Echo plugin stopped ("),
             "{}",
             error.message
         );
         assert!(error.message.ends_with("committed is unknown."));
+        // Gone mid-statement: the reply was lost, not refused.
+        assert!(error.lost_reply(), "{}", error.message);
         assert!(connection.is_lost());
         let again = connection.catalog().unwrap_err();
         assert!(again.message.contains("The connection was reset"));
@@ -2023,7 +2032,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.message.starts_with("The Echo plugin stopped ("),
+            error.message.contains("The Echo plugin stopped ("),
             "{}",
             error.message
         );
@@ -2244,12 +2253,15 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.message, "echo failed, as asked");
+        assert!(!error.lost_reply());
         assert!(!connection.is_lost());
 
-        connection
+        let lost = connection
             .query("lost", &CancelToken::default(), Fetch::default())
             .err()
             .unwrap();
+        // A class-08 failure is the connection's, so the outcome is unknown.
+        assert!(lost.lost_reply(), "{}", lost.message);
         assert!(connection.is_lost());
         for refused in [
             connection
@@ -2417,7 +2429,7 @@ mod tests {
         let (error, took) = cancelled(&connection, "hang", Duration::from_millis(200));
         assert!(took < CANCEL_DEADLINE + Duration::from_secs(1), "{took:?}");
         assert!(
-            error.message.starts_with(
+            error.message.contains(
                 "The Echo plugin did not answer a cancel within 5 s and was stopped. The \
                  connection was reset"
             ),
@@ -2425,6 +2437,7 @@ mod tests {
             error.message
         );
         assert!(error.message.ends_with("committed is unknown."));
+        assert!(error.lost_reply(), "{}", error.message);
         assert!(connection.is_lost());
         assert!(gone_within(pid, Duration::from_secs(1)));
     }
