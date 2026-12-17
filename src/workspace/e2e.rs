@@ -15152,7 +15152,7 @@ fn an_unanswered_approval_expires_after_the_fixed_wait(cx: &mut TestAppContext) 
             answers.try_recv().ok(),
             Some(Reply {
                 status: Status::Expired,
-                text: "Nobody answered the approval in DBDelve within 5 minutes; the statement was not run."
+                text: "Nobody answered the approval in DBDelve within 5 minutes; the statement was not run. Ask the user before sending it again."
                     .to_string(),
             })
         );
@@ -15848,6 +15848,55 @@ fn the_kill_switch_answers_its_chord_on_every_surface(cx: &mut TestAppContext) {
         assert!(!listening(&workspace, cx));
         assert!(std::fs::symlink_metadata(&path).is_err());
         assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+/// Escape answers the agent's dialog drawn over the connection form, and
+/// leaves what was typed into the form standing.
+#[cfg(unix)]
+#[gpui::test]
+fn escape_over_the_connection_form_answers_the_agents_dialog_first(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_command(&workspace, cx, Command::NewConnection);
+        let form_open = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.form.is_some())
+        };
+        assert!(form_open(cx));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(form_open(cx), "the confirmation closes, not the form");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .settings
+                .agent_policy
+                .get(PolicyRow::ExecuteSqlWrites)),
+            PolicyLevel::Ask
+        );
+
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        cx.simulate_keystrokes("escape");
+        drive_until(cx, |_| held.is_finished());
+        let answer = held.join().expect("the client thread finished");
+        assert!(answer.contains(r#""status":"rejected""#), "{answer}");
+        assert!(form_open(cx), "the approval is denied, not the form closed");
         quit(workspace, cx);
     });
 }
@@ -16933,7 +16982,7 @@ fn front_approval_id(
 fn denied() -> crate::agent::Reply {
     crate::agent::Reply {
         status: crate::agent::Status::Rejected,
-        text: "The statement was denied in DBDelve and was not run.".to_string(),
+        text: "The statement was denied in DBDelve and was not run. Don't send it again; ask the user what they want instead.".to_string(),
     }
 }
 
@@ -18876,7 +18925,7 @@ fn an_answer_nobody_was_waiting_for_is_logged_as_having_no_requester(cx: &mut Te
 }
 
 #[test]
-fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
+fn a_log_line_reads_age_tool_connection_outcome_and_whether_anyone_was_waiting() {
     use super::{agent::LogEntry, agent_log_label};
     use crate::agent::{CallId, Status, tools::Tool};
 
@@ -18898,7 +18947,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000 + 125_000),
-        "2m ago \u{b7} execute_sql \u{b7} asked for \"Nope\" \u{b7} refused_by_gate"
+        "2m ago \u{b7} Run SQL \u{b7} asked for \"Nope\" \u{b7} blocked by DBDelve's safety rules"
     );
     let entry = LogEntry {
         resolved: Some("Orders".to_string()),
@@ -18909,7 +18958,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} execute_sql \u{b7} Orders \u{b7} executed \u{b7} no requester"
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran \u{b7} the agent had left"
     );
     let entry = LogEntry {
         resolved: None,
@@ -18919,7 +18968,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} list_connections \u{b7} executed"
+        "moments ago \u{b7} List connections \u{b7} ran"
     );
     let entry = LogEntry {
         resolved: Some("Orders".to_string()),
@@ -18929,7 +18978,26 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} execute_sql \u{b7} Orders \u{b7} executed \u{b7} approved"
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} you approved \u{b7} ran"
+    );
+    let entry = LogEntry {
+        decision: None,
+        shown: Some(12),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran, 12 rows"
+    );
+    let entry = LogEntry {
+        status: Status::Failed,
+        shown: None,
+        error: Some("relation \"order_item\" does not exist\nhint: …".to_string()),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} failed: relation \"order_item\" does not exist"
     );
 }
 
@@ -19444,8 +19512,8 @@ fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut Test
             text.starts_with("status: executed\ntruncated: none (3 rows)\ncolumns: "),
             "{text}"
         );
-        assert!(text.contains("[\"1\","), "{text}");
-        assert!(text.contains("null]"), "{text}");
+        assert!(text.contains("\n[1,\"a@x\"]\n"), "{text}");
+        assert!(text.contains("\n[2,null]\n"), "{text}");
 
         assert_eq!(
             untouched(cx),
@@ -19536,7 +19604,11 @@ fn an_agent_walks_a_catalog_through_the_shim(cx: &mut TestAppContext) {
         );
         assert!(!failed, "{tables}");
         assert!(
-            tables.starts_with("status: executed\ntruncated: none\ntables: "),
+            tables.starts_with(
+                "status: executed\ntruncated: none\n\
+                 note: rows is null where the server keeps no estimate, which does not mean empty.\n\
+                 tables: "
+            ),
             "{tables}"
         );
         assert!(
@@ -19632,12 +19704,9 @@ fn an_agent_describes_a_table_through_the_shim(cx: &mut TestAppContext) {
             &lines[at + 1..]
         };
         let columns = after("columns");
-        assert_eq!(columns[0], "[\"id\",\"INTEGER\",\"false\",null]", "{text}");
-        assert_eq!(
-            columns[1], "[\"email\",\"TEXT\",\"false\",\"'x'\"]",
-            "{text}"
-        );
-        assert_eq!(columns[2], "[\"team\",\"INTEGER\",\"true\",null]", "{text}");
+        assert_eq!(columns[0], "[\"id\",\"INTEGER\",false,null]", "{text}");
+        assert_eq!(columns[1], "[\"email\",\"TEXT\",false,\"'x'\"]", "{text}");
+        assert_eq!(columns[2], "[\"team\",\"INTEGER\",true,null]", "{text}");
         assert_eq!(after("primary_key")[0], "[\"id\"]", "{text}");
         assert_eq!(
             after("foreign_keys")[0],
@@ -19763,6 +19832,37 @@ fn a_catalog_call_for_a_hidden_or_unknown_connection_is_refused_and_opens_nothin
 }
 
 #[gpui::test]
+fn a_misnamed_table_is_answered_with_the_tables_named_like_it(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE order_items (id INTEGER PRIMARY KEY);\
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
+            "",
+        );
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT * FROM order_item");
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Failed, "{}", reply.text);
+        assert!(
+            reply.text.ends_with(
+                "\nhint: no table is named order_item; tables with similar names: \
+                 main.order_items."
+            ),
+            "{}",
+            reply.text
+        );
+        // An error about no table reads no catalog and says nothing more.
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT 1 +");
+        let reply = answer_of(cx, &answers);
+        assert!(!reply.text.contains("hint:"), "{}", reply.text);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
     use crate::agent::Status;
 
@@ -19788,12 +19888,13 @@ fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
         let long = read("SELECT id FROM t ORDER BY id");
         assert_eq!(long.status, Status::Executed, "{}", long.text);
         assert!(
-            long.text
-                .starts_with("truncated: 100 of at least 100 rows shown (row cap)\ncolumns: "),
+            long.text.starts_with(
+                "truncated: 100 of at least 100 rows shown (row cap)\nnote: More rows"
+            ),
             "{}",
             long.text
         );
-        let row_lines = |text: &str| text.lines().filter(|line| line.starts_with("[\"")).count();
+        let row_lines = |text: &str| text.lines().filter(|line| line.starts_with('[')).count();
         assert_eq!(row_lines(&long.text), 100, "{}", long.text);
 
         let limited = read("SELECT id FROM t ORDER BY id LIMIT 3");
@@ -20296,11 +20397,11 @@ fn an_agent_read_on_a_duckdb_file_sees_the_latest_commit(cx: &mut TestAppContext
             answer.text
         };
         let first = count(cx);
-        assert!(first.contains("[\"1\"]"), "{first}");
+        assert!(first.contains("\n[1]\n"), "{first}");
         user.execute_batch("INSERT INTO t VALUES (2)")
             .expect("the user commits a row");
         let second = count(cx);
-        assert!(second.contains("[\"2\"]"), "{second}");
+        assert!(second.contains("\n[2]\n"), "{second}");
         drop(user);
         quit(workspace, cx);
     });
@@ -20373,7 +20474,7 @@ fn an_approved_read_of_a_file_runs_read_only_and_answers_rows(cx: &mut TestAppCo
             "{}",
             answer.text
         );
-        assert!(answer.text.contains("[\"3\"]"), "{}", answer.text);
+        assert!(answer.text.ends_with("\n[3]\n"), "{}", answer.text);
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.agent.writes.is_empty(), "a write was started");
             let entry = workspace.agent.log.front().expect("the call is logged");
@@ -20503,6 +20604,48 @@ fn a_read_shown_at_read_write_and_lowered_to_read_only_is_not_run(cx: &mut TestA
                 .any(|line| line["id"] == id.0 && line["phase"] == "started"),
             "a call that did not run was recorded as started"
         );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_waiting_its_turn_is_not_run_once_its_policy_row_denies_it(cx: &mut TestAppContext) {
+    use crate::agent::{
+        Reply, Status,
+        policy::{PolicyLevel, PolicyRow, sql_class_denied_text},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        // A read that holds the lane, so the next one waits behind it.
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (_, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (id, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert_eq!(lane.waiting.len(), 1, "the second read waits its turn");
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx);
+        });
+        workspace.update(cx, |workspace, _| workspace.agent.opener = None);
+        cx.executor()
+            .advance_clock(super::agent_read::CALL_DEADLINE + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(answer_of(cx, &first_answers).status, Status::Failed);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::RefusedByPolicy,
+                text: sql_class_denied_text(PolicyRow::ExecuteSqlReads),
+            }
+        );
+        assert_eq!(logged(&workspace, cx, id), [Status::RefusedByPolicy]);
         quit(workspace, cx);
     });
 }
@@ -21227,7 +21370,7 @@ fn live_a_read_reopens_the_session_a_server_dropped_while_the_lane_was_idle(
         let (_, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
         let second = answer_of(cx, &answers);
         assert_eq!(second.status, Status::Executed, "{}", second.text);
-        assert!(second.text.contains("[\"2\"]"), "{}", second.text);
+        assert!(second.text.contains("[2]"), "{}", second.text);
         assert_eq!(LIVE_OPENS.load(Ordering::SeqCst), 2, "one reopen");
         quit(workspace, cx);
     });
@@ -22381,6 +22524,103 @@ fn a_call_that_finds_access_turned_off_elsewhere_is_answered_so(cx: &mut TestApp
         );
         assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
         assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_save_that_finds_access_turned_off_elsewhere_stops_serving(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()));
+
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("ai_features");
+        });
+        // Something unrelated is saved here first: its read of the file is
+        // the one that finds access turned off.
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |_| held.is_finished());
+        assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_queued_tab_open_is_refused_once_access_is_found_turned_off(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Reply, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .map_or(0, |profile| profile.session.queries.len())
+            })
+        };
+        let before = tabs(cx);
+
+        // Queued for the window, and drained when the update ends; another
+        // window turns access off in between.
+        let (reply, answers) = std::sync::mpsc::sync_channel(1);
+        let call = crate::agent::Inbound::Call {
+            id: crate::agent::CallId(u64::MAX),
+            tool: Tool::OpenQueryTab,
+            connection: Some("Orders".to_string()),
+            args: CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+            reply,
+            gone: Default::default(),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(call, cx);
+            assert_eq!(
+                workspace.agent.pending_ui_actions.len(),
+                1,
+                "the open is queued"
+            );
+            save_as_another_window(|saved| {
+                saved["settings"]
+                    .as_table_mut()
+                    .expect("settings are saved")
+                    .remove("ai_features");
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Rejected,
+                text: "Agent access was turned off in DBDelve.".to_string(),
+            }
+        );
+        assert_eq!(tabs(cx), before, "no tab was opened");
+        quit(workspace, cx);
     });
 }
 
@@ -33193,6 +33433,76 @@ fn leaving_an_edited_row_sends_its_update(cx: &mut TestAppContext) {
             Some("owl")
         );
         assert_eq!(ring_of(&grid, cx).map(|(row, _)| row), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_agents_tab_open_does_not_send_a_row_left_edited(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{
+            CallArgs, Reply, Status,
+            policy::{PolicyLevel, PolicyRow},
+            tools::Tool,
+        },
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update(cx, |workspace, cx| {
+            if let Some(profile) = workspace.profile_mut() {
+                profile.agent_visible = true;
+            }
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        save_visibility_as_another_window("e2e", true);
+
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("E2E"),
+            CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren"),
+            "the row was not sent"
+        );
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Failed,
+                text: super::agent_workspace::ROW_EDITED.to_string(),
+            }
+        );
+        assert_eq!(pending_of(&grid, cx), 1, "the edit stays");
+
+        // Opening a tab on another connection would close the form.
+        run_command(&workspace, cx, Command::NewConnection);
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("E2E"),
+            CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers).text,
+            super::agent_workspace::FORM_OPEN
+        );
+        assert!(workspace.read_with(cx, |workspace, _| workspace.form.is_some()));
         quit(workspace, cx);
     });
 }
@@ -45147,6 +45457,101 @@ fn home_draws_an_agents_approval_and_the_visibility_dialog(cx: &mut TestAppConte
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_held_update_says_how_many_rows_it_matches(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // In WAL mode, where a reader holds up no writer.
+        let schema = format!("PRAGMA journal_mode=wal; {ORDERS_SCHEMA}");
+        let (workspace, cx) = agent_sqlite(cx, &schema, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let matched = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                match &workspace.agent.calls[0].approval {
+                    super::agent::Approval::Sql(approval) => approval.matched,
+                    super::agent::Approval::Tool(_) => None,
+                }
+            })
+        };
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        drive_until(cx, |cx| {
+            matched(&workspace, cx) != Some(super::agent::Matched::Counting)
+        });
+        assert_eq!(
+            matched(&workspace, cx),
+            Some(super::agent::Matched::Rows(2))
+        );
+        let facts = cx
+            .debug_bounds("agent-approval-facts")
+            .expect("the approval shows its facts");
+        assert!(facts.size.height > gpui::px(0.));
+        // Nothing was changed by counting.
+        assert_eq!(email_of(2), None);
+    });
+}
+
+#[gpui::test]
+fn a_held_statement_shows_the_agents_reason_and_where_it_runs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, _answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some(UPDATE_ONE.to_string()),
+                reason: Some("Fix the email the user reported.".to_string()),
+                client: Some("claude-code\u{7}".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pending_calls(&workspace, cx), [id], "the call is held");
+        settle(cx);
+        let reason = cx
+            .debug_bounds("agent-approval-reason")
+            .expect("the dialog shows the agent's reason");
+        assert!(reason.size.height > gpui::px(0.));
+        assert!(cx.debug_bounds("agent-approval-client").is_some());
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(
+                approval.reason.as_deref(),
+                Some("Fix the email the user reported.")
+            );
+            assert_eq!(approval.client.as_deref(), Some("claude-code"));
+        });
+    });
+}
+
+#[gpui::test]
+fn a_held_update_is_not_counted_where_the_count_would_hold_up_the_write(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // A rollback-journal file: a reader holds off the writer's commit.
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(approval.matched, None);
+        });
+    });
+}
+
 /// How long the stand-in write runner holds an approved write before it opens
 /// anything: the test moves the clock to let it start and land.
 #[cfg(unix)]
@@ -45688,6 +46093,42 @@ fn ai_features_settings_tab_renders_and_switches_act(cx: &mut TestAppContext) {
         assert!(!workspace.read_with(cx, |w, _| w.settings.ai_features));
         assert!(!listening(&workspace, cx));
         assert!(!agent_mark_drawn(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_ai_settings_tab_sets_what_agents_may_do(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        workspace.update(cx, |workspace, cx| workspace.set_ai_features(true, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_ai_settings(window, cx);
+        });
+        settle(cx);
+        for row in PolicyRow::ALL {
+            for level in row.choices() {
+                let selector: &'static str =
+                    format!("settings-policy-{}-{}", row.slug(), level.slug()).leak();
+                assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+            }
+        }
+        let deny = cx
+            .debug_bounds("settings-policy-open_tabs-deny")
+            .expect("the Open tabs row offers Deny");
+        cx.simulate_click(deny.center(), gpui::Modifiers::default());
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.settings.agent_policy.get(PolicyRow::OpenTabs),
+                PolicyLevel::Deny
+            );
+        });
         quit(workspace, cx);
     });
 }

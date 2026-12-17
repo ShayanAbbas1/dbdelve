@@ -244,17 +244,70 @@ fn uses_show_metadata(engine: Engine, version: (u16, u16, u16)) -> bool {
     engine == Engine::MySql && version < (8, 0, 0)
 }
 
-/// Exact-match `LIKE` literal for `SHOW TABLE STATUS … LIKE …`: escapes LIKE
-/// wildcards (`\`, `%`, `_`) before quoting as a MySQL string literal.
-fn like_literal(name: &str) -> String {
-    let mut escaped = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            escaped.push('\\');
+/// A statement timeout's timer. A `KILL QUERY` names the session, not the
+/// statement, so one sent after its statement ended would stop the next one
+/// on that session. Dropped first, the timer sends nothing; dropped while
+/// its kill is on the way, it waits for the kill to settle, and the session
+/// is not let go before then.
+struct Deadline {
+    _disarm: std::sync::mpsc::Sender<()>,
+    phase: std::sync::Arc<(std::sync::Mutex<Phase>, std::sync::Condvar)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Armed,
+    Firing,
+    Over,
+}
+
+impl Deadline {
+    fn arm(limit: std::time::Duration, fire: impl FnOnce() + Send + 'static) -> Self {
+        let (disarm, armed) = std::sync::mpsc::channel::<()>();
+        let phase = std::sync::Arc::new((
+            std::sync::Mutex::new(Phase::Armed),
+            std::sync::Condvar::new(),
+        ));
+        let timer = phase.clone();
+        std::thread::spawn(move || {
+            if armed.recv_timeout(limit) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            let (lock, settled) = &*timer;
+            {
+                let Ok(mut phase) = lock.lock() else { return };
+                if *phase != Phase::Armed {
+                    return;
+                }
+                *phase = Phase::Firing;
+            }
+            fire();
+            if let Ok(mut phase) = lock.lock() {
+                *phase = Phase::Over;
+            }
+            settled.notify_all();
+        });
+        Self {
+            _disarm: disarm,
+            phase,
         }
-        escaped.push(ch);
     }
-    Engine::MySql.quote_literal(&escaped)
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        let (lock, settled) = &*self.phase;
+        let Ok(mut phase) = lock.lock() else { return };
+        if *phase == Phase::Armed {
+            *phase = Phase::Over;
+        }
+        while *phase == Phase::Firing {
+            match settled.wait(phase) {
+                Ok(next) => phase = next,
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 fn show_tables_sql(schema: &str) -> String {
@@ -281,7 +334,12 @@ fn show_index_sql(schema: &str, relation: &str) -> String {
 fn show_table_status_sql(schema: &str, relation: Option<&str>) -> String {
     let db = Engine::MySql.quote_identifier(schema);
     match relation {
-        Some(table) => format!("SHOW TABLE STATUS FROM {db} LIKE {}", like_literal(table)),
+        // `=` on a hex literal: a `LIKE` needs `\` escapes for `_` and `%`, and
+        // the server's NO_BACKSLASH_ESCAPES decides how a literal's `\` reads.
+        Some(table) => format!(
+            "SHOW TABLE STATUS FROM {db} WHERE Name = _utf8 X'{}'",
+            hex::encode_upper(table)
+        ),
         None => format!("SHOW TABLE STATUS FROM {db}"),
     }
 }
@@ -1699,18 +1757,15 @@ impl Connection {
     }
 
     /// Arms the client-side statement timeout, when the server lacks the
-    /// timeout variable, until the returned sender is dropped. Fires
+    /// timeout variable, until the returned [`Deadline`] is dropped. Fires
     /// [`Self::cancel`] (`KILL QUERY`) on expiry, matching SQLite's timer.
-    fn deadline(&self) -> Option<std::sync::mpsc::Sender<()>> {
+    /// Dropped while the statement still holds the session.
+    fn deadline(&self) -> Option<Deadline> {
         let limit = self.client_timeout?;
         let connection = self.clone();
-        let (sender, receiver) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            if receiver.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                let _ = connection.cancel();
-            }
-        });
-        Some(sender)
+        Some(Deadline::arm(limit, move || {
+            let _ = connection.cancel();
+        }))
     }
 
     /// Run one statement verbatim, keeping what `fetch` asks for of its rows;
@@ -5365,7 +5420,10 @@ ORDER BY 1, 2
             assert_eq!(indexes, "SHOW INDEX FROM `shop`.`orders`");
 
             let status = table_engine_query(engine, version, "shop", "orders");
-            assert_eq!(status, "SHOW TABLE STATUS FROM `shop` LIKE 'orders'");
+            assert_eq!(
+                status,
+                "SHOW TABLE STATUS FROM `shop` WHERE Name = _utf8 X'6F7264657273'"
+            );
         }
 
         for (engine, version) in info_schema_cases {
@@ -5395,7 +5453,8 @@ ORDER BY 1, 2
             );
         }
 
-        // Backticks inside identifiers are doubled, and LIKE wildcards escaped.
+        // Backticks inside identifiers are doubled, and the table is named by
+        // its bytes: a backslash reads differently under NO_BACKSLASH_ESCAPES.
         assert_eq!(show_tables_sql("my`db"), "SHOW FULL TABLES FROM `my``db`");
         assert_eq!(
             show_columns_sql("my`db", "a`b"),
@@ -5407,7 +5466,43 @@ ORDER BY 1, 2
         );
         assert_eq!(
             show_table_status_sql("my`db", Some("a_b%c\\d'e")),
-            "SHOW TABLE STATUS FROM `my``db` LIKE 'a\\\\_b\\\\%c\\\\\\\\d''e'"
+            "SHOW TABLE STATUS FROM `my``db` WHERE Name = _utf8 X'615F6225635C642765'"
+        );
+    }
+
+    #[test]
+    fn a_timeout_kill_never_outlives_its_statement() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        // Over before the limit: nothing is sent.
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        drop(Deadline::arm(Duration::from_millis(20), move || {
+            flag.store(true, Ordering::SeqCst)
+        }));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "a kill went after the statement ended"
+        );
+
+        // Over while the kill is on its way: the drop, and so the session's
+        // release, waits until it has landed.
+        let landed = Arc::new(AtomicBool::new(false));
+        let flag = landed.clone();
+        let deadline = Deadline::arm(Duration::from_millis(1), move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        drop(deadline);
+        assert!(
+            landed.load(Ordering::SeqCst),
+            "the session was let go mid-kill"
         );
     }
 

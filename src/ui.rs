@@ -329,13 +329,20 @@ fn visible_lines(
         &markers,
         marker,
     );
+    // The runs are in order and disjoint, so each line starts from the first
+    // run not yet behind it: a run that spans a newline stays for the next.
     let mut start = 0;
+    let mut first = 0;
     seen.display
         .split('\n')
         .map(|line| {
             let end = start + line.len();
-            let own = runs
+            while runs.get(first).is_some_and(|(range, _)| range.end <= start) {
+                first += 1;
+            }
+            let own = runs[first..]
                 .iter()
+                .take_while(|(range, _)| range.start < end)
                 .filter_map(|(range, style)| {
                     let clipped = range.start.max(start)..range.end.min(end);
                     (!clipped.is_empty())
@@ -1987,6 +1994,24 @@ mod tests {
         assert_eq!(seen.remap(&[(0..7, style)])[0].0, 0..14);
         assert_eq!(seen.remap(&[(7..11, style)])[0].0, 14..16);
         assert_eq!(seen.remap(&[(9..11, style)])[0].0, 14..16);
+    }
+
+    #[test]
+    fn a_run_across_lines_colours_each_line_it_reaches() {
+        let theme = HighlightTheme::default_dark();
+        let text = "SELECT 'a\r\nb\nc' FROM t\r\nWHERE 1";
+        let lines = visible_lines(text, Syntax::Sql, &theme, HighlightStyle::default());
+        let coloured = |line: usize, part: &str| {
+            let (shown, runs) = &lines[line];
+            runs.iter()
+                .any(|(range, _)| shown[range.clone()].contains(part))
+        };
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(coloured(0, "'a"), "{lines:?}");
+        assert!(coloured(1, "b"), "{lines:?}");
+        assert!(coloured(2, "c'"), "{lines:?}");
+        assert!(coloured(2, "FROM"), "{lines:?}");
+        assert!(coloured(3, "WHERE"), "{lines:?}");
     }
 
     #[test]

@@ -1977,23 +1977,42 @@ impl Workspace {
 }
 
 /// One line of the agent call log, newest at the top of the menu: how long ago,
-/// the tool, the connection, and how the call ended. A name the agent gave that
-/// resolved nothing is quoted as asked for, so its words never read as a
+/// the tool, the connection, how the call ended in plain words, and what it
+/// came to: the rows sent, or the start of the error. A name the agent gave
+/// that resolved nothing is quoted as asked for, so its words never read as a
 /// connection of DBDelve's.
 fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
     let age = ui::relative_age(now.saturating_sub(entry.at) / 1000);
-    let mut line = format!("{age} ago \u{b7} {}", entry.tool.name());
+    let mut line = format!("{age} ago \u{b7} {}", entry.tool.title());
     match (&entry.resolved, &entry.asked) {
         (Some(name), _) => line.push_str(&format!(" \u{b7} {name}")),
         (None, Some(asked)) => line.push_str(&format!(" \u{b7} asked for \"{asked}\"")),
         (None, None) => {}
     }
-    line.push_str(&format!(" \u{b7} {}", entry.status.as_str()));
-    if entry.requester_gone {
-        line.push_str(" \u{b7} no requester");
-    }
     if entry.decision == Some(agent::Decision::Approved) {
-        line.push_str(" \u{b7} approved");
+        line.push_str(" \u{b7} you approved");
+    }
+    line.push_str(&format!(" \u{b7} {}", entry.status.label()));
+    match (entry.status, entry.shown, &entry.error) {
+        (crate::agent::Status::Executed, Some(1), _) => line.push_str(", 1 row"),
+        (crate::agent::Status::Executed, Some(shown), _) => {
+            line.push_str(&format!(", {shown} rows"))
+        }
+        (crate::agent::Status::Failed, _, Some(error)) => {
+            const SHOWN: usize = 60;
+            let first = error.lines().next().unwrap_or_default();
+            let cut: String = first.chars().take(SHOWN).collect();
+            let more = if first.chars().count() > SHOWN {
+                "…"
+            } else {
+                ""
+            };
+            line.push_str(&format!(": {cut}{more}"));
+        }
+        _ => {}
+    }
+    if entry.requester_gone {
+        line.push_str(" \u{b7} the agent had left");
     }
     line
 }

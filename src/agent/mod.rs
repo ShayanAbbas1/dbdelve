@@ -92,6 +92,21 @@ impl Status {
             Status::Failed => "failed",
         }
     }
+
+    /// How a person reads the outcome, in the window's activity log.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Status::Executed => "ran",
+            Status::Rejected => "denied",
+            Status::RefusedByGate => "blocked by DBDelve's safety rules",
+            Status::RefusedByPolicy => "blocked by your AI settings",
+            Status::Cancelled => "cancelled by the agent",
+            Status::Expired => "nobody answered",
+            Status::AppNotRunning => "not running",
+            Status::NoAnswer => "outcome not known",
+            Status::Failed => "failed",
+        }
+    }
 }
 
 /// The one answer frame a call gets: a status and one sentence.
@@ -152,6 +167,15 @@ pub(crate) struct CallArgs {
     /// Which view `open_table` opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) view: Option<tools::TableView>,
+    /// The agent's own sentence on why it sends an `execute_sql` statement,
+    /// shown beside a held one and never checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    /// The name the agent's program gave in the MCP handshake, such as
+    /// `claude-code`. Set by the shim, never an argument an agent passes:
+    /// [`tools::Tool::check`] refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client: Option<String>,
 }
 
 /// What a connection thread tells the window.

@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    agent::{CallFacts, Decision, NO_LONGER_AVAILABLE, elapsed_ms},
+    agent::{CallFacts, Decision, NO_LONGER_AVAILABLE, TURNED_OFF, elapsed_ms},
     *,
 };
 use crate::{
@@ -193,6 +193,15 @@ struct TabSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<usize>,
 }
+
+/// Said for a tab an agent asked to open while the user had a row edited in
+/// Row mode, which leaving the tab would send.
+pub(crate) const ROW_EDITED: &str = "The user is editing a row in DBDelve that opening another \
+     tab would save, so nothing was opened. Ask the user to save or discard the edit first.";
+
+/// Said for a tab an agent asked to open while the connection form was open.
+pub(crate) const FORM_OPEN: &str = "The user has the connection form open in DBDelve, so \
+     nothing was opened. Ask the user to finish with it first.";
 
 impl Workspace {
     /// Execute a workspace-control tool call that has already passed policy
@@ -375,11 +384,14 @@ impl Workspace {
                 drop(reply);
                 continue;
             }
-            self.adopt_saved_visibility_for_read(cx);
+            // Popped before the read that may find access turned off in
+            // another window, so the shutdown's sweep cannot answer it.
+            let turned_off =
+                self.adopt_saved_visibility_for_read(cx) || self.agent.access_choice == Some(false);
             let still_ok = self
                 .sole_profile(&profile_id)
                 .is_some_and(|p| p.agent_visible && p.config == expected_config);
-            if !still_ok {
+            if turned_off || !still_ok {
                 self.agent_answered(
                     id,
                     tool,
@@ -388,7 +400,12 @@ impl Workspace {
                     &reply,
                     Reply {
                         status: Status::Rejected,
-                        text: NO_LONGER_AVAILABLE.to_string(),
+                        text: if turned_off {
+                            TURNED_OFF
+                        } else {
+                            NO_LONGER_AVAILABLE
+                        }
+                        .to_string(),
                     },
                     CallFacts {
                         sql: args.sql,
@@ -400,7 +417,25 @@ impl Workspace {
                 );
                 continue;
             }
+            // Leaving the front tab sends a Row view's edited row, and moving
+            // to another connection closes the form: both are the user's to do.
+            let busy = if self.form.is_some() {
+                Some(FORM_OPEN)
+            } else {
+                self.profile()
+                    .map(|profile| profile.session.active)
+                    .filter(|front| {
+                        self.profile().is_some_and(|profile| {
+                            profile.session.edit_mode(*front) == EditMode::Row
+                        }) && self.has_unapplied_edits(*front, cx)
+                    })
+                    .map(|_| ROW_EDITED)
+            };
             let answer = match tool {
+                _ if let Some(busy) = busy => Reply {
+                    status: Status::Failed,
+                    text: busy.to_string(),
+                },
                 Tool::OpenQueryTab => self.agent_open_query_tab(&profile_id, &args, window, cx),
                 Tool::OpenTable if args.view == Some(TableView::Diagram) => {
                     self.agent_open_diagram(&profile_id, &args, window, cx)

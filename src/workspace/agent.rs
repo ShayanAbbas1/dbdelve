@@ -600,6 +600,65 @@ pub(crate) struct SqlApproval {
     /// the window hears of it. Read at Approve, so a click that lands in that
     /// gap starts nothing.
     pub(crate) gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// How many rows an `UPDATE` matches, counted while it waits. `None` for a
+    /// statement that is not counted.
+    pub(crate) matched: Option<Matched>,
+    /// The agent's own sentence on why it sent the statement, as it sent it.
+    pub(crate) reason: Option<String>,
+    /// The agent's program, as it named itself: cut to 40 characters with
+    /// control characters removed, since the name is the client's to choose.
+    pub(crate) client: Option<String>,
+    /// The count's work, stopped on the server when the call ends.
+    _counting: Option<Counting>,
+}
+
+/// A running count of the rows a held `UPDATE` matches. Dropped with its call,
+/// however that ends, and the drop stops the statement on the server too, so a
+/// deny, an expiry or an approval never leaves a scan running beside the write.
+struct Counting {
+    _task: gpui::Task<()>,
+    cancel: crate::db::CancelToken,
+    /// The count's connection once it is open.
+    connection: std::sync::Arc<std::sync::Mutex<Option<crate::db::Connection>>>,
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        self.cancel.ask();
+        let open = self.connection.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(connection) = open {
+            let cancel = self.cancel.clone();
+            // ponytail: a thread per stopped count, not the cancel pool, since
+            // a drop has no executor at hand; counts are one per held UPDATE.
+            std::thread::spawn(move || {
+                if let Err(error) = connection.cancel(&cancel) {
+                    tracing::debug!(%error, "stopping a row count failed");
+                }
+            });
+        }
+    }
+}
+
+/// How many rows a held `UPDATE` would change, as far as is known yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Matched {
+    Counting,
+    Rows(u64),
+    /// The count failed or ran out of time.
+    Unknown,
+}
+
+impl Matched {
+    /// The dialog's line for it.
+    pub(crate) fn fact(self) -> String {
+        match self {
+            Self::Counting => "Counting the rows it matches…".to_string(),
+            Self::Rows(0) => "Matches no rows now: check its WHERE.".to_string(),
+            Self::Rows(1) => "Matches 1 row now.".to_string(),
+            Self::Rows(rows) => format!("Matches {rows} rows now."),
+            Self::Unknown => "The rows it matches could not be counted.".to_string(),
+        }
+    }
 }
 
 /// A non-`execute_sql` tool call held because its policy row is `Ask`.
@@ -683,7 +742,7 @@ fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
 }
 
 /// What a pending call is told when the kill switch ends it.
-const TURNED_OFF: &str = "Agent access was turned off in DBDelve.";
+pub(super) const TURNED_OFF: &str = "Agent access was turned off in DBDelve.";
 
 /// Said when the kill switch could not save `agent_access = false`: calls are
 /// refused, but the socket stays bound, and so does the lock, until it can.
@@ -701,14 +760,16 @@ pub(super) const NO_LONGER_AVAILABLE: &str = "The connection is no longer availa
 /// What an unanswered approval is told. The wait it names is [`EXPIRY`] itself.
 fn expired_text() -> String {
     format!(
-        "Nobody answered the approval in DBDelve within {} minutes; the statement was not run.",
+        "Nobody answered the approval in DBDelve within {} minutes; the statement was not run. \
+         Ask the user before sending it again.",
         EXPIRY.as_secs() / 60
     )
 }
 
 /// What a denied call is told: the person read the statement and said no, and
 /// nothing ran.
-const DENIED: &str = "The statement was denied in DBDelve and was not run.";
+const DENIED: &str = "The statement was denied in DBDelve and was not run. Don't send it \
+     again; ask the user what they want instead.";
 
 /// A running bridge. Neither field is read: holding them is the point.
 pub(crate) struct Bridge {
@@ -816,7 +877,6 @@ const COMMIT_WAIT_IF_JOURNALED: &str = "This file is in WAL mode now. If it is s
                                         locked\".";
 
 /// What the approval says of where the statement runs.
-pub(crate) const OWN_CONNECTION: &str = "Runs on DBDelve's own connection, not yours.";
 /// What the approval says of a concurrent index build.
 pub(crate) const INVALID_INDEX: &str =
     "A concurrent index build that stops can leave an invalid index of that name on the server.";
@@ -839,19 +899,15 @@ pub(crate) const NOT_HELD_TO_READS: &str = "Nothing on the server holds it to re
 /// to reads is the engine's.
 pub(crate) fn approval_facts(
     engine: Engine,
-    mode: Mode,
     verdict: &AgentVerdict,
     sql: &str,
     locks_the_file: bool,
     reads_held: bool,
 ) -> Vec<String> {
     match verdict {
+        // Only what the statement itself does not show: what it reads from,
+        // what holds it, and what approving it costs.
         AgentVerdict::Run => vec![
-            format!(
-                "This connection's access level is {}; the statement needs {}.",
-                mode.label(),
-                Mode::ReadOnly.label()
-            ),
             "It reads data.".to_string(),
             if reads_held {
                 HELD_TO_READS
@@ -859,24 +915,21 @@ pub(crate) fn approval_facts(
                 NOT_HELD_TO_READS
             }
             .to_string(),
-            OWN_CONNECTION.to_string(),
             size_fact(sql),
         ],
         AgentVerdict::Approve(held, expiry) => {
             let kind = approval_kind(engine, sql, held);
-            let mut facts = vec![
-                format!(
-                    "This connection's access level is {}; the statement needs {}.",
-                    mode.label(),
-                    held.mode.label()
-                ),
+            let mut facts = Vec::new();
+            facts.extend(
                 match kind {
-                    ApprovalKind::Write => "It changes data.",
-                    ApprovalKind::EgressRead => "It reads a file, a URL or another server.",
-                    ApprovalKind::UnlistedCall => "It calls a function DBDelve does not list.",
+                    ApprovalKind::Write => None,
+                    ApprovalKind::EgressRead => Some("It reads a file, a URL or another server."),
+                    ApprovalKind::UnlistedCall => {
+                        Some("It calls a function DBDelve does not list.")
+                    }
                 }
-                .to_string(),
-            ];
+                .map(str::to_string),
+            );
             if kind != ApprovalKind::Write {
                 facts.push(
                     if reads_held {
@@ -894,7 +947,6 @@ pub(crate) fn approval_facts(
             if locks_the_file && kind == ApprovalKind::Write {
                 facts.push(LOCKS_THE_FILE.to_string());
             }
-            facts.push(OWN_CONNECTION.to_string());
             facts.push(size_fact(sql));
             facts
         }
@@ -1069,6 +1121,74 @@ impl Workspace {
     /// The call the dialog in front is about.
     pub(crate) fn front_approval_id(&self) -> Option<CallId> {
         self.front_approval().map(|call| call.id)
+    }
+
+    /// Count the rows the held `UPDATE` `id` matches, with `count`, on a
+    /// connection of its own held read-only as an agent's reads are, and put
+    /// the answer on the call if it is still waiting.
+    fn count_matched(
+        &self,
+        id: CallId,
+        resolved: &Resolved,
+        count: String,
+        cx: &mut Context<Self>,
+    ) -> Counting {
+        let opening = agent_read::open_agent(
+            cx.background_executor(),
+            resolved.config.clone(),
+            resolved.id.clone(),
+        );
+        let cancel = crate::db::CancelToken::default();
+        let connection = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let task = cx.spawn({
+            let (cancel, slot) = (cancel.clone(), connection.clone());
+            async move |workspace, cx| {
+                let matched = match opening.await {
+                    Ok((connection, _)) if !cancel.is_asked() => {
+                        if let Ok(mut held) = slot.lock() {
+                            *held = Some(connection.clone());
+                        }
+                        let counted = spawn_blocking(cx.background_executor(), move || {
+                            // A call that ended between the open and here drops
+                            // the count unsent: Postgres reads no token itself.
+                            let wanted = || !cancel.is_asked();
+                            connection.query(
+                                &count,
+                                &cancel,
+                                crate::db::Fetch {
+                                    limit: Some(1),
+                                    skip_edit_target: true,
+                                    held: Some(&wanted),
+                                    ..crate::db::Fetch::default()
+                                },
+                            )
+                        })
+                        .await;
+                        counted
+                            .ok()
+                            .and_then(|result| result.rows.first()?.get(0)?.parse().ok())
+                            .map_or(Matched::Unknown, Matched::Rows)
+                    }
+                    _ => Matched::Unknown,
+                };
+                _ = workspace.update(cx, |workspace, cx| {
+                    let held = workspace.agent.calls.iter_mut().find(|call| call.id == id);
+                    if let Some(PendingCall {
+                        approval: Approval::Sql(approval),
+                        ..
+                    }) = held
+                    {
+                        approval.matched = Some(matched);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        Counting {
+            _task: task,
+            cancel,
+            connection,
+        }
     }
 
     /// The timer that ends a call nobody answered as `expired`. Dropping it
@@ -1674,10 +1794,23 @@ impl Workspace {
     /// another one. A profile hidden this way has its waiting calls rejected,
     /// as a hide here does.
     /// The save holds [`store::lock_profiles`] from this read to its write.
-    pub(crate) fn adopt_saved_visibility(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Returns whether access was found turned off in another window, which
+    /// stopped this one serving. Every read checks, the save's included: a
+    /// read records the file's stamp, and the next one skips a file it has seen.
+    pub(crate) fn adopt_saved_visibility(&mut self, cx: &mut Context<Self>) -> bool {
         for id in self.read_saved_visibility() {
             self.reject_calls_for(&id, cx);
         }
+        // Turned off in another window: this one stops serving as if its own
+        // switch were used, without writing what the file already says.
+        let turned_off = self.agent.bridge.is_some()
+            && self.agent.access_choice.is_none()
+            && (!self.settings.ai_features || self.saved_agent_access() == Some(false));
+        if turned_off {
+            self.stop_serving(cx);
+        }
+        turned_off
     }
 
     /// The flags half of [`Self::adopt_saved_visibility`]: takes on what the
@@ -1757,16 +1890,7 @@ impl Workspace {
         if stamp.is_some() && stamp == self.agent.visibility_stamp {
             return false;
         }
-        self.adopt_saved_visibility(cx);
-        // Turned off in another window: this one stops serving as if its own
-        // switch were used, without writing what the file already says.
-        let turned_off = self.agent.bridge.is_some()
-            && self.agent.access_choice.is_none()
-            && (!self.settings.ai_features || self.saved_agent_access() == Some(false));
-        if turned_off {
-            self.stop_serving(cx);
-        }
-        turned_off
+        self.adopt_saved_visibility(cx)
     }
 
     /// The mode an agent's call to `profile` is judged under: the lower of the
@@ -2209,6 +2333,14 @@ impl Workspace {
                 };
                 // The schema requires a statement, so only an injected call
                 // has none; it is the empty statement.
+                let reason = args.reason.filter(|reason| !reason.trim().is_empty());
+                let client = args.client.map(|client| {
+                    client
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(40)
+                        .collect::<String>()
+                });
                 let sql = args.sql.unwrap_or_default();
                 let engine = resolved.config.engine();
                 let server_version = self.known_server_version(&resolved.id, &resolved.config);
@@ -2248,6 +2380,20 @@ impl Workspace {
                             ),
                             None => {
                                 let expiry = self.expiry_of(id, cx);
+                                // The count is a read the agent did not send, so it
+                                // runs only where the user lets reads run unasked,
+                                // and never on a file whose readers hold up its
+                                // writers: there it would make the approved write
+                                // wait for it.
+                                let counting = (self
+                                    .settings
+                                    .agent_policy
+                                    .get(PolicyRow::ExecuteSqlReads)
+                                    == PolicyLevel::Auto
+                                    && !resolved.config.agent_read_can_block_commits())
+                                .then(|| crate::sql::matched_rows_sql(engine, server_version, &sql))
+                                .flatten()
+                                .map(|count| self.count_matched(id, &resolved, count, cx));
                                 self.agent.calls.push(PendingCall {
                                     id,
                                     tool: Tool::ExecuteSql,
@@ -2264,6 +2410,10 @@ impl Workspace {
                                         config: resolved.config,
                                         server_version,
                                         gone,
+                                        matched: counting.as_ref().map(|_| Matched::Counting),
+                                        reason: reason.clone(),
+                                        client: client.clone(),
+                                        _counting: counting,
                                     }),
                                     _expiry: expiry,
                                 });
@@ -2941,22 +3091,11 @@ mod tests {
                         continue;
                     };
                     seen += 1;
-                    let facts = approval_facts(engine, mode, &verdict, sql, true, true);
+                    let facts = approval_facts(engine, &verdict, sql, true, true);
                     let at = format!("{engine:?} {mode:?} {sql}");
                     let count = |fact: &str| facts.iter().filter(|each| *each == fact).count();
-                    assert_eq!(count(OWN_CONNECTION), 1, "{at}: {facts:?}");
-                    assert_eq!(
-                        count(&format!(
-                            "This connection's access level is {}; the statement needs {}.",
-                            mode.label(),
-                            held.mode.label()
-                        )),
-                        1,
-                        "{at}: {facts:?}"
-                    );
                     assert_eq!(count(&crate::ui::size_fact(sql)), 1, "{at}: {facts:?}");
                     let kinds = [
-                        (ApprovalKind::Write, "It changes data."),
                         (
                             ApprovalKind::EgressRead,
                             "It reads a file, a URL or another server.",
@@ -2996,7 +3135,7 @@ mod tests {
         let facts = |engine, sql: &str, locks| {
             let verdict = agent_gate(engine, sql, Mode::ReadWrite);
             assert!(matches!(verdict, AgentVerdict::Approve(..)), "{sql}");
-            approval_facts(engine, Mode::ReadWrite, &verdict, sql, locks, true)
+            approval_facts(engine, &verdict, sql, locks, true)
         };
         let count =
             |facts: &[String], fact: &str| facts.iter().filter(|each| *each == fact).count();
@@ -3090,7 +3229,7 @@ mod tests {
                 "{engine:?} {sql}"
             );
             for held in [true, false] {
-                let facts = approval_facts(engine, Mode::ReadWrite, &verdict, sql, false, held);
+                let facts = approval_facts(engine, &verdict, sql, false, held);
                 let says = |fact: &str| facts.iter().any(|each| each == fact);
                 assert_eq!(says(HELD_TO_READS), held, "{engine:?} {held}: {facts:?}");
                 assert_eq!(
@@ -3103,7 +3242,6 @@ mod tests {
         let verdict = agent_gate(Engine::SqlServer, "UPDATE t SET a = 1", Mode::ReadWrite);
         let write = approval_facts(
             Engine::SqlServer,
-            Mode::ReadWrite,
             &verdict,
             "UPDATE t SET a = 1",
             false,

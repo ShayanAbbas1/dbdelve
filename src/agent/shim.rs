@@ -44,16 +44,18 @@ use tokio::{
 #[cfg(unix)]
 use super::{CallArgs, Reply, Status, tools::Tool, wire};
 
-/// What an agent is told when it cannot reach the app. The shim cannot tell an
-/// app that is closed from one with its agent access off, so it says both.
 /// What the client puts in front of the model once, before any tool: how the
 /// tools fit together and what every answer's first line means. What one tool
 /// does is its description's; this is what no single description can say.
 #[cfg(unix)]
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 
+/// What an agent is told when it cannot reach the app. The shim cannot tell an
+/// app that is closed from one with its agent access off, so it says both, and
+/// what the user does about either.
 #[cfg(unix)]
-const NOT_RUNNING: &str = "DBDelve is not running, or its agent access is off.";
+const NOT_RUNNING: &str = "DBDelve is not running, or its agent access is off. Ask the user \
+     to open DBDelve and turn on its MCP server in Settings, AI Features.";
 
 // ponytail: Claude Code gives up on a call that stays silent for 30 seconds,
 // and a person answering an approval takes longer, so a waiting call says it is
@@ -181,16 +183,14 @@ impl Shim {
         &self,
         hello: String,
         context: &RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<(Status, String), ErrorData> {
         let path = match &self.socket {
             Ok(path) => path,
-            Err(text) => return Ok(answer(Status::AppNotRunning, text)),
+            Err(text) => return Ok((Status::AppNotRunning, text.clone())),
         };
         let mut stream = match connect_own(path).await {
             Ok(stream) => stream,
-            Err(error) => {
-                return Ok(answer(Status::AppNotRunning, &failed_connect_text(&error)));
-            }
+            Err(error) => return Ok((Status::AppNotRunning, failed_connect_text(&error))),
         };
         if stream.write_all(hello.as_bytes()).await.is_err() {
             return Ok(closed_without_answering());
@@ -215,7 +215,7 @@ impl Shim {
                 }
                 reply = &mut reply => {
                     return Ok(match reply {
-                        Some(reply) => answer(reply.status, &reply.text),
+                        Some(reply) => (reply.status, reply.text),
                         None => closed_without_answering(),
                     });
                 }
@@ -286,38 +286,68 @@ impl ServerHandler for Shim {
     ) -> Result<CallToolResponse, ErrorData> {
         // Resolved before anything is opened: a call that is not one reaches
         // no socket, presence included.
-        let (tool, connection, args) = resolve(&request)?;
+        let (tool, connection, mut calls) = resolve(&request)?;
+        // Who is asking, as the client named itself at the handshake, for the
+        // window to show beside a held call.
+        let client = context
+            .peer
+            .peer_info()
+            .map(|info| info.client_info.name.clone());
+        for (_, args) in &mut calls {
+            args.client = client.clone();
+        }
         // Encoded before anything is opened, because the app drops a first
         // frame past its limit and the agent would be told the app had closed.
-        let hello = wire::encode(&wire::Hello::Call {
-            v: wire::PROTOCOL_VERSION,
-            tool,
-            connection,
-            args,
-        });
-        if hello.len() as u64 > wire::FRAME_LIMIT {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "The call is {} bytes once encoded; DBDelve reads a call of at most {}.",
-                    hello.len(),
-                    wire::FRAME_LIMIT
-                ),
-                None,
-            ));
+        let mut hellos = Vec::with_capacity(calls.len());
+        for (table, args) in calls {
+            let hello = wire::encode(&wire::Hello::Call {
+                v: wire::PROTOCOL_VERSION,
+                tool,
+                connection: connection.clone(),
+                args,
+            });
+            if hello.len() as u64 > wire::FRAME_LIMIT {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "The call is {} bytes once encoded; DBDelve reads a call of at most {}.",
+                        hello.len(),
+                        wire::FRAME_LIMIT
+                    ),
+                    None,
+                ));
+            }
+            hellos.push((table, hello));
         }
         if let Ok(path) = &self.socket {
             Self::ensure_presence(path, &self.presence).await;
         }
-        Ok(self.carry(hello, &context).await?.into())
+        // One table is one call to the app; several are one each, in order,
+        // so each is gated, audited and answered as if asked alone.
+        if let [(None, hello)] = hellos.as_mut_slice() {
+            let (status, text) = self.carry(std::mem::take(hello), &context).await?;
+            return Ok(answer(status, &text).into());
+        }
+        let mut answers = Vec::with_capacity(hellos.len());
+        for (table, hello) in hellos {
+            answers.push((
+                table.unwrap_or_default(),
+                self.carry(hello, &context).await?,
+            ));
+        }
+        Ok(described_together(&answers).into())
     }
 }
 
-/// The tool a request names, the connection it gives and the other arguments it
-/// carries, or why the request is not one. An unknown tool or an argument the
-/// tool does not take is a protocol error answered here, not a tool result,
-/// and it never reaches the app.
+/// The tool a request names, the connection it gives and the calls it makes:
+/// one, or for a `describe_table` given `tables`, one per table, each named
+/// with its table. An unknown tool or an argument the tool does not take is a
+/// protocol error answered here, not a tool result, and it never reaches the
+/// app.
 #[cfg(unix)]
-fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, CallArgs), ErrorData> {
+#[allow(clippy::type_complexity, reason = "one tuple, read once by call_tool")]
+fn resolve(
+    request: &CallToolRequestParams,
+) -> Result<(Tool, Option<String>, Vec<(Option<String>, CallArgs)>), ErrorData> {
     let tool = Tool::from_name(&request.name).ok_or_else(|| {
         ErrorData::invalid_params(format!("There is no tool named `{}`.", request.name), None)
     })?;
@@ -328,10 +358,57 @@ fn resolve(request: &CallToolRequestParams) -> Result<(Tool, Option<String>, Cal
         Some(serde_json::Value::String(name)) => Some(name),
         _ => None,
     };
+    let tables: Option<Vec<String>> = arguments
+        .remove("tables")
+        .and_then(|tables| serde_json::from_value(tables).ok());
     // Checked above, so every key left is a field and every value its type.
-    let args = serde_json::from_value(serde_json::Value::Object(arguments))
+    let args: CallArgs = serde_json::from_value(serde_json::Value::Object(arguments))
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-    Ok((tool, connection, args))
+    let calls = match tables {
+        Some(tables) => tables
+            .into_iter()
+            .map(|table| {
+                let args = CallArgs {
+                    table: Some(table.clone()),
+                    ..args.clone()
+                };
+                (Some(table), args)
+            })
+            .collect(),
+        None => vec![(None, args)],
+    };
+    Ok((tool, connection, calls))
+}
+
+/// Several tables' answers as one result: each under a `table:` line, with its
+/// own status where it did not run. The result's status is `executed` when
+/// any table was described, and the first table's otherwise, so one name
+/// spelled wrong does not hide the rest.
+#[cfg(unix)]
+fn described_together(answers: &[(String, (Status, String))]) -> CallToolResult {
+    let status = if answers
+        .iter()
+        .any(|(_, (status, _))| *status == Status::Executed)
+    {
+        Status::Executed
+    } else {
+        answers
+            .first()
+            .map_or(Status::Failed, |(_, (status, _))| *status)
+    };
+    let mut text = String::new();
+    for (table, (said, body)) in answers {
+        text.push_str(&format!(
+            "table: {}\n",
+            serde_json::Value::from(table.as_str())
+        ));
+        if *said != Status::Executed {
+            text.push_str(&format!("status: {}\n", said.as_str()));
+        }
+        text.push_str(body.trim_end());
+        text.push('\n');
+    }
+    answer(status, &text)
 }
 
 /// A tool's result: its status first, then one sentence or the app's own text.
@@ -377,8 +454,8 @@ fn served_by(stream: &UnixStream, expected: u32) -> bool {
 /// with it in hand. A write may have run, so the agent is told to look before
 /// it sends one again rather than that the app is not running.
 #[cfg(unix)]
-fn closed_without_answering() -> CallToolResult {
-    answer(Status::NoAnswer, NO_ANSWER)
+fn closed_without_answering() -> (Status, String) {
+    (Status::NoAnswer, NO_ANSWER.to_string())
 }
 
 const NO_ANSWER: &str = "DBDelve closed the connection after the call was sent and before \
@@ -1316,6 +1393,29 @@ mod tests {
     }
 
     #[test]
+    fn several_tables_are_described_by_one_call_each_and_answered_together() {
+        let app = App::answering(executed("truncated: none\ncolumns: []"));
+        block_on(async {
+            let mut client = Client::serve(Shim::new(Ok(app.path.clone())));
+            client.initialize().await;
+            let answered = client
+                .call(
+                    "describe_table",
+                    json!({"connection": "c", "schema": "public", "tables": ["orders", "accounts"]}),
+                )
+                .await;
+            assert_eq!(answered["result"]["isError"], false, "{answered}");
+            assert_eq!(
+                answered["result"]["content"][0]["text"],
+                "status: executed\ntable: \"orders\"\ntruncated: none\ncolumns: []\n\
+                 table: \"accounts\"\ntruncated: none\ncolumns: []\n"
+            );
+            let heard = app.collect(PATIENCE, |heard| called(heard) >= 2).await;
+            assert_eq!(called(&heard), 2, "{heard:?}");
+        });
+    }
+
+    #[test]
     fn a_waiting_call_sends_progress_against_its_token() {
         let app = App::bound_at(
             short_socket_path(),
@@ -1629,6 +1729,8 @@ mod tests {
                     frame.get("connection"),
                     expected.remove("connection").as_ref()
                 );
+                // The shim adds the name the client gave at the handshake.
+                expected.insert("client".into(), json!("test"));
                 assert_eq!(frame["args"], Value::Object(expected), "{frame}");
             }
         });

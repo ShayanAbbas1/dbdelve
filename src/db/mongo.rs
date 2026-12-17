@@ -970,6 +970,14 @@ impl Connection {
     /// way there has nothing to kill yet. The client's pool is untouched, so
     /// the session carries on.
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
+        // A catalog read goes out with no session of its own to end, so
+        // nothing here stops it; it ends at the statement timeout.
+        if cancel.has_untracked() {
+            let _ = cancel.0.lock().map(|mut running| running.asked = true);
+            return Err(plain_error(
+                "A catalog read is not one the server can be asked to stop.".into(),
+            ));
+        }
         let handles = cancel
             .0
             .lock()
@@ -1611,6 +1619,7 @@ impl Connection {
         if cancel.is_some_and(CancelToken::is_asked) {
             return Err(plain_error(super::CANCELLED_UNSENT.into()));
         }
+        let _untracked = cancel.map(CancelToken::untracked);
         if self.database.is_empty() {
             return Ok(Catalog::default());
         }
@@ -1730,6 +1739,7 @@ impl Connection {
         if cancel.is_some_and(CancelToken::is_asked) {
             return Err(plain_error(super::CANCELLED_UNSENT.into()));
         }
+        let _untracked = cancel.map(CancelToken::untracked);
         let database = self.client().database(schema);
         let listed = self.listed(&database, schema, relation)?;
         if cancel.is_some_and(CancelToken::is_asked) {
@@ -1748,6 +1758,9 @@ impl Connection {
             ..Structure::default()
         };
 
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         if listed.get_str("type") != Ok("view") {
             structure.indexes = self
                 .indexes(&database, relation)?

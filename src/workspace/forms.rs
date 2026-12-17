@@ -3697,6 +3697,55 @@ impl Workspace {
         )
     }
 
+    /// One AI Features policy row: its label and a choice of its levels, in the
+    /// titlebar popover and in Settings alike. `id` keeps the two surfaces'
+    /// buttons apart; the debug selectors are the popover's.
+    pub(crate) fn render_policy_row(
+        &self,
+        row: crate::agent::policy::PolicyRow,
+        indented: bool,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = popup_theme(cx);
+        let current = self.settings.agent_policy.get(row);
+        let choices = row.choices();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(layout::SPACE_SM))
+            .when(indented, |el| el.pl(px(layout::SPACE_MD)))
+            .child(
+                div()
+                    .font_family(fonts(cx).chrome.clone())
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(if indented { t.text_muted } else { t.text })
+                    .child(row.label()),
+            )
+            .child(
+                ui::segmented(t).children(choices.iter().copied().map(|level| {
+                    let selected = level == current;
+                    let selector = format!("{id}-{}-{}", row.slug(), level.slug())
+                        .replace("agent-policy-", "policy-");
+                    div().debug_selector(move || selector.clone()).child(
+                        ui::segmented_choice(
+                            (id, row as usize * 3 + level as usize),
+                            level.label(),
+                            selected,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &gpui::ClickEvent, _, cx| {
+                                workspace.set_agent_policy(row, level, cx);
+                            },
+                        )),
+                    )
+                })),
+            )
+    }
+
     /// The titlebar MCP popover: status, waiting calls with Review, per-tool
     /// and per-class policy rows, registration command, Activity log, AI
     /// settings and Disconnect agents.
@@ -3728,41 +3777,7 @@ impl Workspace {
             .unwrap_or_else(|| "claude mcp add dbdelve -- dbdelve mcp".to_string());
 
         let policy_row_el = |row: PolicyRow, indented: bool, cx: &mut Context<Self>| {
-            let current = self.settings.agent_policy.get(row);
-            let choices = row.choices();
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(layout::SPACE_SM))
-                .when(indented, |el| el.pl(px(layout::SPACE_MD)))
-                .child(
-                    div()
-                        .font_family(fonts(cx).chrome.clone())
-                        .text_size(px(layout::chrome(layout::TEXT_XS)))
-                        .text_color(if indented { t.text_muted } else { t.text })
-                        .child(row.label()),
-                )
-                .child(
-                    ui::segmented(t).children(choices.iter().copied().map(|level| {
-                        let selected = level == current;
-                        let selector = format!("policy-{}-{}", row.slug(), level.slug());
-                        div().debug_selector(move || selector.clone()).child(
-                            ui::segmented_choice(
-                                ("agent-policy", row as usize * 3 + level as usize),
-                                level.label(),
-                                selected,
-                                true,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |workspace, _: &gpui::ClickEvent, _, cx| {
-                                    workspace.set_agent_policy(row, level, cx);
-                                },
-                            )),
-                        )
-                    })),
-                )
+            self.render_policy_row(row, indented, "agent-policy", cx)
         };
 
         let schema_rows: Vec<_> = [PolicyRow::Schema]
@@ -4387,7 +4402,6 @@ impl Workspace {
                 let size = size_fact(&approval.sql);
                 let facts = approval_facts(
                     engine,
-                    self.agent_mode(profile),
                     &approval.verdict,
                     &approval.sql,
                     approval.locks_the_file,
@@ -4396,19 +4410,54 @@ impl Workspace {
                 .into_iter()
                 .filter(|fact| *fact != size)
                 .map(|fact| div().child(fact));
+                // A count of none usually means a WHERE that misses, so it is
+                // drawn as a warning rather than one more fact.
+                let matched = approval.matched.map(|matched| {
+                    let line = div().child(matched.fact());
+                    if matched == agent::Matched::Rows(0) {
+                        line.text_color(t.danger)
+                    } else {
+                        line
+                    }
+                });
+                let reason = approval.reason.clone().map(|reason| {
+                    div()
+                        .debug_selector(|| "agent-approval-reason".into())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_color(t.text_muted)
+                                .child("The agent's note, not checked"),
+                        )
+                        .child(div().text_color(t.text).child(reason))
+                });
+                let database = approval.config.database_name();
                 let header = fixed()
                     .flex()
                     .gap(px(layout::SPACE_SM))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .child(div().text_color(t.text).child(profile.name.clone()))
-                    .child(div().text_color(t.text_muted).child(engine.label()));
+                    .child(div().text_color(t.text_muted).child(engine.label()))
+                    .children(
+                        database.map(|database| div().text_color(t.text_muted).child(database)),
+                    )
+                    .children(approval.client.clone().map(|client| {
+                        div()
+                            .debug_selector(|| "agent-approval-client".into())
+                            .text_color(t.text_muted)
+                            .child(format!("from {client}"))
+                    }));
                 let facts_div = fixed()
                     .debug_selector(|| "agent-approval-facts".into())
                     .flex()
                     .flex_col()
+                    .gap(px(layout::SPACE_XS))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .children(facts);
+                    .children(reason)
+                    .children(facts)
+                    .children(matched);
                 let block = div()
                     .id("agent-approval-sql")
                     .debug_selector(|| "agent-approval-sql".into())

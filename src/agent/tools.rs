@@ -58,7 +58,13 @@ enum Kind {
     String,
     Boolean,
     View,
+    /// A list of names, at most [`MOST_NAMES`].
+    Names,
 }
+
+/// The most tables one `describe_table` call takes: each is its own call to
+/// the app, and ten answers stay inside what an agent reads at once.
+pub(crate) const MOST_NAMES: usize = 10;
 
 impl Tool {
     /// Every tool, in the order the agent is shown them: the order it would
@@ -141,10 +147,10 @@ impl Tool {
     pub(crate) fn description(self) -> &'static str {
         match self {
             Tool::ListConnections => {
-                "Lists the DBDelve connections the user has shared with agents. Each has its name (the `connection` every other tool takes), engine, access mode (read-only connections refuse every write), state, current database and schema, project, whether it is the one in front, and how many tabs it has open. Call this first."
+                "Lists the DBDelve connections the user has shared with agents. Each has its name (the `connection` every other tool takes), engine, access mode (read-only connections refuse every write), state, current database and schema, project, whether it is the one in front, and how many tabs it has open. Call it first unless you already know the connection's name and will only read."
             }
             Tool::ListDatabases => {
-                "Lists the databases on a connection's server and marks the one the connection is on. Every other tool works in that current database."
+                "Lists the databases on a connection's server and marks the one the connection is on. The catalog tools and execute_sql read only that current database; pass another one's name as `database` to open_query_tab or open_table to show it to the user."
             }
             Tool::ListSchemas => "Lists a connection's schemas, in name order.",
             Tool::ListTables => {
@@ -154,13 +160,13 @@ impl Tool {
                 "Finds schemas, tables, views, functions and procedures whose names match `query`, best match first, across the whole connection. The match is fuzzy: the query's characters in order, not necessarily together. Column names are not searched; describe_table gives a table's columns."
             }
             Tool::DescribeTable => {
-                "Describes one table or view: its columns with type, nullability and default, its primary key, its foreign keys, its indexes, and the foreign keys in other tables that point at it. With `ddl` true it also returns the CREATE statement, which carries what the sections do not, such as CHECK constraints, a view's query and table options."
+                "Describes a table or view, or several with `tables`: its columns with type, nullability and default, its primary key, its foreign keys, its indexes, and the foreign keys in other tables that point at it. With `ddl` true it also returns the CREATE statement, which carries what the sections do not, such as CHECK constraints, a view's query and table options."
             }
             Tool::DescribeRoutine => {
                 "Gives the definition of a function or procedure: every overload of that name in the schema, each with its arguments, result type, language and whole body."
             }
             Tool::ExecuteSql => {
-                "Runs one statement exactly as written; DBDelve never adds a LIMIT, so write your own. A read answers at once with at most 100 rows, header first; the first line says whether rows or long cells were left out. A statement that changes data, reads a file or URL, or calls a function DBDelve does not know waits until the user approves or denies it in the DBDelve window, and the call returns when they answer. DELETE, DROP, TRUNCATE, ALTER other than ADD COLUMN, session and transaction statements, and more than one statement per call are always refused: put such a statement in open_query_tab for the user to run instead."
+                "Runs one statement exactly as written; DBDelve never adds a LIMIT, so write your own. A read answers at once with at most 100 rows, header first; the first line says whether rows or long cells were left out. A statement that changes data, reads a file or URL, or calls a function DBDelve does not know is held for the user to approve in the DBDelve window, or refused outright, as the user's AI settings say; a held call returns when they answer. Each held statement is its own approval, so put many rows in one INSERT. DELETE, DROP, TRUNCATE, ALTER other than ADD COLUMN, session and transaction statements, and more than one statement per call are always refused: put such a statement in open_query_tab for the user to run instead."
             }
             Tool::ExplainQuery => {
                 "Returns the plan the database would use for one statement, findings first and then the plan tree. Pass the statement itself, not wrapped in EXPLAIN. With `analyze` true it runs the statement to measure it, which only a read may do; without it nothing is run."
@@ -196,12 +202,6 @@ impl Tool {
             Kind::String,
             "The schema's name, exactly as list_schemas gives it. On MySQL and MariaDB a schema is a database.",
         );
-        const TABLE: (&str, bool, Kind, &str) = (
-            "table",
-            true,
-            Kind::String,
-            "The table or view's name without its schema, exactly as list_tables gives it.",
-        );
         match self {
             Tool::ListConnections => &[],
             Tool::ListDatabases | Tool::ListSchemas | Tool::ListTabs => &[CONNECTION],
@@ -218,7 +218,18 @@ impl Tool {
             Tool::DescribeTable => &[
                 CONNECTION,
                 SCHEMA,
-                TABLE,
+                (
+                    "table",
+                    false,
+                    Kind::String,
+                    "The table or view's name without its schema, exactly as list_tables gives it. Give this or `tables`.",
+                ),
+                (
+                    "tables",
+                    false,
+                    Kind::Names,
+                    "Several tables or views in the schema, to describe in one call; at most 10.",
+                ),
                 (
                     "ddl",
                     false,
@@ -243,6 +254,12 @@ impl Tool {
                     true,
                     Kind::String,
                     "Exactly one statement, run as written.",
+                ),
+                (
+                    "reason",
+                    false,
+                    Kind::String,
+                    "One sentence on what the statement does and why. The user reads it beside a statement held for approval, marked as the agent's own words.",
                 ),
             ],
             Tool::ExplainQuery => &[
@@ -338,6 +355,13 @@ impl Tool {
                     "enum": ["data", "structure", "diagram"],
                     "description": description,
                 }),
+                Kind::Names => json!({
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": MOST_NAMES,
+                    "description": description,
+                }),
             };
             properties.insert((*name).to_string(), property);
             if *needed {
@@ -368,12 +392,16 @@ impl Tool {
                 Kind::View => value
                     .as_str()
                     .is_some_and(|view| matches!(view, "data" | "structure" | "diagram")),
+                Kind::Names => value.as_array().is_some_and(|names| {
+                    (1..=MOST_NAMES).contains(&names.len()) && names.iter().all(Value::is_string)
+                }),
             };
             if !fits {
                 let wanted = match kind {
                     Kind::String => "a string",
                     Kind::Boolean => "a boolean",
                     Kind::View => "one of data, structure or diagram",
+                    Kind::Names => "a list of 1 to 10 names",
                 };
                 return Err(format!("`{}`'s `{name}` must be {wanted}.", self.name()));
             }
@@ -382,6 +410,11 @@ impl Tool {
             if *needed && !arguments.contains_key(*name) {
                 return Err(format!("`{}` needs `{name}`.", self.name()));
             }
+        }
+        if self == Tool::DescribeTable
+            && arguments.contains_key("table") == arguments.contains_key("tables")
+        {
+            return Err("`describe_table` needs `table` or `tables`, not both.".to_string());
         }
         Ok(())
     }
@@ -408,7 +441,7 @@ mod tests {
     #[test]
     fn execute_sql_says_a_change_waits_for_the_user_and_what_to_do_instead() {
         let text = Tool::ExecuteSql.description();
-        for word in ["approves", "DBDelve window", "open_query_tab", "LIMIT"] {
+        for word in ["approve", "DBDelve window", "open_query_tab", "LIMIT"] {
             assert!(text.contains(word), "{word}: {text}");
         }
     }
@@ -429,7 +462,7 @@ mod tests {
         }
         assert_eq!(
             Tool::DescribeTable.input_schema()["required"],
-            json!(["connection", "schema", "table"])
+            json!(["connection", "schema"])
         );
         assert_eq!(
             Tool::OpenTable.input_schema()["properties"]["view"]["enum"],
@@ -455,7 +488,26 @@ mod tests {
                 .is_ok()
         );
         for (arguments, says) in [
-            (json!({"connection": "c", "schema": "s"}), "needs `table`"),
+            (
+                json!({"connection": "c", "schema": "s"}),
+                "needs `table` or `tables`",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "tables": ["u"]}),
+                "not both",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "tables": []}),
+                "list of 1 to 10",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "client": "x"}),
+                "no argument `client`",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "tables": ["a", 1]}),
+                "list of 1 to 10",
+            ),
             (
                 json!({"connection": "c", "schema": "s", "table": "t", "limit": 1}),
                 "no argument `limit`",
