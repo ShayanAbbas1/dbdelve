@@ -871,7 +871,7 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
-        if engine.fields() != Fields::Account {
+        if !matches!(engine.fields(), Fields::Account | Fields::Instance) {
             let url = form.url.clone();
             url.update(cx, |input, cx| input.set_value(text, window, cx));
             self.fill_from_url(window, cx);
@@ -1019,6 +1019,7 @@ mod tests {
             ("mongodb+srv://cluster0.example.net/app", Engine::MongoDb),
             ("rediss://cache:6380", Engine::Redis),
             ("snowflake://account", Engine::Snowflake),
+            ("spanner://proj/inst/db", Engine::Spanner),
             (
                 "clickhouse://default@ch.internal:8123/logs",
                 Engine::ClickHouse,

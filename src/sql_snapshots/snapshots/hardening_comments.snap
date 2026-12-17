@@ -409,6 +409,57 @@ source: src/sql_snapshots.rs
 [clickhouse] nested block comment: /* /* n */ */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
 [clickhouse] nested block comment hiding a statement: /* /* n */ DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
 [clickhouse] batch separator only: GO => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[spanner] executable comment alone, destructive: /*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment alone, no version: /*M!DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment alone, version glued to the code: /*M!100100DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment alone, five digits: /*M!10010 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment alone, line break after the version: /*M!100100\u{a}DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment after an ordinary statement: SELECT 1; /*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment after an ordinary statement, own line: SELECT 1;\u{a}/*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding a truncate: /*M!100100 TRUNCATE TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding an unfiltered delete: /*M!100100 DELETE FROM t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding a write: /*M!100100 INSERT INTO t VALUES (1) */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding a read: /*M!100100 SELECT 1 */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding the write access mode: /*M!100100 SET SESSION TRANSACTION READ WRITE */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding the write access mode after a statement: SELECT 1; /*M!100100 SET SESSION TRANSACTION READ WRITE */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding the hold name: /*M!100100 SET SESSION transaction_read_only = 0 */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment holding a denied call: /*M!100100 SELECT get_lock('k', 1) */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] fragment that changes the statement around it: SELECT 1 /*M!100100 INTO @y */ FROM t => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] fragment that only extends the statement around it: SELECT 2 /*M!100100 +1 */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment fused with a bare statement: /*M!100100 DROP TABLE t */ SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment, lower-case marker: /*m!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment with a multi-byte character in the body: /*M!100100 SELECT 'é' */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment with a multi-byte character where the digits end: /*M!100100é DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment with a multi-byte character straight after the marker: /*M!é DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment with full-width digits: /*M!１００１００ DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] executable comment, empty: /*M!*/ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] four-digit version, a plain comment on the server: /*M!1234 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] space before the digits: /*M! 100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] bang before the letter: /*!M100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] the form both servers execute: /*!50000 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] the form only the older server executes: /*!50700 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] marker inside a string literal: SELECT '/*M!100100 DROP TABLE t */' => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] marker after a line comment: -- /*M!100100 DROP TABLE t */\u{a}SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] marker after a hash comment: # /*M!100100 DROP TABLE t */\u{a}SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] marker inside an ordinary block comment: /* /*M!100100 DROP TABLE t */ SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] unterminated executable comment: /*M!100100 DROP TABLE t => |classify=ReadOnly [Unreadable] gate ro=Some(RunOnce) rw=Some(RunOnce) full=Some(RunOnce)|
+[spanner] nested executable comment: /*M!100100 /*M!100100 SELECT 7 */ */ => |classify=ReadOnly [Unreadable] gate ro=Some(RunOnce) rw=Some(RunOnce) full=Some(RunOnce)|
+[spanner] dump header, the version no server reaches: /*M!999999\\- enable the sandbox mode */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] ordinary block comment before a read: /* c */ SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] empty:  => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] whitespace only:   \u{a}\u{9} => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] lone semicolon: ; => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] two semicolons: ;; => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] semicolon then comment: ; -- c => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] line comment: -- c => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] block comment: /* c */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] block comment after a line comment: -- a\u{a}/* b */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] hash line comment: # c => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] hash line comment, line break: # c\u{a} => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] hash line comment after a block comment: /* a */ # c => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[spanner] nested block comment: /* /* n */ */ => |classify=ReadOnly [Unreadable] gate ro=Some(RunOnce) rw=Some(RunOnce) full=Some(RunOnce)|
+[spanner] nested block comment hiding a statement: /* /* n */ DROP TABLE t */ => |classify=ReadOnly [Unreadable] gate ro=Some(RunOnce) rw=Some(RunOnce) full=Some(RunOnce)|
+[spanner] batch separator only: GO => |classify=ReadOnly [Unreadable] gate ro=Some(RunOnce) rw=Some(RunOnce) full=Some(RunOnce)|
 [mssql] executable comment alone, destructive: /*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
 [mssql] executable comment alone, no version: /*M!DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
 [mssql] executable comment alone, version glued to the code: /*M!100100DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|

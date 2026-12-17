@@ -7,7 +7,7 @@ use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{
     DbError, Engine, Fields, Property, RelationKind, SchemaExport, ServerConfig, Syntax,
-    clickhouse, duckdb, external, mssql, postgres, redis, turso,
+    clickhouse, duckdb, external, mssql, postgres, redis, spanner, turso,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,11 +352,13 @@ impl Target {
         // ClickHouse reviews a query tab's edits (`reviews_query_edits`): its
         // one-row guard is not in the statement text, so a batch there is not
         // one the draft can be kept behind. Snowflake and Turso have no
-        // editable row for Row mode to send (`edits_relations`).
+        // editable row for Row mode to send (`edits_relations`). Spanner has
+        // no verified apply, and a kept draft is sent only through one.
         matches!(self.driver, Driver::BuiltIn)
             && self.engine.syntax() == Syntax::Sql
             && self.edits_relations()
             && !self.reviews_query_edits()
+            && self.verifies_applies()
     }
 
     /// Whether an edit of this target's rows is applied through
@@ -532,6 +534,8 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         Engine::MongoDb => message == "Cancelled.",
         Engine::Redis => message == redis::CANCELLED,
         Engine::ClickHouse => message == clickhouse::CANCELLED,
+        // Followed by what became of a schema change's long-running operation.
+        Engine::Spanner => message.starts_with(spanner::CANCELLED),
         // Nothing built in reaches it.
         Engine::Generic => false,
     }
@@ -568,6 +572,10 @@ pub fn cancel_cost(
             Some("The mutation keeps running in the background; KILL MUTATION stops it.".into())
         }
         Engine::SqlServer => Some(error.message.clone()),
+        // A write is rolled back before its commit, and a read undoes nothing.
+        Engine::Spanner if spanner::changes_schema(statement) => Some(
+            "A cancelled schema change keeps the statements Spanner had already applied.".into(),
+        ),
         Engine::Postgres => Some(
             "A cancel aborts the transaction it lands in: if one was open, it refuses every \
              statement until a ROLLBACK."
@@ -605,6 +613,7 @@ pub fn cancel_cost(
         | Engine::MySql
         | Engine::MariaDb
         | Engine::Snowflake
+        | Engine::Spanner
         | Engine::MongoDb
         | Engine::Generic => None,
     }
@@ -917,6 +926,20 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_schema_change_is_a_cancel_that_keeps_its_outcome() {
+        let target = Target::built_in(Engine::Spanner);
+        let error = DbError {
+            message: format!(
+                "{} Asked Spanner to stop the schema change.",
+                spanner::CANCELLED
+            ),
+            position: None,
+        };
+        assert!(is_cancel(target, &error));
+        assert!(cancel_cost(target, &error, false, "CREATE INDEX i ON t (a)").is_some());
+    }
+
+    #[test]
     fn a_plugins_tile_follows_the_built_ins_and_speaks_generic_sql() {
         let plugin = odbc();
         let tiles: Vec<_> = Target::tiles(&[plugin]).collect();
@@ -971,9 +994,11 @@ mod tests {
     fn each_target_has_the_levels_its_abilities_give() {
         for engine in Engine::ALL {
             let levels = match engine {
-                Engine::Postgres | Engine::SqlServer | Engine::Snowflake | Engine::DuckDb => {
-                    Levels::DatabaseThenSchema
-                }
+                Engine::Postgres
+                | Engine::SqlServer
+                | Engine::Snowflake
+                | Engine::DuckDb
+                | Engine::Spanner => Levels::DatabaseThenSchema,
                 Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
                 Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
                 Engine::Sqlite | Engine::Turso | Engine::Generic => Levels::Flat,

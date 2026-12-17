@@ -1396,6 +1396,60 @@ Decided, and not to be re-litigated:
   (`EngineSpec::dbms_names`), suggests that dialect, one click to take it; a
   dialect that also has a built-in driver says what the built-in does that
   the plugin cannot.
+- **Spanner uses Google's Rust client over gRPC** for GoogleSQL databases.
+  Connecting reads `INFORMATION_SCHEMA.DATABASE_OPTIONS` and refuses the
+  PostgreSQL dialect. The SDK manages sessions, chunked values and transaction
+  tokens. Database listing, Copy DDL and schema changes use generated gRPC
+  bindings in `spanner/admin.rs` because Omni only serves gRPC.
+- **Only an explicit `grpc://host:port` selects unsigned plaintext** for an
+  emulator or Omni. A blank endpoint selects Cloud Spanner over TLS. The
+  profile's key file must be a service account key. Without one,
+  `spanner/auth.rs` reads file-based application default credentials, either
+  a service account or an authorized user. Google's credential providers sign
+  and refresh tokens for both queries and admin calls.
+- **The first keyword selects the API** after comments and a leading
+  `@{…}` hint. This routing is independent of the SQL gates. A submission
+  is split at statement boundaries and sent without separators. Mixing
+  reads, writes and DDL is refused. Read-only sends every statement in a
+  single-use read-only transaction and refuses DDL before sending.
+- **A submission's writes share one transaction.** Use Batch DML for multiple
+  writes unless rows can come back through `THEN RETURN`. Drain those writes
+  individually in the same transaction and publish only the last one's rows
+  after commit. Begin explicitly for multiple returning writes because Omni
+  can return different transaction IDs on later streams. The SDK can retry
+  an aborted transaction up to five attempts.
+  Commit has no transport retries. A lost commit answer leaves the outcome
+  unknown, so Cancel stops being observed once commit starts.
+- **A read stops by dropping the stream** on Cancel or when one row beyond
+  the limit proves an eligible read was capped. The statement timeout bounds
+  each wait for the stream or its next row. Writes drain past the limit and
+  roll back on cancellation before commit. A schema change uses a named
+  operation so Cancel can ask Spanner to stop it even during submission.
+  Changes already applied stay applied.
+- **Values are rendered from the SDK's raw cells and column types.** Keep
+  `BYTES` as base64 and preserve the exact digits of `NUMERIC` and `INT64`,
+  including in the JSON text of arrays and structs. A server error's
+  `[at line:column]` is mapped back to the original submission.
+- **Spanner's numbers and `BOOL` go out bare** (owner decision).
+  GoogleSQL converts a string literal to `DATE` and `TIMESTAMP` only, so
+  `spanner::typed_literal` writes an `INT64`, `NUMERIC`, `FLOAT` or `BOOL`
+  value bare, and `SqlSpec::bare_literals` has the write gate admit a bare
+  number or `TRUE`/`FALSE` wherever it admits a quoted literal, on Spanner
+  alone. `edit_target` refuses a row whose key is `BYTES` or generated and
+  says why, since the grid names a row only through columns it can set;
+  `Hooks::writes_back` keeps `JSON`, `ARRAY` and `BYTES` columns read-only in
+  the grid while preserving their names for `INSERT` export. A quote is written `\x27`
+  and a backtick in a name `\x60`: GoogleSQL has no doubled quote, and its own
+  `\'` is where the gates' grammar ends a string. The table a result came from
+  is read off the statement (`sql::table_read`) and resolved case-blind.
+- **Spanner's default schema has no name**, so `EngineSpec::qualified` writes
+  a relation in it bare. Paging is by key, with no `ORDER BY` no order; Copy
+  TRUNCATE is `DELETE FROM t WHERE true`, since a `DELETE` needs a `WHERE`;
+  filters cast to `STRING` (`LIKE` and `REGEXP_CONTAINS` take only strings),
+  which the server refuses for `JSON` and `ARRAY`. Copy DDL picks the
+  relation's statements out of the database's own DDL. Routines, sequences,
+  change streams and interleaving are not listed, references are not read,
+  and Explain is not offered.
 
 ## Agent connections
 
@@ -1409,6 +1463,9 @@ carries, engine by engine:
   and DuckDB stop a statement with a wall-clock interrupt, which counts time
   spent blocked on a lock as readily as time spent scanning; a Redis timeout
   closes the session, with anything it held, and the next call reopens one.
+  Spanner bounds each wait for a row and each agent metadata request.
+  Cancelling a metadata request drops only that request, including an admin
+  call that lists databases or reads DDL.
   On ClickHouse the timeout is `max_execution_time` on every request, sent
   unless the server already has that value, so a `readonly=1` account, which
   may change no setting, fails the connection's validation request, before the
@@ -1424,8 +1481,9 @@ carries, engine by engine:
   the hold rides in the connection's config
   (`with_read_only_hold`), so the side session `sizes()` reads through and the
   sessions that cancel a statement carry it from their first statement. SQL
-  Server, Snowflake and Redis take no session setting, and ClickHouse carries
-  the hold on each request; `sql::agent_gate` holds what the agent sends there.
+  Server, Snowflake and Redis take no session setting, and ClickHouse and
+  Spanner carry the hold on each request. `sql::agent_gate` holds what the
+  agent sends there.
   MongoDB has no such setting either and is held by the gate alone; its
   `sizes()` runs DBDelve's fixed `$collStats` aggregation on the agent's own
   client and opens no other session.
@@ -1446,7 +1504,8 @@ carries, engine by engine:
   before the server answered (`DbError::lost_reply`): a socket reset, broken
   pipe or end of stream on Postgres, MySQL, MariaDB and SQL Server, an I/O
   failure or cleared pool on MongoDB, a dropped Redis session, a ClickHouse
-  request lost after it went out, a Snowflake submit or poll with no answer
+  request lost after it went out, a Spanner I/O failure during commit,
+  a Snowflake submit or poll with no answer
   (Snowflake cannot tell that from a submit that never arrived), and a plugin
   that stopped mid-statement or reported its connection lost (SQLSTATE class
   `08`). Only those points set it; an error the server sent is its answer. A

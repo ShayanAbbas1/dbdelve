@@ -8,7 +8,7 @@
 
 use super::{
     Builtin, ColumnDefinition, Fields, Property, RelationKind, Syntax, builtins, clickhouse,
-    duckdb, mongo, mssql, mysql, postgres, redis,
+    duckdb, mongo, mssql, mysql, postgres, redis, spanner,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -76,32 +76,47 @@ impl EngineSpec {
             true => identifier.replace('\\', r"\\"),
             false => identifier.to_string(),
         };
-        format!(
-            "{quote}{}{quote}",
-            identifier.replace(quote, &format!("{quote}{quote}"))
-        )
+        let escaped = self.escaped_quote(quote);
+        format!("{quote}{}{quote}", identifier.replace(quote, &escaped))
+    }
+
+    /// `quote` inside a quoted name. GoogleSQL reads a doubled backtick as
+    /// two names; its own `\`` is where the gate's grammar ends the name, as
+    /// `\'` ends a string.
+    fn escaped_quote(&self, quote: char) -> String {
+        match self.sql.literal_quote {
+            LiteralQuote::HexEscape => format!(r"\x{:02x}", quote as u32),
+            LiteralQuote::Doubled => format!("{quote}{quote}"),
+        }
     }
 
     /// The inverse of [`Self::quote_identifier`]; anything that is not a
     /// quoted identifier comes back unchanged.
     pub fn unquote_identifier(&self, expression: &str) -> String {
         let quote = self.sql.identifier_quote.character();
-        match expression
+        let Some(inner) = expression
             .strip_prefix(quote)
             .and_then(|rest| rest.strip_suffix(quote))
-        {
-            Some(inner) => {
-                let inner = inner.replace(&format!("{quote}{quote}"), &quote.to_string());
-                match self.sql.identifier_backslash_escapes {
-                    true => inner.replace(r"\\", "\\"),
-                    false => inner,
-                }
-            }
-            None => expression.to_string(),
+        else {
+            return expression.to_string();
+        };
+        let escaped = self.escaped_quote(quote);
+        if !self.sql.identifier_backslash_escapes {
+            return inner.replace(&escaped, &quote.to_string());
         }
+        inner
+            .split(r"\\")
+            .map(|part| part.replace(&escaped, &quote.to_string()))
+            .collect::<Vec<_>>()
+            .join("\\")
     }
 
     pub fn qualified(&self, schema: &str, name: &str) -> String {
+        // Spanner's default schema has no name, and its relations are
+        // written bare.
+        if schema.is_empty() {
+            return self.quote_identifier(name);
+        }
         format!(
             "{}.{}",
             self.quote_identifier(schema),
@@ -110,6 +125,21 @@ impl EngineSpec {
     }
 
     pub fn quote_literal(&self, value: &str) -> String {
+        if self.sql.literal_quote == LiteralQuote::HexEscape {
+            let mut literal = String::with_capacity(value.len() + 2);
+            literal.push('\'');
+            for character in value.chars() {
+                match character {
+                    '\\' => literal.push_str(r"\\"),
+                    '\'' => literal.push_str(r"\x27"),
+                    '\n' => literal.push_str(r"\n"),
+                    '\r' => literal.push_str(r"\r"),
+                    other => literal.push(other),
+                }
+            }
+            literal.push('\'');
+            return literal;
+        }
         let value = match self.sql.backslash_escapes {
             true => value.replace('\\', r"\\"),
             false => value.to_string(),
@@ -230,7 +260,13 @@ impl EngineSpec {
     pub fn writes_back<'a>(&self, types: impl IntoIterator<Item = &'a str>) -> bool {
         types.into_iter().all(|data_type| match self.syntax {
             Syntax::Redis => crate::redis_cmd::edit::writes_back(data_type),
-            Syntax::Sql | Syntax::Mongo => !self.is_binary_type(data_type),
+            Syntax::Sql | Syntax::Mongo => {
+                !self.is_binary_type(data_type)
+                    && self
+                        .hooks
+                        .writes_back
+                        .is_none_or(|writes| writes(data_type))
+            }
         })
     }
 
@@ -451,6 +487,8 @@ pub struct SqlSpec {
     /// rather than lower. A server that folds neither way is treated as
     /// folding down: quoting a name it would have matched bare costs nothing.
     pub identifier_folds_upper: bool,
+    /// How a quote inside a string literal is written.
+    pub literal_quote: LiteralQuote,
     /// How a NUL or a line break in text is written, where a literal has no
     /// escape for it.
     pub break_text: BreakText,
@@ -555,6 +593,10 @@ pub struct SqlSpec {
     pub row_terms: bool,
     /// How a grid edit writes bytes, `None` where it writes none.
     pub binary_literal: Option<BinaryLiteral>,
+    /// Whether the write gate admits a bare number or `TRUE`/`FALSE` as a
+    /// value wherever it admits a quoted one. GoogleSQL converts a quoted
+    /// value to no number and no `BOOL`, so Spanner's are written bare.
+    pub bare_literals: bool,
     /// Whether the write gate reads `c IS NULL` beside equalities in a one-row
     /// predicate, for a row named by every value on an engine whose drafts are
     /// verified: the apply re-reads the row and counts what the write changed,
@@ -581,6 +623,7 @@ impl SqlSpec {
         backslash_escapes: false,
         identifier_backslash_escapes: false,
         identifier_folds_upper: false,
+        literal_quote: LiteralQuote::Doubled,
         break_text: BreakText::Unspelled,
         national_strings: false,
         literal_offsets: true,
@@ -588,7 +631,7 @@ impl SqlSpec {
         params: Params::Question,
         paging: Paging::LimitOffset,
         select_top: SelectTop::Limit,
-        truncate: Truncate::Truncate,
+        truncate: Truncate::Table,
         foreign_table: ForeignTable::Foreign,
         materialized_view: MaterializedViewDrop::MaterializedView,
         count_all: CountAll::Count,
@@ -623,6 +666,7 @@ impl SqlSpec {
         transactions: true,
         row_terms: false,
         binary_literal: None,
+        bare_literals: false,
         null_terms: false,
         drafts: false,
         double_quoted_strings: false,
@@ -713,6 +757,17 @@ impl IdentifierQuote {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralQuote {
+    /// `''`, the standard's.
+    Doubled,
+    /// `\x27`. GoogleSQL has no doubled quote, and its own `\'` is where the
+    /// grammar the gates parse with ends the string, so the write gate refuses
+    /// it. A line break goes out as `\n` or `\r` beside it: a quoted string
+    /// there cannot hold one.
+    HexEscape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BooleanLiteral {
     TrueFalse,
     OneZero,
@@ -757,9 +812,12 @@ pub enum SelectTop {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Truncate {
-    Truncate,
+    /// `TRUNCATE TABLE`.
+    Table,
     /// SQLite has no `TRUNCATE`.
     DeleteFrom,
+    /// Nor has Spanner, whose `DELETE` refuses to run without a `WHERE`.
+    DeleteWhereTrue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -850,6 +908,12 @@ pub enum StatementSplit {
     Semicolon,
     /// T-SQL batches separated by `GO` lines.
     Batches,
+    /// At each `;` sqlparser's tokenizer for the dialect finds outside a
+    /// string or comment: GoogleSQL's `\'`, triple-quoted strings, `#`
+    /// comments and `WITH OFFSET`, which the grammar reads otherwise, ending a
+    /// string early, taking `#` for an operator or opening a new statement at
+    /// `WITH`. GoogleSQL has no block holding a `;`.
+    Tokens,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -882,6 +946,9 @@ pub enum ParserDialect {
     Snowflake,
     MsSql,
     ClickHouse,
+    /// GoogleSQL, which Spanner shares with BigQuery: the dialect that reads
+    /// a query opening with `FROM` and its `|>` pipe operators.
+    BigQuery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -905,6 +972,8 @@ pub enum RegexMatch {
     /// ClickHouse's `match` reads text only, so the column goes through
     /// `toString`. Unanchored, like `~`.
     Match,
+    /// GoogleSQL's, over the column cast to `STRING` for the same reason.
+    RegexpContains,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -919,6 +988,9 @@ pub enum SubstringMatch {
     /// `LIKE` over `toString(column)`: ClickHouse's `LIKE` takes only a string
     /// or a `FixedString`, and `toString` keeps `Nullable`, so a NULL stays NULL.
     LikeToString,
+    /// `LIKE` over `CAST(column AS STRING)`: GoogleSQL compares a pattern
+    /// with a `STRING` or `BYTES` and converts nothing on its own.
+    LikeCastString,
     /// `LIKE` with no escaping, for an engine with no default escape character
     /// (Db2, the SQL standard, Oracle, SQL Server) where `Like`'s backslash
     /// would match a literal backslash. The `ESCAPE` clause is not an option:
@@ -1094,6 +1166,9 @@ pub struct Hooks {
     /// NULL), for an engine whose rows are named by every value. `None` from the
     /// hook means the value cannot be matched, so the row is not written.
     pub match_value: Option<MatchValue>,
+    /// Whether a cell of `data_type` can be edited back as a literal; `None`
+    /// allows every non-binary type.
+    pub writes_back: Option<fn(data_type: &str) -> bool>,
 }
 
 /// A hook spelling one column's term in a row's predicate: the column, its value
@@ -1105,6 +1180,7 @@ impl Hooks {
         quote_value: None,
         fetched_literal: None,
         match_value: None,
+        writes_back: None,
     };
 }
 
@@ -2049,6 +2125,99 @@ pub(crate) const SNOWFLAKE: EngineSpec = EngineSpec {
     hooks: Hooks::NONE,
 };
 
+pub(crate) const SPANNER: EngineSpec = EngineSpec {
+    id: "spanner",
+    built_in_driver: true,
+    dbms_names: &["Cloud Spanner", "Spanner"],
+    label: "Spanner",
+    schemes: &["spanner"],
+    file_extensions: &[],
+    logo: "icons/engine-spanner.svg",
+    brand: 0x4285F4,
+    syntax: Syntax::Sql,
+    layout: Fields::Instance,
+    default_port: None,
+    takes_options: false,
+    takes_service: false,
+    takes_startup_script: false,
+    keeps_alive: false,
+    driver_properties: &[],
+    resolves_srv: false,
+    system_databases: &[],
+    binary_types: &["bytes"],
+    // Spanner sends BYTES as base64, which no BinaryText reads.
+    binary_text: None,
+    numeric_types: &["int64", "float32", "float64"],
+    type_wrappers: &[],
+    hints: Hints {
+        host: "grpc://host:port for emulator or Omni",
+        database: "Required",
+        ..Hints::DEFAULT
+    },
+    sql: SqlSpec {
+        identifier_quote: IdentifierQuote::Backtick,
+        backslash_escapes: true,
+        // Quoted identifiers read the escapes strings do.
+        identifier_backslash_escapes: true,
+        literal_quote: LiteralQuote::HexEscape,
+        // No `ORDER BY`, no order: a page of an unsorted read is not stable.
+        paging: Paging::LimitOffsetByKey,
+        truncate: Truncate::DeleteWhereTrue,
+        foreign_table: ForeignTable::Table,
+        // `spanner::Connection` runs one submission as one read-write
+        // transaction, so a generated batch needs no brackets, and none
+        // could be written: `BEGIN` and `COMMIT` are not statements here.
+        implicit_transaction: true,
+        // As `spanner::Connection::structure` spells a generated column and
+        // an identity one in the default's place: the catalog keeps neither
+        // in `COLUMN_DEFAULT`.
+        generated_defaults: &[
+            DefaultMarker::Prefix("AS ("),
+            DefaultMarker::Prefix("GENERATED BY DEFAULT AS IDENTITY"),
+        ],
+        identity_defaults: &[DefaultMarker::Prefix("GENERATED BY DEFAULT AS IDENTITY")],
+        parser_dialect: ParserDialect::BigQuery,
+        regex: RegexMatch::RegexpContains,
+        substring: SubstringMatch::LikeCastString,
+        // A read goes out in a read-only transaction, which the server lets
+        // nothing write in, whatever the statement says.
+        read_only_session: ReadOnlySession::PerRequest,
+        stateless_requests: true,
+        // No Explain: a plan is a mode of the request rather than a
+        // statement, and its shape is one `explain.rs` does not read.
+        statement_split: StatementSplit::Tokens,
+        bare_literals: true,
+        // GoogleSQL quotes names with backticks, and `"…"` is a string.
+        double_quoted_strings: true,
+        builtins: builtins::googlesql::BUILTINS,
+        builtin_functions: include_str!("functions/spanner.txt"),
+        denied_functions: &["get_next_sequence_value"],
+        // ML.PREDICT sends the input rows to a remote model.
+        egress_functions: &["predict"],
+        // GoogleSQL binds parameters by name, so a `?` template is unusable.
+        params: Params::AtP,
+        ..SqlSpec::ANSI
+    },
+    abilities: Abilities {
+        edits: true,
+        inserts: true,
+        imports: true,
+        assigns_default: true,
+        copies_ddl: true,
+        switches_database: true,
+        chunk_refusal: Some(
+            "Spanner commits each request on its own, so no transaction can span the chunks.",
+        ),
+        ..Abilities::NONE
+    },
+    hooks: Hooks {
+        quote_value: Some(spanner::typed_literal),
+        fetched_literal: Some(spanner::fetched_literal),
+        writes_back: Some(spanner::writable),
+        ..Hooks::NONE
+    },
+};
+
 pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     id: "mssql",
     built_in_driver: true,
@@ -2176,8 +2345,7 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     },
     hooks: Hooks {
         quote_value: Some(mssql::typed_literal),
-        fetched_literal: None,
-        match_value: None,
+        ..Hooks::NONE
     },
 };
 

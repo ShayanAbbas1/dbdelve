@@ -55,7 +55,10 @@ fn rows(n: usize) -> String {
 
 impl Outcome {
     pub(crate) fn summary(&self, plan: &Plan) -> String {
-        let target = format!("`{}.{}`", plan.schema, plan.table);
+        let target = match plan.schema.is_empty() {
+            true => format!("`{}`", plan.table),
+            false => format!("`{}.{}`", plan.schema, plan.table),
+        };
         let kept = |committed: usize| match committed {
             0 => "Nothing was imported.".to_string(),
             1 => "1 row was committed.".into(),

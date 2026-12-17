@@ -106,6 +106,13 @@ connector chain (TCP, the `Watched` transport that checks Cancel and an idle
 bound between ticks, then TLS) in `src/db/clickhouse/http.rs`, and `memchr`
 for finding a late exception's marker across reads.
 
+Spanner uses `google-cloud-spanner` and `google-cloud-auth` with default
+features disabled to keep metrics export and `aws-lc-rs` out of the build.
+The SDK's admin client uses REST. Generated `tonic` bindings let database
+admin calls share the gRPC endpoint on Cloud Spanner, the emulator and Omni.
+`sqlparser`'s `BigQueryDialect` reads GoogleSQL for the classifier, statement
+split and first-keyword routing.
+
 **Do not put tokio on GPUI's executor.** GPUI's executor is `async-task` with no
 reactor (Grand Central Dispatch on macOS). A tokio future on
 `cx.background_executor().spawn(...)` _panics_ the moment it touches a socket or
@@ -129,7 +136,8 @@ on a thread of its own. The runtime lives behind the connection mutex and
 nothing that leaves `src/db/mssql.rs` or `src/db/postgres.rs` is a future.
 MongoDB's driver brings its own: `mongo.rs` builds a one-worker multi-thread
 runtime per connection, the driver's tasks run on that worker, and DBDelve
-blocks on it the same way.
+blocks on it the same way. Spanner also uses a one-worker runtime per connection,
+shared by database handles on the same instance (`spanner.rs`).
 
 `tokio-rustls` in the tree is not a breach of that rule, and the rule is why:
 the TLS handshake is a future belonging to the connection, so it runs inside the

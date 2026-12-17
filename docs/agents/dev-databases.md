@@ -6,7 +6,8 @@ database URLs listed in `AGENTS.md`.
 
 The ports can be moved with `DBDELVE_POSTGRES_PORT`, `DBDELVE_MYSQL_PORT`,
 `DBDELVE_MARIADB_PORT`, `DBDELVE_MSSQL_PORT`, `DBDELVE_REDIS_PORT`, `DBDELVE_MONGO_PORT`,
-`DBDELVE_CLICKHOUSE_PORT` and `DBDELVE_HTTP_PROXY_PORT`. The SQL Server image is
+`DBDELVE_CLICKHOUSE_PORT`, `DBDELVE_SPANNER_OMNI_PORT` and
+`DBDELVE_HTTP_PROXY_PORT`. The SQL Server image is
 `linux/amd64` only, so on Apple silicon it runs under emulation and takes a
 while to come up.
 
@@ -27,6 +28,23 @@ Releasing after socket shutdown races the client's next request and invents a
 `SESSION_IS_LOCKED`. A stall after an entire non-chunked body is complete too;
 incomplete delayed or stalled executions hold their session until they finish
 or are stopped.
+
+Spanner Omni (`spanner-omni:2026.r5`) publishes gRPC on host loopback only
+because the single server requires no credentials. The seed uses Omni's CLI
+to create `dbdelve_dev` from `dev/spanner-omni/schema.sql` in project and
+instance `default`. It clears its marker and upserts `rows.sql` on every
+start. The healthcheck requires both the marker and a database lookup so
+an empty server cannot stay marked ready after a restart.
+
+```sh
+docker compose up -d --wait spanner-omni-seed
+dbdelve_SPANNER_ENDPOINT=grpc://127.0.0.1:59015 cargo test db::spanner::live:: -- --ignored
+```
+
+The live tests reject a missing or blank endpoint because the driver would
+use cloud credentials. Omni keeps what a test wrote. To discard the
+development data after a failed run, use
+`docker compose rm -sf spanner-omni-seed spanner-omni` and start the seed again.
 
 Snowflake has no container. Its unit tests need nothing, and neither do its
 mock tests: `snowflake/mock.rs` is a loopback HTTP server replaying responses
@@ -83,7 +101,9 @@ reseeds from scratch instead of colliding with what it left behind.
 
 The `live_` tests are `#[ignore]`d and read `PGHOST`, `PGPORT`, `PGDATABASE`,
 `PGUSER`, `PGPASSWORD`, `dbdelve_MYSQL_URL`, `dbdelve_MARIADB_URL`,
-`dbdelve_MSSQL_URL`, `dbdelve_REDIS_URL`, `dbdelve_MONGO_URL`, `dbdelve_CLICKHOUSE_URL`, `dbdelve_SQLITE_PATH`, `dbdelve_TURSO_PATH`, `dbdelve_HTTP_PROXY_URL` and `dbdelve_SSH_CONFIG` (the
+`dbdelve_MSSQL_URL`, `dbdelve_REDIS_URL`, `dbdelve_MONGO_URL`, `dbdelve_CLICKHOUSE_URL`,
+`dbdelve_SPANNER_ENDPOINT`, `dbdelve_SQLITE_PATH`, `dbdelve_TURSO_PATH`,
+`dbdelve_HTTP_PROXY_URL` and `dbdelve_SSH_CONFIG` (the
 lowercase prefix is what they read; the last points `live_ssh_*` at the
 config `dev/ssh/setup.sh` generates, an `ssh -F` rather than a connection
 string); the `linux` job in `ci.yml` has the values

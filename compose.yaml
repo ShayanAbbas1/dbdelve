@@ -147,6 +147,28 @@ services:
       timeout: 5s
       retries: 90
 
+  # Omni must listen beyond the container's loopback for the seed to reach
+  # it. Publish only on host loopback because the server requires no credentials.
+  spanner-omni:
+    image: us-docker.pkg.dev/spanner-omni/images/spanner-omni:2026.r5
+    command: ["start-single-server", "--listen-addresses", "0.0.0.0", "--suppress-license-warning"]
+    ports:
+      - "127.0.0.1:${DBDELVE_SPANNER_OMNI_PORT:-59015}:15000"
+
+  spanner-omni-seed:
+    image: us-docker.pkg.dev/spanner-omni/images/spanner-omni:2026.r5
+    entrypoint: ["/bin/sh", "/dbdelve-init/seed.sh"]
+    depends_on: [spanner-omni]
+    volumes:
+      - ./dev/spanner-omni:/dbdelve-init:ro
+    healthcheck:
+      # The marker is written last, once the rows are in; also check the
+      # database so restarting `spanner-omni` alone never stays marked ready.
+      test: ["CMD-SHELL", "test -f /tmp/dbdelve-seeded && /google/spanner/bin/spanner databases describe dbdelve_dev --deployment-endpoint dns:///spanner-omni:15000 --suppress-license-warning >/dev/null"]
+      interval: 2s
+      timeout: 5s
+      retries: 300
+
   # Opt-in (`docker compose --profile db2 up -d db2`): the image is amd64-only,
   # 7 GB and takes minutes to boot emulated, so plain `up -d` leaves it out.
   db2:

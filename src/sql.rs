@@ -27,8 +27,8 @@ use sqlparser::ast::{
     visit_statements,
 };
 use sqlparser::dialect::{
-    ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
-    PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
+    BigQueryDialect, ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect,
+    MySqlDialect, PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
@@ -81,6 +81,14 @@ impl Buffer {
                 .into_iter()
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
+            // A buffer the tokenizer cannot read whole is mid-typing; the
+            // grammar recovers from what it cannot read.
+            Syntax::Sql if engine.spec().sql.statement_split == StatementSplit::Tokens => {
+                located_tokens(parser(engine.spec().sql.parser_dialect).as_ref(), sql).map_or_else(
+                    || statements_in(&as_grammar_reads(engine, sql)),
+                    |tokens| between_semicolons(&tokens),
+                )
+            }
             Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
             Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
@@ -913,7 +921,7 @@ pub(crate) fn generated_write(spec: &SqlSpec, sql: &str) -> bool {
     // runs `/*! … */` as SQL, and the grammar hides one inside a name or
     // between tokens the shape checks read only by kind, beside a set value or
     // in a predicate never read.
-    ((kinds == ["insert"] && literal_insert(statements[0], sql)) || updates)
+    ((kinds == ["insert"] && literal_insert(spec, statements[0], sql)) || updates)
         && !commented(root, sql)
         && !deletes_anything(root)
 }
@@ -948,7 +956,7 @@ fn draft_sequence(
         // by key (see `updates` in `generated_write`): every set value a
         // literal dbdelve writes, and the predicate not read.
         "update" => literal_sets(spec, *statement, sql),
-        "insert" => one_row_literal_insert(*statement, sql),
+        "insert" => one_row_literal_insert(spec, *statement, sql),
         _ => one_row_delete(*statement)
             .is_some_and(|(_, predicate)| row_columns(spec, predicate, sql).is_some()),
     };
@@ -1060,15 +1068,15 @@ pub(crate) fn is_transaction_bracket(sql: &str) -> bool {
 /// compared as text as well as read from the tree: `ON CONFLICT (a) DO NOTHING`
 /// and `ON DUPLICATE KEY UPDATE a = VALUES(a)` are real clauses nothing
 /// generates.
-fn literal_insert(statement: Node, sql: &str) -> bool {
-    literal_insert_shape(statement, sql).is_some()
+fn literal_insert(spec: &SqlSpec, statement: Node, sql: &str) -> bool {
+    literal_insert_shape(spec, statement, sql).is_some()
 }
 
 /// [`literal_insert`] for a draft's `INSERT`: one row, and nothing after it.
 /// A row-skipping tail is Import Rows' clause and a second row is its chunk,
 /// and neither is something the grid writes.
-fn one_row_literal_insert(statement: Node, sql: &str) -> bool {
-    literal_insert_shape(statement, sql)
+fn one_row_literal_insert(spec: &SqlSpec, statement: Node, sql: &str) -> bool {
+    literal_insert_shape(spec, statement, sql)
         == Some(InsertShape {
             rows: 1,
             tail: false,
@@ -1102,7 +1110,7 @@ fn insert_target(statement: Node) -> Option<Node> {
     }
 }
 
-fn literal_insert_shape(statement: Node, sql: &str) -> Option<InsertShape> {
+fn literal_insert_shape(spec: &SqlSpec, statement: Node, sql: &str) -> Option<InsertShape> {
     // `RETURNING` hangs beside the insert, not under it.
     let insert = statement
         .named_child(0)
@@ -1134,7 +1142,7 @@ fn literal_insert_shape(statement: Node, sql: &str) -> Option<InsertShape> {
         !values.is_empty()
             && values
                 .iter()
-                .all(|value| literal_value(*value, sql) || null_literal(*value, sql))
+                .all(|value| value_literal(spec, *value, sql) || null_literal(*value, sql))
     });
     let last = rows.last()?;
     let text = sql.get(last.end_byte()..insert.end_byte())?.trim();
@@ -2213,7 +2221,7 @@ fn equality_columns(
             return equality_columns(spec, *left, sql, columns)
                 && equality_columns(spec, *right, sql, columns);
         }
-        "=" if literal_value(*right, sql) => match left.kind() {
+        "=" if value_literal(spec, *right, sql) => match left.kind() {
             "invocation" if spec.row_terms && quoted(*right, sql) => stringified(spec, *left, sql),
             _ => column_name(spec, *left, sql),
         },
@@ -2292,6 +2300,38 @@ fn literal_value(node: Node, sql: &str) -> bool {
     node.kind() == "literal" && (quoted || hex)
 }
 
+/// [`literal_value`], or on an engine with [`SqlSpec::bare_literals`] a
+/// bare number or `TRUE`/`FALSE`, which it spells some types' values as.
+fn value_literal(spec: &SqlSpec, node: Node, sql: &str) -> bool {
+    literal_value(node, sql) || (spec.bare_literals && bare_literal(node, sql))
+}
+
+/// `-?digits[.digits][e[+-]digits]`, `TRUE` or `FALSE`, and nothing else.
+fn bare_literal(node: Node, sql: &str) -> bool {
+    let Some(text) = sql
+        .get(node.byte_range())
+        .filter(|_| node.kind() == "literal")
+    else {
+        return false;
+    };
+    if text.eq_ignore_ascii_case("TRUE") || text.eq_ignore_ascii_case("FALSE") {
+        return true;
+    }
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
+    };
+    let whole = match mantissa.split_once('.') {
+        Some((integer, fraction)) => digits(integer) && digits(fraction),
+        None => digits(mantissa),
+    };
+    whole
+        && exponent
+            .is_none_or(|exponent| digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent)))
+}
+
 /// Whether every value an `UPDATE` sets is one dbdelve writes: a literal
 /// [`literal_value`] reads, `NULL`, `DEFAULT`, or the engine's own literal of
 /// bytes. A function call, a concatenation, a subquery or another column is a
@@ -2310,7 +2350,7 @@ fn literal_sets(spec: &SqlSpec, statement: Node, sql: &str) -> bool {
             assignment
                 .child_by_field_name("right")
                 .is_some_and(|value| {
-                    literal_value(value, sql)
+                    value_literal(spec, value, sql)
                         || null_literal(value, sql)
                         || default_keyword(value, sql)
                         || bytes_literal(spec, value, sql)
@@ -2751,12 +2791,14 @@ fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
 
 /// `sql` blanked, byte for byte, wherever the engine's tokenizer reads a
 /// comment or a string the grammar would read otherwise: a `#` or `//`
-/// comment, and the inside of a literal or quoted name holding a backslash.
+/// comment, and the inside of a literal or quoted name holding a backslash
+/// or written between tripled quotes.
 ///
 /// The grammar knows only `--` comments and doubled quotes. On MySQL a `'` in
 /// `# don't` or the `\'` of `'O\'Brien'` opened a string it never closed, so
 /// every `;` after it separated nothing and the rest of the buffer ran as one
-/// statement. Blanked to the same length, every range still points into `sql`.
+/// statement, and so did the lone `'` inside a dialect's `'''it's'''`. Blanked
+/// to the same length, every range still points into `sql`.
 fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     let Some(dialect) = dialect(engine) else {
         return Cow::Borrowed(sql);
@@ -2783,10 +2825,12 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
                 range.clone()
             }
             Token::Whitespace(_) => continue,
-            _ if text.contains('\\') => match quoted_interior(text) {
-                Some(inside) => range.start + inside.start..range.start + inside.end,
-                None => continue,
-            },
+            _ if ["\\", "'''", "\"\"\""].iter().any(|s| text.contains(s)) => {
+                match quoted_interior(text) {
+                    Some(inside) => range.start + inside.start..range.start + inside.end,
+                    None => continue,
+                }
+            }
             _ => continue,
         };
         let bytes = masked.get_or_insert_with(|| sql.as_bytes().to_vec());
@@ -3430,7 +3474,7 @@ impl Destructive {
         match self {
             Destructive::Drop => "DROP",
             Destructive::Truncate => "TRUNCATE",
-            Destructive::UnfilteredDelete => "DELETE without WHERE",
+            Destructive::UnfilteredDelete => "DELETE without a filter",
             // Unreachable by construction, and the three things that make it so
             // are worth naming because breaking any one of them lands here:
             // `gate` answers RunOnce for an unreadable statement and never
@@ -5005,6 +5049,7 @@ fn parser(dialect: ParserDialect) -> Box<dyn Dialect> {
         ParserDialect::Snowflake => Box::new(SnowflakeDialect {}),
         ParserDialect::MsSql => Box::new(MsSqlDialect {}),
         ParserDialect::ClickHouse => Box::new(ClickHouseDialect {}),
+        ParserDialect::BigQuery => Box::new(BigQueryDialect {}),
     }
 }
 
@@ -6688,10 +6733,17 @@ fn variant_verdict(spec: &SqlSpec, statement: &Statement) -> Reading {
         // of them, and the flag is read off the statement the walk reached,
         // wherever it sits.
         Statement::Delete(delete) => Reading {
-            verdict: if delete.selection.is_some() {
-                Verdict::WRITE
-            } else {
-                Verdict::destroys(Destructive::UnfilteredDelete)
+            verdict: {
+                let mut predicate = delete.selection.as_ref();
+                while let Some(Expr::Nested(inner)) = predicate {
+                    predicate = Some(inner);
+                }
+                match predicate {
+                    None => Verdict::destroys(Destructive::UnfilteredDelete),
+                    Some(Expr::Value(v)) if matches!(v.value, sqlparser::ast::Value::Boolean(true)) =>
+                        Verdict::destroys(Destructive::UnfilteredDelete),
+                    _ => Verdict::WRITE,
+                }
             },
             removes: true,
             alters: false,
@@ -7330,7 +7382,10 @@ fn located_tokens(dialect: &dyn Dialect, sql: &str) -> Option<Vec<(Token, Range<
 
 /// [`located_tokens`] up to wherever the tokenizer stopped, and whether that
 /// was the end of `sql`.
-fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>)>, bool) {
+pub(crate) fn located_prefix(
+    dialect: &dyn Dialect,
+    sql: &str,
+) -> (Vec<(Token, Range<usize>)>, bool) {
     let mut tokens = Vec::new();
     let whole = Tokenizer::new(dialect, sql)
         .tokenize_with_location_into_buf(&mut tokens)
@@ -8512,10 +8567,14 @@ mod tests {
             "BEGIN SELECT 1; SELECT 2; END",
             "SELECT 1\nGO\nSELECT 2",
         ] {
-            for engine in Engine::ALL
-                .into_iter()
-                .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
-            {
+            // Spanner is cut by its tokenizer: GoogleSQL has no block to
+            // hold a `;`, and its quoting and `WITH OFFSET` are not the grammar's.
+            for engine in Engine::ALL.into_iter().filter(|e| {
+                !matches!(
+                    e,
+                    Engine::SqlServer | Engine::MongoDb | Engine::Redis | Engine::Spanner
+                )
+            }) {
                 assert_eq!(
                     Buffer::for_engine(engine, sql).statements(),
                     Buffer::parse(sql).statements(),
@@ -10373,14 +10432,15 @@ mod tests {
         assert_eq!(generated_writes(Engine::Redis, &statements[0]), None);
     }
 
-    /// `"id"` is a string on MySQL and MariaDB, so `WHERE "id" = 'id'` holds on
-    /// every row there; ClickHouse quotes with backticks too but reads it as a
+    /// `"id"` is a string on MySQL, MariaDB and Spanner, so `WHERE "id" = 'id'`
+    /// holds on every row there; ClickHouse quotes with backticks too but reads it as a
     /// name, as Postgres does.
     #[test]
-    fn a_double_quoted_name_is_a_string_on_mysql_and_mariadb_only() {
+    fn a_double_quoted_name_is_a_string_on_mysql_mariadb_and_spanner_only() {
         for (engine, name) in [
             (Engine::MySql, false),
             (Engine::MariaDb, false),
+            (Engine::Spanner, false),
             (Engine::Postgres, true),
             (Engine::ClickHouse, true),
         ] {
@@ -11379,6 +11439,21 @@ mod tests {
         assert_eq!(
             appended_statement(Engine::Postgres, "SELECT 1\n\n  ", "UPDATE t SET a = 1"),
             "SELECT 1;\n\nUPDATE t SET a = 1"
+        );
+    }
+
+    #[test]
+    fn spanner_truncate_is_an_unfiltered_delete() {
+        let truncate = crate::explorer::truncate_sql(Engine::Spanner, "", "t");
+        for sql in [truncate.as_str(), "DELETE FROM t WHERE ((TRUE))"] {
+            assert_eq!(
+                classify(Engine::Spanner, sql),
+                Verdict::destroys(Destructive::UnfilteredDelete)
+            );
+        }
+        assert_eq!(
+            classify(Engine::Spanner, "DELETE FROM t WHERE false"),
+            Verdict::WRITE
         );
     }
 
@@ -14955,11 +15030,18 @@ mod tests {
                 assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
             }
         }
-        // The two dialects whose `BEGIN` opens a scripting block do not read
-        // the bare spelling as a transaction at all.
-        for engine in sql_engines().filter(|e| !matches!(e, Engine::Snowflake | Engine::SqlServer))
-        {
-            assert!(is_stopped(engine, "BEGIN READ WRITE"), "{engine:?}");
+        // In the dialects where a bare BEGIN opens a scripting block,
+        // READ WRITE cannot start the body of that block.
+        let sql = "BEGIN READ WRITE";
+        for engine in sql_engines() {
+            if matches!(
+                engine,
+                Engine::Snowflake | Engine::SqlServer | Engine::Spanner
+            ) {
+                assert!(is_unreadable(engine, sql), "{engine:?}");
+            } else {
+                assert!(is_stopped(engine, sql), "{engine:?}");
+            }
         }
     }
 

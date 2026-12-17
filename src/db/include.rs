@@ -95,8 +95,10 @@ impl Include {
     }
 
     /// `self` with the table lists `lists`, normalised as a file is read: each
-    /// key and entry trimmed, an entry left with no schema or no tables
-    /// dropped, two lists of one key (names compared as the filter does)
+    /// key and entry trimmed, an entry left with neither a database nor a
+    /// schema (an unnamed schema `""` is kept inside a named database, for
+    /// engines such as Spanner whose default schema has no name) or with no
+    /// tables dropped, two lists of one key (names compared as the filter does)
     /// joined into the first, at most [`ENTRIES_CAP`] lists and as many
     /// tables in each, in the order written.
     pub fn with_tables(mut self, lists: Vec<TableFilter>) -> Self {
@@ -152,7 +154,9 @@ impl Include {
             .filter(|database| !database.is_empty());
         let schema = schema.trim();
         let tables = kept_entries(tables);
-        if schema.is_empty() || tables.is_empty() {
+        // Spanner's default schema is `""` under a named database; only a list
+        // naming neither a database nor a schema names nothing.
+        if (database.is_none() && schema.is_empty()) || tables.is_empty() {
             return;
         }
         if let Some(existing) = self
@@ -1023,6 +1027,27 @@ mod tests {
         assert_eq!(include.tables_of(Some("db"), "public"), [] as [String; 0]);
         assert_eq!(include.tables.len(), 2, "an empty list removes the entry");
         assert_eq!(include.databases, ["db"], "the other lists are left alone");
+    }
+
+    #[test]
+    fn a_table_list_for_an_unnamed_default_schema_is_kept_and_narrows_its_catalog() {
+        let mut include = Include::default();
+        include.set_tables(Some("spanner_db"), "", text(&["singers"]));
+        assert_eq!(include.tables_of(Some("spanner_db"), ""), ["singers"]);
+
+        // Round-trips through `with_tables` (profile load/save normalization).
+        let restored = Include::default().with_tables(include.tables.clone());
+        assert_eq!(restored.tables_of(Some("spanner_db"), ""), ["singers"]);
+
+        let shown = restored.resolve(Levels::DatabaseThenSchema, Some("spanner_db"), None);
+        let catalog = catalog_of("", vec![table("singers"), table("albums")]);
+        let narrowed = shown.narrow_catalog(catalog);
+        assert_eq!(relation_names(&narrowed, ""), ["singers"]);
+        assert_eq!(narrowed.hidden_in(""), 1);
+
+        // Clearing the filter shows all tables in the default schema again.
+        include.set_tables(Some("spanner_db"), "", Vec::new());
+        assert!(include.tables_of(Some("spanner_db"), "").is_empty());
     }
 
     #[test]

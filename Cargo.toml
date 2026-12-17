@@ -200,6 +200,15 @@ ureq = { version = "=3.4.2", default-features = false, features = [
     "gzip",
     "json",
 ] }
+# Google's Spanner client owns the sessions, streams and transactions. Its
+# defaults export metrics and bring in aws-lc-rs. The SDK's admin client
+# uses REST, so use generated gRPC bindings for DDL and listing databases
+# on the same endpoint as queries, including gRPC-only Spanner Omni.
+google-cloud-spanner = { version = "=0.35.0", default-features = false }
+google-cloud-auth = { version = "=1.19.0", default-features = false }
+google-cloud-gax = { version = "=1.15.0", default-features = false }
+spanner-admin = { package = "googleapis-tonic-google-spanner-admin-database-v1", version = "=0.40.0" }
+tonic = { version = "=0.14.10", default-features = false, features = ["channel", "tls-ring", "tls-native-roots"] }
 # Key-pair authentication: an RS256 signature and a SHA-256 fingerprint per
 # request. Both crates were already linked, `ring` as the TLS provider. Pinned
 # to the locked versions so naming them adds nothing to the build.
@@ -250,7 +259,7 @@ tokio = { version = "=1.53.1", default-features = false, features = [
     "macros",
     "io-util",
 ] }
-tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
+tokio-util = { version = "=0.7.19", default-features = false, features = ["compat", "rt"] }
 # `try_next` over tiberius's result stream. Already linked through tiberius.
 futures-util = { version = "=0.3.34", default-features = false }
 # Where tiberius puts the server's `PRINT` and informational messages: it

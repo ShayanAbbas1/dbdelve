@@ -1,5 +1,6 @@
 ---
 source: src/sql_snapshots.rs
+assertion_line: 267
 ---
 
 [postgres] mixed bracketed
@@ -340,6 +341,44 @@ source: src/sql_snapshots.rs
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [clickhouse] empty
+  error: |There are no edits to apply.|
+
+[spanner] mixed bracketed
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7';|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '8';|
+  |UPDATE `public`.`accounts` SET `Name` = 'it\\x27s' WHERE `id` = '5';|
+  |UPDATE `public`.`accounts` SET `Name` = 'it\\x27s' WHERE `id` = '6';|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', 'a');|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('10', 'b');|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[spanner] one delete
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7';|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[spanner] one update
+  |UPDATE `public`.`accounts` SET `Name` = 'it\\x27s' WHERE `id` = '5';|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[spanner] one insert
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', 'a');|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[spanner] marks only
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7';|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '8';|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[spanner] adds only
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', 'a');|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('10', 'b');|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[spanner] an insert holding a null
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', NULL);|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[spanner] empty
   error: |There are no edits to apply.|
 
 [mssql] mixed bracketed
