@@ -280,8 +280,10 @@ moves it.
   and filled, so it is found in a dense cloud. `map::hit` picks in paint order:
   points over lines over polygons, later rows over earlier, the selected row
   over its kind.
-- **One crs a layer.** Degrees only while every value drawn would be degrees on
-  its own; a column mixing SRIDs draws on a plane (`map::column_layer`).
+- **One crs a layer.** Degrees when every value drawn reads as degrees on its
+  own, else a plane (`map::column_layer`). SRIDs are not reconciled: on a
+  `geography` column 4326 and 4269 both read as degrees and draw together on
+  the street map.
 - **Parsed off the frame thread** (`spawn_blocking`), once per grid, column and
   fetched revision; a newer result drops the parse it outdated. Thinned
   vertices are kept per feature at the scale in front, so a pan reuses them and
