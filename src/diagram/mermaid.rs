@@ -444,6 +444,7 @@ mod tests {
             unique: false,
         });
         graph.keys.push(GraphKey {
+            child_unique: None,
             name: "".into(),
             table: 0,
             columns: vec![1],

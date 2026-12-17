@@ -495,13 +495,15 @@ impl<'a> Builder<'a> {
             KeyTarget::Table { table, columns } => (self.table(*table), columns.first().copied()),
             KeyTarget::Elsewhere { schema, table } => (self.stub(index, schema, table), None),
         };
-        let columns = &graph.tables[key.table as usize].columns;
-        let in_key = |column: &u32| &columns[*column as usize];
-        // Its columns are unique when they hold a unique key whole: one
-        // column unique on its own, or every column of the primary key.
-        let mut primary = (0..columns.len() as u32).filter(|&at| columns[at as usize].primary);
-        let one_to_one = key.columns.iter().any(|column| in_key(column).unique)
-            || primary.clone().next().is_some() && primary.all(|at| key.columns.contains(&at));
+        let table = &graph.tables[key.table as usize];
+        let in_key = |column: &u32| &table.columns[*column as usize];
+        let one_to_one = key.child_unique.unwrap_or_else(|| {
+            key.columns.iter().any(|column| in_key(column).unique)
+                || table
+                    .composite_unique_keys
+                    .iter()
+                    .any(|columns| columns.iter().all(|column| key.columns.contains(column)))
+        });
         self.layout.edges.push(Edge {
             key: index,
             child,
@@ -1144,6 +1146,7 @@ mod tests {
                 unique: false,
             });
             graph.keys.push(GraphKey {
+                child_unique: None,
                 name: format!("fk_{child}").into(),
                 table: child as u32,
                 columns: vec![1],
@@ -1214,12 +1217,14 @@ mod tests {
         };
         graph.tables[1].columns.push(column("tenant", false));
         for table in [0, 2, 3] {
-            let columns = &mut graph.tables[table].columns;
-            columns[0].unique = false;
-            columns.push(column("part", true));
-            columns.push(column("tenant", false));
+            let table = &mut graph.tables[table];
+            table.columns[0].unique = false;
+            table.columns.push(column("part", true));
+            table.columns.push(column("tenant", false));
+            table.composite_unique_keys = vec![vec![0, 1]];
         }
         let key = |table: u32, columns: Vec<u32>| GraphKey {
+            child_unique: None,
             name: format!("fk_{table}").into(),
             table,
             referenced: KeyTarget::Table {

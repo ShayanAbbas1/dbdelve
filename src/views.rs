@@ -20,7 +20,7 @@ use std::{
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
     Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
@@ -39,6 +39,7 @@ use gpui_component::{
     },
     menu::DropdownMenu,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    scroll::Scrollbar,
     spinner::Spinner,
     table::{DataTable, TableDelegate, TableState},
     tooltip::Tooltip,
@@ -60,6 +61,7 @@ use crate::{
     explorer::ROW_LIMITS,
     filter::{Conjunction, FilterRow, Operator},
     icons::{icon, saved_query_icon},
+    map_view::MapView,
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
@@ -122,6 +124,32 @@ pub struct RowPanel {
     /// whenever the panel is folded or off screen, so reopening it scrolls
     /// again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// The maps of the selected row's spatial fields, built before the frame
+    /// by `sync_row_panel_maps`.
+    pub maps: Option<RowMaps>,
+}
+
+/// One map per spatial field of the selected row, drawn from the grid's whole
+/// cell rather than the inspector's clipped copy of it.
+pub struct RowMaps {
+    pub grid: Entity<TableState<ResultGrid>>,
+    pub row: usize,
+    /// The grid's `fetched_revision` when these were drawn: an applied edit,
+    /// or a value rendered after it arrived, changes a cell in place.
+    pub revision: (u64, u64),
+    /// One slot per column, empty where the field is not spatial or its text
+    /// does not draw.
+    pub views: Vec<Option<Entity<MapView>>>,
+}
+
+impl RowMaps {
+    /// Whether these are still the maps of `row` of `results` as it holds its
+    /// cells now.
+    pub fn of(&self, results: &Entity<TableState<ResultGrid>>, row: usize, cx: &gpui::App) -> bool {
+        self.grid == *results
+            && self.row == row
+            && self.revision == results.read(cx).delegate().fetched_revision()
+    }
 }
 
 /// One row's inputs, rebuilt whenever the grid or the row they were made for
@@ -425,6 +453,7 @@ fn render_query_surface(
                 .insert_form
                 .as_ref()
                 .filter(|form| form.tab == Tab::Query(tab.id)),
+            None,
             None,
             &scope,
             bottom_corners,
@@ -924,7 +953,7 @@ fn render_object(
                     .border_color(t.border)
                     .child(div().flex_1())
                     .children(diagram_button(tab, draws_diagrams, cx))
-                    .child(relation_controls(true, false, cx)),
+                    .child(relation_controls(true, false, None, cx)),
             )
             .child(
                 div()
@@ -947,14 +976,26 @@ fn render_object(
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
+        key_tree,
+        key_tree_focus,
+        key_delimiter_input,
         ..
     } = &tab.body
     else {
         return render_routine(tab, &scope, bottom_corners, cx);
     };
 
-    let takes_inserts = tab.takes_inserts(target) && !profile.session.shows_json_results(cx);
-    let controls = relation_controls(false, takes_inserts, cx).into_any_element();
+    let tab_id = tab.id;
+    let key_tree_enabled = engine.groups_keys_as_tree() && key_tree.enabled;
+    // The tree draws only fetched keys, so a row added under it would be one
+    // nobody can see.
+    let takes_inserts =
+        tab.takes_inserts(target) && !key_tree_enabled && !profile.session.shows_json_results(cx);
+    let key_tree_controls = engine
+        .groups_keys_as_tree()
+        .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
+    let controls =
+        relation_controls(false, takes_inserts, key_tree_controls, cx).into_any_element();
     div()
         .size_full()
         .flex()
@@ -980,6 +1021,7 @@ fn render_object(
             row_panel,
             form,
             import_invite,
+            key_tree_enabled.then_some((tab_id, key_tree, key_tree_focus)),
             &scope,
             bottom_corners,
             window,
@@ -1523,6 +1565,7 @@ fn render_results(
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
     import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
@@ -1586,6 +1629,7 @@ fn render_results(
                 row_panel,
                 form,
                 import_invite,
+                key_tree,
                 scope,
                 cx,
             ),
@@ -1922,11 +1966,11 @@ fn render_result_body(
     row_panel: &RowPanel,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
-    let code = fonts(cx).editor.clone();
     let grid = fonts(cx).grid.clone();
     let centered = |child: AnyElement| {
         div()
@@ -2044,50 +2088,15 @@ fn render_result_body(
                 (None, Some(position)) => format!(" (at byte {position})"),
                 _ => String::new(),
             };
-            Some(
-                div()
-                    .size_full()
-                    .p(px(layout::SPACE_LG))
-                    .flex()
-                    .flex_col()
-                    .gap(px(layout::SPACE_MD))
-                    .child(
-                        div()
-                            .font_family(code)
-                            .text_color(t.danger)
-                            .child(format!("{}{position}", error.message)),
-                    )
-                    .when_some(at, |pane, at| {
-                        pane.child(
-                            div().flex().child(
-                                button(
-                                    "jump-to-error",
-                                    format!(
-                                        "Go to line {}, column {}",
-                                        at.line + 1,
-                                        at.character + 1
-                                    ),
-                                    Tone::Quiet,
-                                    Control::Compact,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    |workspace, _, window, cx| {
-                                        workspace.jump_to_error(window, cx);
-                                    },
-                                )),
-                            ),
-                        )
-                    })
-                    .when(disconnected, |pane| {
-                        pane.child(
-                            div()
-                                .flex()
-                                .child(reconnect_button("reconnect-from-error", t)),
-                        )
-                    })
-                    .into_any_element(),
-            )
+            let jump =
+                at.map(|at| format!("Go to line {}, column {}", at.line + 1, at.character + 1));
+            Some(render_query_error(
+                &error.message,
+                &position,
+                jump,
+                disconnected,
+                cx,
+            ))
         }
         // A restored snapshot written before it kept a row count is `Complete`
         // over zero rows it can nonetheless show, so the count alone cannot
@@ -2270,7 +2279,12 @@ fn render_result_body(
                         .child(overlay),
                 )
                 .into_any_element(),
-            None => grid,
+            None => match key_tree {
+                Some((tab_id, kt, focus)) => {
+                    render_key_tree(tab_id, results, query, kt, focus, scope, cx)
+                }
+                None => grid,
+            },
         },
     };
 
@@ -2501,6 +2515,85 @@ fn result_chip(
         .into_any_element()
 }
 
+/// The pane under a run's selectable text: its messages or its error.
+///
+/// Copy is `Root`'s, which reads the window's selection, and a focused buffer
+/// or grid would take the keystroke for a copy of its own first, so a press
+/// hands focus to the window's floor, which has no copy of its own.
+///
+/// `SelectableText` emits its selection's change without asking for a frame,
+/// so the highlight would lag the pointer until something else repainted.
+/// Hence a frame on every press (a double click's word) and on every move
+/// with the button held (a drag).
+fn selectable_text_floor<E: InteractiveElement>(pane: E, cx: &mut Context<Workspace>) -> E {
+    pane.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
+            workspace.focus.focus(window, cx);
+            cx.notify();
+        }),
+    )
+    .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+        if event.pressed_button == Some(MouseButton::Left) {
+            cx.notify();
+        }
+    }))
+}
+
+/// A failed run's error, selectable and copyable so it can be searched for.
+/// Copy takes the server's words alone, without the byte offset DBDelve adds.
+fn render_query_error(
+    message: &str,
+    position: &str,
+    jump: Option<String>,
+    disconnected: bool,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let code = fonts(cx).editor.clone();
+    let copied = message.to_string();
+    selectable_text_floor(div(), cx)
+        .size_full()
+        .p(px(layout::SPACE_LG))
+        .flex()
+        .flex_col()
+        .gap(px(layout::SPACE_MD))
+        .child(
+            div()
+                .font_family(code)
+                .text_color(t.danger)
+                .child(SelectableText::new(
+                    "query-error",
+                    format!("{message}{position}"),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    button("copy-error", "Copy error", Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "copy-error".into())
+                        .on_click(move |_, _, cx| {
+                            copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                        }),
+                )
+                .when_some(jump, |row, label| {
+                    row.child(
+                        button("jump-to-error", label, Tone::Quiet, Control::Compact, t).on_click(
+                            cx.listener(|workspace, _, window, cx| {
+                                workspace.jump_to_error(window, cx);
+                            }),
+                        ),
+                    )
+                })
+                .when(disconnected, |row| {
+                    row.child(reconnect_button("reconnect-from-error", t))
+                }),
+        )
+        .into_any_element()
+}
+
 /// What the server said running a run's statements, as it said it, read top
 /// to bottom like the log it is. In the editor's face, as an error is: it
 /// quotes the server. Under a heading per statement only when more than one
@@ -2554,8 +2647,7 @@ fn render_messages(
                 }))
         })
         .collect();
-    div()
-        .id(id)
+    selectable_text_floor(div().id(id), cx)
         .size_full()
         .min_h_0()
         .overflow_y_scroll()
@@ -2565,15 +2657,6 @@ fn render_messages(
         .flex_col()
         .gap(px(layout::SPACE_MD))
         .font_family(code)
-        // Copy is `Root`'s, which reads the window's selection, and a focused
-        // buffer or grid would take the keystroke for a copy of its own
-        // first. The window's floor has no copy of its own to take it with.
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
-                workspace.focus.focus(window, cx)
-            }),
-        )
         .children(groups)
         .children(tail.map(|tail| div().font_family(chrome).child(tail)))
         .into_any_element()
@@ -2674,6 +2757,10 @@ fn render_row_inspector(
         .inputs
         .as_ref()
         .filter(|inputs| editing && inputs.name(results, row_ix, cx));
+    let maps = row_panel
+        .maps
+        .as_ref()
+        .filter(|maps| maps.of(results, row_ix, cx));
     // A selection can outlive the rows it was made against.
     if fields.is_empty() {
         return None;
@@ -2896,6 +2983,11 @@ fn render_row_inspector(
                                 )
                                 .into_any_element()
                         });
+                        // The stored value, drawn: a staged edit has no map
+                        // until it is applied.
+                        let map = maps
+                            .filter(|_| field.edit.is_none())
+                            .and_then(|maps| maps.views.get(col_ix)?.clone());
                         let current = active.is_some_and(|(_, col)| col == col_ix);
                         let input = inputs
                             .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
@@ -2972,6 +3064,7 @@ fn render_row_inspector(
                                             .children(copy),
                                     ),
                             )
+                            .children(map)
                             .map(|row| match input {
                                 Some(input) => {
                                     let at = order.binary_search_by_key(&ix, |(at, _)| *at).ok();
@@ -4492,6 +4585,7 @@ fn render_query_toolbar(
 fn relation_controls(
     structure: bool,
     takes_inserts: bool,
+    key_tree: Option<(bool, Option<&Entity<InputState>>)>,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let t = *theme(cx);
@@ -4500,6 +4594,33 @@ fn relation_controls(
         .flex()
         .items_center()
         .gap(px(layout::SPACE_SM))
+        .when_some(key_tree, |row, (tree_enabled, delimiter_input)| {
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
+                    .child(preview_tab(
+                        "Flat",
+                        icon::TABLE,
+                        !tree_enabled,
+                        Command::ToggleKeyTree(false),
+                        cx,
+                    ))
+                    .child(preview_tab(
+                        "Tree",
+                        icon::FOLDER,
+                        tree_enabled,
+                        Command::ToggleKeyTree(true),
+                        cx,
+                    ))
+                    .when(tree_enabled, |row| {
+                        row.when_some(delimiter_input, |row, input| {
+                            row.child(div().w(px(44.0)).child(Input::new(input).small()))
+                        })
+                    }),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -4520,6 +4641,298 @@ fn relation_controls(
                 )),
         )
         .children(takes_inserts.then(|| insert_button("new-row", "Insert".into(), t)))
+}
+
+fn render_key_tree(
+    tab_id: u64,
+    results: &Entity<TableState<ResultGrid>>,
+    query: &QueryState,
+    key_tree: &crate::key_tree::KeyTreeState,
+    focus: &gpui::FocusHandle,
+    scope: &str,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid_font = fonts(cx).grid.clone();
+    let Some(tree) = &key_tree.tree else {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(match query {
+                        QueryState::Running { .. } => "Loading keys…",
+                        _ => "No keys to display.",
+                    }),
+            )
+            .into_any_element();
+    };
+
+    if key_tree.visible.is_empty() {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child("No keys to display."),
+            )
+            .into_any_element();
+    }
+
+    let visible = key_tree.visible.clone();
+    let tree = tree.clone();
+    let rows_id = key_tree.rows_id;
+    // One answer for drawing the ring and for every key that moves or acts on
+    // it: the tree's own cursor once it has been reached, else the key the
+    // grid shows. A folder has no row of its own, so the fallback never names
+    // one.
+    let ring = key_tree.ring(results.read(cx).delegate().current_row());
+    let scroll = key_tree.scroll.clone();
+    let results_entity = results.clone();
+    let workspace = cx.entity().clone();
+    let count = visible.len();
+
+    div()
+        .size_full()
+        // The tree's own handle: Tree mode unmounts the grid, and borrowing
+        // its handle would leave the grid's own actions on the dispatch path
+        // for keys meant for the list.
+        .key_context("DataTable")
+        .track_focus(focus)
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectDown, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, 1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectUp, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, -1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectNextColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(true), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectPrevColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(false), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &crate::actions::EditCell, window: &mut Window, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, None, Some(window), cx)
+                });
+            }
+        })
+        .relative()
+        .child(
+            // Per tab, so each keeps its own scroll position.
+            gpui::uniform_list(
+                format!("redis-key-tree:{scope}"),
+                count,
+                move |range, _window, cx| {
+                    let grid = results_entity.read(cx).delegate();
+                    let type_col = grid.column_named("type");
+                    let ttl_col = grid.column_named("ttl");
+                    range
+                        .map(|ix| {
+                            let row = visible[ix];
+                            let is_ringed = ring == Some(ix);
+                            let indent = px((row.depth as f32) * 16.0 + 8.0);
+                            match tree.node(row.node_index) {
+                                Some(crate::key_tree::KeyNode::Folder {
+                                    prefix,
+                                    segment,
+                                    key_count,
+                                    ..
+                                }) => {
+                                    let prefix = prefix.clone();
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let chevron = if row.is_expanded {
+                                        icon::CHEVRON_DOWN
+                                    } else {
+                                        icon::CHEVRON_RIGHT
+                                    };
+                                    div()
+                                        .id(("key-tree-folder", ix))
+                                        .h(px(26.0))
+                                        .pl(indent)
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |_, _, cx| {
+                                                let prefix = prefix.clone();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace
+                                                        .toggle_key_tree_folder(tab_id, prefix, cx);
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            icon(chevron)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            icon(icon::FOLDER)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                // A real segment spelled `(empty)`
+                                                // keeps the text, not the styling.
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                .text_color(t.text_muted)
+                                                .child(key_count.to_string()),
+                                        )
+                                        .into_any_element()
+                                }
+                                Some(crate::key_tree::KeyNode::Key {
+                                    segment, row_index, ..
+                                }) => {
+                                    let row_index = *row_index;
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let kind = type_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let ttl = ttl_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .filter(|v| !v.is_empty() && *v != "-1")
+                                        .map(str::to_string);
+                                    div()
+                                        .id(("key-tree-leaf", ix))
+                                        .h(px(26.0))
+                                        .pl(indent + px(16.0))
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |event: &ClickEvent, window, cx| {
+                                                let clicks = event.click_count();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if clicks >= 2 {
+                                                        workspace.open_key_tree_row(
+                                                            tab_id, rows_id, row_index, window, cx,
+                                                        );
+                                                    } else {
+                                                        workspace.select_key_tree_row(
+                                                            tab_id, rows_id, row_index, cx,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .when_some(ttl, |el, ttl| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(format!("TTL {ttl}")),
+                                            )
+                                        })
+                                        .when(!kind.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(kind),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                                None => div().h(px(26.0)).into_any_element(),
+                            }
+                        })
+                        .collect()
+                },
+            )
+            // The tab's own handle, so leaving it and coming back finds the
+            // list where it was left.
+            .track_scroll(&scroll)
+            .size_full()
+            // Flat draws a bar over its rows; without one a tree taller than
+            // the pane said nothing about the keys below. Its gutter is
+            // reserved so the labels do not sit under the bar.
+            .pr(Scrollbar::width()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(Scrollbar::width())
+                .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
+        )
+        .into_any_element()
 }
 
 /// A table's neighbourhood in its schema's diagram, where the profile draws

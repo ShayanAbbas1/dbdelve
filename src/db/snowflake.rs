@@ -1474,7 +1474,8 @@ const COLUMNS_SQL: &str = r#"
 SELECT COLUMN_NAME AS "column_name",
        {type} AS "data_type",
        LOWER(IS_NULLABLE) AS "nullable",
-       COALESCE(COLUMN_DEFAULT, '') AS "column_default"
+       COALESCE(COLUMN_DEFAULT, '') AS "column_default",
+       COALESCE(COMMENT, '') AS "column_comment"
 FROM INFORMATION_SCHEMA.COLUMNS
 WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {relation}
 ORDER BY ORDINAL_POSITION"#;
@@ -2502,7 +2503,13 @@ mod tests {
                 assert!(sql.contains(&format!("AS \"{alias}\"")), "{alias}");
             }
         }
-        for alias in ["column_name", "data_type", "nullable", "column_default"] {
+        for alias in [
+            "column_name",
+            "data_type",
+            "nullable",
+            "column_default",
+            "column_comment",
+        ] {
             assert!(COLUMNS_SQL.contains(&format!("AS \"{alias}\"")), "{alias}");
         }
     }

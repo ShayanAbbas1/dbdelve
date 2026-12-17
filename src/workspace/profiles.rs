@@ -297,6 +297,9 @@ impl Workspace {
                 .filter(|dismissed| *dismissed),
             edit_mode: (self.settings.edit_mode != EditMode::default())
                 .then(|| self.settings.edit_mode.slug().into()),
+            map_tiles: Some(self.tiles.read(cx).consent())
+                .filter(|consent| *consent != crate::map::tiles::MapTiles::default())
+                .map(|consent| consent.slug().into()),
             files_order: (self.settings.files_order != explorer::FilesOrder::default())
                 .then(|| self.settings.files_order.slug().into()),
             custom_keybindings: Some(self.settings.custom_keybindings.clone()),
@@ -4035,7 +4038,12 @@ impl Workspace {
         self.rebuild_connections(cx);
         if let Some(profile) = self.profile_mut() {
             profile.session.editor_needs_focus = true;
+            // The warning is stored on the profile that asked for the export,
+            // possibly while another was in front, and this is the first time
+            // the user can see it: clearing it would drop the export unasked.
+            let warning = profile.session.pending_extension.take();
             profile.session.clear_prompts();
+            profile.session.pending_extension = warning;
         }
         self.connect_active(cx);
         self.resume_parked(cx);
@@ -4248,25 +4256,27 @@ fn restored_config(
     sslmode: SslMode,
     plugins: &[&'static Plugin],
 ) -> Result<(ConnectionConfig, Option<String>), String> {
-    if stored.proxy.is_some() {
-        if stored.ssh.is_some() || stored.ssm.is_some() {
-            return Err("Choose one of SSH, AWS SSM or a proxy, not more than one.".into());
+    let transports = usize::from(stored.ssh.is_some())
+        + usize::from(stored.ssm.is_some())
+        + usize::from(stored.proxy.is_some())
+        + usize::from(stored.kubernetes.is_some());
+    if transports > 1 {
+        return Err("Choose one of SSH, AWS SSM, a proxy or Kubernetes, not more than one.".into());
+    }
+    if let Some(tag) = stored.engine.as_deref()
+        && !tag.starts_with(store::PLUGIN_TAG)
+        && let Ok(engine) = Engine::parse(tag)
+    {
+        let target = Target::built_in(engine);
+        if stored.kubernetes.is_some() && !target.takes_k8s_tunnel() {
+            return Err(
+                "Kubernetes port forwarding needs a supported TCP database connection.".into(),
+            );
         }
-        if let Some(tag) = stored.engine.as_deref()
-            && !tag.starts_with(store::PLUGIN_TAG)
-            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_proxy())
-        {
+        if stored.proxy.is_some() && !target.takes_proxy() {
             return Err("A proxy needs a supported TCP database connection.".into());
         }
-    }
-    if stored.ssm.is_some() {
-        if stored.ssh.is_some() {
-            return Err("Choose either SSH or AWS SSM, not both.".into());
-        }
-        if let Some(tag) = stored.engine.as_deref()
-            && !tag.starts_with(store::PLUGIN_TAG)
-            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_ssm_tunnel())
-        {
+        if stored.ssm.is_some() && !target.takes_ssm_tunnel() {
             return Err("SSM needs a supported TCP database connection.".into());
         }
     }
@@ -4288,6 +4298,7 @@ fn restored_config(
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
+                kubernetes: stored.kubernetes.clone(),
                 ssh: stored.ssh.clone(),
             }),
             None,
@@ -4390,6 +4401,7 @@ fn stored_config(
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
+                kubernetes: stored.kubernetes.clone(),
                 ssh: stored.ssh.clone(),
                 schema: stored.schema.clone(),
                 time_zone,
@@ -4780,6 +4792,67 @@ target = 'i-0123456789abcdef0'
         let (ssh, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
         assert_eq!(ssh.engine(), Engine::MongoDb);
         assert_eq!(ssh.ssh(), stored.ssh.as_ref());
+    }
+
+    #[test]
+    fn kubernetes_restore_preserves_settings_and_refuses_ambiguous_or_unsupported() {
+        let text = r#"[[profiles]]
+id = 'k8s'
+name = 'Cluster DB'
+engine = { kubernetes = { engine = 'postgres' } }
+host = 'localhost'
+port = 5432
+database = 'app'
+user = 'reader'
+[profiles.kubernetes]
+context = 'prod'
+namespace = 'db'
+resource_kind = 'service'
+resource = 'pg-rw'
+remote_port = 5432
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::Postgres);
+        assert_eq!(config.kubernetes(), stored.kubernetes.as_ref());
+
+        let odbc = store::tests::odbc_plugin();
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection =
+            Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=localhost;PORT=50000".into());
+        let (config, _) = restored_config(&external, SslMode::Prefer, &[odbc]).unwrap();
+        assert!(matches!(config, ConnectionConfig::External(_)));
+        assert_eq!(config.kubernetes(), stored.kubernetes.as_ref());
+
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssh = None;
+        stored.ssm = Some(crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssm = None;
+        stored.proxy = Some(crate::db::proxy::Proxy {
+            host: "proxy.example.test".into(),
+            port: 1080,
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.proxy = None;
+
+        for engine in ["mongodb", "sqlite", "duckdb", "snowflake"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Prefer, &[]).is_err(),
+                "{engine}"
+            );
+        }
     }
 
     #[test]

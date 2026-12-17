@@ -88,6 +88,7 @@ pub struct ExternalConfig {
     pub ssh: Option<SshTunnel>,
     pub ssm: Option<super::SsmTunnel>,
     pub proxy: Option<super::proxy::Proxy>,
+    pub kubernetes: Option<super::K8sTunnel>,
 }
 
 /// By hand, so no `{:?}` prints the password, nor the connection string, which
@@ -101,6 +102,7 @@ impl fmt::Debug for ExternalConfig {
             .field("statement_timeout", &self.statement_timeout)
             .field("ssh", &self.ssh)
             .field("proxy", &self.proxy)
+            .field("kubernetes", &self.kubernetes)
             .finish_non_exhaustive()
     }
 }
@@ -165,6 +167,7 @@ impl Connection {
             config.ssh.as_ref(),
             config.ssm.as_ref(),
             config.proxy.as_ref(),
+            config.kubernetes.as_ref(),
         )? {
             Some(transport) => Some((
                 transport,
@@ -822,7 +825,7 @@ fn graph_from(schemas: &[String], wires: &[WireGraph]) -> Result<SchemaGraph, Db
     let mut foreign_keys = Vec::new();
     // Grouped by position, not name: a driver may name a constraint and an
     // index alike (Db2 names a primary key after another column's unique
-    // index), and only the flags a key sets are kept.
+    // index). The diagram uses the columns of each key without its name.
     let most = wires.iter().map(|wire| wire.unique_keys.len()).max();
     let positions: Vec<String> = (0..most.unwrap_or(0)).map(|at| at.to_string()).collect();
     for (schema, wire) in schemas.iter().zip(wires) {
@@ -970,6 +973,7 @@ fn structure_from(wire: WireStructure) -> Structure {
                 data_type: column.data_type,
                 nullable: column.nullable,
                 default: column.default,
+                comment: None,
             })
             .collect(),
         indexes: wire
@@ -1231,6 +1235,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
         }
     }

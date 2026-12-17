@@ -659,6 +659,15 @@ Decided, and not to be re-litigated:
 - **`CHECK` constraints are absent** from the Structure tab on MySQL and SQLite.
   SQLite keeps them only in the `CREATE TABLE` text; MySQL's
   `information_schema.CHECK_CONSTRAINTS` only exists from 8.0.16.
+- **A column's comment is read in the structure query that already runs**, as
+  `column_comment`, which `assemble_structure` treats as optional: SQLite,
+  MongoDB, Redis and plugins keep none and leave it out. SQL Server's is the
+  `MS_Description` extended property, the one SSMS writes; any other property
+  is the user's own and not a comment. MySQL's `COLUMN_COMMENT` predates every
+  server DBDelve reaches, so it is named outright rather than probed.
+  Postgres sends it as hex bytes, read with `�` for a byte that is not UTF-8:
+  a SQL_ASCII database stores whatever bytes it is given, and one such comment
+  would otherwise fail the whole tab.
 - **A SQLite generated column's expression is parsed out of the `CREATE
   TABLE`**, the only place SQLite keeps it. `pragma_table_xinfo` says which
   columns are generated (`table_info` leaves them out); one whose `CREATE`
@@ -817,7 +826,7 @@ Decided, and not to be re-litigated:
     `xml`, `point` and `polygon` (no `=`
     of their own: `operator does not exist`), `box`, `circle` and `path` (an
     `=` that compares size, so a row is found with others it is not), `line`
-    and `lseg`, the PostGIS types (the grid shows a WKT with no SRID),
+    and `lseg`, the PostGIS types (the grid's WKT leaves an SRID of 4326 off),
     `cidr`, and every array, range, enum and domain. Only an ordinary table
     qualifies; a view or a foreign table has no rows to write back.
   - DuckDB lists `TINYINT` to `UHUGEINT`, `BOOLEAN`, `VARCHAR`, `FLOAT`,

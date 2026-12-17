@@ -157,6 +157,10 @@ impl Target {
         self.takes_proxy() && self.engine != Engine::MongoDb
     }
 
+    pub fn takes_k8s_tunnel(self) -> bool {
+        self.takes_ssm_tunnel()
+    }
+
     /// Whether a profile can carry a startup script: DBDelve's own driver
     /// replays it on every session it opens for the user, and a plugin's
     /// process is its own.
@@ -594,6 +598,11 @@ mod tests {
         };
         assert!(plugged.takes_proxy());
         assert!(!Target::built_in(Engine::MongoDb).takes_ssm_tunnel());
+        assert!(plugged.takes_k8s_tunnel());
+        assert!(!Target::built_in(Engine::MongoDb).takes_k8s_tunnel());
+        assert!(Target::built_in(Engine::Postgres).takes_k8s_tunnel());
+        assert!(!Target::built_in(Engine::Snowflake).takes_k8s_tunnel());
+        assert!(!Target::built_in(Engine::Sqlite).takes_k8s_tunnel());
     }
 
     #[test]

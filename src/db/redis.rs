@@ -131,6 +131,7 @@ pub fn config_from_url(url: &str) -> Result<ServerConfig, String> {
         statement_timeout: 0,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         ssh: None,
         schema: None,
         time_zone: None,
@@ -752,6 +753,7 @@ impl Connection {
             data_type: data_type.into(),
             nullable,
             default: None,
+            comment: None,
         };
         Ok(Structure {
             columns: vec![
@@ -1997,26 +1999,35 @@ mod tests {
 
     #[test]
     fn a_proxy_does_not_weaken_redis_hostname_verification() {
-        let server = ServerConfig {
-            host: "cache.example.test".into(),
-            sslmode: SslMode::VerifyFull,
-            proxy: Some(crate::db::proxy::Proxy {
-                host: "127.0.0.1".into(),
-                port: 1,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let Err(error) = Connection::open(&server) else {
-            panic!("verify-full through a proxy connected");
-        };
-        assert!(
-            error
-                .message
-                .starts_with("sslmode=verify-full cannot be honoured through a proxy on Redis"),
-            "{}",
-            error.message
-        );
+        for (server, phrase) in [
+            (
+                ServerConfig {
+                    host: "cache.example.test".into(),
+                    sslmode: SslMode::VerifyFull,
+                    proxy: Some(crate::db::proxy::Proxy {
+                        host: "127.0.0.1".into(),
+                        port: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "sslmode=verify-full cannot be honoured through a proxy on Redis",
+            ),
+            (
+                ServerConfig {
+                    host: "localhost".into(),
+                    sslmode: SslMode::VerifyFull,
+                    kubernetes: Some(crate::db::k8s::test_tunnel()),
+                    ..Default::default()
+                },
+                "sslmode=verify-full cannot be honoured through a Kubernetes port forward on Redis",
+            ),
+        ] {
+            let Err(error) = Connection::open(&server) else {
+                panic!("verify-full through a tunnel connected");
+            };
+            assert!(error.message.starts_with(phrase), "{}", error.message);
+        }
     }
 
     #[test]

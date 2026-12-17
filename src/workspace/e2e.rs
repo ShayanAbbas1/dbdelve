@@ -63,7 +63,7 @@ fn launch_with<'a>(
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, window, cx));
+        let entity = cx.new(|cx| Workspace::new(plugins, Vec::new(), window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -5769,7 +5769,7 @@ fn picked_cells_and_columns_copy_only_what_they_cover(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(copied(cx), "name\tcreated_at\nbo\td2\ndi\td4\n");
         cx.dispatch_action(crate::CopyRows {
-            kind: crate::export::RowsAs::Json,
+            kind: crate::export::FixedCopy::Json,
         });
         settle(cx);
         let json = copied(cx);
@@ -6297,6 +6297,113 @@ fn ticking_run_once_s_box_runs_the_next_unreadable_statement_unasked(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn the_row_panel_s_map_follows_a_value_rendered_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // What a fed Postgres row holds until its types arrive: the server's
+        // EWKB, which the map cannot read, rendered to WKT in place after.
+        let ewkb = "0101000020E6100000000000000000F03F0000000000000040";
+        show_spatial_row(&workspace, cx, ewkb);
+        let drawn = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let maps = workspace
+                    .row_panel
+                    .maps
+                    .as_ref()
+                    .expect("a row is selected");
+                maps.views[0].is_some()
+            })
+        };
+        assert!(!drawn(cx));
+
+        let grid = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_results()
+                .unwrap()
+                .clone()
+        });
+        grid.update(cx, |grid, cx| {
+            grid.delegate_mut()
+                .apply_rendered(vec![(0, 0, ewkb.into(), "POINT (1 2)".into())]);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(drawn(cx));
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // Tall enough to draw the General tab's rows, which are drawn only
+        // while in view.
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(2000.)));
+        let saved = || {
+            store::peek_profiles(&[])
+                .and_then(|list| list.settings)
+                .and_then(|settings| settings.map_tiles)
+        };
+        show_spatial_row(&workspace, cx, "POINT (2.35 48.85)");
+        assert_eq!(saved(), None, "nothing was answered");
+
+        click_selector(cx, "map-decline");
+        assert_eq!(saved().as_deref(), Some("declined"));
+        assert!(cx.debug_bounds("map-allow").is_none(), "asked once");
+
+        // No map on screen when tiles are allowed, so nothing asks for one.
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.row_panel.maps.is_none())
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_settings(window, cx)
+        });
+        settle(cx);
+        click_selector(cx, "street-map");
+        assert_eq!(saved().as_deref(), Some("allowed"));
+
+        quit(workspace, cx);
+    });
+}
+
+/// One row whose only column is a geometry holding `wkt`, selected, so the
+/// row panel draws its map.
+fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
+    let grid = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .profile()
+            .unwrap()
+            .session
+            .active_results()
+            .unwrap()
+            .clone()
+    });
+    grid.update(cx, |grid, cx| {
+        *grid.delegate_mut() = crate::result_grid::ResultGrid::new(
+            crate::db::QueryResult {
+                columns: vec![crate::db::Column {
+                    name: "shape".into(),
+                    data_type: Some("geometry".into()),
+                }],
+                rows: crate::db::rows(vec![vec![Some(wkt.into())]]),
+                ..Default::default()
+            },
+            crate::sql::Mode::ReadOnly,
+        );
+        grid.delegate_mut().select_row(0);
+        cx.notify();
+    });
+    settle(cx);
+}
+
 /// Birds and the sightings that reference them, with the keyboard on the
 /// first bird's key.
 fn launch_on_a_referenced_key(
@@ -6574,6 +6681,24 @@ fn a_selection_failing_part_way_says_what_it_already_committed(cx: &mut TestAppC
             "{failed}"
         );
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_failed_querys_error_copies_to_the_clipboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from nope");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let error = query_tab(&workspace, cx, |tab, _, _| match &tab.query {
+            QueryState::Failed(error) => error.message.clone(),
+            _ => panic!("the query did not fail"),
+        });
+        click_selector(cx, "copy-error");
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), error);
         quit(workspace, cx);
     });
 }
@@ -7097,6 +7222,142 @@ fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_new_result_opens_as_a_table_after_json(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        for json_has_keyboard in [false, true] {
+            run_in_front(&workspace, cx, "select 'wren' as bird");
+            click_selector(cx, "json-results");
+            assert!(cx.debug_bounds("json-result-pane").is_some());
+            if !json_has_keyboard {
+                let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+                cx.update(|window, cx| editor.focus_handle(cx).focus(window, cx));
+                settle(cx);
+            }
+            cx.simulate_keystrokes("secondary-enter");
+            settle(cx);
+            assert!(matches!(
+                front_state(&workspace, cx),
+                QueryState::Complete { .. }
+            ));
+            assert!(cx.debug_bounds("json-result-pane").is_none());
+            assert!(cx.debug_bounds("json-results").is_some());
+            cx.simulate_keystrokes("secondary-k e");
+            settle(cx);
+            assert!(sidebar_has_keyboard(&workspace, cx));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_batch_moving_on_leaves_an_earlier_result_in_json(cx: &mut TestAppContext) {
+    use crate::session::{Finished, Queue};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        // As `send_next_statement` leaves a reader parked on the first result:
+        // the queue's next statement runs into a spare grid, not that one.
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            let first = tab.results.clone();
+            tab.queue = Some(Queue {
+                sql: "select 'wren' as bird; select 'tit' as bird".into(),
+                remaining: Vec::new(),
+                showing: 0,
+                done: vec![Finished {
+                    start: 0,
+                    sql: "select 'wren' as bird".into(),
+                    state: tab.query.clone(),
+                    grid: first,
+                }],
+                awaiting: true,
+                spare: Vec::new(),
+            });
+            tab.results = crate::result_grid::new_grid(window, cx);
+        });
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_json_results(true, window, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.execute_own("select 'tit' as bird".into(), Tab::Query(id), None, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_hidden_json_editor_does_not_keep_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        click_selector(cx, "json-results");
+        let json = query_tab(&workspace, cx, |tab, _, _| {
+            tab.json_results.as_ref().unwrap().editor.clone()
+        });
+        cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
+        settle(cx);
+        // A result that lands before the next frame: no frame sees the run,
+        // only a finished result in Table with the JSON editor still focused.
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update(cx, |workspace, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let tab = session.query_tab_mut(id).unwrap();
+            tab.json_results.as_mut().unwrap().visible = false;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_chord_toggles_between_table_and_json(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.executor().allow_parking();
+        cx.simulate_keystrokes("secondary-shift-j");
+        settle(cx);
+        let notice = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.notice.clone()
+        });
+        assert_eq!(
+            notice.as_deref(),
+            Some("There is no result to show as JSON.")
+        );
+
+        run_in_front(&workspace, cx, "select 'wren' as bird");
+        // From the buffer, from the JSON editor it hands focus to, and back.
+        for json in [true, false] {
+            cx.simulate_keystrokes("secondary-shift-j");
+            settle(cx);
+            assert_eq!(cx.debug_bounds("json-result-pane").is_some(), json);
+        }
+        // The table took the keyboard back, so the window still answers.
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn explain_keeps_json_available_on_data(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -7191,6 +7452,7 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
         session::{Explained, Finished, OpenedObject, Queue, restored_state},
     };
 
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let directory = store::dbdelve_directory().unwrap();
         std::fs::create_dir_all(&directory).unwrap();
@@ -8029,6 +8291,7 @@ fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut Te
     let url = std::env::var("dbdelve_MONGO_URL").expect("dbdelve_MONGO_URL is required");
     let config = ConnectionConfig::from_url(&url).unwrap();
     let connection = crate::db::Connection::open(config).unwrap();
+    crate::IGNORE_ENVIRONMENT.set(true);
     store::tests::with_home(|| {
         let directory = store::dbdelve_directory().unwrap();
         std::fs::create_dir_all(&directory).unwrap();
@@ -9418,6 +9681,7 @@ fn users_tab_on(
         schema: String::new(),
         name: crate::sidebar::USERS_AND_ROLES.into(),
         kind: None,
+        export_format: Default::default(),
         body: ObjectBody::Users {
             view,
             query: QueryState::Idle,
@@ -10642,7 +10906,7 @@ fn a_session_changed_behind_the_save_panel_is_not_asked_about_the_table(cx: &mut
         let mut export = |changed: bool, name: &str| {
             let path = directory.join(name);
             workspace.update(cx, |workspace, cx| {
-                workspace.export_results(crate::export::FileAs::Inserts, cx);
+                workspace.export_results(crate::export::ExportFormat::Inserts, cx);
             });
             settle(cx);
             if changed {
@@ -10691,8 +10955,7 @@ fn the_export_question_takes_the_keyboard_and_hands_it_back_when_dismissed(
 
         for (dismiss, typed) in [("escape", " "), ("tab tab enter", "x")] {
             workspace.update(cx, |workspace, cx| {
-                workspace
-                    .export_results(crate::export::FileAs::Rows(crate::export::Format::Csv), cx);
+                workspace.export_results(crate::export::ExportFormat::Csv, cx);
             });
             settle(cx);
             workspace.read_with(cx, |workspace, _| {
@@ -10863,6 +11126,7 @@ fn a_database_switch_closes_the_schema_export_and_waits_for_a_running_export(
         workspace.update(cx, |workspace, _| {
             workspace.profile_mut().unwrap().session.exporting = Some(crate::session::Exporting {
                 file: "schema.sql".into(),
+                format: crate::export::ExportFormat::Csv,
                 started: std::time::Instant::now(),
                 progress: Default::default(),
             });
@@ -11509,6 +11773,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 statement_timeout: timeout,
                 ssm: None,
                 proxy: None,
+                kubernetes: None,
                 ssh,
             })
         };
@@ -12753,31 +13018,412 @@ fn the_ways_to_import_show_only_where_rows_can_be_imported(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn file_exports_from_the_menu_ask_for_the_right_file(cx: &mut TestAppContext) {
+fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
-        let (workspace, cx) =
-            launch_on_sqlite_holding(cx, "create table birds (id integer primary key);");
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key); insert into birds values (1);",
+        );
         cx.executor().allow_parking();
         cx.simulate_input("select * from birds");
         cx.simulate_keystrokes("secondary-enter");
         settle(cx);
+        let directory = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("selected-formats");
+        std::fs::create_dir_all(&directory).unwrap();
 
-        for (downs, name) in [(3, "results.csv"), (4, "results.json"), (5, "results.sql")] {
+        use crate::export::ExportFormat::*;
+        // The extension alone cannot tell the three `.txt` formats apart, so
+        // each file also opens as its own format does.
+        for (format, name, opening) in [
+            (Tsv, "results.tsv", "id\n1"),
+            (Csv, "results.csv", "id\n1"),
+            (Json, "results.json", "["),
+            (Inserts, "results.sql", "INSERT INTO"),
+            (Markdown, "results.md", "| id"),
+            (UnicodeTable, "results.txt", "┌"),
+            (AsciiTable, "results.txt", "+"),
+            (OneRow, "results.txt", "1"),
+        ] {
+            workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
+            settle(cx);
             super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
             let bounds = cx
                 .debug_bounds("export-results")
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            for _ in 0..downs {
-                cx.simulate_keystrokes("down");
-            }
+            // "Copy to clipboard", then "Export to file".
+            cx.simulate_keystrokes("down down");
             press(cx, "enter");
-            cx.simulate_new_path_selection(|_| None);
-            settle(cx);
+            let path = directory.join(format!("{format:?}-{name}"));
+            let chosen = path.clone();
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            for _ in 0..500 {
+                settle(cx);
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let asked = super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone);
-            assert_eq!(asked, [name], "{downs} downs");
+            assert_eq!(asked, [name], "{format:?}");
+            let written = std::fs::read_to_string(&path).expect("the file is written");
+            assert!(written.starts_with(opening), "{format:?} wrote {written:?}");
         }
+
+        quit(workspace, cx);
+    });
+}
+
+/// The selector beside Export belongs to its tab: a new tab starts at TSV, a
+/// pick lasts through a re-run, and Ctrl+C writes in it, except for one cell,
+/// which copies its own value.
+#[gpui::test]
+fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, 'bo'), (3, 'cy'), (4, 'di');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let format = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.export_format())
+        };
+        assert_eq!(format(cx), crate::export::ExportFormat::Tsv);
+        assert!(cx.debug_bounds("export-format").is_some());
+
+        // One `down` per entry up to Markdown's, wherever the list puts it.
+        let markdown = crate::export::ExportFormat::ALL
+            .iter()
+            .position(|format| *format == crate::export::ExportFormat::Markdown)
+            .expect("the selector lists Markdown");
+        let bounds = cx.debug_bounds("export-format").unwrap();
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes(&"down ".repeat(markdown + 1));
+        press(cx, "enter");
+        assert_eq!(format(cx), crate::export::ExportFormat::Markdown);
+
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert_eq!(format(cx), crate::export::ExportFormat::Markdown);
+
+        let cell = |row: usize, col: usize, cx: &mut VisualTestContext| {
+            let header: &'static str = format!("column-header-{col}").leak();
+            let gutter: &'static str = format!("row-number-{row}").leak();
+            let x = cx
+                .debug_bounds(header)
+                .expect("the column is drawn")
+                .center()
+                .x;
+            let y = cx
+                .debug_bounds(gutter)
+                .expect("the row is drawn")
+                .center()
+                .y;
+            gpui::point(x, y)
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+        let from = cell(1, 1, cx);
+        cx.simulate_click(from, gpui::Modifiers::default());
+        let to = cell(3, 1, cx);
+        cx.simulate_click(to, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "| name |\n| ---- |\n| bo   |\n| di   |");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::OneRow, cx)
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "'bo', 'di'");
+
+        // One cell is its own value, in any format.
+        let only = cell(1, 1, cx);
+        cx.simulate_click(only, gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(copied(cx), "bo");
+
+        quit(workspace, cx);
+    });
+}
+
+/// A relation tab of `birds` with the selector on INSERTs and two rows
+/// picked at the gutter, ready for a copy that waits on the table.
+fn birds_tab_with_two_rows_picked(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<gpui_component::table::TableState<crate::result_grid::ResultGrid>> {
+    let row = explorer_row(workspace, "relation-main\0birds", cx).center();
+    cx.simulate_click(row, gpui::Modifiers::default());
+    settle(cx);
+    workspace.update(cx, |workspace, cx| {
+        workspace.set_export_format(crate::export::ExportFormat::Inserts, cx)
+    });
+    settle(cx);
+    let gutter = |row: usize, cx: &mut VisualTestContext| {
+        let selector: &'static str = format!("row-number-{row}").leak();
+        cx.debug_bounds(selector)
+            .expect("the row is drawn")
+            .center()
+    };
+    let first = gutter(0, cx);
+    cx.simulate_click(first, gpui::Modifiers::default());
+    let second = gutter(1, cx);
+    cx.simulate_click(second, gpui::Modifiers::secondary_key());
+    settle(cx);
+    cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .profile()
+            .unwrap()
+            .session
+            .active_results()
+            .unwrap()
+            .clone()
+    })
+}
+
+const COPY_BIRDS: &str = "create table birds (id integer primary key, name text);
+     insert into birds values (1, 'wren'), (2, 'tit'), (3, 'kite');";
+
+/// A copy as INSERTs of rows reads what the server fills of the table first,
+/// and remembers it. One cell is its own value and asks the server nothing.
+#[gpui::test]
+fn only_a_copy_of_rows_as_inserts_reads_the_table(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        let results = birds_tab_with_two_rows_picked(&workspace, cx);
+        let knows = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| results.read(cx).delegate().knows_table_fills())
+        };
+        assert!(!knows(cx));
+
+        // One cell, whatever the selector says.
+        let header: &'static str = "column-header-1";
+        let x = cx
+            .debug_bounds(header)
+            .expect("the column is drawn")
+            .center()
+            .x;
+        let y = cx
+            .debug_bounds("row-number-2")
+            .expect("the row is drawn")
+            .center()
+            .y;
+        cx.simulate_click(gpui::point(x, y), gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("kite")
+        );
+        assert!(!knows(cx), "one cell waited on the table");
+
+        // Two rows.
+        let first = cx.debug_bounds("row-number-0").unwrap().center();
+        cx.simulate_click(first, gpui::Modifiers::default());
+        let second = cx.debug_bounds("row-number-1").unwrap().center();
+        cx.simulate_click(second, gpui::Modifiers::secondary_key());
+        settle(cx);
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("something was copied");
+        assert!(
+            copied.contains("INSERT INTO \"main\".\"birds\""),
+            "{copied}"
+        );
+        assert!(knows(cx), "the table was read and remembered");
+
+        quit(workspace, cx);
+    });
+}
+
+/// Whatever lands on the clipboard while a copy reads the table is newer than
+/// the copy, so the copy does not overwrite it. The SQL editor's own copy, the
+/// row panel's, Copy Plan and Copy DDL never count as copies.
+#[gpui::test]
+fn a_copy_that_waits_on_the_table_does_not_overwrite_a_later_copy(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        birds_tab_with_two_rows_picked(&workspace, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.copy_selection(&crate::actions::CopySelection, window, cx)
+        });
+        // Not settled yet, so the lookup has not answered.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("newer".into()));
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("newer")
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A rerun or a sort that replaces the rows a copy was asked on drops the copy,
+/// and says so, rather than writing rows the user no longer sees there.
+#[gpui::test]
+fn a_copy_that_waits_on_the_table_is_dropped_when_its_rows_are_replaced(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, COPY_BIRDS);
+        cx.executor().allow_parking();
+        let results = birds_tab_with_two_rows_picked(&workspace, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.copy_selection(&crate::actions::CopySelection, window, cx)
+        });
+        results.update(cx, |table, _| {
+            table.delegate_mut().sort_in_memory(vec![(1, false)])
+        });
+        settle(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("before")
+        );
+        workspace.read_with(cx, |workspace, _| {
+            let notice = workspace.profile().unwrap().session.notice.clone();
+            assert!(
+                notice.is_some_and(|notice| notice.contains("The copy was dropped")),
+                "the drop was silent"
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// The save panel is modeless: a warning for a name chosen once another
+/// surface is in front waits on the profile whose export it is.
+#[gpui::test]
+fn an_extension_warning_waits_on_the_profile_that_asked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key);
+             insert into birds values (1);",
+        );
+        cx.simulate_input("select * from birds");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::Csv, cx);
+            workspace.export_results(crate::export::ExportFormat::Csv, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = None;
+            cx.notify();
+        });
+        let chosen = directory.join("rows.json");
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = Some(0);
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        quit(workspace, cx);
+    });
+}
+
+/// A name that ends like another format's file asks before it is written, and
+/// either saves the selected format under it or goes back to the save panel.
+#[gpui::test]
+fn a_name_ending_like_another_format_asks_before_it_is_written(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key);
+             insert into birds values (1);",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from birds");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let directory = store::dbdelve_directory().expect("the test home has a data directory");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(crate::export::ExportFormat::Csv, cx)
+        });
+        let export_to = |name: &str, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.export_results(crate::export::ExportFormat::Csv, cx);
+            });
+            settle(cx);
+            let chosen = directory.join(name);
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            settle(cx);
+        };
+        let wait_for = |path: &std::path::Path, cx: &mut VisualTestContext| {
+            for _ in 0..500 {
+                settle(cx);
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::read_to_string(path).expect("the file is written")
+        };
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(selector).expect("the button is drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+
+        // Save anyway: the file holds the selected format, whatever it is named.
+        export_to("rows.json", cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        assert!(!directory.join("rows.json").exists());
+        click("extension-mismatch-1", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("rows.json"), cx), "id\n1\n");
+
+        // Go back: nothing is written and the panel asks again, for the name.
+        super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
+        export_to("again.json", cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("extension-mismatch"));
+        click("extension-mismatch-0", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(!directory.join("again.json").exists());
+        let asked = super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone);
+        assert_eq!(asked, ["results.csv", "again.json"]);
+        let chosen = directory.join("again.csv");
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("again.csv"), cx), "id\n1\n");
+
+        // An extension that is no known format's is nobody's to warn about.
+        export_to("rows.txt", cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(wait_for(&directory.join("rows.txt"), cx), "id\n1\n");
 
         quit(workspace, cx);
     });
@@ -12805,7 +13451,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
             });
             (item.text().unwrap(), metadata)
         };
-        let expected = |format: crate::export::ClipboardFormat, cx: &mut VisualTestContext| {
+        let expected = |format: crate::export::ExportFormat, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| {
                 let grid = workspace
                     .profile()
@@ -12815,7 +13461,9 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                     .unwrap()
                     .read(cx)
                     .delegate();
-                format.render(Engine::Sqlite, grid.result()).unwrap()
+                format
+                    .render(Engine::Sqlite, &workspace.insert_target(cx), grid.result())
+                    .unwrap()
             })
         };
         let open_menu = |cx: &mut VisualTestContext| {
@@ -12840,25 +13488,13 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 cx.simulate_click(row, gpui::Modifiers::default());
                 settle(cx);
             }
-            open_menu(cx);
-            cx.simulate_keystrokes("down");
-            press(cx, "enter");
-            assert_eq!(
-                read_clipboard(cx).0,
-                expected(crate::export::ClipboardFormat::Tsv, cx)
-            );
-
-            for (ix, format) in crate::export::ClipboardFormat::ALL.into_iter().enumerate() {
+            for format in crate::export::ExportFormat::ALL {
+                workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
+                settle(cx);
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before menu".into()));
                 open_menu(cx);
-                cx.simulate_keystrokes("down down");
-                settle(cx);
-                // The menu hangs off the right edge, so its submenu opens leftwards.
-                cx.simulate_keystrokes("left");
-                settle(cx);
-                for _ in 0..ix {
-                    cx.simulate_keystrokes("down");
-                }
+                // "Copy to clipboard", in the format the selector shows.
+                cx.simulate_keystrokes("down");
                 press(cx, "enter");
                 let (text, metadata) = read_clipboard(cx);
                 assert_eq!(text, expected(format, cx), "menu {format:?}");
@@ -12893,7 +13529,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before palette".into()));
                 cx.simulate_keystrokes("secondary-shift-p");
                 settle(cx);
-                cx.simulate_input(&format!("Copy results as {}", format.label()));
+                cx.simulate_input("Copy results to clipboard");
                 press(cx, "enter");
                 assert_eq!(read_clipboard(cx).0, text, "palette {format:?}");
             }
@@ -12911,7 +13547,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                     "Escape returns a live dispatch path"
                 );
             });
-            // The existing copy action still defaults to TSV after a table format was used.
+            // The fixed copy action stays TSV, whatever the selector shows.
             cx.simulate_keystrokes("secondary-k r");
             settle(cx);
             cx.update(|window, cx| {
@@ -12919,7 +13555,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
             });
             assert_eq!(
                 read_clipboard(cx).0,
-                expected(crate::export::ClipboardFormat::Tsv, cx)
+                expected(crate::export::ExportFormat::Tsv, cx)
             );
             if !object_tab {
                 assert_eq!(buffer(&workspace, cx), sql);
@@ -12944,7 +13580,7 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 workspace.update(cx, |_, cx| cx.notify());
                 settle(cx);
                 assert!(cx.debug_bounds("export-results").is_none());
-                for format in crate::export::ClipboardFormat::ALL {
+                for format in crate::export::ExportFormat::ALL {
                     workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
                     assert_eq!(read_clipboard(cx).0, expected(format, cx));
                     assert!(!read_clipboard(cx).0.contains("pending"));
@@ -12985,7 +13621,11 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
                 crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
         });
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("previous clipboard".into()));
-        for format in crate::export::ClipboardFormat::ALL.into_iter().skip(2) {
+        for format in [
+            crate::export::ExportFormat::Markdown,
+            crate::export::ExportFormat::UnicodeTable,
+            crate::export::ExportFormat::AsciiTable,
+        ] {
             workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -13011,7 +13651,7 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
             );
         });
         workspace.update(cx, |workspace, cx| {
-            workspace.copy_results_as(crate::export::ClipboardFormat::AsciiTable, cx);
+            workspace.copy_results_as(crate::export::ExportFormat::AsciiTable, cx);
         });
         let item = cx.read_from_clipboard().unwrap();
         assert_eq!(
@@ -13052,7 +13692,7 @@ fn refused_table_copies_preserve_the_clipboard(cx: &mut TestAppContext) {
             .streaming(0),
         ] {
             grid.update(cx, |grid, _| *grid.delegate_mut() = result);
-            for format in crate::export::ClipboardFormat::ALL {
+            for format in crate::export::ExportFormat::ALL {
                 workspace.update(cx, |workspace, cx| workspace.copy_results_as(format, cx));
                 assert_eq!(
                     cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -13480,7 +14120,7 @@ fn disconnect_leads_home_and_a_relaunch_stays_there(cx: &mut TestAppContext) {
         drop(workspace);
         let mut relaunched = None;
         let (_, cx) = cx.cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+            let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
             relaunched = Some(entity.clone());
             Root::new(entity, window, cx)
         });
@@ -13685,6 +14325,7 @@ fn disconnect_is_refused_while_an_export_runs(cx: &mut TestAppContext) {
             let profile = workspace.profile_mut().expect("a connection in front");
             profile.session.exporting = Some(crate::session::Exporting {
                 file: "birds.csv".into(),
+                format: crate::export::ExportFormat::Csv,
                 started: std::time::Instant::now(),
                 progress: Default::default(),
             });
@@ -14890,7 +15531,7 @@ fn a_diagram_card_resizes_from_its_corner_and_a_double_click_there_gives_its_siz
 fn relaunch(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -15622,6 +16263,308 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
                 })
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn kubernetes_form_keeps_login_separate_from_forward_and_reopens(cx: &mut TestAppContext) {
+    use crate::connection_form::{K8sCache, K8sDiscovery};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let scroll = |cx: &mut VisualTestContext, anchor: &'static str, dy: f32| {
+            let bounds = cx.debug_bounds(anchor).expect("anchor drawn");
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+        };
+
+        assert!(cx.debug_bounds("host").is_some());
+        // Never consult the machine's kubeconfig. A failed lookup proves a fetch ran.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_kubectl.update(cx, |i, cx| {
+                i.set_value(
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                    window,
+                    cx,
+                )
+            });
+        });
+        select(cx, "tunnel-kind-4");
+        select(cx, "tunnel-kind-0");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        select(cx, "tunnel-kind-4");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            assert!(matches!(
+                form.k8s_contexts_state(cx),
+                Some(K8sDiscovery::Failed(_))
+            ));
+            let tools_key = form.k8s_tools_key(cx);
+            form.k8s_contexts = Some(K8sCache {
+                pending: None,
+                key: tools_key,
+                state: K8sDiscovery::Loaded(crate::db::k8s::KubeConfigSummary {
+                    current_context: Some("prod".into()),
+                    contexts: vec![crate::db::k8s::KubeContext {
+                        name: "prod".into(),
+                        cluster: "cluster".into(),
+                        namespace: Some("db".into()),
+                    }],
+                }),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("host").is_some());
+        let k8s_context = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .k8s_context
+                .clone()
+        });
+        assert!(cx.update(|window, cx| k8s_context.focus_handle(cx).is_focused(window)));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "db");
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("other", window, cx));
+            assert!(form.k8s_resource_key(cx).is_none());
+            form.k8s_namespace
+                .update(cx, |i, cx| i.set_value("custom", window, cx));
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "custom");
+            form.k8s_namespace
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            let ns_key = form.k8s_namespace_key(cx).unwrap();
+            let res_key = form.k8s_resource_key(cx).unwrap();
+            form.k8s_namespaces = Some(K8sCache {
+                pending: None,
+                key: ns_key,
+                state: K8sDiscovery::Loaded(vec!["db".into()]),
+            });
+            form.k8s_resources = Some(K8sCache {
+                pending: None,
+                key: res_key,
+                state: K8sDiscovery::Loaded(vec![crate::db::k8s::K8sResource {
+                    name: "pg-rw".into(),
+                    ports: vec![
+                        crate::db::k8s::K8sPort {
+                            port: 5432,
+                            name: Some("postgresql".into()),
+                        },
+                        crate::db::k8s::K8sPort {
+                            port: 9187,
+                            name: Some("metrics".into()),
+                        },
+                    ],
+                }]),
+            });
+            form.k8s_resource
+                .update(cx, |i, cx| i.set_value("pg-rw", window, cx));
+            form.user
+                .update(cx, |i, cx| i.set_value("reader", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_some());
+        assert!(cx.debug_bounds("k8s-port-chip-1").is_some());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("91", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_some());
+        assert!(cx.debug_bounds("k8s-port-chip-1").is_none());
+
+        scroll(cx, "tunnel-kind-4", -320.0);
+        select(cx, "k8s-port-chip-0");
+        assert_eq!(
+            cx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .form
+                    .as_ref()
+                    .unwrap()
+                    .k8s_port
+                    .read(cx)
+                    .value()
+                    .to_string()
+            }),
+            "9187"
+        );
+
+        let (loaded, port, resource) = workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("09187", window, cx));
+            let loaded = form.k8s_resources.take();
+            cx.notify();
+            (loaded, form.k8s_port.clone(), form.k8s_resource.clone())
+        });
+        settle(cx);
+        select(cx, "k8s-explore-resources");
+        workspace.update(cx, |workspace, cx| {
+            workspace.form.as_mut().unwrap().k8s_resources = loaded;
+            workspace.refresh_k8s_palette(cx);
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(cx.update(|window, cx| port.focus_handle(cx).is_focused(window)));
+        assert_eq!(cx.update(|_, cx| port.read(cx).value().to_string()), "9187");
+
+        // A superseded debounce for the same key cannot replace the loaded list.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Loaded(_))
+        )));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("15432", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_none());
+
+        select(cx, "k8s-explore-resources");
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Failed(_))
+        )));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.update(|window, cx| resource.focus_handle(cx).is_focused(window)));
+
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            if let Some(mut key) = form.k8s_resource_key(cx) {
+                key.4 = crate::db::K8sResourceKind::Pod;
+                form.k8s_resources = Some(K8sCache {
+                    pending: None,
+                    key,
+                    state: K8sDiscovery::Loaded(Vec::new()),
+                });
+            }
+        });
+        select(cx, "k8s-kind-1");
+        let built = workspace.read_with(cx, |workspace, cx| {
+            workspace.form.as_ref().unwrap().config(cx).unwrap()
+        });
+        let server = built.1.server().unwrap();
+        assert_eq!(server.host, "localhost");
+        assert_eq!(server.port, None);
+        let k8s = server.kubernetes.as_ref().unwrap();
+        assert_eq!(k8s.context, "prod");
+        assert_eq!(k8s.namespace, "db");
+        assert_eq!(k8s.resource_kind, crate::db::K8sResourceKind::Pod);
+        assert_eq!(k8s.resource, "pg-rw");
+        assert_eq!(k8s.remote_port, 15432);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.password_command
+                .update(cx, |i, cx| i.set_value("token %HOSTNAME%", window, cx));
+            form.host.update(cx, |i, cx| i.set_value("", window, cx));
+            assert!(form.server(cx).is_err());
+            form.host
+                .update(cx, |i, cx| i.set_value("db.example.test", window, cx));
+            assert_eq!(form.server(cx).unwrap().host, "db.example.test");
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("host").is_some());
+
+        scroll(cx, "k8s-kind-1", 320.0);
+        select(cx, "tunnel-kind-0");
+        assert!(cx.debug_bounds("host").is_some());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_target(crate::db::Target::built_in(Engine::MongoDb));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("tunnel-kind-4").is_none());
+
+        let saved_k8s = crate::db::K8sTunnel {
+            kubeconfig: Some("/tmp/kc".into()),
+            ..crate::db::k8s::test_tunnel()
+        };
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "db.example.test".into(),
+                password_command: Some(crate::db::PasswordCommand {
+                    command: "token %HOSTNAME%".into(),
+                    expires: 0,
+                }),
+                port: Some(5432),
+                user: "reader".into(),
+                kubernetes: Some(saved_k8s.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Cluster PG".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.set_target(crate::db::Target::built_in(Engine::MongoDb));
+            assert_eq!(form.active_transport(), Transport::Direct);
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+            assert_eq!(form.active_transport(), Transport::Kubernetes);
+            let (_, restored) = form.config(cx).unwrap();
+            assert_eq!(restored.kubernetes(), Some(&saved_k8s));
+            assert_eq!(restored.server().unwrap().host, "db.example.test");
+        });
+
         quit(workspace, cx);
     });
 }
@@ -17863,7 +18806,7 @@ fn close_window(workspace: Entity<Workspace>, cx: &mut VisualTestContext) {
 fn launch_again(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -18294,6 +19237,7 @@ fn an_export_of_another_databases_table_reads_it_there(cx: &mut TestAppContext) 
             workspace.start_export(
                 &id,
                 generation,
+                crate::export::ExportFormat::Csv,
                 refetch,
                 crate::export::InsertTarget::default(),
                 path.clone(),
@@ -20428,28 +21372,58 @@ fn user_sql_file(name: &str, text: &str) -> std::path::PathBuf {
     path
 }
 
-/// `path` opened as a dropped file is, waited on until its tab is in front:
-/// the file is read on the blocking pool, which the test scheduler does not
-/// own.
+/// `path` opened as a dropped file is, waited on until its tab is in front.
 fn open_sql_file(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
     path: &std::path::Path,
 ) {
-    cx.executor().allow_parking();
+    drop_files(workspace, cx, vec![path.to_path_buf()]);
+    wait_for(workspace, cx, path, front_query_file);
+}
+
+fn drop_files(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    paths: Vec<std::path::PathBuf>,
+) {
     cx.update(|window, cx| {
-        workspace.update(cx, |workspace, cx| {
-            workspace.open_files(vec![path.to_path_buf()], window, cx)
-        });
+        workspace.update(cx, |workspace, cx| workspace.open_files(paths, window, cx));
     });
+}
+
+/// Waits for what `front` reads to be `path`: a dropped file is read on the
+/// blocking pool, which the test scheduler does not own.
+fn wait_for(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    path: &std::path::Path,
+    front: impl Fn(&Workspace) -> Option<std::path::PathBuf>,
+) {
+    cx.executor().allow_parking();
     for _ in 0..500 {
         settle(cx);
-        if front_file(workspace, cx).as_deref() == Some(path) {
+        if workspace
+            .read_with(cx, |workspace, _| front(workspace))
+            .as_deref()
+            == Some(path)
+        {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("{} never opened", path.display());
+    panic!("{} never came to the front", path.display());
+}
+
+/// The file bound to the tab in front.
+fn front_query_file(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    let tab = workspace.profile()?.session.active_query_tab()?;
+    Some(tab.file.as_ref()?.path.clone())
+}
+
+/// The file of the profile in front.
+fn front_database(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    Some(workspace.profile()?.config.file()?.into())
 }
 
 fn front_file(
@@ -20460,6 +21434,180 @@ fn front_file(
         let tab = workspace.profile()?.session.active_query_tab()?;
         Some(tab.file.as_ref()?.path.clone())
     })
+}
+
+#[gpui::test]
+fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_it(
+    cx: &mut TestAppContext,
+) {
+    // Left alone, CI's live job puts a connection from `PG*` among these.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let drop_on = |cx: &mut VisualTestContext, path: &std::path::Path| {
+            drop_files(&workspace, cx, vec![path.to_path_buf()]);
+            wait_for(&workspace, cx, path, front_database);
+        };
+        let front = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().expect("a profile in front");
+                (
+                    profile.config.file().map(str::to_string),
+                    profile.mode,
+                    workspace.profiles.len(),
+                )
+            })
+        };
+
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "a new file gets a Read-only profile of its own, in front"
+        );
+
+        let e2e = store::dbdelve_directory()
+            .expect("the data directory")
+            .join("e2e.db");
+        drop_on(cx, &e2e);
+        drop_on(cx, &shop);
+        assert_eq!(
+            front(cx),
+            (
+                Some(shop.display().to_string()),
+                crate::sql::Mode::ReadOnly,
+                2
+            ),
+            "dropping either file again brings its profile back rather than making one"
+        );
+
+        let archive = shop.with_file_name("archive.db");
+        std::fs::create_dir(&archive).expect("the directory must be creatable");
+        let query = user_sql_file("query.sql", "SELECT 1;");
+        drop_files(&workspace, cx, vec![archive, query.clone()]);
+        wait_for(&workspace, cx, &query, front_query_file);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .and_then(|profile| profile.session.notice.clone())
+            }),
+            Some("archive.db is not a database file DBDelve can open.".to_string()),
+            "a database refused stays said after the SQL file dropped with it opens"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A second drop of a new file, made before the first has been read, finds
+/// the profile the first made rather than making another.
+#[gpui::test]
+fn two_drops_of_one_new_file_at_once_make_one_profile(cx: &mut TestAppContext) {
+    // Left alone, CI's live job puts a connection from `PG*` among these.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        drop_files(&workspace, cx, vec![shop.clone()]);
+        wait_for(&workspace, cx, &shop, front_database);
+        settle(cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.profiles.len()),
+            2
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A SQL file whose read stalls, as one on a hung mount does, holds back
+/// only itself: the database dropped with it connects in front meanwhile.
+#[cfg(unix)]
+#[gpui::test]
+fn a_database_dropped_with_a_stalled_sql_file_comes_to_the_front_first(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let home = crate::sql_file::canonical(&store::home().expect("the test home"));
+        let shop = home.join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        // Opening a pipe to read waits until something opens it to write.
+        let stalled = home.join("stalled.sql");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&stalled)
+            .status()
+            .expect("mkfifo must run");
+        assert!(made.success());
+
+        // The read has to stall on a thread of its own rather than the test's,
+        // and only ticks drain around it: settling waits for it.
+        cx.executor().allow_parking();
+        let threaded = ThreadedBlocking::new();
+        let tick_until =
+            |cx: &mut VisualTestContext,
+             path: &std::path::Path,
+             front: fn(&Workspace) -> Option<std::path::PathBuf>| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while workspace
+                    .read_with(cx, |workspace, _| front(workspace))
+                    .as_deref()
+                    != Some(path)
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{} never came to the front",
+                        path.display()
+                    );
+                    cx.executor().tick();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+        drop_files(&workspace, cx, vec![shop.clone(), stalled.clone()]);
+        tick_until(cx, &shop, front_database);
+
+        // Written to and closed, the pipe reads as empty and the read ends.
+        drop(std::fs::OpenOptions::new().write(true).open(&stalled));
+        tick_until(cx, &stalled, front_query_file);
+        drop(threaded);
+        quit(workspace, cx);
+    });
+}
+
+/// macOS sends what a launch from Finder opens before the app has finished
+/// launching, so it waits for the window, and is handed over from inside
+/// `Application::run`'s closure, which holds the app.
+#[gpui::test]
+fn a_database_file_sent_before_the_window_opens_once_it_is_ready(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let shop =
+            crate::sql_file::canonical(&store::home().expect("the test home")).join("shop.sqlite");
+        rusqlite::Connection::open(&shop)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x);"))
+            .expect("the database must be creatable");
+        let opener = super::Opener::default();
+        opener.open(vec![shop.clone()]);
+        let window = cx.update(|window, _| window.window_handle());
+        let weak = workspace.downgrade();
+        // The app borrowed and no window updating, as in `run`'s closure.
+        cx.cx.update(|cx| opener.ready(window, weak, cx));
+        wait_for(&workspace, cx, &shop, front_database);
+        quit(workspace, cx);
+    });
 }
 
 fn front_dirty(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
@@ -34452,6 +35600,7 @@ fn idle_disconnect_waits_for_unfinished_work(cx: &mut TestAppContext) {
             |profile, _| {
                 profile.session.exporting = Some(Exporting {
                     file: "out.csv".to_string(),
+                    format: crate::export::ExportFormat::Csv,
                     started: std::time::Instant::now(),
                     progress: Default::default(),
                 });
@@ -34656,7 +35805,7 @@ fn a_relation_export_from_a_row_of_a_database_the_connection_left_is_refused(
         // landed under its open menu.
         workspace.update(cx, |workspace, cx| {
             workspace.export_relation(
-                crate::export::FileAs::Rows(crate::export::Format::Csv),
+                crate::export::ExportFormat::Csv,
                 Some("db_a".into()),
                 "main".into(),
                 "orders".into(),
@@ -35119,6 +36268,34 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
     });
 }
 
+#[gpui::test]
+fn the_export_questions_buttons_sit_inside_its_card(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000) \
+             SELECT x FROM n",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.export_results(crate::export::ExportFormat::Csv, cx);
+        });
+        settle(cx);
+        let card = cx
+            .debug_bounds("pending-export-dialog")
+            .expect("the question is drawn");
+        for choice in ["pending-export-0", "pending-export-1", "pending-export-2"] {
+            let bounds = cx.debug_bounds(choice).expect("every button is drawn");
+            assert!(
+                card.contains(&bounds.origin) && card.contains(&bounds.bottom_right()),
+                "{choice} {bounds:?} is outside the card {card:?}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
 #[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
 #[derive(Clone, Copy, Debug)]
 enum SsmCleanupScenario {
@@ -35133,6 +36310,20 @@ enum SsmCleanupScenario {
 thread_local! {
     pub(super) static THREADED_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+/// Blocking work on threads of its own while this lives.
+struct ThreadedBlocking;
+impl ThreadedBlocking {
+    fn new() -> Self {
+        THREADED_BLOCKING.set(true);
+        Self
+    }
+}
+impl Drop for ThreadedBlocking {
+    fn drop(&mut self) {
+        THREADED_BLOCKING.set(false);
+    }
+}
+
 pub(super) fn threaded_work<T: Send + 'static>(
     executor: &gpui::BackgroundExecutor,
     work: impl FnOnce() -> T + Send + 'static,
@@ -35157,18 +36348,6 @@ pub(super) fn threaded_work<T: Send + 'static>(
 #[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
 fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) {
     use std::os::unix::fs::PermissionsExt;
-    struct ThreadedBlocking;
-    impl ThreadedBlocking {
-        fn new() -> Self {
-            THREADED_BLOCKING.set(true);
-            Self
-        }
-    }
-    impl Drop for ThreadedBlocking {
-        fn drop(&mut self) {
-            THREADED_BLOCKING.set(false);
-        }
-    }
     // Left alone, CI's live job would open a real connection from `PG*`
     // before the fake tools are in place.
     crate::IGNORE_ENVIRONMENT.set(true);
@@ -35535,6 +36714,69 @@ fn ssm_cleanup_reopens_from_the_keyboard_during_row_import(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn the_export_status_shows_while_exporting_and_a_click_cancels_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("SELECT 1");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let progress = std::sync::Arc::new(crate::session::ExportProgress::default());
+        progress
+            .rows
+            .store(12_345, std::sync::atomic::Ordering::Relaxed);
+        workspace.update(cx, |workspace, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            session.notice = Some("An earlier notice".into());
+            session.exporting = Some(crate::session::Exporting {
+                file: "out.json".into(),
+                format: crate::export::ExportFormat::Json,
+                started: std::time::Instant::now(),
+                progress: progress.clone(),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        let line = cx
+            .debug_bounds("status-notice")
+            .expect("the running export takes the notice line");
+        let status = cx
+            .debug_bounds("export-status")
+            .expect("the notice line shows the running export");
+        assert!(
+            line.contains(&status.origin) && line.contains(&status.bottom_right()),
+            "the export status {status:?} sits on the notice line {line:?}"
+        );
+        assert!(
+            status.origin.x > line.center().x,
+            "the export status {status:?} sits at the right end, above the Export buttons"
+        );
+        let bar = cx.debug_bounds("status-bar").expect("the bar is drawn");
+        assert!(
+            !bar.contains(&status.origin),
+            "the export status left the status bar"
+        );
+        click_selector(cx, "cancel-export");
+        assert!(
+            progress
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "the click cancels the export"
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.exporting = None;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("export-status").is_none());
+        assert!(
+            cx.debug_bounds("status-notice").is_some(),
+            "the earlier notice shows again once the export ends"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
@@ -35563,6 +36805,95 @@ fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut Tes
         click_selector(cx, "cleanup-dismiss-0");
         workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
         assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
+    // The export has to run beside the test to be cancelled part way, rather
+    // than as one blocking task that holds the test's own thread to its end.
+    let _threaded = ThreadedBlocking::new();
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // A directory of its own, so whatever the writer staged beside the
+        // file is all that could be left in it.
+        let directory = store::dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join("cancelled-export");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("cancelled.csv");
+        workspace.update(cx, |workspace, cx| {
+            let (id, generation) = {
+                let profile = workspace.profile().unwrap();
+                (profile.id.clone(), profile.generation)
+            };
+            // Far more rows than the test would wait for.
+            let refetch = crate::session::Refetch {
+                sql: "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n \
+                      WHERE x < 500000000) SELECT x FROM n"
+                    .into(),
+                generated: false,
+                binding: None,
+            };
+            workspace.start_export(
+                &id,
+                generation,
+                crate::export::ExportFormat::Csv,
+                refetch,
+                crate::export::InsertTarget::default(),
+                path.clone(),
+                cx,
+            );
+            assert!(
+                workspace.profile().unwrap().session.exporting.is_some(),
+                "the export started"
+            );
+        });
+        // Cancelled only once the writer has staged its hidden file, so there
+        // is something for the cancel to clean up.
+        let staged = |directory: &std::path::Path| {
+            std::fs::read_dir(directory).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".partial")
+            })
+        };
+        // Polled on the disk alone: the executor has no moment to settle while
+        // the export feeds its writer, until it is cancelled.
+        cx.executor().allow_parking();
+        for _ in 0..500 {
+            if staged(&directory) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(staged(&directory), "the writer never staged a file");
+        workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
+        for _ in 0..500 {
+            settle(cx);
+            if workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.exporting.is_none()
+            }) {
+                break;
+            }
+        }
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.exporting.is_none());
+            let notice = session.notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("The export was cancelled. Nothing was written to"),
+                "the notice was {notice:?}"
+            );
+        });
+        let left: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "the export left {left:?} behind");
         quit(workspace, cx);
     });
 }
@@ -35651,7 +36982,8 @@ fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppC
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         let attempt = crate::db::ConnectAttempt::default();
-        let other = cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), window, cx)));
+        let other =
+            cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx)));
         let weak = other.downgrade();
         other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
         drop(other);
@@ -35985,6 +37317,443 @@ fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppConte
         );
         assert!(manager.records()[0].dismissed);
         assert!(!manager.records()[1].dismissed);
+        quit(workspace, cx);
+    });
+}
+
+/// The keys the folder-tree tests put in a Redis preview.
+const KEY_TREE_KEYS: [(&str, &str); 3] = [
+    ("app:db:one", "string"),
+    ("app:db:two", "string"),
+    ("app:cache:x", "string"),
+];
+
+/// `KEY_TREE_KEYS` as Redis answers `SCAN`: the key, its type, its TTL, a value.
+fn key_tree_result() -> crate::db::QueryResult {
+    let column = |name: &str| crate::db::Column {
+        name: name.into(),
+        data_type: Some("text".into()),
+    };
+    crate::db::QueryResult {
+        columns: vec![
+            column("key"),
+            column("type"),
+            column("ttl"),
+            column("value"),
+        ],
+        rows: crate::db::rows(
+            KEY_TREE_KEYS
+                .iter()
+                .map(|(key, kind)| {
+                    vec![
+                        Some((*key).to_string()),
+                        Some((*kind).to_string()),
+                        Some("-1".to_string()),
+                        Some("value".to_string()),
+                    ]
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// A relation tab of `name` whose grid holds `key_tree_result`, put behind the
+/// editor and made active, its tree enabled and synced. No statement is run.
+fn key_tree_tab(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut gpui::Context<Workspace>,
+    name: &str,
+    result: crate::db::QueryResult,
+) -> u64 {
+    let rows = result.rows.len();
+    let results = crate::result_grid::new_grid(window, cx);
+    results.update(cx, |table, _| {
+        *table.delegate_mut() =
+            crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
+    });
+    let profile = workspace.profile_mut().expect("a connection is in front");
+    let id = profile.session.next_object_id;
+    profile.session.next_object_id += 1;
+    profile.session.objects.push(crate::session::ObjectTab {
+        id,
+        database: None,
+        schema: "0".into(),
+        name: name.into(),
+        kind: None,
+        body: ObjectBody::Relation {
+            structure: crate::session::StructureState::Loading,
+            results,
+            query: QueryState::Complete {
+                rows,
+                bytes: 0,
+                elapsed: std::time::Duration::ZERO,
+                rows_affected: None,
+                messages: Vec::new(),
+            },
+            sort: Vec::new(),
+            sorting: crate::session::Sorting::Client(Vec::new()),
+            edit_mode: crate::session::EditMode::default(),
+            filter: String::new(),
+            filters: Vec::new(),
+            next_join: crate::filter::Conjunction::default(),
+            limit: None,
+            offset: 0,
+            stale: false,
+            hydrated: true,
+            row_panel_folded: false,
+            row_panel_editing: false,
+            row_panel_filter: Default::default(),
+            row_panel_split: cx.new(|_| gpui_component::resizable::ResizableState::default()),
+            json_results: None,
+            count: crate::session::RowCount::Unasked,
+            sent_from: None,
+            key_tree: crate::key_tree::KeyTreeState::new(
+                crate::key_tree::DEFAULT_DELIMITER.to_string(),
+            ),
+            key_tree_focus: cx.focus_handle(),
+            key_delimiter_input: None,
+        },
+        export_format: Default::default(),
+    });
+    profile.session.active = Tab::Object(id);
+    workspace.toggle_key_tree(true, window, cx);
+    id
+}
+
+/// The relation tab `id` of `workspace`, which is in front.
+fn key_tree_relation(workspace: &Workspace, id: u64) -> &ObjectBody {
+    &workspace
+        .profile()
+        .and_then(|profile| profile.session.objects.iter().find(|tab| tab.id == id))
+        .expect("the relation tab is open")
+        .body
+}
+
+/// The tree of tab `id`: its visible labels, where its ring is, and its grid.
+fn key_tree_state(
+    workspace: &Workspace,
+    id: u64,
+) -> (
+    Vec<String>,
+    Option<usize>,
+    Entity<gpui_component::table::TableState<crate::result_grid::ResultGrid>>,
+) {
+    let ObjectBody::Relation {
+        key_tree, results, ..
+    } = key_tree_relation(workspace, id)
+    else {
+        panic!("the tab is a relation");
+    };
+    let tree = key_tree.tree.as_ref().expect("the tree is built");
+    let labels = key_tree
+        .visible
+        .iter()
+        .map(
+            |row| match tree.node(row.node_index).expect("a visible node") {
+                crate::key_tree::KeyNode::Folder { segment, .. }
+                | crate::key_tree::KeyNode::Key { segment, .. } => segment.clone(),
+            },
+        )
+        .collect();
+    (labels, key_tree.cursor, results.clone())
+}
+
+/// A Redis profile in front with one key-tree tab, its list focused so keys
+/// reach the tree. Redis needs no server: the rows are the test's own.
+fn launch_key_tree(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext, u64) {
+    // This fixture brings its own Redis profile. CI's live job exports `PG*`,
+    // and a connection from those would otherwise be put in front of it and
+    // take the tab, which is on a connection with no key tree at all.
+    crate::IGNORE_ENVIRONMENT.set(true);
+    let (workspace, cx) = launch_with_profiles(
+        cx,
+        "[[profiles]]\nid = \"cache\"\nname = \"Cache\"\nhost = \"127.0.0.1\"\nport = 1\n\
+         database = \"0\"\nuser = \"\"\nengine = \"redis\"\n",
+    );
+    let id = workspace.update_in(cx, |workspace, window, cx| {
+        let id = key_tree_tab(workspace, window, cx, "keys", key_tree_result());
+        cx.notify();
+        id
+    });
+    settle(cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        let ObjectBody::Relation { key_tree_focus, .. } = key_tree_relation(workspace, id) else {
+            panic!("the tab is a relation");
+        };
+        key_tree_focus.focus(window, cx);
+    });
+    settle(cx);
+    (workspace, cx, id)
+}
+
+#[gpui::test]
+fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx, id) = launch_key_tree(cx);
+        let state =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| key_tree_state(w, id));
+        let selected = |cx: &mut VisualTestContext| {
+            let (_, _, grid) = state(cx);
+            grid.read_with(cx, |table, _| table.delegate().selected_row())
+        };
+        // Nothing is reached until an arrow moves the ring.
+        assert_eq!(state(cx).0, vec!["app"]);
+        assert_eq!(state(cx).1, None);
+        assert_eq!(selected(cx), None);
+        // The Table/JSON switch is about the grid Tree mode replaces, so it is
+        // not offered over the list.
+        assert!(
+            !workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .expect("a connection is in front")
+                .session
+                .offers_json_results(cx)),
+            "Tree offers no Table/JSON switch"
+        );
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(0), "the ring is on the folder");
+        assert_eq!(selected(cx), None, "a folder selects no row");
+
+        // Right opens the folder, in Tree, without going back to Flat.
+        cx.simulate_keystrokes("right");
+        settle(cx);
+        assert_eq!(state(cx).0, vec!["app", "cache", "db"]);
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        cx.simulate_keystrokes("right");
+        settle(cx);
+        assert_eq!(state(cx).0, vec!["app", "cache", "x", "db"]);
+
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2), "the ring is on the key");
+        assert_eq!(selected(cx), Some(2), "the key is selected in the grid");
+        assert!(
+            workspace.read_with(cx, |workspace, _| workspace.row_panel.on_screen.get()),
+            "the inspector shows the key the ring is on"
+        );
+
+        // Back up to the folder: it names no row, so the key is no longer
+        // selected either, and the inspector cannot keep showing one the ring
+        // has left.
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(
+            state(cx).1,
+            Some(1),
+            "the ring is on the folder above the key"
+        );
+        assert_eq!(selected(cx), None, "a folder selects no row");
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2));
+        assert_eq!(selected(cx), Some(2), "the key is selected again");
+
+        // Flat and back to Tree: the ring is dropped so it follows the grid's
+        // selection (row 2, left by the tree) rather than a stale position.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_key_tree(false, window, cx)
+        });
+        settle(cx);
+        assert!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .profile()
+                .expect("a connection is in front")
+                .session
+                .offers_json_results(cx)),
+            "Flat offers the grid's Table/JSON switch again"
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_key_tree(true, window, cx)
+        });
+        settle(cx);
+        assert_eq!(state(cx).1, None, "the ring follows the grid again");
+        assert_eq!(selected(cx), Some(2), "the selection is kept");
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(3), "the first arrow starts from the key");
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2));
+
+        // A result the tree was not rebuilt from names other rows: the arrow
+        // does nothing rather than selecting by an index that moved.
+        let (_, _, grid) = state(cx);
+        grid.update(cx, |grid, _| {
+            *grid.delegate_mut() =
+                crate::result_grid::ResultGrid::new(key_tree_result(), crate::sql::Mode::ReadOnly);
+        });
+        settle(cx);
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(2), "the obsolete tree is not stepped");
+        assert_eq!(selected(cx), None, "nor does it select a row");
+
+        quit(workspace, cx);
+    });
+}
+
+/// `count` keys under ten roots, so their tree is taller than the list.
+fn many_key_tree_keys(count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|i| (format!("ns{}:{i}", i % 10), "string".to_string()))
+        .collect()
+}
+
+/// A Redis preview of `keys`: the key, its type, its TTL, a value.
+fn key_tree_result_of(keys: &[(String, String)]) -> crate::db::QueryResult {
+    let column = |name: &str| crate::db::Column {
+        name: name.into(),
+        data_type: Some("text".into()),
+    };
+    crate::db::QueryResult {
+        columns: vec![
+            column("key"),
+            column("type"),
+            column("ttl"),
+            column("value"),
+        ],
+        rows: crate::db::rows(
+            keys.iter()
+                .map(|(key, kind)| {
+                    vec![
+                        Some(key.clone()),
+                        Some(kind.clone()),
+                        Some("-1".to_string()),
+                        Some("value".to_string()),
+                    ]
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// Replace tab `id`'s rows with `result`, open every root folder, and rebuild
+/// its tree, so the list is long enough to scroll.
+fn fill_scrolling_tree(
+    workspace: &mut Workspace,
+    cx: &mut gpui::Context<Workspace>,
+    id: u64,
+    result: crate::db::QueryResult,
+) {
+    let ObjectBody::Relation { results, .. } = &mut workspace
+        .profile_mut()
+        .expect("a connection is in front")
+        .session
+        .objects
+        .iter_mut()
+        .find(|tab| tab.id == id)
+        .expect("the tab is open")
+        .body
+    else {
+        panic!("a relation");
+    };
+    results.update(cx, |table, _| {
+        *table.delegate_mut() =
+            crate::result_grid::ResultGrid::new(result, crate::sql::Mode::ReadOnly);
+    });
+    // Built for the new rows first, then the roots it names are opened, since
+    // the previous tree's folders say nothing about these.
+    workspace.sync_key_tree(id, cx);
+    let ObjectBody::Relation { key_tree, .. } = &mut workspace
+        .profile_mut()
+        .unwrap()
+        .session
+        .objects
+        .iter_mut()
+        .find(|tab| tab.id == id)
+        .unwrap()
+        .body
+    else {
+        panic!("a relation");
+    };
+    let roots: Vec<String> = match key_tree.tree.as_ref().and_then(|tree| tree.node(0)) {
+        Some(crate::key_tree::KeyNode::Folder { children, .. }) => {
+            let tree = key_tree.tree.as_ref().unwrap();
+            children
+                .iter()
+                .filter_map(|child| match tree.node(*child)? {
+                    crate::key_tree::KeyNode::Folder { prefix, .. } => Some(prefix.clone()),
+                    crate::key_tree::KeyNode::Key { .. } => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    for prefix in roots {
+        key_tree.toggle_folder(&prefix);
+    }
+}
+
+#[gpui::test]
+fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx, first) = launch_key_tree(cx);
+        workspace.update(cx, |workspace, cx| {
+            fill_scrolling_tree(
+                workspace,
+                cx,
+                first,
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+        });
+        let second = workspace.update_in(cx, |workspace, window, cx| {
+            let id = key_tree_tab(
+                workspace,
+                window,
+                cx,
+                "keys2",
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+            fill_scrolling_tree(
+                workspace,
+                cx,
+                id,
+                key_tree_result_of(&many_key_tree_keys(300)),
+            );
+            cx.notify();
+            id
+        });
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            let (labels, ..) = key_tree_state(workspace, first);
+            labels.len() > 20
+        }));
+
+        use gpui_component::scroll::ScrollbarHandle as _;
+        let handle = |workspace: &Workspace, id: u64| {
+            let ObjectBody::Relation { key_tree, .. } = key_tree_relation(workspace, id) else {
+                panic!("a relation");
+            };
+            key_tree.scroll.clone()
+        };
+        // Each tab scrolled somewhere of its own.
+        let first_scroll = workspace.read_with(cx, |w, _| handle(w, first));
+        first_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-200.0)));
+        let second_scroll = workspace.read_with(cx, |w, _| handle(w, second));
+        second_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-50.0)));
+        settle(cx);
+
+        // Away to the other tab and back: each list found its own offset, so
+        // neither took the other's.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Object(second), window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Object(first), window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
+        assert_eq!(second_scroll.offset().y, gpui::px(-50.0));
+
         quit(workspace, cx);
     });
 }

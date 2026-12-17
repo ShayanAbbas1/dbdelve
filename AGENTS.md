@@ -101,7 +101,10 @@ require it, stop and raise it instead.
 
 3. **No environment-specific behaviour.** No vendor binary names in error
    strings, no assumption that a loopback host means plaintext, no hardcoded
-   ports or hostnames. DBDelve is a generic client.
+   ports or hostnames. DBDelve is a generic client. The one named host is
+   OpenStreetMap's tile server, for the row panel's street map: opt-in
+   (`MapTiles`), asked only after the user allows it, for tiles and nothing
+   else (`docs/agents/ui.md`, "The map").
 
 4. **Driver types do not reach the UI layer.** The grid receives rendered
    strings and type tags, never a `postgres::Row`, a `mysql::Value`, a

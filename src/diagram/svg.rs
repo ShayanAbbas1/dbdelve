@@ -718,6 +718,7 @@ pub(crate) mod tests {
             unique: false,
         });
         graph.keys.push(GraphKey {
+            child_unique: None,
             name: "fk_owner".into(),
             table: 0,
             columns: vec![1],
@@ -755,6 +756,7 @@ pub(crate) mod tests {
                     unique: column == 0,
                 })
                 .collect(),
+            composite_unique_keys: Vec::new(),
         };
         let mut scene = Scene::new(schema(&graph, false));
         scene.place(

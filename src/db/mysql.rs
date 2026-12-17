@@ -276,7 +276,8 @@ SELECT COLUMN_NAME AS column_name,
            WHEN EXTRA LIKE '%auto_increment%' THEN 'AUTO_INCREMENT'
            {generated}
            ELSE COALESCE(COLUMN_DEFAULT, '')
-       END AS column_default
+       END AS column_default,
+       COALESCE(COLUMN_COMMENT, '') AS column_comment
 FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = {schema}
   AND TABLE_NAME = {relation}
@@ -1485,7 +1486,7 @@ impl Connection {
                     }
                     for (index, column) in described.iter().enumerate() {
                         let value = row.as_ref(index).unwrap_or(&Value::NULL);
-                        let cell = render(value, column.binary, &columns, index)?;
+                        let cell = render(value, column.binary, &columns, index, returned)?;
                         builder.push(cell.as_deref());
                     }
                     let cells = builder.finish()?;
@@ -2014,6 +2015,7 @@ fn render<'a>(
     binary: bool,
     columns: &[Column],
     index: usize,
+    row: usize,
 ) -> Result<Option<Cow<'a, str>>, DbError> {
     Ok(match value {
         Value::NULL => None,
@@ -2026,7 +2028,7 @@ fn render<'a>(
             // stored can return bytes that are not text at all. Postgres raises
             // the same error for the same reason, naming the column.
             std::str::from_utf8(bytes)
-                .map_err(|_| non_utf8_error(columns, index))?
+                .map_err(|_| non_utf8_error(columns, index, row))?
                 .into(),
         ),
         // Unreachable through the text protocol, which sends everything as
@@ -4157,21 +4159,32 @@ ORDER BY 1, 2
 
     #[test]
     fn ssm_does_not_weaken_mysql_hostname_verification() {
-        let server = ServerConfig {
-            host: "db.example.test".into(),
-            sslmode: SslMode::VerifyFull,
-            ssm: Some(crate::db::SsmTunnel {
-                target: "i-0123456789abcdef0".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let error = Connection::open(&server, Engine::MySql).err().unwrap();
-        assert!(
-            error
-                .message
-                .contains("cannot be honoured through an SSM tunnel")
-        );
+        for (server, phrase) in [
+            (
+                ServerConfig {
+                    host: "db.example.test".into(),
+                    sslmode: SslMode::VerifyFull,
+                    ssm: Some(crate::db::SsmTunnel {
+                        target: "i-0123456789abcdef0".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "cannot be honoured through an SSM tunnel",
+            ),
+            (
+                ServerConfig {
+                    host: "localhost".into(),
+                    sslmode: SslMode::VerifyFull,
+                    kubernetes: Some(crate::db::k8s::test_tunnel()),
+                    ..Default::default()
+                },
+                "cannot be honoured through a Kubernetes port forward on MySQL",
+            ),
+        ] {
+            let error = Connection::open(&server, Engine::MySql).err().unwrap();
+            assert!(error.message.contains(phrase), "{}", error.message);
+        }
     }
 
     #[test]
@@ -5255,6 +5268,7 @@ ORDER BY 1, 2
                 // supplies this one, and saying otherwise would tell the user they
                 // have to.
                 default: Some("AUTO_INCREMENT".into()),
+                comment: None,
             })
         );
         assert!(
@@ -5473,6 +5487,35 @@ ORDER BY 1, 2
             .expect("structure should load");
 
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none(engine: Engine) {
+        let connection = live(engine);
+        for statement in [
+            "DROP TABLE IF EXISTS dbdelve_test_comments",
+            "CREATE TABLE dbdelve_test_comments (id bigint COMMENT 'The row''s key', note text)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture table should be created");
+        }
+        let structure = connection.structure("dbdelve_dev", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
     }
 
     fn live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form(engine: Engine) {
@@ -6451,6 +6494,7 @@ ORDER BY 1, 2
         live_the_selected_database_is_listed_even_when_the_server_owns_it,
         live_an_empty_database_is_listed,
         live_structure_round_trip,
+        live_a_column_comment_reads_back_and_an_uncommented_column_has_none,
         live_a_single_table_select_is_editable_by_its_primary_key,
         live_an_aliased_or_computed_column_reports_what_the_table_calls_it,
         live_a_join_an_aggregate_or_a_missing_key_is_not_editable,

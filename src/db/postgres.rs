@@ -238,7 +238,15 @@ SELECT
             pg_catalog.pg_get_expr(attribute_default.adbin, attribute_default.adrelid),
             ''
         )
-    END AS column_default
+    END AS column_default,
+    -- As bytes, because a SQL_ASCII database keeps whatever bytes it was given
+    -- and a comment is free text: one that is not UTF-8 would fail the whole
+    -- row, and the tab with it. There the conversion is to its own encoding,
+    -- which hands the bytes over as stored where UTF8 would refuse them.
+    COALESCE(pg_catalog.encode(pg_catalog.convert_to(
+        pg_catalog.col_description(attribute.attrelid, attribute.attnum),
+        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
+    ), 'hex'), '') AS column_comment_hex
 FROM pg_catalog.pg_attribute AS attribute
 JOIN pg_catalog.pg_class AS class
     ON class.oid = attribute.attrelid
@@ -684,6 +692,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -915,6 +924,13 @@ pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
         return Some(
             "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
              proxy."
+                .into(),
+        );
+    }
+    if server.kubernetes.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
+             Kubernetes port forward."
                 .into(),
         );
     }
@@ -1755,7 +1771,11 @@ impl Connection {
         let spatial: HashSet<&str> = steps
             .iter()
             .flat_map(|step| &step.before)
-            .filter(|cell| cell.column_type.as_deref().is_some_and(is_spatial))
+            .filter(|cell| {
+                cell.column_type
+                    .as_deref()
+                    .is_some_and(super::is_spatial_type)
+            })
             .map(|cell| cell.column.as_str())
             .collect();
         let mut send = |sql: &str, sending: Sending| {
@@ -2096,6 +2116,7 @@ impl Connection {
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
         let columns =
             self.internal_query(&structure_sql(STRUCTURE_COLUMNS_SQL, schema, relation))?;
+        let comments = comments(&columns);
         let indexes =
             self.internal_query(&structure_sql(STRUCTURE_INDEXES_SQL, schema, relation))?;
         let constraints =
@@ -2103,6 +2124,9 @@ impl Connection {
         let keys =
             self.internal_query(&structure_sql(STRUCTURE_FOREIGN_KEYS_SQL, schema, relation))?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for (column, comment) in structure.columns.iter_mut().zip(comments) {
+            column.comment = comment;
+        }
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
     }
@@ -2979,6 +3003,19 @@ fn outside_bounds(value: &str, minimum: &str, maximum: &str) -> bool {
     }
 }
 
+/// Each column's comment, read from the bytes `STRUCTURE_COLUMNS_SQL` sends:
+/// a byte that is not UTF-8 shows as `�` rather than failing the tab.
+fn comments(columns: &QueryResult) -> Vec<Option<String>> {
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            let bytes = hex::decode(optional_cell(columns, row, "column_comment_hex")?).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect()
+}
+
 /// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
     super::structure_sql_quoted(template, schema, relation, super::postgres_literal)
@@ -3144,7 +3181,10 @@ impl<'a> Assembly<'a> {
                         Some(feed) if self.sets == 1 => {
                             if self.spatial.is_none() {
                                 self.spatial = feed.types().map(|types| {
-                                    types.iter().map(|name| is_spatial(name)).collect()
+                                    types
+                                        .iter()
+                                        .map(|name| super::is_spatial_type(name))
+                                        .collect()
                                 });
                             }
                             self.spatial.as_deref()
@@ -3152,9 +3192,9 @@ impl<'a> Assembly<'a> {
                         _ => None,
                     };
                     for index in 0..row.len() {
-                        let cell = row
-                            .try_get(index)
-                            .map_err(|_| non_utf8_error(&self.result.columns, index))?;
+                        let cell = row.try_get(index).map_err(|_| {
+                            non_utf8_error(&self.result.columns, index, self.returned)
+                        })?;
                         self.result.bytes += cell.map_or(0, str::len);
                         let wkt = cell
                             .filter(|_| {
@@ -3214,7 +3254,7 @@ fn format_spatial_cells(result: &mut QueryResult) {
     let spatial = result
         .columns
         .iter()
-        .map(|column| is_spatial(column.data_type.as_deref().unwrap_or_default()))
+        .map(|column| super::is_spatial_type(column.data_type.as_deref().unwrap_or_default()))
         .collect::<Vec<_>>();
     if !spatial.contains(&true) {
         return;
@@ -3222,10 +3262,6 @@ fn format_spatial_cells(result: &mut QueryResult) {
     for row in &mut result.rows {
         format_spatial_row(row, &spatial);
     }
-}
-
-pub(super) fn is_spatial(type_name: &str) -> bool {
-    matches!(type_name, "geometry" | "geography")
 }
 
 /// A value that is not hex EWKB is left alone, which is what lets rows already
@@ -3245,13 +3281,53 @@ pub(super) fn format_spatial_row(row: &mut Row, spatial: &[bool]) {
 }
 
 /// Hex EWKB as WKT, or `None` for anything else -- WKT already, among others.
+/// An SRID other than 4326, the one a map takes for degrees, leads it as
+/// PostGIS's own `ST_AsEWKT` writes it, which Postgres reads back as the same
+/// geometry: without it, an edit would write the value back with no SRID, and
+/// the map would take projected numbers that happen to be small for degrees.
 pub(super) fn render_spatial(value: &str) -> Option<String> {
     let bytes = hex::decode(value).ok()?;
+    let (kind, srid) = ewkb_header(&bytes)?;
     let wkt = Ewkb(bytes).to_wkt_ndim(CoordDimensions::xyzm()).ok()?;
-    Some(readable_wkt(&wkt))
+    let readable = readable_wkt(&wkt, dimension_tag(kind));
+    Some(match srid.filter(|srid| ![0, 4326].contains(srid)) {
+        Some(srid) => format!("SRID={srid};{readable}"),
+        None => readable,
+    })
 }
 
-fn readable_wkt(wkt: &str) -> String {
+/// An EWKB value's type word, flags and all, and its SRID if it has one.
+fn ewkb_header(ewkb: &[u8]) -> Option<(u32, Option<u32>)> {
+    let (&order, rest) = ewkb.split_first()?;
+    let word = |at: usize| {
+        let bytes: [u8; 4] = rest.get(at..at + 4)?.try_into().ok()?;
+        Some(match order {
+            0 => u32::from_be_bytes(bytes),
+            _ => u32::from_le_bytes(bytes),
+        })
+    };
+    let kind = word(0)?;
+    let srid = match kind & 0x2000_0000 {
+        0 => None,
+        _ => Some(word(4)?),
+    };
+    Some((kind, srid))
+}
+
+/// What a value's third and fourth ordinates are, spelled as WKT and PostGIS's
+/// own `ST_AsText` spell it after each type name. geozero writes the numbers
+/// alone, so a Z and an M would read the same, and a WKT reader takes three
+/// untagged numbers for an error.
+fn dimension_tag(kind: u32) -> &'static str {
+    match (kind & 0x8000_0000 != 0, kind & 0x4000_0000 != 0) {
+        (true, true) => " ZM",
+        (true, false) => " Z",
+        (false, true) => " M",
+        (false, false) => "",
+    }
+}
+
+fn readable_wkt(wkt: &str, tag: &str) -> String {
     let mut readable = String::with_capacity(wkt.len() + 8);
     for character in wkt.chars() {
         if character == '('
@@ -3260,6 +3336,7 @@ fn readable_wkt(wkt: &str) -> String {
                 .next_back()
                 .is_some_and(char::is_alphabetic)
         {
+            readable.push_str(tag);
             readable.push(' ');
         }
         readable.push(character);
@@ -3406,6 +3483,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -3454,6 +3532,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -4852,6 +4931,17 @@ mod tests {
         };
         let error = ssh_socket_error(&server).unwrap();
         assert!(error.contains("never through a proxy"), "{error}");
+
+        let k8s_server = ServerConfig {
+            host: "/var/run/postgresql".into(),
+            kubernetes: Some(crate::db::k8s::test_tunnel()),
+            ..config()
+        };
+        let error = ssh_socket_error(&k8s_server).unwrap();
+        assert!(
+            error.contains("never through a Kubernetes port forward"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4914,6 +5004,7 @@ mod tests {
                     statement_timeout: 0,
                     ssm: None,
                     proxy: None,
+                    kubernetes: None,
                     ssh: None,
                     schema: None,
                     time_zone: None,
@@ -5132,6 +5223,33 @@ mod tests {
             )
         );
         assert_eq!(result.rows[0].get(1), Some(ewkb));
+    }
+
+    #[test]
+    fn postgis_z_and_m_are_named_after_every_type_as_st_astext_names_them() {
+        let z = "0107000080010000000101000080000000000000F03F00000000000000400000000000000840";
+        assert_eq!(
+            render_spatial(z).as_deref(),
+            Some("GEOMETRYCOLLECTION Z (POINT Z (1 2 3))")
+        );
+        let m = "0101000040000000000000F03F00000000000000400000000000000840";
+        assert_eq!(render_spatial(m).as_deref(), Some("POINT M (1 2 3)"));
+    }
+
+    #[test]
+    fn a_projected_srid_leads_the_wkt_as_st_asewkt_writes_it() {
+        // SRID=3857;POINT(10 20), then the same in 4326, then with no SRID.
+        let mercator = "0101000020110F000000000000000024400000000000003440";
+        assert_eq!(
+            render_spatial(mercator).as_deref(),
+            Some("SRID=3857;POINT (10 20)")
+        );
+        let degrees = "0101000020E610000000000000000024400000000000003440";
+        assert_eq!(render_spatial(degrees).as_deref(), Some("POINT (10 20)"));
+        let bare = "010100000000000000000024400000000000003440";
+        assert_eq!(render_spatial(bare).as_deref(), Some("POINT (10 20)"));
+        let zero = "01010000200000000000000000000024400000000000003440";
+        assert_eq!(render_spatial(zero).as_deref(), Some("POINT (10 20)"));
     }
 
     #[test]
@@ -6386,6 +6504,31 @@ mod tests {
             apply(held, "d"),
             ApplyOutcome::Drifted(vec![(0, Drift::Changed)]),
             "a change confined to a spatial cell is seen"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a local Postgres server configured through PG*"]
+    fn live_a_projected_geometry_renders_as_text_postgres_reads_back_whole() {
+        let connection = live_profile();
+        let read = |sql: &str| {
+            connection
+                .query(sql, &CancelToken::default(), Fetch::default())
+                .unwrap_or_else(|error| panic!("`{sql}`: {error}"))
+                .rows[0]
+                .get(0)
+                .map(str::to_string)
+        };
+        let shown = read("SELECT ST_SetSRID(ST_MakePoint(10, 20), 3857)");
+        assert_eq!(shown.as_deref(), Some("SRID=3857;POINT (10 20)"));
+        let back = read(&format!(
+            "SELECT ST_AsEWKT('{}'::geometry)",
+            shown.unwrap_or_default()
+        ));
+        assert_eq!(back.as_deref(), Some("SRID=3857;POINT(10 20)"));
+        assert_eq!(
+            read("SELECT ST_SetSRID(ST_MakePoint(10, 20), 4326)").as_deref(),
+            Some("POINT (10 20)")
         );
     }
 
@@ -8200,6 +8343,97 @@ mod tests {
             .expect("structure should load");
 
         assert!(structure.foreign_keys.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        connection
+            .query(
+                "DROP TABLE IF EXISTS dbdelve_test_comments; \
+                 CREATE TABLE dbdelve_test_comments (id bigint, note text); \
+                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("public", "dbdelve_test_comments");
+        connection
+            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_comment_that_is_not_utf8_reads_with_a_replacement_and_keeps_the_tab() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP DATABASE IF EXISTS dbdelve_test_sql_ascii WITH (FORCE)";
+        for statement in [
+            drop,
+            "CREATE DATABASE dbdelve_test_sql_ascii ENCODING 'SQL_ASCII' \
+             LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the scratch database should be created");
+        }
+        let structure = connection
+            .on_database("dbdelve_test_sql_ascii")
+            .and_then(|scratch| {
+                scratch.query(
+                    "CREATE TABLE t (latin1 int, utf8 int); \
+                     COMMENT ON COLUMN t.latin1 IS E'caff\\xe8'; \
+                     COMMENT ON COLUMN t.utf8 IS 'città ✓'",
+                    Fetch::default(),
+                )?;
+                scratch.structure("public", "t")
+            });
+        connection
+            .query(drop, Fetch::default())
+            .expect("the scratch database should be cleaned up");
+
+        let comments: Vec<_> = structure
+            .expect("a comment the server cannot send as UTF-8 should not fail the tab")
+            .columns
+            .into_iter()
+            .map(|column| column.comment)
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                Some("caff\u{fffd}".to_string()),
+                Some("città ✓".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_reads_from_its_bytes_and_a_column_without_one_has_none() {
+        let columns = crate::db::result(
+            &["column_comment_hex"],
+            &[&[Some("63697474c3a0")], &[Some("63616666e8")], &[Some("")]],
+        );
+        assert_eq!(
+            comments(&columns),
+            [
+                Some("città".to_string()),
+                Some("caff\u{fffd}".to_string()),
+                None
+            ]
+        );
     }
 
     #[test]

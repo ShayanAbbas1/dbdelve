@@ -1323,7 +1323,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   under its columns, never an entry per cell, so a rectangle down half a
   million rows is one entry.
 
-  A copy (`cmd+c`, Copy Rows As) takes the values where the covered rows and
+  A copy (`cmd+c`, in the tab's export format; Copy Rows As, in its own) takes the values where the covered rows and
   columns cross (`ResultGrid::covered`). The rows are each row with a picked
   cell, or every row once a column is picked. The columns are each shown
   column with a picked cell or picked whole. INSERT SQL keeps its rows
@@ -1342,6 +1342,64 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`result_grid::ring_to_library`) and step from it. `left`, `right` and
   `tab` drop the picks and leave the ring's row selected, as `up` and `down`
   do; rows the gutter picked stay picked.
+- **One export format per tab, and one serializer behind every copy and
+  export.** `ExportFormat` (`src/export/format.rs`) is the only list of
+  formats. The status bar's "Export as" selector sets it on the tab
+  (`QueryTab::export_format`, and the object tab's), not persisted, and kept
+  across runs in that tab like its sorting. The Export menu's Copy to
+  Clipboard and Export to File, the explorer's Export submenu, `cmd+c` and the
+  palette all write it, so a new format is one variant, never a new menu entry
+  per action. TSV is the default because a spreadsheet splits it into cells on
+  paste.
+
+  INSERTs are the engine's own: `INSERT` on SQL, `insertOne`/`insertMany` on
+  MongoDB, and the command that adds a row on a browsed Redis key. A result
+  with nowhere to insert (a Redis `KEYS *`) greys it out and is written as
+  TSV (`ExportFormat::effective`), without changing the tab's choice. One-Row
+  spells each value as an INSERT would (`insert_literal`) on one line, so it
+  pastes into `WHERE … IN (…)`. Values are joined as the engine joins
+  arguments: with commas on SQL and with spaces on Redis. A line break in a
+  value never ends the line. It is spelled as an escape where the literal has
+  one, and otherwise pieced together with the engine's function
+  (`BreakText`), as `chr(10)` is on Postgres and on a plugin's generic dialect.
+
+  Of the fixed keybindings, `copy_rows_*` keep one format each (`FixedCopy`),
+  because the ids are a contract in users' keymaps, so what they write is
+  byte-identical to what it was before the selector. Text stays literal, where
+  TSV escapes, and INSERT SQL ends on no line break, where an export ends each
+  statement on one. `copy` follows the selector, and a single cell still
+  copies its raw value without waiting on anything.
+
+  A copy as INSERTs of a table needs what the server fills of it, which one
+  read on a session of its own tells (`knowing_the_table_then`). Three things
+  about that wait are easy to break:
+  - The selection is taken before the wait, and the copy is dropped if its
+    grid is replaced meanwhile. A rerun or a sort changes what an index in the
+    selection names, so a copy written after it would hold other rows.
+  - The copy is also dropped if anything else was put on the clipboard while
+    it waited. Not every writer counts copies, and a slow lookup landing last
+    would overwrite the newer text.
+  - A failed read is remembered as knowing nothing, so one table the server
+    will not describe costs one lookup. On ODBC each lookup starts a process.
+
+  A file is written in the selected format whatever its name says. An
+  extension that names another known format asks first
+  (`ExportFormat::extension_conflict`), and "Go back" asks for a path again in
+  the folder the user had picked. The warning lives on the profile that
+  asked (`pending_extension`), because the save panel is modeless and another
+  profile can be in front by the time it closes. An unknown extension is the
+  user's choice. Markdown streams without padding. The Unicode and ASCII
+  tables pad each column to its widest cell, unknown until the last row, so
+  an export of every row spools the rows beside the file while measuring and
+  writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
+  the clipboard's only. A cancelled or failed export leaves no `.partial` file
+  and no spool, and nothing under the name the user chose.
+
+  An export of every row shows its progress at the right end of the notice
+  line, above the Export buttons, and a click on it cancels the export. A
+  notice shows beside it, so a refusal made while the export runs is read at
+  once. The outcome then takes the line, so the start, the count and the
+  result are read in one place.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's
@@ -1514,6 +1572,66 @@ one waiting on a column ignores whatever is typed into it.
   treats `Workspace` as on every path and lists the pair in `INERT_IN`. Save
   As has no default chord, since `secondary-shift-s` is Toggle Sidebar's;
   Open SQL File is `secondary-o`.
+
+## Opening a database file from the desktop
+
+A SQLite or DuckDB file handed over by the desktop (a double-click, Open With,
+a path on the command line, Finder sending one on macOS, or one dropped on the
+window) connects at once (`workspace::launch`). Each path is decided by
+`launch::opening` and nowhere else:
+
+- **A saved profile on the same file is reused**, matched by canonical path
+  (`sql_file::canonical`, with `~/` expanded), whatever its engine. It keeps
+  its own mode and settings, so one the user put in Full opens in Full.
+- **Otherwise a profile is made and saved**, named after the file's stem, in
+  Read-only like every new connection, holding the absolute path the desktop
+  gave. The engine comes from the file's first bytes (SQLite's 16-byte header,
+  DuckDB's `DUCK` after its checksum), never from the extension alone: `.db`
+  is DuckDB's as often as SQLite's, and `Thumbs.db` is neither. An empty file
+  is SQLite's only when named as one, since SQLite makes a database in it and
+  DuckDB refuses it. A DuckDB path with spaces at either end is refused too,
+  since DuckDB trims what it opens and would open another file.
+- **Anything else is refused** with "`name` is not a database file DBDelve
+  can open." and makes no profile: a missing file, a directory, or a file of
+  any other kind. A file that is a database and then fails to open is a
+  connection failure, shown as any other is.
+
+A drop is sorted by extension alone (`launch::named_as_database`), since it is
+sorted on the window's thread: a dropped database without one of the
+extensions goes to the data files and is refused there, and a dropped `.db`
+that is no database is refused by its bytes as above. What `opening` needs
+from the disk, the paths and every saved profile's file resolved, is read by
+`launch::resolve` on the blocking pool (`Workspace::open_sorted`), so a stalled
+mount never holds the window, and apart from the drop's SQL files, so a stalled
+one of those holds no database back; only at launch, with nothing on screen
+yet, is it read in place. A profile made since that read began, by a drop that
+overlapped it, is matched by the path as written (the `ponytail:` on
+`launch::opening`). The databases are
+opened before the drop's SQL and data files, which then open in front of them,
+and what any of them refused is said once, after all have opened, since each
+new tab clears the notice.
+
+Several paths at once are each found or made, and the last comes to the front.
+At launch it replaces the profile the last session was left on, after the
+`PG*` environment's, before anything connects, and the tabs restored for every
+profile stay as they were. On macOS that takes the files Finder sends before
+the window exists (`Opener::take_waiting`), since AppKit sends them before
+launch finishes; opened later, they would connect after the restored profile
+already had.
+
+**One DBDelve per variant.** Two processes on one support directory each save
+`profiles.toml` and their tabs' buffers whole, and the last to save drops the
+other's. On Linux and Windows, where the desktop starts a process per Open
+With (on Windows per selected file), `crate::instance` makes the first launch
+hold `<support directory>.instance.lock` and listen on a loopback port it
+writes, with a random token, to `<support directory>.instance`, both beside
+the directory a Nightly import moves aside; a later launch hands it the paths (none brings the
+window forward, and a path that is not Unicode goes as the OS spells it) and
+exits before touching the data directory. If no answer
+comes within five seconds it runs alone, as before. macOS needs none of it:
+AppKit keeps one app per bundle and sends a running one the files.
+`launch::Opener` takes both and holds anything that comes before the window
+exists.
 
 ## The connection form
 

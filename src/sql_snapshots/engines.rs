@@ -18,6 +18,7 @@ fn column(default: Option<&str>) -> ColumnDefinition {
         data_type: "int".into(),
         nullable: true,
         default: default.map(Into::into),
+        comment: None,
     }
 }
 
@@ -118,6 +119,12 @@ fn engine_answers_per_engine() {
             engine.takes_new_fields(),
         );
         answer(&mut out, engine, "opened_column", engine.opened_column());
+        answer(
+            &mut out,
+            engine,
+            "groups_keys_as_tree",
+            engine.groups_keys_as_tree(),
+        );
         answer(
             &mut out,
             engine,
