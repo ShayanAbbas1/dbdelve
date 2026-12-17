@@ -15227,6 +15227,55 @@ fn the_kill_switch_answers_its_chord_on_every_surface(cx: &mut TestAppContext) {
     });
 }
 
+/// Escape answers the agent's dialog drawn over the connection form, and
+/// leaves what was typed into the form standing.
+#[cfg(unix)]
+#[gpui::test]
+fn escape_over_the_connection_form_answers_the_agents_dialog_first(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_command(&workspace, cx, Command::NewConnection);
+        let form_open = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.form.is_some())
+        };
+        assert!(form_open(cx));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(form_open(cx), "the confirmation closes, not the form");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .settings
+                .agent_policy
+                .get(PolicyRow::ExecuteSqlWrites)),
+            PolicyLevel::Ask
+        );
+
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        cx.simulate_keystrokes("escape");
+        drive_until(cx, |_| held.is_finished());
+        let answer = held.join().expect("the client thread finished");
+        assert!(answer.contains(r#""status":"rejected""#), "{answer}");
+        assert!(form_open(cx), "the approval is denied, not the form closed");
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_click_on_an_empty_table_takes_the_keyboard_for_a_paste(cx: &mut TestAppContext) {
     store::tests::with_home(|| {

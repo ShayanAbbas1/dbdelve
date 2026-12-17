@@ -1200,9 +1200,14 @@ impl Workspace {
             self.cancel_quit(cx);
             return;
         }
-        // Drawn over the connection form, so it closes before the form does,
-        // and before the project naming drawn in it.
-        if self.form.is_some() && self.close_agent_audit(cx) {
+        // The agent's dialogs are drawn over the connection form, so each is
+        // answered before the form, or the project naming drawn in it, is
+        // closed: in the order they are stacked, the top one first.
+        if self.form.is_some()
+            && (self.cancel_agent_writes_auto(cx)
+                || self.close_agent_audit(cx)
+                || self.deny_front_approval(cx))
+        {
             return;
         }
         // Backs out of naming a new project to the list, as its × does,
