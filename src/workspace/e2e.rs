@@ -6634,6 +6634,388 @@ fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut T
     });
 }
 
+#[gpui::test]
+fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, name text, spot geometry, area geometry);
+             insert into places values
+                 (1, 'wren', 'POINT (2.30 48.85)', 'POLYGON ((2.2 48.8, 2.3 48.8, 2.3 48.9, 2.2 48.8))'),
+                 (2, 'robin', 'POINT (2.40 48.88)', NULL),
+                 (3, 'crow', NULL, NULL),
+                 (4, 'jay', 'not a shape', NULL);",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select name from places");
+        assert!(cx.debug_bounds("table-results").is_some());
+        assert!(
+            cx.debug_bounds("map-results").is_none(),
+            "no spatial column, no Map"
+        );
+
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        let count = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| {
+                tab.result_views
+                    .map
+                    .as_ref()
+                    .and_then(|map| map.count())
+                    .map(|count| count.label())
+            })
+        };
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+        assert!(
+            cx.debug_bounds("map-column-3").is_some(),
+            "two spatial columns, so the map offers both"
+        );
+
+        // A click on robin's point selects robin's row in the grid.
+        let view = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
+        });
+        let robin = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
+        cx.simulate_click(robin, gpui::Modifiers::default());
+        settle(cx);
+        let selected = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, cx| {
+                tab.shown().1.read(cx).delegate().selected_row()
+            })
+        };
+        assert_eq!(selected(cx), Some(1));
+        assert!(
+            view.read_with(cx, |view, _| view.selected() == Some(1)),
+            "the map draws robin's row as the selected one"
+        );
+
+        click_selector(cx, "map-column-3");
+        assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
+
+        // The chord flips back to the grid, the selection kept.
+        cx.simulate_keystrokes("secondary-shift-m");
+        settle(cx);
+        assert!(cx.debug_bounds("map-pane").is_none());
+        assert_eq!(selected(cx), Some(1));
+
+        // Two columns of one name are told apart by place.
+        run_in_front(
+            &workspace,
+            cx,
+            "select spot as geom, area as geom from places",
+        );
+        click_selector(cx, "map-results");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+        click_selector(cx, "map-column-1");
+        assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
+        click_selector(cx, "map-column-0");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+
+        quit(workspace, cx);
+    });
+}
+
+/// The map shows the rows as fetched, so the row panel offers no Edit over
+/// it, and Edit, however it was left, never swaps the grid in for the map.
+#[gpui::test]
+fn the_map_keeps_its_place_whatever_the_row_panels_edit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        let grid = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone())
+        };
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
+        let first = grid(cx);
+        focus_grid(&first, cx);
+        ring_on(&first, cx, 0, 1);
+        press(cx, "secondary-shift-e");
+        assert!(editing(cx));
+        // A run takes the selection and leaves Edit on.
+        run_in_front(&workspace, cx, "select * from places");
+        assert!(editing(cx));
+
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(!editing(cx), "the map leaves Edit");
+        let view = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
+        });
+        let second = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
+        cx.simulate_click(second, gpui::Modifiers::default());
+        settle(cx);
+        let rows = grid(cx);
+        assert_eq!(
+            rows.read_with(cx, |table, _| table.delegate().selected_row()),
+            Some(1)
+        );
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(
+            cx.debug_bounds("edit-row-inspector").is_none(),
+            "the row panel offers no Edit over the map"
+        );
+        press(cx, "secondary-shift-e");
+        assert!(!editing(cx));
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to edit a row.")
+        );
+
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("edit-row-inspector").is_some());
+        quit(workspace, cx);
+    });
+}
+
+/// The result map's view, once a layer has landed.
+fn result_map_view(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::map_view::MapView> {
+    query_tab(workspace, cx, |tab, _, _| {
+        tab.result_views
+            .map
+            .as_ref()
+            .and_then(|map| map.view())
+            .expect("a layer has landed")
+            .clone()
+    })
+}
+
+/// A click and the frame after it, with no task run in between, as a user
+/// faster than a parse would make them.
+fn click_and_draw_unsettled(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    cx.update(|window, cx| {
+        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.simulate_next_frame(cx);
+    });
+}
+
+/// Until the layer of the column wanted lands, the map shows neither the
+/// one drawn before nor its count, and a choice taken back before its parse
+/// lands never replaces what is drawn.
+#[gpui::test]
+fn the_result_map_shows_only_the_layer_of_the_column_wanted(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, paris geometry, york geometry);
+             insert into places values
+                 (1, 'POINT (2.30 48.85)', 'POINT (-73.98 40.75)'),
+                 (2, 'POINT (2.40 48.88)', 'POINT (-74.00 40.70)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-loading").is_some());
+        assert!(
+            cx.debug_bounds("map-pane").is_none(),
+            "paris is not shown while york is read"
+        );
+        assert!(cx.debug_bounds("map-count").is_none());
+        settle(cx);
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(cx.debug_bounds("map-count").is_some());
+
+        // Pan york, then pick paris and york again before paris is read.
+        let view = result_map_view(&workspace, cx);
+        let at = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        let to = at + gpui::point(gpui::px(40.), gpui::px(30.));
+        cx.simulate_mouse_down(at, left, none);
+        cx.simulate_mouse_move(to, left, none);
+        cx.simulate_mouse_up(to, left, none);
+        settle(cx);
+        let panned = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        assert_ne!(panned, at, "the drag pans the map");
+        let paris = cx.debug_bounds("map-column-1").unwrap().center();
+
+        click_and_draw_unsettled(cx, paris);
+        // The count is gone while paris is read, which moves the buttons.
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-pane").is_some(), "york is shown again");
+        settle(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.window_position_of(0).unwrap()),
+            panned,
+            "paris never landed over york, so york keeps its place"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A parse that lands after a switch to another connection still settles the
+/// map that asked for it, so coming back finds the map drawn, not loading.
+#[gpui::test]
+fn a_result_map_read_while_another_connection_is_in_front_draws_on_return(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = format!(
+            "{}{}",
+            sqlite_profile("a", "A", ""),
+            sqlite_profile("b", "B", "")
+        );
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+            "",
+            &profiles,
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        let activate = |id: &str, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.profiles.iter().position(|p| p.id == id);
+                workspace.activate(index.expect("the profile is listed"), cx);
+            });
+        };
+        activate("a", cx);
+        settle(cx);
+        run_in_front(&workspace, cx, "select * from places");
+        let map = cx.debug_bounds("map-results").unwrap().center();
+        click_and_draw_unsettled(cx, map);
+        assert!(cx.debug_bounds("map-loading").is_some());
+
+        activate("b", cx);
+        settle(cx);
+        activate("a", cx);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("map-pane").is_some(),
+            "the parse that landed under B drew A's map"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A press begun on one layer and let go on another picks nothing: the row
+/// under it there is another row.
+#[gpui::test]
+fn a_click_across_a_new_layer_picks_no_row(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let selected = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, cx| {
+                tab.shown().1.read(cx).delegate().selected_row()
+            })
+        };
+        let before = selected(cx);
+        assert_ne!(before, Some(1));
+        let view = result_map_view(&workspace, cx);
+        let first = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(first, left, none);
+        // The same ground with the rows swapped: the second row is where the
+        // press went down.
+        let swapped = crate::map::column_layer(
+            "geometry",
+            [(0, "POINT (2.40 48.88)"), (1, "POINT (2.30 48.85)")],
+        );
+        view.update(cx, |view, cx| view.show(swapped, cx));
+        cx.simulate_mouse_up(first, left, none);
+        settle(cx);
+        assert_eq!(selected(cx), before);
+        quit(workspace, cx);
+    });
+}
+
+/// The results-focus chord goes from the buffer to the Map and back.
+#[gpui::test]
+fn the_results_focus_chord_leaves_the_map_for_the_buffer(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let map_has_keyboard = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .profile()
+                    .unwrap()
+                    .session
+                    .view_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        query_tab(&workspace, cx, |tab, _, _| tab.editor.clone())
+            .update_in(cx, |editor, window, cx| {
+                editor.focus_handle(cx).focus(window, cx)
+            });
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx), "back to the buffer");
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        quit(workspace, cx);
+    });
+}
+
 /// One row whose only column is a geometry holding `wkt`, selected, so the
 /// row panel draws its map.
 fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
@@ -7043,7 +7425,7 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
 
         click_selector(cx, "json-results");
         let json = query_tab(&workspace, cx, |tab, _, _| {
-            tab.json_results.as_ref().unwrap().editor.clone()
+            tab.result_views.json.as_ref().unwrap().editor.clone()
         });
         let documents = |cx: &mut VisualTestContext| {
             json.read_with(cx, |state, _| {
@@ -7096,7 +7478,7 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
         click_selector(cx, "json-results");
         assert!(cx.debug_bounds("json-result-pane").is_some());
         let json = query_tab(&workspace, cx, |tab, _, _| {
-            tab.json_results.as_ref().unwrap().editor.clone()
+            tab.result_views.json.as_ref().unwrap().editor.clone()
         });
         let has_focus = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| json.focus_handle(cx).is_focused(window))
@@ -7318,7 +7700,8 @@ fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
             assert!(narrow.size.width < wide.size.width);
             assert!(cx.debug_bounds(status).is_some());
             let preview = query_tab(&workspace, cx, |tab, _, cx| {
-                tab.json_results
+                tab.result_views
+                    .json
                     .as_ref()
                     .unwrap()
                     .editor
@@ -7388,7 +7771,7 @@ fn running_from_the_table_view_switch_keeps_shortcuts_working(cx: &mut TestAppCo
         cx.update(|window, cx| {
             let session = &workspace.read(cx).profile().unwrap().session;
             assert!(session.json_results().is_none());
-            let switch = session.json_focus.clone();
+            let switch = session.view_focus.clone();
             let editor = session.active_query_tab().unwrap().editor.clone();
             editor.update(cx, |editor, cx| {
                 editor.set_value("select * from absent_birds", window, cx)
@@ -7425,7 +7808,7 @@ fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppCont
                 (
                     tab.editor.clone(),
                     tab.shown().1.clone(),
-                    tab.json_results.as_ref().unwrap().editor.clone(),
+                    tab.result_views.json.as_ref().unwrap().editor.clone(),
                 )
             });
             cx.update(|window, cx| {
@@ -7543,7 +7926,7 @@ fn a_batch_moving_on_leaves_an_earlier_result_in_json(cx: &mut TestAppContext) {
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.show_json_results(true, window, cx)
+            workspace.set_result_view(crate::session::ResultView::Json, window, cx)
         });
         settle(cx);
         assert!(cx.debug_bounds("json-result-pane").is_some());
@@ -7565,7 +7948,7 @@ fn a_hidden_json_editor_does_not_keep_the_keyboard(cx: &mut TestAppContext) {
         run_in_front(&workspace, cx, "select 'wren' as bird");
         click_selector(cx, "json-results");
         let json = query_tab(&workspace, cx, |tab, _, _| {
-            tab.json_results.as_ref().unwrap().editor.clone()
+            tab.result_views.json.as_ref().unwrap().editor.clone()
         });
         cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
         settle(cx);
@@ -7575,7 +7958,7 @@ fn a_hidden_json_editor_does_not_keep_the_keyboard(cx: &mut TestAppContext) {
         workspace.update(cx, |workspace, cx| {
             let session = &mut workspace.profile_mut().unwrap().session;
             let tab = session.query_tab_mut(id).unwrap();
-            tab.json_results.as_mut().unwrap().visible = false;
+            tab.result_views.shown = crate::session::ResultView::Table;
             cx.notify();
         });
         settle(cx);
@@ -7844,12 +8227,10 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
                         assert_eq!(json, expected, "{name}");
                     }
                     workspace.show_plan(false, cx);
+                    let session = &workspace.profile().unwrap().session;
+                    let json = crate::session::ResultView::Json;
                     assert_eq!(
-                        workspace
-                            .profile()
-                            .unwrap()
-                            .session
-                            .can_show_json_results(cx),
+                        session.offers(json, cx) && session.view_blocked(json, cx).is_none(),
                         should_have_data && !typed,
                         "{name} (legacy={legacy})"
                     );
@@ -8736,31 +9117,52 @@ fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut Te
 }
 
 #[gpui::test]
-fn json_and_an_open_row_editor_explain_how_to_switch(cx: &mut TestAppContext) {
+fn opening_json_stages_and_leaves_the_row_panels_edit(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
         let id = open_own_table(&workspace, cx, "birds");
         let grid = relation_grid(&workspace, cx, id);
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
         focus_grid(&grid, cx);
         ring_on(&grid, cx, 0, 1);
         settle(cx);
         press(cx, "secondary-shift-e");
-        assert_eq!(pending_of(&grid, cx), 0);
-        assert_eq!(
-            workspace.read_with(cx, |workspace, cx| workspace
-                .profile()
-                .unwrap()
-                .session
-                .json_blocked(cx)),
-            Some("Close the row panel before opening JSON")
-        );
-        click_selector(cx, "json-results");
-        assert!(cx.debug_bounds("json-result-pane").is_none());
-        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        assert!(editing(cx));
+
+        // What Edit holds is staged on the way, and a staged edit keeps JSON
+        // shut.
+        let input = workspace.read_with(cx, |workspace, _| {
+            let inputs = workspace.row_panel.inputs.as_ref().expect("Edit mode");
+            inputs.fields[1].as_ref().expect("an input").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value("robin", window, cx));
+        });
         settle(cx);
         click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert_eq!(pending_of(&grid, cx), 1);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Finish editing to show the result as JSON")
+        );
+
+        focus_grid(&grid, cx);
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        assert!(editing(cx));
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx), "JSON leaves Edit");
         press(cx, "secondary-shift-e");
         assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx));
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
             Some("Switch to Table to edit a row.")
@@ -8800,7 +9202,7 @@ fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
                     .profile()
                     .unwrap()
                     .session
-                    .shown_json_results(cx)
+                    .json_results()
                     .unwrap()
                     .editor
                     .focus_handle(cx)
@@ -46892,7 +47294,7 @@ fn key_tree_tab(
             row_panel_editing: false,
             row_panel_filter: Default::default(),
             row_panel_split: cx.new(|_| gpui_component::resizable::ResizableState::default()),
-            json_results: None,
+            result_views: Default::default(),
             count: crate::session::RowCount::Unasked,
             sent_from: None,
             key_tree: crate::key_tree::KeyTreeState::new(
@@ -46995,7 +47397,7 @@ fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
                 .profile()
                 .expect("a connection is in front")
                 .session
-                .offers_json_results(cx)),
+                .offers_result_views(cx)),
             "Tree offers no Table/JSON switch"
         );
 
@@ -47051,7 +47453,7 @@ fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
                 .profile()
                 .expect("a connection is in front")
                 .session
-                .offers_json_results(cx)),
+                .offers_result_views(cx)),
             "Flat offers the grid's Table/JSON switch again"
         );
         workspace.update_in(cx, |workspace, window, cx| {

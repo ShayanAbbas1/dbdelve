@@ -243,6 +243,34 @@ INSERT INTO map_shapes (id, name, shape, geo, projected) VALUES
         ST_GeomFromText('GEOMETRYCOLLECTION EMPTY', 3857)
     );
 
+-- Enough rows to map a whole result: four thousand sightings scattered
+-- across Paris, and a block of the city's grid on every tenth, so `block`
+-- draws only some of the rows. Seeded, so every container draws the same.
+CREATE TABLE city_sightings (
+    id integer PRIMARY KEY,
+    species text NOT NULL,
+    spot geometry(Point, 4326) NOT NULL,
+    block geometry(Polygon, 4326)
+);
+
+SELECT setseed(0.42);
+
+INSERT INTO city_sightings (id, species, spot, block)
+SELECT
+    n,
+    (ARRAY['pigeon', 'sparrow', 'magpie', 'crow', 'blackbird', 'robin'])[1 + n % 6],
+    ST_SetSRID(ST_MakePoint(2.25 + random() * 0.17, 48.815 + random() * 0.085), 4326),
+    CASE WHEN n % 10 = 0 THEN
+        ST_MakeEnvelope(
+            2.25 + ((n / 10 - 1) % 20) * 0.0085 + 0.0006,
+            48.815 + ((n / 10 - 1) / 20) * 0.00425 + 0.0003,
+            2.25 + ((n / 10 - 1) % 20 + 1) * 0.0085 - 0.0006,
+            48.815 + ((n / 10 - 1) / 20 + 1) * 0.00425 - 0.0003,
+            4326
+        )
+    END
+FROM generate_series(1, 4000) AS g(n);
+
 -- Keys worth following. `orders` is both ends of the problem at once: a
 -- composite primary key, and a single-column foreign key into `accounts`, so
 -- the simple case and the parent of the hard case are one table.

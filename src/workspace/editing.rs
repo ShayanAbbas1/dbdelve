@@ -39,7 +39,7 @@ impl Workspace {
         }
         if self
             .profile()
-            .is_some_and(|profile| profile.session.shows_json_results(cx))
+            .is_some_and(|profile| !profile.session.shows_table(cx))
         {
             self.note("Switch to Table to add a row.".into(), cx);
             return;
@@ -1541,7 +1541,7 @@ impl Workspace {
     ) {
         if self
             .profile()
-            .is_some_and(|profile| profile.session.shows_json_results(cx))
+            .is_some_and(|profile| !profile.session.shows_table(cx))
         {
             return;
         }

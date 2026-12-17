@@ -71,8 +71,8 @@ use crate::{
     scroller::{SmoothScrollable, scroll_to, smooth, smooth_for, smooth_scoped},
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, Profile, ProfileState,
-        QueryState, QueryTab, Said, Session, StructureState, Tab, insert_left_out, query_label,
-        result_pane_is_expanded,
+        QueryState, QueryTab, ResultView, Said, Session, StructureState, Tab, insert_left_out,
+        query_label, result_pane_is_expanded,
     },
     sidebar::ViewMode,
     sql::Mode,
@@ -1149,7 +1149,7 @@ fn render_object(
     // The tree draws only fetched keys, so a row added under it would be one
     // nobody can see.
     let takes_inserts =
-        tab.takes_inserts(target) && !key_tree_enabled && !profile.session.shows_json_results(cx);
+        tab.takes_inserts(target) && !key_tree_enabled && profile.session.shows_table(cx);
     let key_tree_controls = engine
         .groups_keys_as_tree()
         .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
@@ -1732,28 +1732,31 @@ fn render_results(
 ) -> AnyElement {
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
-    let json = session.shown_json_results(cx);
-    let switch = session.offers_json_results(cx).then(|| {
-        let blocked = session.json_blocked(cx);
+    let shown = session.shown_view(cx);
+    let switch = session.offers_result_views(cx).then(|| {
         control_row().border_b_1().border_color(t.border).children(
-            [
-                ("table-results", "Table", false),
-                ("json-results", "JSON", true),
-            ]
-            .map(|(id, label, show)| {
-                choice_button(id, label, json.is_some() == show, t, cx)
-                    .accessibility_label(format!("Show results as {label}"))
-                    .debug_selector(move || id.into())
-                    .disabled(show && blocked.is_some())
-                    .when_some(blocked.filter(|_| show), |button, why| button.tooltip(why))
-                    .on_click(cx.listener(move |workspace, _, window, cx| {
-                        workspace.show_json_results(show, window, cx);
-                    }))
-            }),
+            ResultView::ALL
+                .into_iter()
+                .filter(|view| session.offers(*view, cx))
+                .map(|view| {
+                    let blocked = session.view_blocked(view, cx);
+                    let selector = format!("{}-results", view.label().to_lowercase());
+                    choice_button(selector.clone(), view.label(), shown == view, t, cx)
+                        .accessibility_label(format!("Show results {}", view.phrase()))
+                        .debug_selector(move || selector)
+                        .disabled(blocked.is_some())
+                        .when_some(blocked, |button, why| button.tooltip(why))
+                        .on_click(cx.listener(move |workspace, _, window, cx| {
+                            workspace.set_result_view(view, window, cx);
+                        }))
+                }),
         )
     });
-    let (switch, content) = match (json, switch) {
-        (Some(json), Some(switch)) => {
+    // The map takes no keys, so the switch over it holds the keyboard, as it
+    // does over the table; it stays mounted when a message takes the map's
+    // place. JSON has no switch of its own: its pane holds the keyboard.
+    let (switch, json, map) = match (shown, switch) {
+        (ResultView::Json, Some(switch)) if let Some(json) = session.json_results() => {
             // Explain leaves Data in the grid but takes over its status line.
             let result = grid.result();
             let capped =
@@ -1769,30 +1772,36 @@ fn render_results(
                     )
                 },
             );
-            (
-                None,
-                render_json_results(results, json, controls, window, cx),
-            )
+            let json = render_json_results(results, json, controls, window, cx);
+            (None, Some(json), None)
         }
-        (_, switch) => (
-            switch.map(|switch| switch.track_focus(&session.json_focus)),
-            render_result_body(
-                engine,
-                disconnected,
-                query,
-                results,
-                query_tab,
-                folded,
-                editing,
-                split,
-                row_panel,
-                form,
-                import_invite,
-                key_tree,
-                scope,
-                cx,
-            ),
-        ),
+        (ResultView::Map, Some(switch)) => {
+            let (chrome, pane) = crate::workspace::render_result_map(session, results, t, cx);
+            let switch = switch.child(div().flex_1()).child(chrome);
+            (Some(switch), None, Some(pane.into_any_element()))
+        }
+        (_, switch) => (switch, None, None),
+    };
+    let pane = div().flex_1().min_h_0();
+    let pane = match json {
+        Some(json) => pane.track_focus(&session.view_focus).child(json),
+        None => pane.child(render_result_body(
+            engine,
+            disconnected,
+            query,
+            results,
+            query_tab,
+            folded,
+            editing,
+            split,
+            row_panel,
+            form,
+            import_invite,
+            key_tree,
+            map,
+            scope,
+            cx,
+        )),
     };
     div()
         .size_full()
@@ -1803,19 +1812,12 @@ fn render_results(
         .flex()
         .flex_col()
         .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
-        .children(switch)
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .when(json.is_some(), |pane| pane.track_focus(&session.json_focus))
-                .child(content),
-        )
+        .children(switch.map(|switch| switch.track_focus(&session.view_focus)))
+        .child(pane)
         .into_any_element()
 }
 
 pub(crate) struct JsonResults {
-    pub(crate) visible: bool,
     pub(crate) editor: Entity<EditorState>,
     /// The result the editor is being given, by its grid's fetched revision.
     revision: Rc<Cell<Option<(u64, u64)>>>,
@@ -1931,7 +1933,6 @@ impl JsonResults {
         });
         Self {
             editor,
-            visible: true,
             revision: Rc::default(),
             shown: Rc::default(),
             writing: RefCell::default(),
@@ -2126,9 +2127,12 @@ fn render_result_body(
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
+    map: Option<AnyElement>,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
+    // The map shows the rows as fetched; Edit is the table's.
+    let edit = map.is_none().then_some(editing);
     let t = *theme(cx);
     let grid = fonts(cx).grid.clone();
     let centered = |child: AnyElement| {
@@ -2438,11 +2442,12 @@ fn render_result_body(
                         .child(overlay),
                 )
                 .into_any_element(),
-            None => match key_tree {
-                Some((tab_id, kt, focus)) => {
+            None => match (map, key_tree) {
+                (Some(map), _) => map,
+                (None, Some((tab_id, kt, focus))) => {
                     render_key_tree(tab_id, results, query, kt, focus, scope, cx)
                 }
-                None => grid,
+                (None, None) => grid,
             },
         },
     };
@@ -2454,7 +2459,7 @@ fn render_result_body(
     let panel = match form {
         _ if query_tab.is_some_and(QueryTab::messages_shown) => None,
         Some(form) => Some((render_new_row_panel(engine, form, scope, cx), false)),
-        None => render_row_inspector(results, folded, editing, row_panel, scope, cx)
+        None => render_row_inspector(results, folded, edit, row_panel, scope, cx)
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
@@ -2659,15 +2664,15 @@ fn result_chip(
         .child(label.to_string())
         .children(readout.map(|readout| div().text_color(tint).child(readout)))
         .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
-            let focused_json = workspace.profile().is_some_and(|profile| {
+            let focused_view = workspace.profile().is_some_and(|profile| {
                 let session = &profile.session;
-                session.shows_json_results(cx)
+                !session.shows_table(cx)
                     && session.active_results().is_some_and(|results| {
                         results.focus_handle(cx).contains_focused(window, cx)
                     })
             });
             workspace.show_queued_result(Tab::Query(id), index, cx);
-            if focused_json {
+            if focused_view {
                 workspace.focus_shown_result(window, cx);
             }
         }))
@@ -2869,13 +2874,15 @@ fn import_invite_line(chord: &str, t: Theme, cx: &mut Context<Workspace>) -> Any
 fn render_row_inspector(
     results: &Entity<TableState<ResultGrid>>,
     folded: bool,
-    editing: bool,
+    // Whether Edit is on; `None` where the view in front edits nothing.
+    edit: Option<bool>,
     row_panel: &RowPanel,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
     let t = *theme(cx);
     let grid = fonts(cx).grid.clone();
+    let editing = edit == Some(true);
 
     let (row_ix, rows, fields, active, row_editable, chips) = {
         let table = results.read(cx);
@@ -2988,7 +2995,7 @@ fn render_row_inspector(
 
     row_panel.searched.set(true);
     let table = results.clone();
-    let edit_toggle = row_editable.then(|| {
+    let edit_toggle = (row_editable && edit.is_some()).then(|| {
         icon_button(
             "edit-row-inspector",
             icon::EDIT,
@@ -3003,6 +3010,7 @@ fn render_row_inspector(
             true => "Done editing",
             false => "Edit this row",
         })
+        .debug_selector(|| "edit-row-inspector".into())
         .on_click(cx.listener(|workspace, _, _, cx| {
             workspace.toggle_row_panel_edit(cx);
         }))
@@ -3941,7 +3949,7 @@ pub(crate) fn render_edit_mode(
     profile: &Profile,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
-    if profile.session.shows_json_results(cx) {
+    if !profile.session.shows_table(cx) {
         return None;
     }
     let t = *theme(cx);
