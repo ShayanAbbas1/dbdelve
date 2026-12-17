@@ -2709,6 +2709,118 @@ fn a_routines_definition_copies_from_its_menu_and_from_its_tab(cx: &mut TestAppC
     });
 }
 
+/// Opens the seed's `dbdelve_dev.account_label` from the catalog read over the
+/// connection `variable` names, and hands `check` its tab in front.
+fn on_the_seeds_routine_tab(
+    cx: &mut TestAppContext,
+    engine: &str,
+    variable: &str,
+    check: impl FnOnce(&Entity<Workspace>, &mut VisualTestContext),
+) {
+    let url = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is required"));
+    let config = ConnectionConfig::from_url(&url).unwrap();
+    let connection = crate::db::Connection::open(config).unwrap();
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("profiles.toml"),
+            format!(
+                r#"
+                [settings]
+                check_for_updates = false
+                [[profiles]]
+                id = "live"
+                name = "Live"
+                engine = "{engine}"
+                host = ""
+                database = ""
+                user = ""
+                mode = "read-only"
+                "#
+            ),
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update(cx, |workspace, cx| {
+            workspace.active = workspace.profiles.iter().position(|p| p.id == "live");
+            let profile = workspace.profile_mut().unwrap();
+            profile.state = ProfileState::Connected(Box::new(connection));
+            let generation = profile.generation;
+            workspace.load_catalog("live", generation, cx);
+        });
+        settle(cx);
+        let target = workspace.read_with(cx, |workspace, _| {
+            let CatalogState::Loaded(catalog, _) = &workspace.profile().unwrap().catalog else {
+                panic!("the catalog is read");
+            };
+            let schemas = &catalog.schemas;
+            let schema_index = schemas.iter().position(|s| s.name == "dbdelve_dev");
+            let schema_index = schema_index.expect("the seed's schema is listed");
+            let routine_index = schemas[schema_index]
+                .routines
+                .iter()
+                .position(|routine| routine.name == "account_label")
+                .expect("the seed's function is listed");
+            explorer::ExplorerTarget::Routine {
+                schema_index,
+                routine_index,
+            }
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_explorer_target(target, window, cx)
+            })
+        });
+        settle(cx);
+        check(&workspace, cx);
+        quit(workspace, cx);
+    });
+}
+
+fn click_copy_routine(cx: &mut VisualTestContext) {
+    let copy = cx
+        .debug_bounds("copy-routine")
+        .expect("the tab offers a copy")
+        .center();
+    cx.simulate_click(copy, gpui::Modifiers::default());
+    settle(cx);
+}
+
+#[gpui::test]
+#[ignore = "requires the repository development database configured through dbdelve_MARIADB_URL"]
+fn live_a_mariadb_routine_tab_shows_and_copies_the_whole_statement(cx: &mut TestAppContext) {
+    on_the_seeds_routine_tab(cx, "mariadb", "dbdelve_MARIADB_URL", |workspace, cx| {
+        let whole = |text: &str| {
+            assert!(text.starts_with("CREATE DEFINER="), "{text}");
+            assert!(text.contains("FUNCTION `account_label`("), "{text}");
+        };
+        click_copy_routine(cx);
+        whole(&clipboard_text(cx));
+
+        // A refresh reads it again, rather than going back to the catalog's body.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        workspace.update(cx, |workspace, cx| workspace.refresh_schema(cx));
+        settle(cx);
+        click_copy_routine(cx);
+        whole(&clipboard_text(cx));
+    });
+}
+
+/// The seed's routines are root's, and MySQL withholds them from this user.
+#[gpui::test]
+#[ignore = "requires the repository development database configured through dbdelve_MYSQL_URL"]
+fn live_a_mysql_routine_tab_says_when_the_definition_is_withheld(cx: &mut TestAppContext) {
+    on_the_seeds_routine_tab(cx, "mysql", "dbdelve_MYSQL_URL", |_, cx| {
+        assert!(cx.debug_bounds("routine-failed").is_some());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        click_copy_routine(cx);
+        assert_eq!(clipboard_text(cx), "before");
+    });
+}
+
 #[gpui::test]
 fn copying_a_routine_of_another_connection_leaves_the_front_one_there(cx: &mut TestAppContext) {
     store::tests::with_home(|| {

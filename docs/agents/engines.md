@@ -529,6 +529,11 @@ Decided, and not to be re-litigated:
   `Catalog::by_name` is the display order. Until `Routines::Loaded`, a stored
   routine tab stays pending rather than being resolved against a catalog that
   cannot have it yet.
+- **A MySQL or MariaDB routine's tab reads its own definition.** Their catalog
+  holds the body alone, and `SHOW CREATE` takes one routine at a time, so the
+  tab asks when it is shown (`Target::reads_routine_ddl`) and not with the
+  catalog. It is drawn as the server returns it, `DEFINER` included. One
+  withheld from the user is an error in the tab, never the body in its place.
 - **MySQL before 8.0 reads one database's relations at a time.** It has no
   data dictionary: `information_schema.TABLES` opens every table's `.frm` for
   `TABLE_TYPE`, so the whole server's relations took seconds (2.5 s cold for

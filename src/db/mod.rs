@@ -4010,6 +4010,23 @@ impl Connection {
         }
     }
 
+    /// A routine's whole `CREATE` statement, for reading: nothing dbdelve does
+    /// runs it. Only where [`Target::reads_routine_ddl`]; every other
+    /// connection's catalog already holds it.
+    pub fn routine_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: RoutineKind,
+    ) -> Result<String, DbError> {
+        match self {
+            Self::MySql(connection) => connection.routine_ddl(schema, name, kind),
+            _ => Err(plain_error(
+                "This connection reads a routine's definition with its catalog.".into(),
+            )),
+        }
+    }
+
     /// A table's DDL for a schema export. An engine that adds its foreign keys
     /// after the rows gets them as statements of their own; every other
     /// engine's is [`Connection::ddl`] whole, its keys declared with the table.

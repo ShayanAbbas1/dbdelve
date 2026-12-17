@@ -2822,8 +2822,6 @@ impl Connection {
     /// A routine's whole `CREATE` statement, where the catalog holds only its
     /// body. The server answers for a routine whose definition it withholds,
     /// with a NULL statement.
-    // ponytail: unused until the routine tab and Copy DDL read through it (#405).
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn routine_ddl(
         &self,
         schema: &str,

@@ -6,10 +6,10 @@
 use super::*;
 
 use super::sidebar::new_query_binding;
-use crate::db::{ColumnDefinition, Structure};
+use crate::db::{ColumnDefinition, RoutineKind, Structure};
 use crate::explorer::Pin;
 use crate::session::{
-    AfterEdits, Binding, BoundSession, Explained, Finished, Queue, Routed, TabKey,
+    AfterEdits, Binding, BoundSession, Explained, Finished, OpenRoutine, Queue, Routed, TabKey,
 };
 use crate::sidebar::{
     NodeAction, NodeKind, SelectedNode, SelectionAction, schema_row_is_a_database,
@@ -183,7 +183,17 @@ impl Workspace {
             profile.session.structure_requests.insert(id, 0);
         }
         let body = match opened {
-            OpenedObject::Routine { routine, .. } => ObjectBody::Routine(routine),
+            OpenedObject::Routine { routine, .. } => {
+                let definition = if target.reads_routine_ddl() {
+                    DdlText::Loading
+                } else {
+                    DdlText::Ready(routine.definition.clone())
+                };
+                ObjectBody::Routine(OpenRoutine {
+                    routine,
+                    definition,
+                })
+            }
             OpenedObject::Structure { origin, .. } => {
                 let grid = structure_grid::new_grid(engine.syntax(), window, cx);
                 if let Some(loaded) = &known {
@@ -325,7 +335,19 @@ impl Workspace {
                 self.show_users(cx);
                 return;
             }
-            ObjectBody::Routine(_) => return,
+            // As a structure is, where the catalog did not bring it.
+            ObjectBody::Routine(open) => {
+                let asked = self
+                    .profile()
+                    .is_some_and(|profile| profile.session.structure_requests.contains_key(&id));
+                if self.target().reads_routine_ddl()
+                    && (!asked || matches!(open.definition, DdlText::Failed(_)))
+                {
+                    let (name, kind) = (open.routine.name.clone(), open.routine.kind);
+                    self.load_routine(id, schema, name, kind, cx);
+                }
+                return;
+            }
         };
         // A tab restored from a snapshot is `Complete` over rows nothing has
         // checked against the server, so it gets exactly one run -- and its
@@ -1501,6 +1523,62 @@ impl Workspace {
         }
         views::copy_to_clipboard(ClipboardItem::new_string(text.clone()), cx);
         self.confirm("Copied the CREATE statement.".into(), cx);
+    }
+
+    /// Read the whole statement of the routine the tab `id` shows. Asked for
+    /// and answered as [`Self::load_structure`] is, sharing its numbering: a
+    /// tab is one or the other.
+    fn load_routine(
+        &mut self,
+        id: u64,
+        schema: String,
+        name: String,
+        kind: RoutineKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let routed = profile.connection_for(Tab::Object(id));
+        if !routed.is_available() {
+            return;
+        }
+        let profile_id = profile.id.clone();
+        let generation = profile.generation;
+        profile.session.last_structure_request += 1;
+        let request = profile.session.last_structure_request;
+        profile.session.structure_requests.insert(id, request);
+        let task = self.run_routed(
+            &profile_id,
+            generation,
+            routed,
+            move |connection| connection.routine_ddl(&schema, &name, kind),
+            cx,
+        );
+        cx.spawn(async move |workspace, cx| {
+            let result = task.await;
+            workspace
+                .update(cx, |workspace, cx| {
+                    let Some(profile) = workspace.issued_to(&profile_id, generation) else {
+                        return;
+                    };
+                    if profile.session.structure_requests.get(&id) != Some(&request) {
+                        return;
+                    }
+                    let tab = profile.session.objects.iter_mut().find(|tab| tab.id == id);
+                    if let Some(ObjectBody::Routine(open)) = tab.map(|tab| &mut tab.body) {
+                        open.definition = match result {
+                            Ok(ddl) => DdlText::Ready(ddl),
+                            Err(error) => {
+                                DdlText::Failed(format!("Could not read the definition: {error}"))
+                            }
+                        };
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn load_structure(
