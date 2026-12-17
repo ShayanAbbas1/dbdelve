@@ -19985,6 +19985,48 @@ fn a_read_shown_at_read_write_and_lowered_to_read_only_is_not_run(cx: &mut TestA
 
 #[cfg(unix)]
 #[gpui::test]
+fn a_read_waiting_its_turn_is_not_run_once_its_policy_row_denies_it(cx: &mut TestAppContext) {
+    use crate::agent::{
+        Reply, Status,
+        policy::{PolicyLevel, PolicyRow, sql_class_denied_text},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        // A read that holds the lane, so the next one waits behind it.
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (_, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (id, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert_eq!(lane.waiting.len(), 1, "the second read waits its turn");
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx);
+        });
+        workspace.update(cx, |workspace, _| workspace.agent.opener = None);
+        cx.executor()
+            .advance_clock(super::agent_read::CALL_DEADLINE + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(answer_of(cx, &first_answers).status, Status::Failed);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::RefusedByPolicy,
+                text: sql_class_denied_text(PolicyRow::ExecuteSqlReads),
+            }
+        );
+        assert_eq!(logged(&workspace, cx, id), [Status::RefusedByPolicy]);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn an_approved_read_waiting_its_turn_is_not_run_once_the_mode_changes(cx: &mut TestAppContext) {
     use crate::{
         agent::{Reply, Status},

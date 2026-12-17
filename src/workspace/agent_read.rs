@@ -24,7 +24,16 @@ use std::{
 use super::agent::{AuditVerdict, CallFacts, Decision, audited_error, elapsed_ms};
 use super::*;
 use crate::{
-    agent::{CallId, Reply, Status, result, result::Total, tools::Tool},
+    agent::{
+        CallId, Reply, Status,
+        policy::{
+            AgentPolicy, PolicyLevel, PolicyRow, SqlPolicyDecision, resolve_sql,
+            sql_class_denied_text, tool_denied_text,
+        },
+        result,
+        result::Total,
+        tools::Tool,
+    },
     db::{
         CancelToken, Catalog, Connection, ConnectionConfig, DbError, ExplainMode, Fetch, IndexKind,
         QueryResult, RelationKind, Routine, RoutineKind, Structure,
@@ -385,10 +394,15 @@ impl AgentWork {
 pub(crate) const ACCESS_CHANGED: &str =
     "The connection's access level changed before the statement started, so it was not run.";
 
-/// Why `waiting` may not start on a profile that now holds `config` at `mode`,
-/// or `None` when it still may: it was admitted for another target, or the
-/// gate no longer gives its statement the verdict it was admitted under (a
-/// read it let run, or the approval a person gave).
+/// Said for a read the policy let run unasked whose row now asks first.
+pub(crate) const POLICY_CHANGED: &str = "DBDelve's AI Features settings changed before the \
+     statement started, so it was not run. Sent again, it is asked under the new settings.";
+
+/// Why `waiting` may not start on a profile that now holds `config` at `mode`
+/// under `policy`, or `None` when it still may: it was admitted for another
+/// target, the gate no longer gives its statement the verdict it was admitted
+/// under (a read it let run, or the approval a person gave), or its policy row
+/// now denies it, or asks first where nobody was asked.
 ///
 /// `known` is the server version known now; an approval is asked again on
 /// the version it was given on, so a version learned meanwhile changes
@@ -398,36 +412,66 @@ fn no_longer_admitted(
     config: &ConnectionConfig,
     mode: Mode,
     known: Option<u32>,
-) -> Option<(Status, &'static str)> {
+    policy: &AgentPolicy,
+) -> Option<(Status, String)> {
     if waiting.admitted.retargets(config) {
-        return Some((Status::Rejected, super::agent::NO_LONGER_AVAILABLE));
+        return Some((
+            Status::Rejected,
+            super::agent::NO_LONGER_AVAILABLE.to_string(),
+        ));
     }
+    let schema_denied = || {
+        (policy.get(PolicyRow::Schema) == PolicyLevel::Deny)
+            .then(|| (Status::RefusedByPolicy, tool_denied_text(waiting.tool)))
+    };
     let sql = match &waiting.work {
         AgentWork::Query { sql, .. } => sql,
-        AgentWork::Explain { statement } => statement,
+        AgentWork::Explain { statement } => {
+            if let Some(denied) = schema_denied() {
+                return Some(denied);
+            }
+            statement
+        }
         AgentWork::Databases
         | AgentWork::Catalog { .. }
         | AgentWork::Structure { .. }
         | AgentWork::Search { .. }
-        | AgentWork::Routine { .. } => return None,
+        | AgentWork::Routine { .. } => return schema_denied(),
     };
     let version = waiting
         .work
         .approved()
         .map_or(known, |approved| approved.server_version);
     let approved = waiting.work.approved().map(|approved| approved.verdict);
-    let now = AuditVerdict::held_by(agent_gate_on(
+    let was_asked = approved.is_some();
+    let verdict = agent_gate_on(
         config.engine(),
         config.agent_reads_are_held(),
         version,
         sql,
         mode,
-    ));
-    match (approved, now) {
+    );
+    let gate = match (approved, AuditVerdict::held_by(verdict.clone())) {
         (Some(AuditVerdict::Run), None) => None,
         (was, now) if was == now => None,
         (Some(_), _) => Some((Status::RefusedByGate, super::agent::CHANGED_SINCE_SHOWN)),
         (None, _) => Some((Status::RefusedByGate, ACCESS_CHANGED)),
+    };
+    if let Some((status, text)) = gate {
+        return Some((status, text.to_string()));
+    }
+    if !matches!(waiting.work, AgentWork::Query { .. }) {
+        return None;
+    }
+    // A person's approval stands unless the row now denies outright.
+    match resolve_sql(policy, &verdict) {
+        SqlPolicyDecision::RefuseByPolicy(row) => {
+            Some((Status::RefusedByPolicy, sql_class_denied_text(row)))
+        }
+        SqlPolicyDecision::Ask { .. } if !was_asked => {
+            Some((Status::RefusedByPolicy, POLICY_CHANGED.to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -791,23 +835,21 @@ impl Workspace {
         // here and never sent; one already running is left to finish, as the
         // mode it was sent under was in force when it was sent.
         let known = self.known_server_version(profile_id, &config);
+        let policy = self.settings.agent_policy.clone();
         let Some(lane) = self.agent.lanes.get_mut(profile_id) else {
             return;
         };
         let mut stale = Vec::new();
         let mut kept = VecDeque::new();
         for waiting in lane.waiting.drain(..) {
-            match no_longer_admitted(&waiting, &config, mode, known) {
+            match no_longer_admitted(&waiting, &config, mode, known, &policy) {
                 Some(why) => stale.push((waiting, why)),
                 None => kept.push_back(waiting),
             }
         }
         lane.waiting = kept;
         for (waiting, (status, text)) in stale {
-            let _ = waiting.reply.send(Reply {
-                status,
-                text: text.to_string(),
-            });
+            let _ = waiting.reply.send(Reply { status, text });
             self.agent.record(
                 waiting.id,
                 waiting.tool,
