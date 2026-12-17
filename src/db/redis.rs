@@ -1813,12 +1813,10 @@ fn client_rows(list: &str) -> Grid {
     union(clients)
 }
 
-/// `XRANGE`'s entries: the id, then every field any entry holds. A field
-/// list is a flat run of names and values, or a map.
+/// `XRANGE`'s entries: the entry ID, then every field any entry holds.
+/// A payload field named `id` keeps its own column after the entry's.
+/// A field list is a flat run of names and values, or a map.
 fn stream_rows(entries: &[Value]) -> Option<Grid> {
-    if entries.is_empty() {
-        return Some((Vec::new(), Vec::new()));
-    }
     let mut ids = Vec::with_capacity(entries.len());
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -1848,19 +1846,8 @@ fn stream_rows(entries: &[Value]) -> Option<Grid> {
         records.push(fields);
     }
 
-    // Choose the entry ID's header after seeing every payload field, so a
-    // field named "id" (or "entry_id") can keep its own name and value.
     let (mut columns, mut rows) = union(records);
-    let mut id_column = "id".to_string();
-    if columns.contains(&id_column) {
-        id_column = "entry_id".to_string();
-        let mut suffix = 2;
-        while columns.contains(&id_column) {
-            id_column = format!("entry_id_{suffix}");
-            suffix += 1;
-        }
-    }
-    columns.insert(0, id_column);
+    columns.insert(0, "id".into());
     for (row, id) in rows.iter_mut().zip(ids) {
         row.insert(0, id);
     }
@@ -2203,36 +2190,19 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_keeps_payload_fields_that_share_an_entry_id_header() {
-        let reply = Value::Array(vec![
+    fn a_stream_keeps_the_payload_id_after_the_entry_id() {
+        let reply = Value::Array(vec![Value::Array(vec![
+            bulk("1-0"),
             Value::Array(vec![
-                bulk("1-0"),
-                Value::Array(vec![bulk("id"), bulk("order-42")]),
+                bulk("id"),
+                bulk("order-42"),
+                bulk("status"),
+                bulk("ready"),
             ]),
-            Value::Array(vec![
-                bulk("2-0"),
-                Value::Map(vec![
-                    (bulk("entry_id"), bulk("source-2")),
-                    (bulk("entry_id_2"), bulk("other-2")),
-                ]),
-            ]),
-        ]);
-        for command in ["XRANGE s - +", "XREVRANGE s + -"] {
-            let (columns, rows) = grid(command, reply.clone());
-            assert_eq!(columns, ["entry_id_3", "id", "entry_id", "entry_id_2"]);
-            assert_eq!(
-                rows,
-                [
-                    vec![Some("1-0".into()), Some("order-42".into()), None, None],
-                    vec![
-                        Some("2-0".into()),
-                        None,
-                        Some("source-2".into()),
-                        Some("other-2".into())
-                    ],
-                ]
-            );
-        }
+        ])]);
+        let (columns, rows) = grid("XRANGE s - +", reply);
+        assert_eq!(columns, ["id", "id", "status"]);
+        assert_eq!(rows, [some(&["1-0", "order-42", "ready"])]);
     }
 
     #[test]
