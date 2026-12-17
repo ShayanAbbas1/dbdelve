@@ -263,6 +263,35 @@ A geometry or geography value in the row panel draws on a map above its text
 names an engine. Postgres renders PostGIS to WKT at its boundary; the map reads
 the grid's whole cell (`cell()`), never the clipped `Field::value`.
 
+The result pane's Map view (`workspace/result_map.rs`) is the same `MapView`
+over every fetched row of one spatial column, in the grid's place beside the
+row panel. The switch offers Map only while the result has a spatial column;
+with several, the switch row picks one, by name, so a rerun keeps it.
+
+- **One layer, one view.** A value in the row panel is a one-row `map::Layer`
+  whose row is the selected one, so both maps share the paint, the tiles, the
+  consent strip and the attribution. A layer is projected once; each feature
+  keeps its row.
+- **The selection is the grid's.** A click on a shape selects its row through
+  `set_selected_row`, as a click on the row would; the selected row draws in
+  the accent and on top, every other quieter. `map::hit` picks in paint order:
+  points over lines over polygons, later rows over earlier, the selected row
+  over its kind.
+- **One crs a layer.** Degrees only while every value drawn would be degrees on
+  its own; a column mixing SRIDs draws on a plane (`map::column_layer`).
+- **Parsed off the frame thread** (`spawn_blocking`), once per grid, column and
+  fetched revision; a newer result drops the parse it outdated. Thinned
+  vertices are kept per feature at the scale in front, so a pan reuses them and
+  a zoom thins afresh.
+- **Strokes share paths, fills do not.** A pass's strokes go into as few paths
+  as lyon's `u16` vertex index allows, which took a quarter off a frame of
+  3,000 polygons; one fill path of many rings measured five times slower than a
+  path apiece, so fills stay one per polygon. Only the selected row gets a
+  halo. Measured on 3,000 nine-vertex polygons all in view, a whole-window
+  frame costs about 12 ms with the crate optimized, 10,000 points about 2 ms.
+- **Rows as fetched.** Like JSON, Map does not open over an edit in progress,
+  and a new run returns the pane to Table.
+
 - **What lives where.** `map.rs` is pure: WKT parsing (the `wkt` crate), the shape
   model, Web Mercator, fitting a viewport, which tiles and graticule lines lie
   under it. `map/tiles.rs` is the one app-wide tile cache. `map_view.rs` owns the
@@ -291,7 +320,9 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
 - **The wheel zooms only with the secondary key**, as the diagram's does; a
   plain wheel keeps scrolling the row panel. Drag pans, pinch zooms, a
   double-click refits.
-- **Nothing animates, takes focus or binds a key.**
+- **Nothing animates, takes focus or binds a key.** In the Map view the switch
+  row holds the keyboard, as it does for Table, so the window's chords
+  (`secondary-shift-m` back to Table among them) keep working.
 
 ## Animation hazards
 

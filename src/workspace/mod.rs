@@ -35,6 +35,7 @@ mod profiles;
 mod projects;
 mod queries;
 mod query_move;
+mod result_map;
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -63,6 +64,7 @@ pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
 pub(crate) use projects::project_name_refusal;
 pub(crate) use queries::error_in_buffer;
+pub(crate) use result_map::{ResultMap, drawn_column};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
@@ -72,7 +74,7 @@ use crate::connection_form::{
     Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
     proxy_password_to_persist,
 };
-use crate::session::{catalog_relation, write_buffer, write_grids};
+use crate::session::{ResultView, catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
 use crate::sidebar::{
     Density, ListingScope, ViewMode, effective_listing_scope, effective_view_mode,
@@ -2049,6 +2051,7 @@ impl Render for Workspace {
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
         self.sync_row_panel_maps(cx);
+        self.sync_result_map(cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --
@@ -2097,17 +2100,17 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            // A run can remove the switch from either Table or JSON, and
-            // a new result hides the JSON editor even where it lands before
-            // a frame could see the switch go.
+            // A run can remove the switch from any view, and a new result
+            // hides the JSON editor even where it lands before a frame could
+            // see the switch go.
             let session = &profile.session;
-            let json_unmounted = (session.json_focus.contains_focused(window, cx)
-                && !session.offers_json_results(cx))
+            let view_unmounted = (session.view_focus.contains_focused(window, cx)
+                && !session.offers_result_views(cx))
                 || (session
                     .json_results()
                     .is_some_and(|json| json.editor.focus_handle(cx).contains_focused(window, cx))
-                    && !session.shows_json_results(cx));
-            if !profile.session.editor_needs_focus && !json_unmounted {
+                    && session.shown_view(cx) != ResultView::Json);
+            if !profile.session.editor_needs_focus && !view_unmounted {
                 return None;
             }
             // The chip for whatever just took focus glides into view beside
@@ -2134,6 +2137,9 @@ impl Render for Workspace {
                 },
                 Tab::Object(_) if let Some(json) = profile.session.shown_json_results(cx) => {
                     Focus::Json(json.editor.clone())
+                }
+                Tab::Object(_) if profile.session.shown_view(cx) == ResultView::Map => {
+                    Focus::Map(profile.session.view_focus.clone())
                 }
                 Tab::Object(id) => match profile
                     .session
@@ -2208,9 +2214,12 @@ impl Render for Workspace {
             }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
-            Some(Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle)) => {
-                handle.focus(window, cx)
-            }
+            Some(
+                Focus::KeyTree(handle)
+                | Focus::Diagram(handle)
+                | Focus::Users(handle)
+                | Focus::Map(handle),
+            ) => handle.focus(window, cx),
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}
         }
@@ -3267,6 +3276,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))
                     .on_action(cx.listener(Self::toggle_json_results))
+                    .on_action(cx.listener(Self::toggle_map_results))
                     .on_action(cx.listener(Self::toggle_row_edit))
                     .on_action(cx.listener(Self::toggle_structure))
                     .on_action(cx.listener(Self::toggle_results_focus))

@@ -83,8 +83,9 @@ use actions::{
     SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
     ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
     SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
-    ToggleFilterJoin, ToggleJsonResults, ToggleNextJoin, TogglePinColumn, ToggleResults,
-    ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
+    ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn,
+    ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -523,6 +524,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                 MenuItem::action("Toggle Row Panel", ToggleRowPanel),
                 MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),
                 MenuItem::action("Toggle Table / JSON", ToggleJsonResults),
+                MenuItem::action("Toggle Table / Map", ToggleMapResults),
                 MenuItem::action("Toggle Data / Structure", ToggleStructure),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomEditorIn),

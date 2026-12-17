@@ -7,9 +7,9 @@ use super::sidebar::front_row_id;
 use super::*;
 use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
 use crate::explorer::Shortcut;
-use crate::map::{self, Crs};
-use crate::map_view::MapView;
-use crate::session::{AfterEdits, PendingDiscard};
+use crate::map::{self, Crs, Layer};
+use crate::map_view::{MapView, Mount};
+use crate::session::{AfterEdits, PendingDiscard, ResultView};
 use crate::sidebar::{ViewMode, connection_row};
 use crate::tab_drag::{self, Drag, Slot};
 
@@ -223,9 +223,12 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn show_json_results(
+    /// Show the result in front as `view`, and give the keyboard to what
+    /// shows it: the JSON editor, the grid, or for the map, which takes no
+    /// keys, the pane that holds it.
+    pub(crate) fn show_result_view(
         &mut self,
-        show: bool,
+        view: ResultView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -236,21 +239,23 @@ impl Workspace {
         let Some(results) = session.active_results().cloned() else {
             return;
         };
-        if show && !session.can_show_json_results(cx) {
+        if !session.offers(view, cx) || session.view_blocked(view, cx).is_some() {
             return;
         }
-        let Some(json) = session.json_results_mut(session.active) else {
+        let view_focus = session.view_focus.clone();
+        let Some(shown) = session.result_views_mut(session.active) else {
             return;
         };
-        if show {
-            let pane = json.get_or_insert_with(|| views::JsonResults::new(window, cx));
-            pane.visible = true;
-            pane.editor.focus_handle(cx).focus(window, cx);
-        } else {
-            if let Some(pane) = json {
-                pane.visible = false;
-            }
-            results.focus_handle(cx).focus(window, cx);
+        shown.shown = view;
+        match view {
+            ResultView::Table => results.focus_handle(cx).focus(window, cx),
+            ResultView::Json => shown
+                .json
+                .get_or_insert_with(|| views::JsonResults::new(window, cx))
+                .editor
+                .focus_handle(cx)
+                .focus(window, cx),
+            ResultView::Map => view_focus.focus(window, cx),
         }
         session.editor_needs_focus = false;
         cx.notify();
@@ -264,41 +269,75 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let json = self
+        self.toggle_result_view(ResultView::Json, window, cx);
+    }
+
+    /// Table ↔ Map, as Table ↔ JSON.
+    pub(crate) fn toggle_map_results(
+        &mut self,
+        _: &crate::actions::ToggleMapResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_result_view(ResultView::Map, window, cx);
+    }
+
+    fn toggle_result_view(
+        &mut self,
+        view: ResultView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self
             .profile()
-            .is_some_and(|profile| !profile.session.shows_json_results(cx));
-        self.set_json_results(json, window, cx);
+            .map_or(ResultView::Table, |profile| profile.session.shown_view(cx));
+        let next = if shown == view {
+            ResultView::Table
+        } else {
+            view
+        };
+        self.set_result_view(next, window, cx);
     }
 
     /// The palette's row names the view it shows, so a chord that flipped it
     /// while the palette was up does not turn the row into its opposite.
-    pub(crate) fn set_json_results(
+    pub(crate) fn set_result_view(
         &mut self,
-        show: bool,
+        view: ResultView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.profile().map(|profile| &profile.session) else {
             return;
         };
-        if !session.offers_json_results(cx) {
+        if !session.offers_result_views(cx) {
+            let name = match view {
+                ResultView::Map => "on a map",
+                _ => "as JSON",
+            };
             // Tree mode is a view of the same rows, not a result without
             // JSON: the switch is there the moment Flat shows again.
             self.note(
                 match session.shows_key_tree(session.active) {
-                    true => "Switch to Flat to show the result as JSON.",
-                    false => "There is no result to show as JSON.",
-                }
-                .into(),
+                    true => format!("Switch to Flat to show the result {name}."),
+                    false => format!("There is no result to show {name}."),
+                },
                 cx,
             );
             return;
         }
-        if show && let Some(why) = session.json_blocked(cx) {
+        if !session.offers(view, cx) {
+            self.note(
+                "The result has no geometry or geography column to map.".into(),
+                cx,
+            );
+            return;
+        }
+        if let Some(why) = session.view_blocked(view, cx) {
             self.note(why.into(), cx);
             return;
         }
-        self.show_json_results(show, window, cx);
+        self.show_result_view(view, window, cx);
     }
 
     pub(crate) fn toggle_row_panel(
@@ -350,7 +389,7 @@ impl Workspace {
     ) {
         if self
             .profile()
-            .is_some_and(|profile| profile.session.shows_json_results(cx))
+            .is_some_and(|profile| !profile.session.shows_table(cx))
         {
             self.note("Switch to Table to edit a row.".into(), cx);
             return;
@@ -440,16 +479,17 @@ impl Workspace {
                         .filter(|data_type| db::is_spatial_type(data_type))?;
                     let geometry = map::parse(grid.cell(row, col)?)?;
                     let crs = Crs::detect(data_type, &geometry);
-                    (!geometry.shapes.is_empty()).then_some((crs, geometry.shapes))
+                    let layer = Layer::new(crs, [(row, geometry.shapes)]);
+                    (!layer.features.is_empty()).then_some(layer)
                 })
                 .collect();
             (grid.fetched_revision(), shapes)
         };
         let views = shapes
             .into_iter()
-            .map(|drawn| {
-                let (crs, shapes) = drawn?;
-                Some(cx.new(|cx| MapView::new(shapes, crs, cx)))
+            .map(|layer| {
+                let layer = layer?;
+                Some(cx.new(|cx| MapView::new(layer, Some(row), Mount::Field, cx)))
             })
             .collect();
         self.row_panel.maps = Some(views::RowMaps {
@@ -1422,9 +1462,10 @@ impl Workspace {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
-            Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle) => {
-                handle.focus(window, cx)
-            }
+            Focus::KeyTree(handle)
+            | Focus::Diagram(handle)
+            | Focus::Users(handle)
+            | Focus::Map(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) | Focus::Json(editor) => {
                 editor.focus_handle(cx).focus(window, cx)
             }
@@ -1443,7 +1484,7 @@ impl Workspace {
             Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
                 result_grid::take_keyboard(table, window, cx)
             }),
-            Some(Focus::KeyTree(handle)) => handle.focus(window, cx),
+            Some(Focus::KeyTree(handle) | Focus::Map(handle)) => handle.focus(window, cx),
             _ => {
                 self.refocus_front();
                 return;
@@ -1462,6 +1503,9 @@ impl Workspace {
         let session = &self.profile()?.session;
         if let Some(json) = session.shown_json_results(cx) {
             return Some(Focus::Json(json.editor.clone()));
+        }
+        if session.shown_view(cx) == ResultView::Map {
+            return Some(Focus::Map(session.view_focus.clone()));
         }
         let has_rows = |grid: &Entity<gpui_component::table::TableState<ResultGrid>>| {
             !grid.read(cx).delegate().result().rows.is_empty()

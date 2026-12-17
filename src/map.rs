@@ -119,6 +119,15 @@ impl Shape {
             Self::Polygon(rings) => Box::new(rings.iter().flatten().copied()),
         }
     }
+
+    fn projected(&self, crs: Crs) -> Self {
+        let line = |points: &[Vec2]| points.iter().map(|at| crs.project(*at)).collect();
+        match self {
+            Self::Point(at) => Self::Point(crs.project(*at)),
+            Self::Line(points) => Self::Line(line(points)),
+            Self::Polygon(rings) => Self::Polygon(rings.iter().map(|ring| line(ring)).collect()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,6 +164,20 @@ impl Bounds {
 
     pub fn contains(self, at: Vec2) -> bool {
         (self.min.x..=self.max.x).contains(&at.x) && (self.min.y..=self.max.y).contains(&at.y)
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.min.x <= other.max.x
+            && other.min.x <= self.max.x
+            && self.min.y <= other.max.y
+            && other.min.y <= self.max.y
+    }
+
+    pub fn grown(self, by: f64) -> Self {
+        Self {
+            min: Vec2::new(self.min.x - by, self.min.y - by),
+            max: Vec2::new(self.max.x + by, self.max.y + by),
+        }
     }
 }
 
@@ -251,16 +274,198 @@ impl Crs {
     }
 }
 
-/// The largest absolute world coordinate among `shapes`, which bounds how far
-/// a plane may be zoomed.
-pub fn reach(crs: Crs, shapes: &[Shape]) -> f64 {
-    Bounds::of(
-        shapes
-            .iter()
-            .flat_map(Shape::coords)
-            .map(|at| crs.project(at)),
+/// One row's value, in world units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Feature {
+    pub row: usize,
+    pub shapes: Vec<Shape>,
+    pub bounds: Bounds,
+}
+
+/// What one map draws: values, each with the row it came from, projected
+/// into world units once rather than on every frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub crs: Crs,
+    /// In row order, one per row with something to draw.
+    pub features: Vec<Feature>,
+    /// Of every feature together: what a fit shows.
+    pub bounds: Option<Bounds>,
+}
+
+impl Layer {
+    /// `values` are each row's shapes as stored, in `crs`, in row order.
+    pub fn new(crs: Crs, values: impl IntoIterator<Item = (usize, Vec<Shape>)>) -> Self {
+        let features: Vec<Feature> = values
+            .into_iter()
+            .filter_map(|(row, shapes)| {
+                let shapes: Vec<Shape> = shapes.iter().map(|shape| shape.projected(crs)).collect();
+                let bounds = Bounds::of(shapes.iter().flat_map(Shape::coords))?;
+                Some(Feature {
+                    row,
+                    shapes,
+                    bounds,
+                })
+            })
+            .collect();
+        let bounds = Bounds::of(
+            features
+                .iter()
+                .flat_map(|feature| [feature.bounds.min, feature.bounds.max]),
+        );
+        Self {
+            crs,
+            features,
+            bounds,
+        }
+    }
+
+    /// The largest absolute world coordinate drawn, which bounds how far a
+    /// plane may be zoomed.
+    pub fn reach(&self) -> f64 {
+        self.bounds.map_or(0.0, Bounds::reach)
+    }
+
+    /// The feature of `row`, if it draws.
+    fn of_row(&self, row: usize) -> Option<usize> {
+        self.features
+            .binary_search_by_key(&row, |feature| feature.row)
+            .ok()
+    }
+
+    /// The order features are drawn in, bottom first, by index: row order,
+    /// with `on_top`'s row last so nothing covers it.
+    pub fn drawing_order(&self, on_top: Option<usize>) -> impl DoubleEndedIterator<Item = usize> {
+        let top = on_top.and_then(|row| self.of_row(row));
+        (0..self.features.len())
+            .filter(move |index| Some(*index) != top)
+            .chain(top)
+    }
+}
+
+/// Every row's value of one column as one layer: `cells` are each row's text
+/// with its row, NULLs left out. What does not parse or has nothing to draw is
+/// left out too, so the layer's features are what a count of drawn rows reads.
+/// The column shares one map, so it is degrees only while every value on its
+/// own would be.
+// ponytail: values in several projected SRIDs are drawn on one plane as if
+// their units were the same. Reprojecting needs `spatial_ref_sys` and a
+// projection library; until then a column that mixes systems draws each in
+// its own corner of the plane.
+pub fn column_layer<'a>(
+    data_type: &str,
+    cells: impl IntoIterator<Item = (usize, &'a str)>,
+) -> Layer {
+    let parsed: Vec<(usize, Geometry)> = cells
+        .into_iter()
+        .filter_map(|(row, text)| Some((row, parse(text)?)))
+        .filter(|(_, geometry)| !geometry.shapes.is_empty())
+        .collect();
+    let degrees = parsed
+        .iter()
+        .all(|(_, geometry)| Crs::detect(data_type, geometry) == Crs::LonLat);
+    let crs = if degrees { Crs::LonLat } else { Crs::Planar };
+    Layer::new(
+        crs,
+        parsed
+            .into_iter()
+            .map(|(row, geometry)| (row, geometry.shapes)),
     )
-    .map_or(0.0, Bounds::reach)
+}
+
+/// The row whose value lies under `at`, a pane position, by what is drawn on
+/// top: every point over every line over every polygon, as `map_view` paints
+/// them, and within a kind, later rows and then `on_top` over the rest. A
+/// point or line is hit within `slop` pixels of it, a polygon wherever it is
+/// filled or within `slop` of its edge.
+pub fn hit(
+    layer: &Layer,
+    view: Viewport,
+    pane: Vec2,
+    at: Vec2,
+    slop: f64,
+    on_top: Option<usize>,
+) -> Option<usize> {
+    let world = view.to_world(at, pane);
+    let reach = slop / view.scale;
+    let screen = |coord: &Vec2| view.to_screen(*coord, pane);
+    let near_line = |points: &[Vec2]| {
+        let points: Vec<Vec2> = points.iter().map(screen).collect();
+        match points.as_slice() {
+            [only] => distance(*only, at) <= slop,
+            _ => points
+                .windows(2)
+                .any(|pair| segment_distance(pair[0], pair[1], at) <= slop),
+        }
+    };
+    let candidates: Vec<&Feature> = layer
+        .drawing_order(on_top)
+        .rev()
+        .map(|index| &layer.features[index])
+        .filter(|feature| feature.bounds.grown(reach).contains(world))
+        .collect();
+    let kinds: [&dyn Fn(&Shape) -> bool; 3] = [
+        &|shape| matches!(shape, Shape::Point(coord) if distance(screen(coord), at) <= slop),
+        &|shape| matches!(shape, Shape::Line(points) if near_line(points)),
+        &|shape| match shape {
+            Shape::Polygon(rings) => {
+                filled(rings, world) || rings.iter().any(|ring| near_line(ring))
+            }
+            _ => false,
+        },
+    ];
+    kinds.iter().find_map(|hits| {
+        candidates
+            .iter()
+            .find(|feature| feature.shapes.iter().any(hits))
+            .map(|feature| feature.row)
+    })
+}
+
+fn distance(a: Vec2, b: Vec2) -> f64 {
+    (a.x - b.x).hypot(a.y - b.y)
+}
+
+fn segment_distance(a: Vec2, b: Vec2, at: Vec2) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let length = dx * dx + dy * dy;
+    let t = match length > 0.0 {
+        true => (((at.x - a.x) * dx + (at.y - a.y) * dy) / length).clamp(0.0, 1.0),
+        false => 0.0,
+    };
+    distance(lerp(a, b, t), at)
+}
+
+/// Whether `at` is filled by `rings` under the even-odd rule, the rule the
+/// map fills with, so a hole is not part of its polygon.
+pub fn filled(rings: &[Vec<Vec2>], at: Vec2) -> bool {
+    let crossings = rings
+        .iter()
+        .flat_map(|ring| {
+            let closing = ring.last().into_iter().chain(ring.iter());
+            closing.zip(ring.iter())
+        })
+        .filter(|(a, b)| {
+            (a.y > at.y) != (b.y > at.y) && at.x < a.x + (at.y - a.y) / (b.y - a.y) * (b.x - a.x)
+        })
+        .count();
+    crossings % 2 == 1
+}
+
+/// Points thinned to what the eye can tell apart: none kept within `gap` of
+/// the last kept, on either axis, and the last always kept. A country's
+/// border has more vertices than the pane has pixels.
+pub fn thin(points: &[Vec2], gap: f64) -> Vec<Vec2> {
+    let mut kept: Vec<Vec2> = Vec::with_capacity(points.len().min(4096));
+    for (index, here) in points.iter().enumerate() {
+        let near = kept
+            .last()
+            .is_some_and(|prev| (here.x - prev.x).abs() < gap && (here.y - prev.y).abs() < gap);
+        if !near || index + 1 == points.len() {
+            kept.push(*here);
+        }
+    }
+    kept
 }
 
 /// The part of the world in view: the world point at the middle of the pane
@@ -272,15 +477,12 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    /// Everything in `shapes` in a pane of `size`, with `margin` pixels clear
+    /// Everything in `layer` in a pane of `size`, with `margin` pixels clear
     /// on every side. A point, or shapes with no extent, get a fixed
     /// neighbourhood rather than an infinite zoom.
-    pub fn fit(crs: Crs, shapes: &[Shape], size: Vec2, margin: f64) -> Self {
-        let projected = shapes
-            .iter()
-            .flat_map(Shape::coords)
-            .map(|at| crs.project(at));
-        let Some(bounds) = Bounds::of(projected) else {
+    pub fn fit(layer: &Layer, size: Vec2, margin: f64) -> Self {
+        let crs = layer.crs;
+        let Some(bounds) = layer.bounds else {
             return Self::world(crs, size);
         };
         let (min, max) = crs.scale_range(bounds.reach());
@@ -636,6 +838,10 @@ mod tests {
         (a - b).abs() < 1e-9
     }
 
+    fn layer(crs: Crs, shapes: &[Shape]) -> Layer {
+        Layer::new(crs, [(0, shapes.to_vec())])
+    }
+
     #[test]
     fn every_kind_the_postgres_render_writes_is_drawn() {
         for (text, pieces) in [
@@ -760,7 +966,7 @@ mod tests {
             Vec2::new(-10.0, -5.0),
             Vec2::new(20.0, 15.0),
         ])];
-        let view = Viewport::fit(Crs::LonLat, &shapes, PANE, 20.0);
+        let view = Viewport::fit(&layer(Crs::LonLat, &shapes), PANE, 20.0);
         for at in shapes[0].coords() {
             let on = view.to_screen(Crs::LonLat.project(at), PANE);
             assert!(on.x >= 19.9 && on.x <= PANE.x - 19.9, "{on:?}");
@@ -770,12 +976,16 @@ mod tests {
 
     #[test]
     fn a_lone_point_gets_a_neighbourhood_not_an_infinite_zoom() {
-        let view = Viewport::fit(Crs::LonLat, &[point(2.35, 48.85)], PANE, 20.0);
+        let view = Viewport::fit(&layer(Crs::LonLat, &[point(2.35, 48.85)]), PANE, 20.0);
         assert!(close(view.scale, POINT_SCALE));
         let at = view.to_screen(Crs::LonLat.project(Vec2::new(2.35, 48.85)), PANE);
         assert!(close(at.x, PANE.x / 2.0) && close(at.y, PANE.y / 2.0));
 
-        let planar = Viewport::fit(Crs::Planar, &[point(500_000.0, 4_000_000.0)], PANE, 20.0);
+        let planar = Viewport::fit(
+            &layer(Crs::Planar, &[point(500_000.0, 4_000_000.0)]),
+            PANE,
+            20.0,
+        );
         assert!(planar.scale.is_finite() && planar.scale > 0.0);
     }
 
@@ -828,7 +1038,7 @@ mod tests {
         assert_eq!(tiles.len(), 1);
         assert_eq!(tiles[0].tile, Tile { z: 0, x: 0, y: 0 });
 
-        let near = Viewport::fit(Crs::LonLat, &[point(2.35, 48.85)], PANE, 20.0);
+        let near = Viewport::fit(&layer(Crs::LonLat, &[point(2.35, 48.85)]), PANE, 20.0);
         let tiles = visible_tiles(near, PANE);
         assert!(tiles.len() <= 9, "{}", tiles.len());
         assert!(tiles.iter().all(|t| t.tile.z == 14));
@@ -899,7 +1109,7 @@ mod tests {
     #[test]
     fn a_plane_far_from_its_origin_draws_a_bounded_grid_however_far_it_zooms() {
         let fitted = |shapes: &[Shape]| {
-            let view = Viewport::fit(Crs::Planar, shapes, PANE, 20.0);
+            let view = Viewport::fit(&layer(Crs::Planar, shapes), PANE, 20.0);
             assert!(grid_lines(Crs::Planar, view, PANE).len() <= 2 * MAX_GRID_LINES);
             view
         };
@@ -913,7 +1123,13 @@ mod tests {
         let mut view = fitted(&far);
         let centre = Vec2::new(PANE.x / 2.0, PANE.y / 2.0);
         for _ in 0..100 {
-            view.zoom_at(Crs::Planar, centre, PANE, 10.0, reach(Crs::Planar, &far));
+            view.zoom_at(
+                Crs::Planar,
+                centre,
+                PANE,
+                10.0,
+                layer(Crs::Planar, &far).reach(),
+            );
         }
         // A pixel stays coarser than what the coordinates can tell apart.
         assert!(1.0 / view.scale > 6_250_000.0 * f64::EPSILON);
@@ -930,31 +1146,15 @@ mod tests {
         })
     }
 
-    /// Whether `at` is filled by `rings` under the even-odd rule.
-    fn filled(rings: &[Vec<Vec2>], at: Vec2) -> bool {
-        let crossings = rings
-            .iter()
-            .flat_map(|ring| {
-                let closing = ring.last().into_iter().chain(ring.iter());
-                closing.zip(ring.iter())
-            })
-            .filter(|(a, b)| {
-                (a.y > at.y) != (b.y > at.y)
-                    && at.x < a.x + (at.y - a.y) / (b.y - a.y) * (b.x - a.x)
-            })
-            .count();
-        crossings % 2 == 1
-    }
-
     #[test]
     fn a_line_cut_at_the_pane_keeps_its_course_however_deep_the_zoom() {
         let pane = Vec2::new(400.0, 200.0);
         let line = vec![Vec2::new(-300.0, 200.0), Vec2::new(300.0, -200.0)];
         let shapes = [Shape::Line(line.clone())];
         let crs = Crs::Planar;
-        let mut view = Viewport::fit(crs, &shapes, pane, 24.0);
+        let mut view = Viewport::fit(&layer(crs, &shapes), pane, 24.0);
         let centre = Vec2::new(pane.x / 2.0, pane.y / 2.0);
-        view.zoom_at(crs, centre, pane, 500.0, reach(crs, &shapes));
+        view.zoom_at(crs, centre, pane, 500.0, layer(crs, &shapes).reach());
         let screen: Vec<Vec2> = line
             .iter()
             .map(|at| view.to_screen(crs.project(*at), pane))
@@ -976,14 +1176,26 @@ mod tests {
             Vec2::new(-1e300, 0.0),
             Vec2::new(1e300, 0.0),
         ])];
-        let mut view = Viewport::fit(crs, &shapes, PANE, 20.0);
+        let mut view = Viewport::fit(&layer(crs, &shapes), PANE, 20.0);
         let centre = Vec2::new(PANE.x / 2.0, PANE.y / 2.0);
         for _ in 0..40 {
-            view.zoom_at(crs, centre, PANE, 0.1, reach(crs, &shapes));
+            view.zoom_at(crs, centre, PANE, 0.1, layer(crs, &shapes).reach());
         }
         view.pan(Vec2::new(1.0, 1.0));
-        view.zoom_at(crs, Vec2::new(10.0, 10.0), PANE, 0.1, reach(crs, &shapes));
-        view.zoom_at(crs, Vec2::new(10.0, 10.0), PANE, 10.0, reach(crs, &shapes));
+        view.zoom_at(
+            crs,
+            Vec2::new(10.0, 10.0),
+            PANE,
+            0.1,
+            layer(crs, &shapes).reach(),
+        );
+        view.zoom_at(
+            crs,
+            Vec2::new(10.0, 10.0),
+            PANE,
+            10.0,
+            layer(crs, &shapes).reach(),
+        );
         assert!(
             view.centre.x.is_finite() && view.centre.y.is_finite(),
             "{view:?}"
@@ -1006,10 +1218,10 @@ mod tests {
             Shape::Line(line.clone()),
             Shape::Polygon(vec![ring.clone()]),
         ];
-        let mut view = Viewport::fit(crs, &shapes, pane, 24.0);
+        let mut view = Viewport::fit(&layer(crs, &shapes), pane, 24.0);
         let centre = Vec2::new(pane.x / 2.0, pane.y / 2.0);
         for _ in 0..40 {
-            view.zoom_at(crs, centre, pane, 10.0, reach(crs, &shapes));
+            view.zoom_at(crs, centre, pane, 10.0, layer(crs, &shapes).reach());
         }
         let on_screen = |coords: &[Vec2]| -> Vec<Vec2> {
             coords
@@ -1083,6 +1295,141 @@ mod tests {
         assert!(filled(&rings, Vec2::new(300.0, 100.0)));
         let rings = [outer, clip_ring(&square(1e6, centre), clip)];
         assert!(!filled(&rings, centre));
+    }
+
+    #[test]
+    fn a_click_picks_the_row_drawn_on_top() {
+        let square = |left: f64, bottom: f64, side: f64| {
+            vec![
+                Vec2::new(left, bottom),
+                Vec2::new(left + side, bottom),
+                Vec2::new(left + side, bottom + side),
+                Vec2::new(left, bottom + side),
+                Vec2::new(left, bottom),
+            ]
+        };
+        let layer = Layer::new(
+            Crs::Planar,
+            [
+                (
+                    0,
+                    vec![Shape::Polygon(vec![
+                        square(-100.0, -100.0, 200.0),
+                        square(50.0, 50.0, 20.0),
+                    ])],
+                ),
+                (
+                    1,
+                    vec![Shape::Line(vec![
+                        Vec2::new(-80.0, 0.0),
+                        Vec2::new(80.0, 0.0),
+                    ])],
+                ),
+                (2, vec![point(0.0, 0.0)]),
+                (3, vec![Shape::Polygon(vec![square(-90.0, -90.0, 40.0)])]),
+                (4, vec![Shape::Polygon(vec![square(-80.0, -80.0, 40.0)])]),
+            ],
+        );
+        // One unit a pixel, so a coordinate is its pixel off the pane's
+        // middle, y up.
+        let view = Viewport {
+            centre: Vec2::default(),
+            scale: 1.0,
+        };
+        let pick = |x: f64, y: f64, on_top| {
+            hit(
+                &layer,
+                view,
+                PANE,
+                Vec2::new(200.0 + x, 150.0 - y),
+                6.0,
+                on_top,
+            )
+        };
+        assert_eq!(pick(2.0, 3.0, None), Some(2), "a point over its line");
+        assert_eq!(pick(40.0, 4.0, None), Some(1), "a line over its polygon");
+        assert_eq!(pick(-30.0, 60.0, None), Some(0), "inside a polygon");
+        assert_eq!(pick(60.0, 60.0, None), None, "inside its hole");
+        assert_eq!(pick(52.0, 60.0, None), Some(0), "on the hole's edge");
+        assert_eq!(pick(150.0, 0.0, None), None, "outside everything");
+        assert_eq!(pick(-60.0, -60.0, None), Some(4), "the later row");
+        assert_eq!(pick(-60.0, -60.0, Some(3)), Some(3), "the selected row");
+        assert_eq!(
+            pick(2.0, 3.0, Some(3)),
+            Some(2),
+            "a point over the selection"
+        );
+    }
+
+    #[test]
+    fn a_column_is_degrees_only_while_every_value_is() {
+        let crs = |data_type: &str, texts: &[&str]| {
+            column_layer(data_type, texts.iter().copied().enumerate()).crs
+        };
+        let degrees = ["SRID=4326;POINT (10 20)", "POINT (-122.4 37.8)"];
+        assert_eq!(crs("geometry", &degrees), Crs::LonLat);
+        let mixed = ["POINT (-122.4 37.8)", "SRID=3857;POINT (10 20)"];
+        assert_eq!(crs("geometry", &mixed), Crs::Planar);
+        let far = ["POINT (-122.4 37.8)", "POINT (500000 4000000)"];
+        assert_eq!(crs("geometry", &far), Crs::Planar);
+        assert_eq!(crs("geography", &far), Crs::LonLat);
+        // What does not draw has no say in what the rest are.
+        let unreadable = [
+            "POINT (-122.4 37.8)",
+            "CIRCULARSTRING (0 0, 1 1, 2 0)",
+            "SRID=3857;POINT EMPTY",
+        ];
+        assert_eq!(crs("geometry", &unreadable), Crs::LonLat);
+    }
+
+    #[test]
+    fn a_column_draws_the_rows_that_parse_and_counts_only_those() {
+        let layer = column_layer(
+            "geometry",
+            [
+                (0, "POINT (1 2)"),
+                (2, "POINT EMPTY"),
+                (3, "not wkt"),
+                (7, "LINESTRING (0 0, 1 1)"),
+            ],
+        );
+        let rows: Vec<usize> = layer.features.iter().map(|feature| feature.row).collect();
+        assert_eq!(rows, [0, 7]);
+    }
+
+    #[test]
+    fn a_layer_keeps_each_value_s_row_and_leaves_out_what_does_not_draw() {
+        let layer = Layer::new(
+            Crs::Planar,
+            [
+                (0, vec![point(1.0, 2.0)]),
+                (1, Vec::new()),
+                (5, vec![point(3.0, 4.0)]),
+            ],
+        );
+        let rows: Vec<usize> = layer.features.iter().map(|feature| feature.row).collect();
+        assert_eq!(rows, [0, 5]);
+        let order: Vec<usize> = layer
+            .drawing_order(Some(0))
+            .map(|index| layer.features[index].row)
+            .collect();
+        assert_eq!(order, [5, 0]);
+        let fitted = Viewport::fit(&layer, PANE, 20.0);
+        for feature in &layer.features {
+            assert!(pane_clip(PANE).contains(fitted.to_screen(feature.bounds.min, PANE)));
+        }
+    }
+
+    #[test]
+    fn thinning_drops_what_the_eye_cannot_tell_apart_and_keeps_the_ends() {
+        let line: Vec<Vec2> = (0..=100)
+            .map(|at| Vec2::new(f64::from(at) * 0.1, 0.0))
+            .collect();
+        let kept = thin(&line, 1.0);
+        assert_eq!(kept.first(), line.first());
+        assert_eq!(kept.last(), line.last());
+        assert!(kept.len() <= 12, "{}", kept.len());
+        assert_eq!(thin(&line, 0.01).len(), line.len());
     }
 
     #[test]

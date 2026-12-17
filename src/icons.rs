@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 98] = [
+const ICONS: [(&str, &IconData); 99] = [
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -65,6 +65,7 @@ const ICONS: [(&str, &IconData); 98] = [
     ("icons/eye-off.svg", icondata_lu::LuEyeOff),
     ("icons/hard-drive.svg", icondata_lu::LuHardDrive),
     ("icons/globe.svg", icondata_lu::LuGlobe),
+    ("icons/map.svg", icondata_lu::LuMap),
     ("icons/users.svg", icondata_lu::LuUsers),
     ("icons/user.svg", icondata_lu::LuUser),
     ("icons/shield.svg", icondata_lu::LuShield),
@@ -237,6 +238,8 @@ pub mod icon {
     pub const LEAVE_PROJECT: &str = "icons/folder-minus.svg";
     pub const ADD_TO_PROJECT: &str = "icons/folder-plus.svg";
     pub const TABLE: &str = "icons/table.svg";
+    /// A result's Map view.
+    pub const MAP: &str = "icons/map.svg";
     pub const PARTITIONED_TABLE: &str = "icons/layers.svg";
     pub const VIEW: &str = "icons/eye.svg";
     pub const MATERIALIZED_VIEW: &str = "icons/hard-drive.svg";

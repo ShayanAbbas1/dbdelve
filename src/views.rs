@@ -71,8 +71,8 @@ use crate::{
     scroller::{SmoothScrollable, scroll_to, smooth, smooth_for, smooth_scoped},
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, Profile, ProfileState,
-        QueryState, QueryTab, Said, Session, StructureState, Tab, insert_left_out, query_label,
-        result_pane_is_expanded,
+        QueryState, QueryTab, ResultView, Said, Session, StructureState, Tab, insert_left_out,
+        query_label, result_pane_is_expanded,
     },
     sidebar::ViewMode,
     sql::Mode,
@@ -1149,7 +1149,7 @@ fn render_object(
     // The tree draws only fetched keys, so a row added under it would be one
     // nobody can see.
     let takes_inserts =
-        tab.takes_inserts(target) && !key_tree_enabled && !profile.session.shows_json_results(cx);
+        tab.takes_inserts(target) && !key_tree_enabled && profile.session.shows_table(cx);
     let key_tree_controls = engine
         .groups_keys_as_tree()
         .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
@@ -1732,26 +1732,56 @@ fn render_results(
 ) -> AnyElement {
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
+    let shown = session.shown_view(cx);
     let json = session.shown_json_results(cx);
-    let switch = session.offers_json_results(cx).then(|| {
-        let blocked = session.json_blocked(cx);
+    let switch = session.offers_result_views(cx).then(|| {
         control_row().border_b_1().border_color(t.border).children(
             [
-                ("table-results", "Table", false),
-                ("json-results", "JSON", true),
+                ("table-results", "Table", ResultView::Table),
+                ("json-results", "JSON", ResultView::Json),
+                ("map-results", "Map", ResultView::Map),
             ]
-            .map(|(id, label, show)| {
-                choice_button(id, label, json.is_some() == show, t, cx)
+            .into_iter()
+            .filter(|(_, _, view)| session.offers(*view, cx))
+            .map(|(id, label, view)| {
+                let blocked = session.view_blocked(view, cx);
+                choice_button(id, label, shown == view, t, cx)
                     .accessibility_label(format!("Show results as {label}"))
                     .debug_selector(move || id.into())
-                    .disabled(show && blocked.is_some())
-                    .when_some(blocked.filter(|_| show), |button, why| button.tooltip(why))
+                    .disabled(blocked.is_some())
+                    .when_some(blocked, |button, why| button.tooltip(why))
                     .on_click(cx.listener(move |workspace, _, window, cx| {
-                        workspace.show_json_results(show, window, cx);
+                        workspace.show_result_view(view, window, cx);
                     }))
             }),
         )
     });
+    let map = match shown {
+        ResultView::Map => session.result_views().and_then(|views| views.map.as_ref()),
+        _ => None,
+    };
+    let body = |switch: Option<Div>, map_pane: Option<AnyElement>, cx: &mut Context<Workspace>| {
+        (
+            switch,
+            render_result_body(
+                engine,
+                disconnected,
+                query,
+                results,
+                query_tab,
+                folded,
+                editing,
+                split,
+                row_panel,
+                form,
+                import_invite,
+                key_tree,
+                map_pane,
+                scope,
+                cx,
+            ),
+        )
+    };
     let (switch, content) = match (json, switch) {
         (Some(json), Some(switch)) => {
             // Explain leaves Data in the grid but takes over its status line.
@@ -1774,24 +1804,29 @@ fn render_results(
                 render_json_results(results, json, controls, window, cx),
             )
         }
-        (_, switch) => (
-            switch.map(|switch| switch.track_focus(&session.json_focus)),
-            render_result_body(
-                engine,
-                disconnected,
-                query,
-                results,
-                query_tab,
-                folded,
-                editing,
-                split,
-                row_panel,
-                form,
-                import_invite,
-                key_tree,
-                scope,
+        (None, Some(switch)) if shown == ResultView::Map => {
+            let chosen = map.and_then(|map| map.chosen.as_deref());
+            let drawn = crate::workspace::drawn_column(grid, chosen);
+            let spatial: Vec<(usize, String)> = grid
+                .spatial_columns()
+                .map(|col| (col, grid.columns()[col].name.clone()))
+                .collect();
+            let pane = render_map_pane(grid, map, t).into_any_element();
+            let switch = switch
+                .child(div().flex_1())
+                .child(render_map_chrome(spatial, drawn, map, t, cx));
+            // The switch rather than the map holds the keyboard: it stays
+            // mounted when a message takes the map's place.
+            body(
+                Some(switch.track_focus(&session.view_focus)),
+                Some(pane),
                 cx,
-            ),
+            )
+        }
+        (_, switch) => body(
+            switch.map(|switch| switch.track_focus(&session.view_focus)),
+            None,
+            cx,
         ),
     };
     div()
@@ -1808,14 +1843,91 @@ fn render_results(
             div()
                 .flex_1()
                 .min_h_0()
-                .when(json.is_some(), |pane| pane.track_focus(&session.json_focus))
+                .when(json.is_some(), |pane| pane.track_focus(&session.view_focus))
                 .child(content),
         )
         .into_any_element()
 }
 
+/// The Map view's end of the switch row: which spatial column it draws,
+/// where there is more than one, and how many rows drew.
+fn render_map_chrome(
+    // Every spatial column, by index and name.
+    spatial: Vec<(usize, String)>,
+    drawn: Option<usize>,
+    map: Option<&crate::workspace::ResultMap>,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> Div {
+    let picker = (spatial.len() > 1).then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_XS))
+            .children(spatial.into_iter().map(|(col, name)| {
+                let selector = format!("map-column-{name}");
+                choice_button(("map-column", col), name.clone(), drawn == Some(col), t, cx)
+                    .accessibility_label(format!("Draw {name} on the map"))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                        workspace.choose_map_column(name.clone(), cx);
+                    }))
+            }))
+    });
+    let count = map
+        .and_then(|map| map.drawn)
+        .filter(|((_, col, _), _)| Some(*col) == drawn)
+        .map(|(_, count)| {
+            div()
+                .text_color(t.text_faint)
+                .debug_selector(|| "map-count".into())
+                .child(count.label())
+        });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_MD))
+        .children(picker)
+        .children(count)
+}
+
+/// The map itself, or why there is nothing on it. Blank while the first
+/// layer is read, which takes a moment only on a very large result.
+fn render_map_pane(grid: &ResultGrid, map: Option<&crate::workspace::ResultMap>, t: Theme) -> Div {
+    let pane = div().size_full().min_h_0().min_w_0().flex().flex_col();
+    let Some(map) = map else {
+        return pane;
+    };
+    match (&map.view, map.drawn) {
+        (Some(_), Some(((_, col, _), count))) if count.drawn == 0 => pane
+            .items_center()
+            .justify_center()
+            .text_size(px(layout::chrome(layout::TEXT_SM)))
+            .text_color(t.text_muted)
+            .child(format!(
+                "No value of {} has a shape to draw.",
+                grid.columns()
+                    .get(col)
+                    .map_or("", |column| column.name.as_str())
+            )),
+        (Some(view), _) => pane
+            .debug_selector(|| "map-pane".into())
+            .child(view.clone()),
+        (None, _) => pane,
+    }
+}
+
+/// The result pane's views of one open tab: which one is shown, and what
+/// the JSON and Map views keep once opened. Not persisted, like the rest of
+/// an open tab's panes.
+#[derive(Default)]
+pub(crate) struct ResultViews {
+    pub(crate) shown: ResultView,
+    pub(crate) json: Option<JsonResults>,
+    pub(crate) map: Option<crate::workspace::ResultMap>,
+}
+
 pub(crate) struct JsonResults {
-    pub(crate) visible: bool,
     pub(crate) editor: Entity<EditorState>,
     /// The result the editor is being given, by its grid's fetched revision.
     revision: Rc<Cell<Option<(u64, u64)>>>,
@@ -1931,7 +2043,6 @@ impl JsonResults {
         });
         Self {
             editor,
-            visible: true,
             revision: Rc::default(),
             shown: Rc::default(),
             writing: RefCell::default(),
@@ -2126,6 +2237,8 @@ fn render_result_body(
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
+    // The Map view, drawn in the grid's place.
+    map: Option<AnyElement>,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
@@ -2438,11 +2551,12 @@ fn render_result_body(
                         .child(overlay),
                 )
                 .into_any_element(),
-            None => match key_tree {
-                Some((tab_id, kt, focus)) => {
+            None => match (map, key_tree) {
+                (Some(map), _) => map,
+                (None, Some((tab_id, kt, focus))) => {
                     render_key_tree(tab_id, results, query, kt, focus, scope, cx)
                 }
-                None => grid,
+                (None, None) => grid,
             },
         },
     };
@@ -2661,7 +2775,7 @@ fn result_chip(
         .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
             let focused_json = workspace.profile().is_some_and(|profile| {
                 let session = &profile.session;
-                session.shows_json_results(cx)
+                !session.shows_table(cx)
                     && session.active_results().is_some_and(|results| {
                         results.focus_handle(cx).contains_focused(window, cx)
                     })
@@ -3941,7 +4055,7 @@ pub(crate) fn render_edit_mode(
     profile: &Profile,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
-    if profile.session.shows_json_results(cx) {
+    if !profile.session.shows_table(cx) {
         return None;
     }
     let t = *theme(cx);
