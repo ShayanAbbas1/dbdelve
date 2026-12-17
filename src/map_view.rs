@@ -135,6 +135,13 @@ impl MapView {
         }
         self.pressed = None;
         self.dragging = None;
+        // A planar layer never asks for tiles, so the old layer's would stay
+        // wanted, and unevictable, for as long as this view lives.
+        if !layer.crs.has_tiles() {
+            self.placed.clear();
+            let id = self.id;
+            self.tiles.update(cx, |tiles, _| tiles.release(id));
+        }
         self.reach = layer.reach();
         self.layer = layer;
         self.thinned = Thinned::default();
@@ -775,5 +782,26 @@ impl Render for MapView {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::AppContext;
+
+    use super::*;
+
+    /// A view moved onto a plane lets go of the street map it showed, so the
+    /// cache may evict those tiles.
+    #[gpui::test]
+    fn a_planar_layer_holds_no_tiles(cx: &mut gpui::TestAppContext) {
+        let degrees = map::column_layer("geometry", [(0, "POINT (2.30 48.85)")]);
+        let plane = map::column_layer("geometry", [(0, "SRID=27700;POINT (530000 180000)")]);
+        let view = cx.new(|cx| MapView::new(degrees, None, Mount::Pane, cx));
+        let tile = map::Tile { z: 5, x: 16, y: 11 };
+        let tiles = cx.update(map::tiles::shared);
+        tiles.update(cx, |tiles, _| tiles.hold(view.entity_id(), vec![tile]));
+        view.update(cx, |view, cx| view.show(plane, cx));
+        assert!(!tiles.read_with(cx, |tiles, _| tiles.is_shown(tile)));
     }
 }
