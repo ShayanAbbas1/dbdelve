@@ -1099,6 +1099,8 @@ fn open(
     fail_over: bool,
     options: impl Fn(Option<SocketAddr>) -> OptsBuilder,
 ) -> Result<(Conn, Option<SocketAddr>), DbError> {
+    // The driver builds its TLS on rustls's default provider.
+    crate::tls::install_provider();
     let password = server.login_password(engine)?;
     // Offered only when there is one. An empty password is not the same as no
     // password, and IAM auth relies on the latter.

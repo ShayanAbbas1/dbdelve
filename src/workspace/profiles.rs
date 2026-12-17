@@ -737,11 +737,15 @@ impl Workspace {
 
         let tunnelled = profile.config.ssh().is_some();
         let proxied = profile.config.proxy().is_some();
+        // A login the AWS SDK signs reads no password, so none is copied.
+        let passworded = !profile.config.signs_with_aws();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
                 [
-                    store::password(&id).ok().flatten(),
+                    passworded
+                        .then(|| store::password(&id).ok().flatten())
+                        .flatten(),
                     tunnelled
                         .then(|| store::ssh_passphrase(&id).ok().flatten())
                         .flatten(),
@@ -864,6 +868,10 @@ impl Workspace {
         let filled = filled
             .into_iter()
             .chain(mongo.map(|mongo| (&form.options, mongo.options.clone())))
+            // Blank in any URL, which is the point: the last cluster's
+            // identity is not this one's.
+            .chain(mongo.map(|mongo| (&form.aws_profile, mongo.aws_profile.clone())))
+            .chain(mongo.map(|mongo| (&form.aws_region, mongo.aws_region.clone())))
             .chain(service);
         for (input, value) in filled {
             if input == &form.name && !name_is_automatic {
@@ -878,6 +886,10 @@ impl Workspace {
         let has_server = config.server().is_some();
         let srv = mongo.is_some_and(|mongo| mongo.srv);
         if let Some(form) = &mut self.form {
+            // Only a URL that replaced the Options they belong to.
+            if mongo.is_some() {
+                form.options_before_aws = None;
+            }
             // A URL for another kind of engine unmounts the field it was
             // pasted into, and `set_target` hands focus on.
             form.set_target(crate::db::Target::built_in(engine));
@@ -887,8 +899,12 @@ impl Workspace {
             }
             if let Some(sslmode) = sslmode {
                 // The URL's own mode, so pasting one that demands verification
-                // cannot land in a form still set to `prefer`.
+                // cannot land in a form still set to `prefer`. Nor may the
+                // picker later put back the mode it moved off before this:
+                // whatever the engine, the URL's is the newer word.
                 form.sslmode = sslmode;
+                form.sslmode_before_aws = None;
+                form.sslmode_picked = false;
             }
             form.error = None;
         }
@@ -993,7 +1009,7 @@ impl Workspace {
     }
 
     /// The menu of `groups` hung off `trigger`, whatever it is dressed as.
-    fn with_menu<T: Clone + PartialEq + 'static>(
+    pub(crate) fn with_menu<T: Clone + PartialEq + 'static>(
         trigger: gpui_component::button::Button,
         selected: T,
         groups: Vec<Vec<T>>,
@@ -1397,6 +1413,7 @@ impl Workspace {
                 // one", which is what the connect would use.
                 if let Some(id) = &editing
                     && config.password_command().is_none()
+                    && !config.signs_with_aws()
                     && let Some(slot) = config.password_mut()
                     && slot.is_empty()
                     && let Some(password) = store::password(id)?
@@ -2764,6 +2781,7 @@ impl Workspace {
                 // a password command: a password saved before it is ignored,
                 // not deleted.
                 if config.password_command().is_none()
+                    && !config.signs_with_aws()
                     && let Some(slot) = config.password_mut()
                     && slot.is_empty()
                 {
@@ -4564,6 +4582,8 @@ fn stored_config(
                     srv: stored.srv.unwrap_or_default(),
                     options: stored.options.clone().unwrap_or_default(),
                     login_database: stored.login_database.clone(),
+                    aws_profile: stored.aws_profile.clone().unwrap_or_default(),
+                    aws_region: stored.aws_region.clone().unwrap_or_default(),
                 }),
                 _ => ConnectionConfig::Postgres(crate::db::PostgresConfig {
                     server,
@@ -4924,6 +4944,45 @@ target = 'i-0123456789abcdef0'
         let (ssh, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
         assert_eq!(ssh.engine(), Engine::MongoDb);
         assert_eq!(ssh.ssh(), stored.ssh.as_ref());
+    }
+
+    #[test]
+    fn a_mongodb_profile_keeps_its_aws_profile_and_region_and_no_credentials() {
+        let text = "[[profiles]]\nid = 'atlas'\nname = 'Atlas'\nengine = 'mongodb'\n\
+                    host = 'cluster.example.net'\ndatabase = ''\nuser = ''\nsrv = true\n\
+                    options = 'authMechanism=MONGODB-AWS&authSource=%24external'\n";
+        let restore = |text: &str| {
+            let stored = store::decode_profiles(text, &[]).unwrap();
+            let config = restored_config(&stored.profiles[0], SslMode::Prefer, &[])
+                .unwrap()
+                .0;
+            let ConnectionConfig::MongoDb(mongo) = config else {
+                panic!("not MongoDB");
+            };
+            (mongo, store::encode_profiles(&stored).unwrap())
+        };
+        // Written before either key existed: the AWS SDK's own choice of each.
+        let (before, saved) = restore(text);
+        assert_eq!(
+            (before.aws_profile.as_str(), before.aws_region.as_str()),
+            ("", "")
+        );
+        assert!(!saved.contains("aws_"), "{saved}");
+
+        let (mongo, saved) = restore(&format!(
+            "{text}aws_profile = 'company-sso/DeveloperAccess'\naws_region = 'eu-west-3'\n"
+        ));
+        assert_eq!(mongo.aws_profile, "company-sso/DeveloperAccess");
+        assert_eq!(mongo.aws_region, "eu-west-3");
+        let aws: Vec<&str> = saved.lines().filter(|line| line.contains("aws")).collect();
+        assert_eq!(
+            aws,
+            [
+                "aws_profile = \"company-sso/DeveloperAccess\"",
+                "aws_region = \"eu-west-3\""
+            ],
+            "names only: no key, secret or token is ever written"
+        );
     }
 
     #[test]

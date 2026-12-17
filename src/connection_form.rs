@@ -143,6 +143,24 @@ pub(crate) struct ConnectionForm {
     /// The profile's login database, which the form does not show and keeps
     /// as it was.
     pub(crate) login_database: Option<String>,
+    /// The AWS profile and region a login signed with AWS credentials
+    /// resolves them with, where `Target::takes_aws_iam`. Blank is the AWS
+    /// SDK's own choice of each.
+    pub(crate) aws_profile: Entity<InputState>,
+    pub(crate) aws_region: Entity<InputState>,
+    /// The profile names in the AWS config files, for the picker beside the
+    /// field. `None` until they have been read, off the UI thread.
+    pub(crate) aws_profiles: Option<Vec<String>>,
+    pub(crate) aws_profiles_loading: bool,
+    /// The Options as they were when the picker turned AWS IAM on, to put back
+    /// when it is turned off with nothing edited in between: the mechanism and
+    /// source it replaced are not ones it can write again.
+    pub(crate) options_before_aws: Option<String>,
+    /// The Encryption the picker moved off when it turned AWS IAM on, to put
+    /// back with it, and whether the user chose the mode themselves, which the
+    /// picker then leaves alone.
+    pub(crate) sslmode_before_aws: Option<SslMode>,
+    pub(crate) sslmode_picked: bool,
     /// The session time zone, where `Target::takes_time_zone`. Blank is none.
     /// Kept, not read, under any other target, as another engine's fields are.
     pub(crate) time_zone: Entity<InputState>,
@@ -327,6 +345,24 @@ impl ConnectionForm {
         self.test = None;
     }
 
+    /// Encryption follows the login: one signed with AWS credentials hands
+    /// the server a session token and a signed request, so the default stops
+    /// being a mode that does not check who the server is, and comes back
+    /// with the login it suited. A mode the user picked stays theirs. Called
+    /// however the mechanism came to change, the picker or the Options text.
+    pub(crate) fn follow_aws_iam(&mut self, aws_iam: bool) {
+        // `set_sslmode` moves the focus off a field it unmounts, which is
+        // not where the keyboard is here.
+        let focus = self.needs_focus.take();
+        if aws_iam && !self.sslmode_picked && self.sslmode == SslMode::default() {
+            self.sslmode_before_aws = Some(self.sslmode);
+            self.set_sslmode(SslMode::VerifyFull);
+        } else if !aws_iam && let Some(before) = self.sslmode_before_aws.take() {
+            self.set_sslmode(before);
+        }
+        self.needs_focus = focus;
+    }
+
     pub(crate) fn set_sslmode(&mut self, mode: SslMode) {
         if self.sslmode == mode {
             return;
@@ -497,6 +533,14 @@ impl ConnectionForm {
         let ssm_target = input("i-… or mi-…", ssm.target);
         let ssm_profile = input("AWS default", ssm.profile.unwrap_or_default());
         let ssm_region = input("AWS configured region", ssm.region.unwrap_or_default());
+        let aws_profile = input(
+            "Default credential chain",
+            value(mongo.map(|mongo| mongo.aws_profile.as_str())),
+        );
+        let aws_region = input(
+            "Optional",
+            value(mongo.map(|mongo| mongo.aws_region.as_str())),
+        );
         let ssm_aws_cli = input(
             "aws on PATH",
             ssm.aws_cli
@@ -687,6 +731,8 @@ impl ConnectionForm {
             &warehouse,
             &role,
             &options,
+            &aws_profile,
+            &aws_region,
             &service,
             &statement_timeout,
             &time_zone,
@@ -710,6 +756,17 @@ impl ConnectionForm {
             }
         }
 
+        subscriptions.push(
+            cx.subscribe(&options, |workspace, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(form) = &mut workspace.form
+                {
+                    let aws_iam = form.uses_aws_iam(cx);
+                    form.follow_aws_iam(aws_iam);
+                    cx.notify();
+                }
+            }),
+        );
         for input in [&ssm_aws_cli, &ssm_plugin] {
             subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -781,6 +838,14 @@ impl ConnectionForm {
             service,
             srv: mongo.is_some_and(|mongo| mongo.srv),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
+            aws_profile,
+            aws_region,
+            aws_profiles: None,
+            aws_profiles_loading: false,
+            options_before_aws: None,
+            sslmode_before_aws: None,
+            // A profile saved as an AWS IAM login was saved with its mode.
+            sslmode_picked: mongo.is_some_and(MongoConfig::signs_with_aws),
             time_zone,
             properties,
             statement_timeout,
@@ -999,11 +1064,34 @@ impl ConnectionForm {
                 if self.srv {
                     server.port = None;
                 }
+                // User and Password are hidden under AWS IAM and not asked
+                // for either: a password left in them, or one saved earlier,
+                // would otherwise be sent as an AWS secret key. The fields
+                // keep what they held, and the saved password is not removed.
+                let aws_iam = self.uses_aws_iam(cx);
+                let options = read(&self.options);
+                if let Some(secret) = crate::db::aws_secret_in(&options) {
+                    return Err(secret);
+                }
+                if aws_iam && server.sslmode == SslMode::Disable {
+                    return Err(crate::db::AWS_NEEDS_TLS.into());
+                }
+                if aws_iam {
+                    server.user.clear();
+                    server.password.clear();
+                }
+                // Kept only where they are consulted, as a root certificate is.
+                let aws = |input: &Entity<InputState>| match aws_iam {
+                    true => read(input),
+                    false => String::new(),
+                };
                 ConnectionConfig::MongoDb(MongoConfig {
                     server,
                     srv: self.srv,
                     login_database: self.login_database.clone(),
-                    options: read(&self.options),
+                    options,
+                    aws_profile: aws(&self.aws_profile),
+                    aws_region: aws(&self.aws_region),
                 })
             }
             // An ACL user and a password are both optional: a server with
@@ -1345,6 +1433,13 @@ impl ConnectionForm {
         typed_command(self.target(), &self.password_command.read(cx).value())
     }
 
+    /// Whether the login is signed with credentials the AWS SDK resolves,
+    /// which is read from the Options field and nowhere else: the Authentication picker writes
+    /// the mechanism there, so a pasted URL and the picker cannot disagree.
+    pub(crate) fn uses_aws_iam(&self, cx: &App) -> bool {
+        self.target().takes_aws_iam() && crate::db::uses_aws_iam(&self.options.read(cx).value())
+    }
+
     /// Whether the root certificate field means anything for what is typed.
     pub(crate) fn shows_root_certificate(&self, cx: &App) -> bool {
         consults_root_certificate(self.sslmode, self.typed_service(cx).as_deref())
@@ -1357,6 +1452,15 @@ impl ConnectionForm {
 
     /// What Encryption means for what is typed.
     pub(crate) fn encryption_explanation(&self, cx: &App) -> &'static str {
+        // An AWS IAM login is made over TLS or not at all.
+        match (self.uses_aws_iam(cx), self.sslmode) {
+            (true, SslMode::Disable) => {
+                return "Never encrypted, which an AWS IAM login is refused over: it sends AWS \
+                        credentials to the server. Pick another setting.";
+            }
+            (true, SslMode::Prefer) => return SslMode::Require.explanation(),
+            _ => {}
+        }
         encryption_explanation(self.sslmode, self.typed_service(cx).as_deref())
     }
 
@@ -1388,7 +1492,11 @@ impl ConnectionForm {
                 host: &read(&self.host),
                 port: &read(&self.port),
                 database: &read(&self.database),
-                user: &read(&self.user),
+                // Hidden under AWS IAM, and not who the login is made as.
+                user: &match self.uses_aws_iam(cx) {
+                    true => String::new(),
+                    false => read(&self.user),
+                },
                 path: &read(&self.path),
                 account: &read(&self.account),
                 service: service.as_deref(),

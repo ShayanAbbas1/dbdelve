@@ -147,6 +147,10 @@ InterSystems IRIS, Microsoft Access and more. See
   the proxy resolves the database's name, so a host only its network knows
   works. See [Proxies](docs/proxy.md) for which connections take one and its
   limits.
+- **Log in to MongoDB with AWS IAM.** Pick AWS IAM as a MongoDB connection's
+  authentication and, optionally, an AWS profile and region for that
+  connection: SSO, assumed roles and `credential_process` profiles all work,
+  and no credentials are stored. See [MongoDB with AWS IAM](docs/mongodb-aws.md).
 - **Sign in with a short-lived token.** On Postgres, MySQL, MariaDB, SQL
   Server, Redis and ClickHouse, a profile's Password command prints the
   password at every login, so cloud IAM auth keeps working after the token
