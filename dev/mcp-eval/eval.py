@@ -11,19 +11,17 @@ connection shared (see docs/install.md):
          DBDelve's tools: whether it got the answer, in how many tool calls,
          reading how many bytes of tool output. Costs model usage.
 
-  python3 -I dev/mcp-eval/eval.py probe --binary target/debug/dbdelve
-  python3 -I dev/mcp-eval/eval.py agent --binary target/debug/dbdelve --runs 2
-  python3 -I dev/mcp-eval/eval.py probe ... --save before.json
-  python3 -I dev/mcp-eval/eval.py probe ... --compare before.json
+  DBDELVE_VARIANT=mcpeval target/debug/dbdelve
+  DBDELVE_VARIANT=mcpeval python3 -I dev/mcp-eval/eval.py probe --binary target/debug/dbdelve
+  DBDELVE_VARIANT=mcpeval python3 -I dev/mcp-eval/eval.py agent --binary target/debug/dbdelve --runs 2
+  DBDELVE_VARIANT=mcpeval python3 -I dev/mcp-eval/eval.py probe ... --save before.json
+  DBDELVE_VARIANT=mcpeval python3 -I dev/mcp-eval/eval.py probe ... --compare before.json
 
 The tasks read the seed in dev/postgres/init, so the answers are fixed.
 
-DBDELVE_VARIANT names the app's variant, `dev` when unset. Every dev build reads
-and rewrites the same dev settings, and one without the MCP server drops the
-AI settings when it saves, so run the app under a variant of its own:
-
-  DBDELVE_VARIANT=mcpeval target/debug/dbdelve
-  DBDELVE_VARIANT=mcpeval python3 -I dev/mcp-eval/eval.py probe --binary target/debug/dbdelve
+DBDELVE_VARIANT is required, and has to be the same for the app and the eval:
+it names the settings and the socket both use. Give it a variant of its own,
+such as `mcpeval`, so no other build rewrites the settings the evals depend on.
 """
 
 import argparse
@@ -36,7 +34,11 @@ import tempfile
 import time
 
 # The DBDelve variant whose app the evals talk to: its own settings and socket.
-VARIANT = os.environ.get("DBDELVE_VARIANT") or "dev"
+# Unset, the app would be the installed DBDelve on the user's own settings.
+VARIANT = os.environ.get("DBDELVE_VARIANT")
+if not VARIANT:
+    sys.exit("Set DBDELVE_VARIANT, the same for the app and the eval: "
+             "DBDELVE_VARIANT=mcpeval target/debug/dbdelve")
 
 CONNECTION = "dbdelve_dev"
 

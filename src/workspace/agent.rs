@@ -1149,12 +1149,16 @@ impl Workspace {
                             *held = Some(connection.clone());
                         }
                         let counted = spawn_blocking(cx.background_executor(), move || {
+                            // A call that ended between the open and here drops
+                            // the count unsent: Postgres reads no token itself.
+                            let wanted = || !cancel.is_asked();
                             connection.query(
                                 &count,
                                 &cancel,
                                 crate::db::Fetch {
                                     limit: Some(1),
                                     skip_edit_target: true,
+                                    held: Some(&wanted),
                                     ..crate::db::Fetch::default()
                                 },
                             )

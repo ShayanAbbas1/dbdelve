@@ -135,10 +135,12 @@ InterSystems IRIS, Microsoft Access and more. See
 
 - **Give a coding agent your schema, not your password.** Claude Code, Codex,
   Cursor or any other MCP client can list and describe tables, and run queries,
-  on the connections you share with it. Reads run on a separate read-only
-  connection. A write waits until you approve it in DBDelve. A `DELETE` or
-  `DROP` only opens in a query tab for you to run. Every call goes in an
-  activity log, and one switch cuts agents off. macOS and Linux; see
+  on the connections you share with it. Reads run on a separate connection,
+  held read-only by the database where it offers that. By default a write
+  waits until you approve it in DBDelve, and you choose what agents may do in
+  Settings. A `DELETE` or `DROP` only opens in a query tab for you to run.
+  Every call goes in an activity log, and one switch cuts agents off. macOS
+  and Linux; see
   [Connecting an agent](docs/install.md#connecting-an-agent).
 - **Your SSH, not a reimplementation.** Tunnels run through your own `ssh`, so
   your config, agent and hardware keys just work.
