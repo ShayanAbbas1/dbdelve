@@ -6668,7 +6668,7 @@ fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext)
         };
         assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
         assert!(
-            cx.debug_bounds("map-column-area").is_some(),
+            cx.debug_bounds("map-column-3").is_some(),
             "two spatial columns, so the map offers both"
         );
 
@@ -6696,7 +6696,7 @@ fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext)
             "the map draws robin's row as the selected one"
         );
 
-        click_selector(cx, "map-column-area");
+        click_selector(cx, "map-column-3");
         assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
 
         // The chord flips back to the grid, the selection kept.
@@ -6704,6 +6704,19 @@ fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext)
         settle(cx);
         assert!(cx.debug_bounds("map-pane").is_none());
         assert_eq!(selected(cx), Some(1));
+
+        // Two columns of one name are told apart by place.
+        run_in_front(
+            &workspace,
+            cx,
+            "select spot as geom, area as geom from places",
+        );
+        click_selector(cx, "map-results");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+        click_selector(cx, "map-column-1");
+        assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
+        click_selector(cx, "map-column-0");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
 
         quit(workspace, cx);
     });

@@ -18,9 +18,9 @@ use crate::ui::choice_button;
 /// What the Map view keeps for one open tab.
 #[derive(Default)]
 pub(crate) struct ResultMap {
-    /// The column the user picked, by name, so a run that moves it keeps it;
-    /// `None`, or a name the result no longer has, draws the first.
-    chosen: Option<String>,
+    /// The column the user picked; `None`, or a name the result no longer
+    /// has, draws the first.
+    chosen: Option<Chosen>,
     /// `None` until the first layer lands: an empty map would fit the whole
     /// world and ask for its tiles only to jump away a moment later.
     view: Option<Entity<MapView>>,
@@ -75,17 +75,31 @@ impl Count {
     }
 }
 
-/// The column a map of `grid` draws: the one named `chosen` while it is
-/// spatial, else the first spatial column.
-fn drawn_column(grid: &ResultGrid, chosen: Option<&str>) -> Option<usize> {
-    let mut spatial = grid.spatial_columns();
-    let first = spatial.next()?;
-    let named = |col: &usize| Some(grid.columns()[*col].name.as_str()) == chosen;
+/// A spatial column the user picked: by place, since two can share a name
+/// (`select a.geom, b.geom`), and by name, so a run that moves it keeps it.
+#[derive(Clone)]
+struct Chosen {
+    index: usize,
+    name: String,
+}
+
+/// The column a map of `grid` draws: the chosen one where it still is, else
+/// the first spatial column of its name, else the first spatial column.
+fn drawn_column(grid: &ResultGrid, chosen: Option<&Chosen>) -> Option<usize> {
+    let spatial: Vec<usize> = grid.spatial_columns().collect();
+    let first = *spatial.first()?;
+    let Some(chosen) = chosen else {
+        return Some(first);
+    };
+    let named = |col: &&usize| grid.columns()[**col].name == chosen.name;
+    let in_place = spatial
+        .iter()
+        .filter(named)
+        .find(|col| **col == chosen.index);
     Some(
-        std::iter::once(first)
-            .chain(spatial)
-            .find(named)
-            .unwrap_or(first),
+        *in_place
+            .or_else(|| spatial.iter().find(named))
+            .unwrap_or(&first),
     )
 }
 
@@ -108,7 +122,7 @@ impl Workspace {
             .and_then(|views| views.map.as_ref())
             .and_then(|map| map.chosen.clone());
         let grid = results.read(cx).delegate();
-        let Some(col) = drawn_column(grid, chosen.as_deref()) else {
+        let Some(col) = drawn_column(grid, chosen.as_ref()) else {
             return;
         };
         let source = Drawn {
@@ -222,15 +236,15 @@ impl Workspace {
         }
     }
 
-    /// Draw `column` of the result in front on its map.
-    pub(crate) fn choose_map_column(&mut self, column: String, cx: &mut Context<Self>) {
+    /// Draw the result in front's column at `index`, named `name`, on its map.
+    fn choose_map_column(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
         let Some(session) = self.profile_mut().map(|profile| &mut profile.session) else {
             return;
         };
         let Some(views) = session.result_views_mut(session.active) else {
             return;
         };
-        views.map.get_or_insert_default().chosen = Some(column);
+        views.map.get_or_insert_default().chosen = Some(Chosen { index, name });
         cx.notify();
     }
 }
@@ -245,7 +259,7 @@ pub(crate) fn render_result_map(
 ) -> (Div, Div) {
     let map = session.result_views().and_then(|views| views.map.as_ref());
     let grid = results.read(cx).delegate();
-    let drawn = drawn_column(grid, map.and_then(|map| map.chosen.as_deref()));
+    let drawn = drawn_column(grid, map.and_then(|map| map.chosen.as_ref()));
     let spatial: Vec<(usize, String)> = grid
         .spatial_columns()
         .map(|col| (col, grid.columns()[col].name.clone()))
@@ -269,12 +283,12 @@ fn render_chrome(
             .items_center()
             .gap(px(layout::SPACE_XS))
             .children(spatial.into_iter().map(|(col, name)| {
-                let selector = format!("map-column-{name}");
+                let selector = format!("map-column-{col}");
                 choice_button(("map-column", col), name.clone(), drawn == Some(col), t, cx)
                     .accessibility_label(format!("Draw {name} on the map"))
                     .debug_selector(move || selector.clone())
                     .on_click(cx.listener(move |workspace, _, _, cx| {
-                        workspace.choose_map_column(name.clone(), cx);
+                        workspace.choose_map_column(col, name.clone(), cx);
                     }))
             }))
     });
