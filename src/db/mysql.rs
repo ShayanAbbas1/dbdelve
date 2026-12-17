@@ -1099,6 +1099,8 @@ fn open(
     fail_over: bool,
     options: impl Fn(Option<SocketAddr>) -> OptsBuilder,
 ) -> Result<(Conn, Option<SocketAddr>), DbError> {
+    // The driver builds its TLS on rustls's default provider.
+    crate::tls::install_provider();
     let password = server.login_password(engine)?;
     // Offered only when there is one. An empty password is not the same as no
     // password, and IAM auth relies on the latter.
@@ -1463,8 +1465,6 @@ fn replay(connection: &mut Conn, startup: &[String]) -> Result<(), DbError> {
 
 impl Connection {
     pub fn open(server: &ServerConfig, engine: Engine) -> Result<Self, DbError> {
-        // The driver builds its TLS on rustls's default provider.
-        crate::tls::install_provider();
         // Before the tunnel, which may have cost a hardware-key touch.
         if server.has_tunnel() && server.sslmode == SslMode::VerifyFull {
             return Err(unverifiable_through_a_tunnel(server, engine));
