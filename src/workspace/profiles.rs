@@ -837,6 +837,7 @@ impl Workspace {
                 // whatever the engine, the URL's is the newer word.
                 form.sslmode = sslmode;
                 form.sslmode_before_aws = None;
+                form.sslmode_picked = false;
             }
             form.error = None;
         }

@@ -222,6 +222,12 @@ pub(super) fn client_certificate(
     }
 }
 
+/// Why an AWS IAM connection is skipped when the login its source kept could
+/// not be read: imported without it, it would log in as whoever the default
+/// chain finds, which nobody chose.
+pub(super) const UNREAD_AWS_LOGIN: &str =
+    "its login couldn't be read, and an AWS IAM login isn't imported without it";
+
 impl Report {
     /// A login made with AWS access keys is skipped, not imported without
     /// them: DBDelve stores no AWS keys, and the default chain is somebody

@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
+    Imported, Report, Skipped, UNREAD_AWS_LOGIN, client_certificate, mongo, mongo_url, port,
+    root_certificate,
 };
 use crate::{
     db::{ConnectionConfig, ServerConfig, SshTunnel, SslMode},
@@ -256,9 +257,15 @@ fn read_rows(
                     Ok(Some(Err(_))) | Err(_) => keychain_refused = true,
                 }
             }
-            // Asked for and not had, or not asked because an earlier row was
-            // refused: either way what it held is unknown, AWS keys included.
-            login_unread = row.password_mode == 0 && keychain_refused;
+            // Asked for and not had, not asked because an earlier row was
+            // refused, or typed at each connect or printed by a command:
+            // every way but "none" (2), what it is is unknown, AWS keys
+            // included.
+            login_unread = match row.password_mode {
+                0 => keychain_refused,
+                2 => false,
+                _ => true,
+            };
             if let Some(tunnel) = server.ssh.as_mut()
                 && row.ssh_uses_key
                 && tunnel.identity_file.is_none()
@@ -312,7 +319,7 @@ fn read_rows(
         if login_unread && imported.config.signs_with_aws() {
             report.skipped.push(Skipped {
                 name: imported.name,
-                reason: "its saved login couldn't be read".into(),
+                reason: UNREAD_AWS_LOGIN.into(),
             });
             continue;
         }
@@ -809,7 +816,12 @@ mod tests {
         assert!(report.imported[0].config.signs_with_aws());
         let report = read(vec![named("m", "m", row())], |_| Err("denied".into()));
         assert!(report.imported.is_empty());
-        assert_eq!(report.skipped[0].reason, "its saved login couldn't be read");
+        assert_eq!(report.skipped[0].reason, UNREAD_AWS_LOGIN);
+        // Asked for at each connect in TablePlus, so not known here either.
+        let mut asked = row();
+        asked["DatabasePasswordMode"] = json!(1);
+        let report = read(vec![named("m", "m", asked)], |_| Ok(None));
+        assert_eq!(report.skipped[0].reason, UNREAD_AWS_LOGIN);
     }
 
     #[test]
