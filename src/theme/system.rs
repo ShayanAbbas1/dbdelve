@@ -24,7 +24,8 @@ impl Colors {
             })
     }
 
-    pub(crate) fn apply(self, mut theme: Theme) -> Theme {
+    pub(crate) fn apply(self, base: Theme) -> Theme {
+        let mut theme = base;
         if let Some((background, foreground)) = self.surfaces {
             theme = tint_surfaces(theme, background, foreground);
         }
@@ -58,32 +59,73 @@ impl Colors {
         }
         theme.accent = accent;
         theme.cursor = accent;
-        let selection = |alpha| accent.alpha(alpha);
-        if let Some(wash) = readable_selection(theme, selection) {
-            theme.selection = wash;
+        // Failing every candidate, the base selection stays: `tint_surfaces`
+        // only takes planes it reads on.
+        if let Some(selection) = readable_selection(theme, base) {
+            theme.selection = selection;
         }
         theme
     }
 }
 
-fn readable_selection(theme: Theme, wash: impl Fn(f32) -> Rgba) -> Option<Rgba> {
+/// The accent as a selection, at the strongest wash that reads. A weaker wash
+/// keeps the desktop's hue, so every strength is tried before the hue moves
+/// towards the base theme's.
+fn readable_selection(theme: Theme, base: Theme) -> Option<Rgba> {
     let updated = theme.updated.flatten(theme.bg);
-    let minimum = super::ROW_WASH_FROM_SELECTION;
-    [
-        theme.selection.a,
-        theme.selection.a * 0.75,
-        theme.selection.a * 0.5,
-    ]
-    .into_iter()
-    .map(wash)
-    .find(|wash| {
-        updated.distance(wash.flatten(theme.bg)) >= minimum
-            && updated.distance(wash.flatten(updated)) >= minimum
-            && [theme.bg, theme.panel].into_iter().all(|plane| {
-                contrast_ratio(theme.text, wash.flatten(plane))
-                    >= contrast_ratio(theme.text, theme.selection.flatten(plane)).min(4.5)
-            })
-    })
+    let own = Srgb::new(base.selection.r, base.selection.g, base.selection.b);
+    (0..8)
+        .map(|step| own.over(theme.accent, step as f32 / 8.0))
+        .flat_map(|hue| {
+            (10..=20)
+                .rev()
+                .map(move |strength| hue.alpha(base.selection.a * strength as f32 / 20.0))
+        })
+        .find(|&selection| {
+            [selection.flatten(theme.bg), selection.flatten(updated)]
+                .into_iter()
+                .all(|selected| updated.distance(selected) >= super::ROW_WASH_FROM_SELECTION)
+                && stacked_washes_read(Theme { selection, ..theme }, base)
+        })
+}
+
+/// Whether text reads wherever the grid and the editor stack a selection or an
+/// edit on another wash. Each stack is held to 4.5, or to what the base theme
+/// itself reaches there: Dracula, Tokyo Night and others ship below 4.5 on an
+/// edited cell in an updated row, and desktop colors must not cost them more.
+fn stacked_washes_read(theme: Theme, base: Theme) -> bool {
+    let contrasts = |t: Theme| {
+        let [updated, added, deleted, edited] =
+            [t.updated, t.added, t.deleted, t.edited].map(|wash| wash.flatten(t.bg));
+        let edited_in_updated = t.edited.flatten(updated);
+        [
+            // A picked cell, like the editor's selection, is washed last.
+            t.selection.flatten(t.bg),
+            t.selection.flatten(t.panel),
+            t.selection.flatten(updated),
+            t.selection.flatten(added),
+            t.selection.flatten(deleted),
+            t.selection.flatten(edited),
+            t.selection.flatten(edited_in_updated),
+            // A selected row is washed before the edited cells in it.
+            t.edited.flatten(t.selection.flatten(t.bg)),
+            t.edited.flatten(t.selection.flatten(updated)),
+            edited_in_updated,
+        ]
+        .map(|plane| contrast_ratio(t.text, plane))
+    };
+    contrasts(theme)
+        .into_iter()
+        .zip(contrasts(base))
+        .all(|(contrast, own)| contrast >= own.min(4.5))
+}
+
+/// How far apart neighbouring planes sit, in 0-255 levels: the grid from the
+/// editor, and the editor from the chrome.
+fn plane_steps(theme: Theme) -> [f32; 2] {
+    let level = |c: Srgb| (c.r + c.g + c.b) / 3.0 * 255.0;
+    [(theme.bg, theme.panel), (theme.panel, theme.surface)]
+        .map(|(near, far)| (level(near) - level(far)).abs())
 }
 
 fn tint_surfaces(base: Theme, background: Srgb, foreground: Srgb) -> Theme {
@@ -94,10 +136,25 @@ fn tint_surfaces(base: Theme, background: Srgb, foreground: Srgb) -> Theme {
     {
         return base;
     }
-    // Blend towards the desktop while keeping DBDelve's distinct planes and
+    // Move towards the desktop while keeping DBDelve's distinct planes and
     // the contrast of the text, syntax and status colors that sit on them.
-    for amount in [0.75, 0.5, 0.25] {
-        let tint = |plane| background.over(plane, amount);
+    // Every plane moves by the same amount, since blending each one towards a
+    // single color closes the steps between them. Landing the grid on the
+    // desktop's background can leave the chrome short of room near black, and
+    // landing the chrome on it can cost the text its contrast, so try both.
+    let candidates = [0.75, 0.5, 0.25]
+        .into_iter()
+        .flat_map(|amount| [(amount, base.bg), (amount, base.surface)]);
+    for (amount, lead) in candidates {
+        let shift =
+            |plane: f32, lead: f32, target: f32| (plane + (target - lead) * amount).clamp(0.0, 1.0);
+        let tint = |plane: Srgb| {
+            Srgb::new(
+                shift(plane.r, lead.r, background.r),
+                shift(plane.g, lead.g, background.g),
+                shift(plane.b, lead.b, background.b),
+            )
+        };
         let theme = Theme {
             bg: tint(base.bg),
             panel: tint(base.panel),
@@ -154,7 +211,18 @@ fn tint_surfaces(base: Theme, background: Srgb, foreground: Srgb) -> Theme {
                 7.0,
             )
         });
-        if chrome_reads && syntax_reads && grid_reads {
+        // The theme tests' floor for planes told apart at a glance. The slack
+        // is for rounding in a base whose steps are already under it.
+        let planes_apart = plane_steps(theme)
+            .into_iter()
+            .zip(plane_steps(base))
+            .all(|(step, old_step)| step >= old_step.min(8.0) - 0.01);
+        if chrome_reads
+            && syntax_reads
+            && grid_reads
+            && planes_apart
+            && stacked_washes_read(theme, base)
+        {
             return theme;
         }
     }
@@ -183,31 +251,32 @@ fn omarchy_colors(text: &str) -> Option<Colors> {
     })
 }
 
+/// Omarchy's palette under its `current` state root, or `None` to ask the
+/// portal instead. Omarchy replaces the theme directory on a change, so the
+/// first miss after a good read is `Some(None)`, no new sample. A second miss
+/// in a row is a palette that is gone or invalid, not a change in progress.
+#[cfg(target_os = "linux")]
+fn omarchy_sample(current: &std::path::Path, previous: Option<Colors>) -> Option<Option<Colors>> {
+    let palette = std::fs::read_to_string(current.join("theme/colors.toml"))
+        .ok()
+        .and_then(|text| omarchy_colors(&text));
+    let changing = previous.is_some_and(|colors| colors.surfaces.is_some());
+    (palette.is_some() || changing).then_some(palette)
+}
+
+/// `previous` is what the last read returned, a miss included.
 #[cfg(target_os = "linux")]
 pub(crate) async fn read(
     executor: &gpui::BackgroundExecutor,
     previous: Option<Colors>,
 ) -> Option<Colors> {
-    let (has_active_root, omarchy) = crate::workspace::spawn_blocking(executor, || {
-        let Ok(home) = crate::store::home() else {
-            return (false, None);
-        };
-        let current = home.join(".local/state/omarchy/current");
-        match std::fs::read_to_string(current.join("theme/colors.toml")) {
-            Ok(text) => (true, omarchy_colors(&text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                (current.try_exists().unwrap_or(true), None)
-            }
-            Err(_) => (true, None),
-        }
+    let omarchy = crate::workspace::spawn_blocking(executor, move || {
+        let home = crate::store::home().ok()?;
+        omarchy_sample(&home.join(".local/state/omarchy/current"), previous)
     })
     .await;
-    // Desktop theme managers such as Omarchy can replace the active theme
-    // directory under a stable root. Keep the last palette across that gap.
-    if omarchy.is_some()
-        || has_active_root && previous.is_some_and(|colors| colors.surfaces.is_some())
-    {
-        return omarchy;
+    if let Some(sample) = omarchy {
+        return sample;
     }
     let portal = async {
         let settings = ashpd::desktop::settings::Settings::new().await.ok()?;
@@ -336,5 +405,166 @@ mod tests {
         assert!(omarchy_colors(&palette.replace("#3bc754", "#00000000")).is_none());
         assert!(omarchy_colors(&palette.replace("#0a120f", "bad")).is_none());
         assert!(omarchy_colors("https://example.com").is_none());
+    }
+
+    #[test]
+    fn desktop_colors_keep_planes_apart_and_selected_text_readable_in_every_theme() {
+        let hex = |text| {
+            let Rgba { r, g, b, .. } = crate::theme::zed::hex(text).unwrap();
+            Srgb::new(r, g, b)
+        };
+        let level = |c: Srgb| (c.r + c.g + c.b) / 3.0 * 255.0;
+        let palettes = [
+            ("#000000", "#ffffff"),
+            ("#0a120f", "#d6e6ce"),
+            ("#1a1b26", "#a9b1d6"),
+            ("#2d353b", "#d3c6aa"),
+            ("#ffffff", "#000000"),
+            ("#eff1f5", "#4c4f69"),
+        ]
+        .map(|(background, foreground)| Some((hex(background), hex(foreground))));
+        let accents = [
+            "#ffffff", "#000000", "#3bc754", "#7aa2f7", "#e01b24", "#3584e4", "#e66100", "#9141ac",
+            "#0078d4", "#c88800", "#d56199",
+        ];
+        // The washes over the grid in the order they are painted, the last on
+        // top: `render_tr` paints the row's, and `data_td` the cell's.
+        type Wash = fn(Theme) -> Rgba;
+        let (selection, edited): (Wash, Wash) = (|t| t.selection, |t| t.edited);
+        let (updated, added, deleted): (Wash, Wash, Wash) =
+            (|t| t.updated, |t| t.added, |t| t.deleted);
+        let stacks: [(&str, &[Wash]); 9] = [
+            ("selected", &[selection]),
+            ("selected updated row", &[updated, selection]),
+            ("selected added row", &[added, selection]),
+            ("selected deleted row", &[deleted, selection]),
+            ("picked edited cell", &[edited, selection]),
+            (
+                "picked edited cell, updated row",
+                &[updated, edited, selection],
+            ),
+            ("edited cell, selected row", &[selection, edited]),
+            (
+                "edited cell, selected updated row",
+                &[updated, selection, edited],
+            ),
+            ("edited cell, updated row", &[updated, edited]),
+        ];
+        for base in Theme::all() {
+            for surfaces in palettes.into_iter().chain([None]) {
+                for accent in accents {
+                    let colors = Colors {
+                        accent: hex(accent),
+                        surfaces,
+                    };
+                    let theme = colors.apply(base);
+                    let context = format!("{}, {colors:?}", base.name);
+                    for (near, far, old_near, old_far) in [
+                        (theme.bg, theme.panel, base.bg, base.panel),
+                        (theme.panel, theme.surface, base.panel, base.surface),
+                    ] {
+                        let step = (level(near) - level(far)).abs();
+                        let old_step = (level(old_near) - level(old_far)).abs();
+                        assert!(
+                            step >= old_step.min(8.0) - 0.01,
+                            "{context}: planes {step:.1} apart"
+                        );
+                    }
+                    for (state, washes) in stacks {
+                        let reads = |t: Theme| {
+                            let plane = washes
+                                .iter()
+                                .fold(t.bg, |plane, wash| wash(t).flatten(plane));
+                            contrast_ratio(t.text, plane)
+                        };
+                        let floor = reads(base).min(4.5);
+                        assert!(
+                            reads(theme) >= floor,
+                            "{context}: {state} reads at {:.2}, under {floor:.2}",
+                            reads(theme)
+                        );
+                    }
+                }
+            }
+        }
+        // The guards must not cost the feature: the palette the review measured
+        // still reaches the planes, and every accent still moves the selection.
+        let dracula = Theme::dracula();
+        let colors = Colors {
+            accent: WHITE,
+            surfaces: palettes[0],
+        };
+        assert_ne!(colors.apply(dracula).bg, dracula.bg);
+        for base in Theme::all() {
+            let own = Srgb::new(base.selection.r, base.selection.g, base.selection.b);
+            for accent in accents.map(hex).into_iter().filter(|&accent| accent != own) {
+                let colors = Colors {
+                    accent,
+                    surfaces: None,
+                };
+                assert_ne!(
+                    colors.apply(base).selection,
+                    base.selection,
+                    "{}, {colors:?}: the selection lost the accent",
+                    base.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_weakens_before_its_hue_moves_and_falls_back_to_the_base() {
+        let hue = |wash: Rgba| Srgb::new(wash.r, wash.g, wash.b);
+        let base = Theme::dracula();
+        let blue = Colors::accent(0.478, 0.635, 0.969).unwrap().apply(base);
+        assert_eq!(hue(blue.selection), blue.accent);
+        assert!(blue.selection.a < base.selection.a);
+        let white = Colors::accent(1.0, 1.0, 1.0).unwrap().apply(base);
+        assert_ne!(hue(white.selection), white.accent);
+        assert_ne!(white.selection, base.selection);
+
+        // Too faint to stand off an updated row at any hue.
+        let faint = Theme {
+            selection: Rgba {
+                a: 0.02,
+                ..base.selection
+            },
+            ..base
+        };
+        let theme = Colors::accent(1.0, 1.0, 1.0).unwrap().apply(faint);
+        assert_eq!(theme.selection, faint.selection);
+        assert_eq!(theme.accent, WHITE);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_omarchy_palette_survives_one_missed_read_and_then_yields_to_the_portal() {
+        crate::store::tests::with_home(|| {
+            let current = crate::store::home()
+                .unwrap()
+                .join(".local/state/omarchy/current");
+            let theme = current.join("theme");
+            let file = theme.join("colors.toml");
+            let valid = "background = \"#0a120f\"\nforeground = \"#d6e6ce\"\naccent = \"#3bc754\"";
+            assert_eq!(omarchy_sample(&current, None), None);
+            std::fs::create_dir_all(&theme).unwrap();
+            for broken in [Some("accent = "), None] {
+                std::fs::write(&file, valid).unwrap();
+                let palette = omarchy_sample(&current, None).unwrap();
+                assert!(palette.is_some());
+                match broken {
+                    Some(text) => std::fs::write(&file, text).unwrap(),
+                    None => std::fs::remove_file(&file).unwrap(),
+                }
+                let missed = omarchy_sample(&current, palette);
+                assert_eq!(missed, Some(None));
+                assert_eq!(omarchy_sample(&current, missed.unwrap()), None);
+                // An accent the portal gave meanwhile holds nothing back.
+                let accent = Colors::accent(0.2, 0.4, 0.9);
+                assert_eq!(omarchy_sample(&current, accent), None);
+                std::fs::write(&file, valid).unwrap();
+                assert_eq!(omarchy_sample(&current, accent), Some(palette));
+            }
+        });
     }
 }

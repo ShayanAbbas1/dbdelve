@@ -1031,7 +1031,7 @@ impl Workspace {
                 loop {
                     let executor = cx.background_executor().clone();
                     let colors = theme::system::read(&executor, previous).await;
-                    previous = colors.or(previous);
+                    previous = colors;
                     if workspace
                         .update_in(cx, |workspace, window, cx| {
                             workspace.wear_system_colors(colors, window, cx);

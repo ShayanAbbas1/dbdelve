@@ -27,7 +27,9 @@ For example, DBDelve reads the active palette on Omarchy 4. Glass themes keep
 their surfaces.
 
 Your chosen theme supplies the remaining colors and serves as the fallback
-when desktop colors are unavailable. **Match system colors** is off by
+when desktop colors are unavailable at launch. If they become unavailable
+while DBDelve is open, it keeps the last desktop colors it read until new ones
+arrive or you pick a regular theme. **Match system colors** is off by
 default and keeps your **Match system appearance** preference. Pick a regular
 theme in the Theme picker to stop following desktop colors.
 
