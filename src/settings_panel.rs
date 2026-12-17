@@ -159,6 +159,7 @@ enum SettingId {
     AiFeatures,
     McpServer,
     AiConnections,
+    AgentPolicy,
     ConnectClaudeCode,
 }
 
@@ -543,6 +544,16 @@ fn setting_rows() -> Vec<SettingRow> {
             &["ai", "agent", "mcp", "connections", "share", "visible"],
         ),
         row(
+            SettingId::AgentPolicy,
+            SettingsTab::AiFeatures,
+            "What agents may do",
+            "What agents may do",
+            "Which calls run, which wait for your approval, and which are refused.",
+            &[
+                "ai", "agent", "mcp", "policy", "approve", "approval", "ask", "deny", "auto",
+            ],
+        ),
+        row(
             SettingId::ConnectClaudeCode,
             SettingsTab::AiFeatures,
             "Connect an agent",
@@ -671,9 +682,10 @@ fn applies(id: SettingId, settings: &Settings) -> bool {
     match id {
         SettingId::SystemTheme(_) => settings.match_system_appearance,
         SettingId::ImportFromStable => Channel::current() == Channel::Nightly,
-        SettingId::McpServer | SettingId::AiConnections | SettingId::ConnectClaudeCode => {
-            settings.ai_features
-        }
+        SettingId::McpServer
+        | SettingId::AiConnections
+        | SettingId::AgentPolicy
+        | SettingId::ConnectClaudeCode => settings.ai_features,
         _ => true,
     }
 }
@@ -962,6 +974,8 @@ fn render_group(workspace: &Workspace, rows: &[Shown], cx: &mut Context<Workspac
     let label = rows[0].row.group;
     let content = if rows.len() == 1 && rows[0].row.id == SettingId::AiConnections {
         render_ai_connections(workspace, t, cx)
+    } else if rows.len() == 1 && rows[0].row.id == SettingId::AgentPolicy {
+        render_agent_policy(workspace, t, cx)
     } else if rows.len() == 1 && rows[0].row.id == SettingId::ConnectClaudeCode {
         render_connect_claude_code(workspace, t, cx)
     } else {
@@ -1328,8 +1342,34 @@ fn render_control(
                 )
                 .into_any_element()
         }
-        SettingId::AiConnections | SettingId::ConnectClaudeCode => div().into_any_element(),
+        SettingId::AiConnections | SettingId::AgentPolicy | SettingId::ConnectClaudeCode => {
+            div().into_any_element()
+        }
     }
+}
+
+/// The six policy rows, the same ones the titlebar's MCP popover shows: the
+/// catalog tools, `execute_sql` by kind of statement, and the window tools.
+fn render_agent_policy(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> AnyElement {
+    use crate::agent::policy::PolicyRow;
+
+    let rows: Vec<AnyElement> = [PolicyRow::Schema]
+        .into_iter()
+        .map(|row| (row, false))
+        .chain(PolicyRow::SQL_CLASSES.into_iter().map(|row| (row, true)))
+        .chain([
+            (PolicyRow::ReadQueryTab, false),
+            (PolicyRow::OpenTabs, false),
+        ])
+        .map(|(row, indented)| {
+            div()
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_SM))
+                .child(workspace.render_policy_row(row, indented, "settings-policy", cx))
+                .into_any_element()
+        })
+        .collect();
+    well(t, rows).into_any_element()
 }
 
 fn render_ai_connections(
@@ -1581,11 +1621,7 @@ fn render_connect_claude_code(
             div()
                 .text_size(px(layout::chrome(layout::TEXT_XS)))
                 .text_color(t.text_muted)
-                .child(format!(
-                    "{} Which tools an agent may call, and which wait for your click, is set from \
-                     the MCP mark in the titlebar.",
-                    client.note()
-                )),
+                .child(client.note()),
         )
         .into_any_element();
     well(t, vec![row]).into_any_element()
@@ -1911,7 +1947,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 31);
+        assert_eq!(found("!keyboard").len(), 32);
     }
 
     #[test]

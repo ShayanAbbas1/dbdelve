@@ -35,6 +35,7 @@ mod profiles;
 mod projects;
 mod queries;
 mod query_move;
+mod result_map;
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -63,6 +64,7 @@ pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
 pub(crate) use projects::project_name_refusal;
 pub(crate) use queries::error_in_buffer;
+pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
@@ -72,7 +74,7 @@ use crate::connection_form::{
     Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
     proxy_password_to_persist,
 };
-use crate::session::{catalog_relation, write_buffer, write_grids};
+use crate::session::{ResultView, catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
 use crate::sidebar::{
     Density, ListingScope, ViewMode, effective_listing_scope, effective_view_mode,
@@ -422,6 +424,9 @@ pub(crate) struct Workspace {
     /// hold it. Comparing against this rather than against `sidebar_width`
     /// itself is what tells a real drag from that squeeze settling back out.
     pub(crate) sidebar_last_size: std::cell::Cell<gpui::Pixels>,
+    /// Where the window is, kept as it moves so that quitting, which has no
+    /// window to ask, can save it for the next launch.
+    pub(crate) window_place: store::window::StoredWindow,
     /// The list a reference arrow opens, and which lookup it is waiting on.
     pub(crate) reference_popup: Option<ReferencePopup>,
     pub(crate) reference_checks: u64,
@@ -743,6 +748,7 @@ impl Workspace {
             sidebar_width: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
             sidebar_container: std::cell::Cell::new(px(0.)),
             sidebar_last_size: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
+            window_place: window_place(window, cx),
             reference_popup: None,
             reference_checks: 0,
             row_panel: views::RowPanel {
@@ -1160,6 +1166,10 @@ impl Workspace {
                 .update(cx, |workspace, cx| workspace.may_quit(cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_bounds(window, |workspace, window, cx| {
+            workspace.window_place = window_place(window, cx);
+        })
+        .detach();
         // Finish the buffers and profiles synchronously: the process is going,
         // and nothing would wait for background work to finish (the keychain's
         // queue alone is waited for, by `main`). The profiles only when a
@@ -1169,6 +1179,7 @@ impl Workspace {
         // The agent socket file goes with the window; the user's choice stays
         // saved, so the next launch listens again only if access was on.
         cx.on_app_quit(|workspace: &mut Self, cx: &mut Context<Self>| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
@@ -1189,6 +1200,7 @@ impl Workspace {
         .detach();
         // Window release also persists when the window closes without Quit.
         cx.on_release(|workspace, cx| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
@@ -1850,6 +1862,14 @@ enum SidebarSettle {
 /// was too narrow to hold `target` in full -- that squeeze must resolve
 /// through `Resize`, never `Adopt`, or widening the window again could never
 /// recover the width the user actually asked for.
+fn window_place(window: &Window, cx: &App) -> store::window::StoredWindow {
+    let display = window
+        .display(cx)
+        .and_then(|display| display.uuid().ok())
+        .map(|uuid| uuid.to_string());
+    store::window::StoredWindow::new(window.window_bounds(), display)
+}
+
 fn sidebar_settle(
     container: gpui::Pixels,
     last_container: gpui::Pixels,
@@ -1968,23 +1988,42 @@ impl Workspace {
 }
 
 /// One line of the agent call log, newest at the top of the menu: how long ago,
-/// the tool, the connection, and how the call ended. A name the agent gave that
-/// resolved nothing is quoted as asked for, so its words never read as a
+/// the tool, the connection, how the call ended in plain words, and what it
+/// came to: the rows sent, or the start of the error. A name the agent gave
+/// that resolved nothing is quoted as asked for, so its words never read as a
 /// connection of DBDelve's.
 fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
     let age = ui::relative_age(now.saturating_sub(entry.at) / 1000);
-    let mut line = format!("{age} ago \u{b7} {}", entry.tool.name());
+    let mut line = format!("{age} ago \u{b7} {}", entry.tool.title());
     match (&entry.resolved, &entry.asked) {
         (Some(name), _) => line.push_str(&format!(" \u{b7} {name}")),
         (None, Some(asked)) => line.push_str(&format!(" \u{b7} asked for \"{asked}\"")),
         (None, None) => {}
     }
-    line.push_str(&format!(" \u{b7} {}", entry.status.as_str()));
-    if entry.requester_gone {
-        line.push_str(" \u{b7} no requester");
-    }
     if entry.decision == Some(agent::Decision::Approved) {
-        line.push_str(" \u{b7} approved");
+        line.push_str(" \u{b7} you approved");
+    }
+    line.push_str(&format!(" \u{b7} {}", entry.status.label()));
+    match (entry.status, entry.shown, &entry.error) {
+        (crate::agent::Status::Executed, Some(1), _) => line.push_str(", 1 row"),
+        (crate::agent::Status::Executed, Some(shown), _) => {
+            line.push_str(&format!(", {shown} rows"))
+        }
+        (crate::agent::Status::Failed, _, Some(error)) => {
+            const SHOWN: usize = 60;
+            let first = error.lines().next().unwrap_or_default();
+            let cut: String = first.chars().take(SHOWN).collect();
+            let more = if first.chars().count() > SHOWN {
+                "…"
+            } else {
+                ""
+            };
+            line.push_str(&format!(": {cut}{more}"));
+        }
+        _ => {}
+    }
+    if entry.requester_gone {
+        line.push_str(" \u{b7} the agent had left");
     }
     line
 }
@@ -2060,6 +2099,7 @@ impl Render for Workspace {
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
         self.sync_row_panel_maps(cx);
+        self.sync_result_map(cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --
@@ -2108,17 +2148,17 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            // A run can remove the switch from either Table or JSON, and
-            // a new result hides the JSON editor even where it lands before
-            // a frame could see the switch go.
+            // A run can remove the switch, which holds the keyboard for the
+            // map, and a new result hides the JSON editor, even where it lands
+            // before a frame could see either go.
             let session = &profile.session;
-            let json_unmounted = (session.json_focus.contains_focused(window, cx)
-                && !session.offers_json_results(cx))
+            let view_unmounted = (session.view_focus.contains_focused(window, cx)
+                && !session.offers_result_views(cx))
                 || (session
                     .json_results()
                     .is_some_and(|json| json.editor.focus_handle(cx).contains_focused(window, cx))
-                    && !session.shows_json_results(cx));
-            if !profile.session.editor_needs_focus && !json_unmounted {
+                    && session.shown_view(cx) != ResultView::Json);
+            if !profile.session.editor_needs_focus && !view_unmounted {
                 return None;
             }
             // The chip for whatever just took focus glides into view beside
@@ -2143,9 +2183,7 @@ impl Render for Workspace {
                     Some(tab) => Focus::Buffer(tab.editor.clone()),
                     None => Focus::Window,
                 },
-                Tab::Object(_) if let Some(json) = profile.session.shown_json_results(cx) => {
-                    Focus::Json(json.editor.clone())
-                }
+                Tab::Object(_) if let Some(focus) = profile.session.view_focus_target(cx) => focus,
                 Tab::Object(id) => match profile
                     .session
                     .objects
@@ -2191,6 +2229,10 @@ impl Render for Workspace {
             if input == form.password && form.typed_password_command(cx).is_some() {
                 input = form.password_command.clone();
             }
+            // And is not drawn at all under AWS IAM.
+            if input == form.password && form.uses_aws_iam(cx) {
+                input = form.aws_profile.clone();
+            }
             input.focus_handle(cx).focus(window, cx);
         }
         // Asked for by name rather than read off what holds focus: that is
@@ -2219,9 +2261,12 @@ impl Render for Workspace {
             }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
-            Some(Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle)) => {
-                handle.focus(window, cx)
-            }
+            Some(
+                Focus::KeyTree(handle)
+                | Focus::Diagram(handle)
+                | Focus::Users(handle)
+                | Focus::Map(handle),
+            ) => handle.focus(window, cx),
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}
         }
@@ -3278,6 +3323,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))
                     .on_action(cx.listener(Self::toggle_json_results))
+                    .on_action(cx.listener(Self::toggle_map_results))
                     .on_action(cx.listener(Self::toggle_row_edit))
                     .on_action(cx.listener(Self::toggle_structure))
                     .on_action(cx.listener(Self::toggle_results_focus))

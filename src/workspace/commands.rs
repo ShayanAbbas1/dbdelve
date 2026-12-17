@@ -270,8 +270,8 @@ impl Workspace {
         // be left focused on nothing, with no path for the chord back.
         if let Some(session) = self.profile_mut().map(|profile| &mut profile.session) {
             session.reveal_results(session.active);
-            if let Some(Some(json)) = session.json_results_mut(session.active) {
-                json.visible = false;
+            if let Some(views) = session.result_views_mut(session.active) {
+                views.shown = crate::session::ResultView::Table;
             }
         }
         let focused = results.update(cx, |table, cx| {
@@ -1081,7 +1081,7 @@ impl Workspace {
             Command::ToggleResults => self.toggle_results(&ToggleResults, window, cx),
             Command::ToggleRowPanel => self.toggle_row_panel(&ToggleRowPanel, window, cx),
             Command::ToggleRowEdit => self.toggle_row_edit(&ToggleRowEdit, window, cx),
-            Command::ShowJsonResults(json) => self.set_json_results(json, window, cx),
+            Command::ShowResults(view) => self.set_result_view(view, window, cx),
             // Explicit, because the palette still holds focus here and would
             // read as the chrome.
             Command::ResetEditorZoom => self.set_zoom(FontSlot::Editor, 100, cx),

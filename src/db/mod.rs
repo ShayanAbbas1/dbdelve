@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::tls::SslMode;
 
+mod aws;
 mod builtins;
 mod clickhouse;
 #[cfg(test)]
@@ -79,7 +80,8 @@ pub(crate) use snowflake::mock as snowflake_mock;
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
 
-pub use mongo::MongoConfig;
+pub use aws::aws_profiles;
+pub use mongo::{AWS_NEEDS_TLS, MongoConfig, aws_secret_in, uses_aws_iam, with_aws_iam};
 pub use postgres::PostgresConfig;
 pub use snowflake::{SnowflakeConfig, account_identifier, normalize_host};
 #[cfg(test)]
@@ -124,6 +126,21 @@ struct Cancelling {
     /// lets go of its connection, and never reaches what runs there next.
     /// Taken before the lock on this, never under it.
     sending: Arc<Mutex<()>>,
+    /// Requests out under this run that registered no handle, which a cancel
+    /// cannot stop on the server and so must not report stopped.
+    untracked: usize,
+}
+
+/// A request out under a run with no handle a cancel can reach:
+/// [`CancelToken::untracked`].
+pub(super) struct Untracked(CancelToken);
+
+impl Drop for Untracked {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.0.0.lock() {
+            running.untracked -= 1;
+        }
+    }
 }
 
 impl CancelToken {
@@ -155,6 +172,20 @@ impl CancelToken {
     /// Whether a cancel has been asked for this run.
     pub fn is_asked(&self) -> bool {
         self.0.lock().is_ok_and(|running| running.asked)
+    }
+
+    /// Counts requests the engine sends with no handle a cancel can reach,
+    /// for as long as the returned guard is held.
+    pub(super) fn untracked(&self) -> Untracked {
+        if let Ok(mut running) = self.0.lock() {
+            running.untracked += 1;
+        }
+        Untracked(self.clone())
+    }
+
+    /// Whether a request with no handle is out under this run.
+    pub(super) fn has_untracked(&self) -> bool {
+        self.0.lock().is_ok_and(|running| running.untracked > 0)
     }
 
     /// Mark the run cancelled and `send` to the connections it is running on,
@@ -1957,6 +1988,29 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether the login is signed with credentials the AWS SDK resolves, so
+    /// a saved password is never read and the keychain is not asked for one.
+    pub fn signs_with_aws(&self) -> bool {
+        matches!(self, Self::MongoDb(mongo) if mongo.signs_with_aws())
+    }
+
+    /// The AWS profile the login is signed with, blank for the default chain,
+    /// and `None` for a login that is not signed with AWS at all.
+    pub fn aws_profile(&self) -> Option<&str> {
+        match self {
+            Self::MongoDb(mongo) if mongo.signs_with_aws() => Some(&mongo.aws_profile),
+            _ => None,
+        }
+    }
+
+    /// Why the profile's login is refused, when it carries AWS access keys.
+    pub fn aws_keys(&self) -> Option<String> {
+        match self {
+            Self::MongoDb(mongo) => mongo.aws_keys(),
+            _ => None,
+        }
+    }
+
     /// The same, for the callers that fill it in from the Keychain or take it
     /// out to save there.
     pub fn password_mut(&mut self) -> Option<&mut String> {
@@ -2318,6 +2372,7 @@ impl ConnectionConfig {
                 mongo.server.user.clone(),
                 mongo.srv.to_string(),
                 mongo::target_options(&mongo.options),
+                mongo.aws_profile.clone(),
             ],
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => vec![path.clone()],
             Self::DuckDb { path, database, .. } => vec![path.clone(), database.clone()],
@@ -2611,6 +2666,11 @@ impl Connection {
             }),
             config => Self::open(config.with_read_only_hold()),
         }?;
+        // Somewhere other than the profile names, an unqualified name would
+        // read another database's table and answer as if it were the one meant.
+        if let Some(unpicked) = connection.unpicked() {
+            return Err(plain_error(unpicked.message.clone()));
+        }
         connection.set_read_only(true)?;
         connection.probe_elevated_privileges();
         Ok(connection)
@@ -8309,7 +8369,7 @@ mod tests {
                 },
                 srv: false,
                 options: options.into(),
-                login_database: None,
+                ..MongoConfig::default()
             })
         };
         let stored = with("replicaSet=rs0&connectTimeoutMS=1000");
@@ -9826,6 +9886,42 @@ mod tests {
             });
             assert!(!config.agent_reads_are_held(), "{speaks:?}");
         }
+    }
+
+    #[test]
+    fn a_request_with_no_handle_is_counted_while_it_is_out() {
+        let token = CancelToken::default();
+        assert!(!token.has_untracked());
+        let first = token.untracked();
+        let second = token.clone().untracked();
+        drop(first);
+        assert!(token.has_untracked(), "one is still out");
+        drop(second);
+        assert!(!token.has_untracked());
+    }
+
+    #[test]
+    fn an_agent_connection_does_not_open_where_the_profile_did_not_pick() {
+        let directory =
+            std::env::temp_dir().join(format!("dbdelve-unpicked-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("home.duckdb");
+        drop(::duckdb::Connection::open(&path).unwrap());
+        let config = |database: &str| ConnectionConfig::DuckDb {
+            path: path.display().to_string(),
+            statement_timeout: 0,
+            database: database.into(),
+            schema: None,
+        };
+        let refused = Connection::open_for_agent(config("gone"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(refused.message.contains("gone"), "{}", refused.message);
+        assert!(
+            Connection::open_for_agent(config("")).is_ok(),
+            "no pick opens at home"
+        );
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]

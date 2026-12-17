@@ -259,6 +259,7 @@ actions!(
         ToggleRowPanel,
         ToggleRowEdit,
         ToggleJsonResults,
+        ToggleMapResults,
         ToggleStructure,
         ToggleResultsFocus,
         FocusSidebar,

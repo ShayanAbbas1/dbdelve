@@ -6733,6 +6733,388 @@ fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut T
     });
 }
 
+#[gpui::test]
+fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, name text, spot geometry, area geometry);
+             insert into places values
+                 (1, 'wren', 'POINT (2.30 48.85)', 'POLYGON ((2.2 48.8, 2.3 48.8, 2.3 48.9, 2.2 48.8))'),
+                 (2, 'robin', 'POINT (2.40 48.88)', NULL),
+                 (3, 'crow', NULL, NULL),
+                 (4, 'jay', 'not a shape', NULL);",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select name from places");
+        assert!(cx.debug_bounds("table-results").is_some());
+        assert!(
+            cx.debug_bounds("map-results").is_none(),
+            "no spatial column, no Map"
+        );
+
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        let count = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| {
+                tab.result_views
+                    .map
+                    .as_ref()
+                    .and_then(|map| map.count())
+                    .map(|count| count.label())
+            })
+        };
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+        assert!(
+            cx.debug_bounds("map-column-3").is_some(),
+            "two spatial columns, so the map offers both"
+        );
+
+        // A click on robin's point selects robin's row in the grid.
+        let view = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
+        });
+        let robin = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
+        cx.simulate_click(robin, gpui::Modifiers::default());
+        settle(cx);
+        let selected = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, cx| {
+                tab.shown().1.read(cx).delegate().selected_row()
+            })
+        };
+        assert_eq!(selected(cx), Some(1));
+        assert!(
+            view.read_with(cx, |view, _| view.selected() == Some(1)),
+            "the map draws robin's row as the selected one"
+        );
+
+        click_selector(cx, "map-column-3");
+        assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
+
+        // The chord flips back to the grid, the selection kept.
+        cx.simulate_keystrokes("secondary-shift-m");
+        settle(cx);
+        assert!(cx.debug_bounds("map-pane").is_none());
+        assert_eq!(selected(cx), Some(1));
+
+        // Two columns of one name are told apart by place.
+        run_in_front(
+            &workspace,
+            cx,
+            "select spot as geom, area as geom from places",
+        );
+        click_selector(cx, "map-results");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+        click_selector(cx, "map-column-1");
+        assert_eq!(count(cx).as_deref(), Some("1 of 4 rows"));
+        click_selector(cx, "map-column-0");
+        assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
+
+        quit(workspace, cx);
+    });
+}
+
+/// The map shows the rows as fetched, so the row panel offers no Edit over
+/// it, and Edit, however it was left, never swaps the grid in for the map.
+#[gpui::test]
+fn the_map_keeps_its_place_whatever_the_row_panels_edit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        let grid = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone())
+        };
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
+        let first = grid(cx);
+        focus_grid(&first, cx);
+        ring_on(&first, cx, 0, 1);
+        press(cx, "secondary-shift-e");
+        assert!(editing(cx));
+        // A run takes the selection and leaves Edit on.
+        run_in_front(&workspace, cx, "select * from places");
+        assert!(editing(cx));
+
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(!editing(cx), "the map leaves Edit");
+        let view = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
+        });
+        let second = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
+        cx.simulate_click(second, gpui::Modifiers::default());
+        settle(cx);
+        let rows = grid(cx);
+        assert_eq!(
+            rows.read_with(cx, |table, _| table.delegate().selected_row()),
+            Some(1)
+        );
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(
+            cx.debug_bounds("edit-row-inspector").is_none(),
+            "the row panel offers no Edit over the map"
+        );
+        press(cx, "secondary-shift-e");
+        assert!(!editing(cx));
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to edit a row.")
+        );
+
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("edit-row-inspector").is_some());
+        quit(workspace, cx);
+    });
+}
+
+/// The result map's view, once a layer has landed.
+fn result_map_view(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::map_view::MapView> {
+    query_tab(workspace, cx, |tab, _, _| {
+        tab.result_views
+            .map
+            .as_ref()
+            .and_then(|map| map.view())
+            .expect("a layer has landed")
+            .clone()
+    })
+}
+
+/// A click and the frame after it, with no task run in between, as a user
+/// faster than a parse would make them.
+fn click_and_draw_unsettled(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    cx.update(|window, cx| {
+        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.simulate_next_frame(cx);
+    });
+}
+
+/// Until the layer of the column wanted lands, the map shows neither the
+/// one drawn before nor its count, and a choice taken back before its parse
+/// lands never replaces what is drawn.
+#[gpui::test]
+fn the_result_map_shows_only_the_layer_of_the_column_wanted(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, paris geometry, york geometry);
+             insert into places values
+                 (1, 'POINT (2.30 48.85)', 'POINT (-73.98 40.75)'),
+                 (2, 'POINT (2.40 48.88)', 'POINT (-74.00 40.70)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-loading").is_some());
+        assert!(
+            cx.debug_bounds("map-pane").is_none(),
+            "paris is not shown while york is read"
+        );
+        assert!(cx.debug_bounds("map-count").is_none());
+        settle(cx);
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(cx.debug_bounds("map-count").is_some());
+
+        // Pan york, then pick paris and york again before paris is read.
+        let view = result_map_view(&workspace, cx);
+        let at = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        let to = at + gpui::point(gpui::px(40.), gpui::px(30.));
+        cx.simulate_mouse_down(at, left, none);
+        cx.simulate_mouse_move(to, left, none);
+        cx.simulate_mouse_up(to, left, none);
+        settle(cx);
+        let panned = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        assert_ne!(panned, at, "the drag pans the map");
+        let paris = cx.debug_bounds("map-column-1").unwrap().center();
+
+        click_and_draw_unsettled(cx, paris);
+        // The count is gone while paris is read, which moves the buttons.
+        let york = cx.debug_bounds("map-column-2").unwrap().center();
+        click_and_draw_unsettled(cx, york);
+        assert!(cx.debug_bounds("map-pane").is_some(), "york is shown again");
+        settle(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.window_position_of(0).unwrap()),
+            panned,
+            "paris never landed over york, so york keeps its place"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A parse that lands after a switch to another connection still settles the
+/// map that asked for it, so coming back finds the map drawn, not loading.
+#[gpui::test]
+fn a_result_map_read_while_another_connection_is_in_front_draws_on_return(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = format!(
+            "{}{}",
+            sqlite_profile("a", "A", ""),
+            sqlite_profile("b", "B", "")
+        );
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+            "",
+            &profiles,
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        let activate = |id: &str, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.profiles.iter().position(|p| p.id == id);
+                workspace.activate(index.expect("the profile is listed"), cx);
+            });
+        };
+        activate("a", cx);
+        settle(cx);
+        run_in_front(&workspace, cx, "select * from places");
+        let map = cx.debug_bounds("map-results").unwrap().center();
+        click_and_draw_unsettled(cx, map);
+        assert!(cx.debug_bounds("map-loading").is_some());
+
+        activate("b", cx);
+        settle(cx);
+        activate("a", cx);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("map-pane").is_some(),
+            "the parse that landed under B drew A's map"
+        );
+        quit(workspace, cx);
+    });
+}
+
+/// A press begun on one layer and let go on another picks nothing: the row
+/// under it there is another row.
+#[gpui::test]
+fn a_click_across_a_new_layer_picks_no_row(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let selected = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, cx| {
+                tab.shown().1.read(cx).delegate().selected_row()
+            })
+        };
+        let before = selected(cx);
+        assert_ne!(before, Some(1));
+        let view = result_map_view(&workspace, cx);
+        let first = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(first, left, none);
+        // The same ground with the rows swapped: the second row is where the
+        // press went down.
+        let swapped = crate::map::column_layer(
+            "geometry",
+            [(0, "POINT (2.40 48.88)"), (1, "POINT (2.30 48.85)")],
+        );
+        view.update(cx, |view, cx| view.show(swapped, cx));
+        cx.simulate_mouse_up(first, left, none);
+        settle(cx);
+        assert_eq!(selected(cx), before);
+        quit(workspace, cx);
+    });
+}
+
+/// The results-focus chord goes from the buffer to the Map and back.
+#[gpui::test]
+fn the_results_focus_chord_leaves_the_map_for_the_buffer(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let map_has_keyboard = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .profile()
+                    .unwrap()
+                    .session
+                    .view_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        query_tab(&workspace, cx, |tab, _, _| tab.editor.clone())
+            .update_in(cx, |editor, window, cx| {
+                editor.focus_handle(cx).focus(window, cx)
+            });
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx), "back to the buffer");
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        quit(workspace, cx);
+    });
+}
+
 /// One row whose only column is a geometry holding `wkt`, selected, so the
 /// row panel draws its map.
 fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
@@ -7142,7 +7524,7 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
 
         click_selector(cx, "json-results");
         let json = query_tab(&workspace, cx, |tab, _, _| {
-            tab.json_results.as_ref().unwrap().editor.clone()
+            tab.result_views.json.as_ref().unwrap().editor.clone()
         });
         let documents = |cx: &mut VisualTestContext| {
             json.read_with(cx, |state, _| {
@@ -7195,7 +7577,7 @@ fn json_query_results_keep_focus_and_copy_the_fetched_rows(cx: &mut TestAppConte
         click_selector(cx, "json-results");
         assert!(cx.debug_bounds("json-result-pane").is_some());
         let json = query_tab(&workspace, cx, |tab, _, _| {
-            tab.json_results.as_ref().unwrap().editor.clone()
+            tab.result_views.json.as_ref().unwrap().editor.clone()
         });
         let has_focus = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| json.focus_handle(cx).is_focused(window))
@@ -7417,7 +7799,8 @@ fn json_query_results_copy_large_arrays_after_resize(cx: &mut TestAppContext) {
             assert!(narrow.size.width < wide.size.width);
             assert!(cx.debug_bounds(status).is_some());
             let preview = query_tab(&workspace, cx, |tab, _, cx| {
-                tab.json_results
+                tab.result_views
+                    .json
                     .as_ref()
                     .unwrap()
                     .editor
@@ -7487,7 +7870,7 @@ fn running_from_the_table_view_switch_keeps_shortcuts_working(cx: &mut TestAppCo
         cx.update(|window, cx| {
             let session = &workspace.read(cx).profile().unwrap().session;
             assert!(session.json_results().is_none());
-            let switch = session.json_focus.clone();
+            let switch = session.view_focus.clone();
             let editor = session.active_query_tab().unwrap().editor.clone();
             editor.update(cx, |editor, cx| {
                 editor.set_value("select * from absent_birds", window, cx)
@@ -7524,7 +7907,7 @@ fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppCont
                 (
                     tab.editor.clone(),
                     tab.shown().1.clone(),
-                    tab.json_results.as_ref().unwrap().editor.clone(),
+                    tab.result_views.json.as_ref().unwrap().editor.clone(),
                 )
             });
             cx.update(|window, cx| {
@@ -7642,7 +8025,7 @@ fn a_batch_moving_on_leaves_an_earlier_result_in_json(cx: &mut TestAppContext) {
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.show_json_results(true, window, cx)
+            workspace.set_result_view(crate::session::ResultView::Json, window, cx)
         });
         settle(cx);
         assert!(cx.debug_bounds("json-result-pane").is_some());
@@ -7664,7 +8047,7 @@ fn a_hidden_json_editor_does_not_keep_the_keyboard(cx: &mut TestAppContext) {
         run_in_front(&workspace, cx, "select 'wren' as bird");
         click_selector(cx, "json-results");
         let json = query_tab(&workspace, cx, |tab, _, _| {
-            tab.json_results.as_ref().unwrap().editor.clone()
+            tab.result_views.json.as_ref().unwrap().editor.clone()
         });
         cx.update(|window, cx| json.focus_handle(cx).focus(window, cx));
         settle(cx);
@@ -7674,7 +8057,7 @@ fn a_hidden_json_editor_does_not_keep_the_keyboard(cx: &mut TestAppContext) {
         workspace.update(cx, |workspace, cx| {
             let session = &mut workspace.profile_mut().unwrap().session;
             let tab = session.query_tab_mut(id).unwrap();
-            tab.json_results.as_mut().unwrap().visible = false;
+            tab.result_views.shown = crate::session::ResultView::Table;
             cx.notify();
         });
         settle(cx);
@@ -7943,12 +8326,10 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
                         assert_eq!(json, expected, "{name}");
                     }
                     workspace.show_plan(false, cx);
+                    let session = &workspace.profile().unwrap().session;
+                    let json = crate::session::ResultView::Json;
                     assert_eq!(
-                        workspace
-                            .profile()
-                            .unwrap()
-                            .session
-                            .can_show_json_results(cx),
+                        session.offers(json, cx) && session.view_blocked(json, cx).is_none(),
                         should_have_data && !typed,
                         "{name} (legacy={legacy})"
                     );
@@ -8835,31 +9216,52 @@ fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut Te
 }
 
 #[gpui::test]
-fn json_and_an_open_row_editor_explain_how_to_switch(cx: &mut TestAppContext) {
+fn opening_json_stages_and_leaves_the_row_panels_edit(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
         let id = open_own_table(&workspace, cx, "birds");
         let grid = relation_grid(&workspace, cx, id);
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
         focus_grid(&grid, cx);
         ring_on(&grid, cx, 0, 1);
         settle(cx);
         press(cx, "secondary-shift-e");
-        assert_eq!(pending_of(&grid, cx), 0);
-        assert_eq!(
-            workspace.read_with(cx, |workspace, cx| workspace
-                .profile()
-                .unwrap()
-                .session
-                .json_blocked(cx)),
-            Some("Close the row panel before opening JSON")
-        );
-        click_selector(cx, "json-results");
-        assert!(cx.debug_bounds("json-result-pane").is_none());
-        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        assert!(editing(cx));
+
+        // What Edit holds is staged on the way, and a staged edit keeps JSON
+        // shut.
+        let input = workspace.read_with(cx, |workspace, _| {
+            let inputs = workspace.row_panel.inputs.as_ref().expect("Edit mode");
+            inputs.fields[1].as_ref().expect("an input").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value("robin", window, cx));
+        });
         settle(cx);
         click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert_eq!(pending_of(&grid, cx), 1);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Finish editing to show the result as JSON")
+        );
+
+        focus_grid(&grid, cx);
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        assert!(editing(cx));
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx), "JSON leaves Edit");
         press(cx, "secondary-shift-e");
         assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx));
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
             Some("Switch to Table to edit a row.")
@@ -8899,7 +9301,7 @@ fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
                     .profile()
                     .unwrap()
                     .session
-                    .shown_json_results(cx)
+                    .json_results()
                     .unwrap()
                     .editor
                     .focus_handle(cx)
@@ -12561,6 +12963,229 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
     })
 }
 
+/// A pasted URL that asks for AWS IAM selects it, since the picker reads the
+/// Options field. While it is selected the form sends neither user nor
+/// password, and keeps both for the switch back.
+#[gpui::test]
+fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+            });
+        });
+        settle(cx);
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.url,
+            "mongodb+srv://cluster.example.net/?authSource=%24external\
+             &authMechanism=MONGODB-AWS&retryWrites=true",
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        let mongo = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let form = workspace.read(cx).form.as_ref().unwrap();
+                match form.config(cx).unwrap().1 {
+                    ConnectionConfig::MongoDb(mongo) => (form.uses_aws_iam(cx), mongo),
+                    other => panic!("{other:?}"),
+                }
+            })
+        };
+
+        set_form_value(&workspace, cx, |form| &form.user, "ada");
+        set_form_value(&workspace, cx, |form| &form.password, "stale");
+        set_form_value(&workspace, cx, |form| &form.aws_profile, "sso/Developer");
+        set_form_value(&workspace, cx, |form| &form.aws_region, "eu-west-3");
+        let (aws_iam, config) = mongo(cx);
+        assert!(aws_iam && config.srv);
+        assert_eq!(
+            (config.server.user.as_str(), config.server.password.as_str()),
+            ("", "")
+        );
+        assert_eq!(
+            (config.aws_profile.as_str(), config.aws_region.as_str()),
+            ("sso/Developer", "eu-west-3")
+        );
+
+        // A profile picked from the menu is an identity the last test never
+        // tried, so its result goes.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Passed(None));
+            workspace.pick_aws_profile("other".into(), window, cx);
+            let form = workspace.form.as_ref().unwrap();
+            assert!(form.test.is_none());
+            assert_eq!(form.aws_profile.read(cx).value(), "other");
+        });
+
+        // Focus sent to Password, as leaving a tunnel sends it, lands on a
+        // field that is drawn: Password is not, and nothing focused is no
+        // keyboard at all.
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.needs_focus = Some(form.password.clone());
+            cx.notify();
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            assert!(form.aws_profile.focus_handle(cx).is_focused(window));
+        });
+
+        let options = crate::db::with_aws_iam(&config.options, false);
+        assert_eq!(options, "retryWrites=true");
+        set_form_value(&workspace, cx, |form| &form.options, &options);
+        let (aws_iam, config) = mongo(cx);
+        assert!(!aws_iam);
+        assert_eq!(
+            (config.server.user.as_str(), config.server.password.as_str()),
+            ("ada", "stale")
+        );
+        assert_eq!(
+            (config.aws_profile.as_str(), config.aws_region.as_str()),
+            ("", "")
+        );
+
+        // The picker itself: it puts back the mechanism and source it
+        // replaced, and moves Encryption off a default that checks no
+        // certificate, but not off a mode that was picked.
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.options,
+            "authSource=admin&authMechanism=SCRAM-SHA-256",
+        );
+        let picked = |aws_iam: bool, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.pick_authentication(aws_iam, window, cx);
+                let form = workspace.form.as_ref().unwrap();
+                (form.options.read(cx).value().to_string(), form.sslmode)
+            })
+        };
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_sslmode(crate::db::SslMode::Prefer);
+        });
+        let aws = "authMechanism=MONGODB-AWS&authSource=%24external".to_string();
+        assert_eq!(
+            picked(true, cx),
+            (aws.clone(), crate::db::SslMode::VerifyFull)
+        );
+        // Chosen again, which must not forget what to put back.
+        assert_eq!(picked(true, cx).0, aws);
+        // Back with the mode it moved off, which suited the other login.
+        assert_eq!(
+            picked(false, cx),
+            (
+                "authSource=admin&authMechanism=SCRAM-SHA-256".to_string(),
+                crate::db::SslMode::Prefer
+            )
+        );
+        // The same mode, once the user chose it, is theirs.
+        workspace.update(cx, |workspace, _| {
+            workspace.form.as_mut().unwrap().sslmode_picked = true;
+        });
+        assert_eq!(picked(true, cx), (aws.clone(), crate::db::SslMode::Prefer));
+        picked(false, cx);
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_sslmode(crate::db::SslMode::Require);
+        });
+        assert_eq!(picked(true, cx), (aws, crate::db::SslMode::Require));
+
+        // And with it off, the form refuses what the connect would.
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.set_sslmode(crate::db::SslMode::Disable);
+            assert_eq!(
+                form.config(cx).err().as_deref(),
+                Some(crate::db::AWS_NEEDS_TLS)
+            );
+            form.set_sslmode(crate::db::SslMode::Require);
+        });
+
+        // Typed into Options, the mechanism moves Encryption as the picker
+        // does, and typing it away puts the mode back.
+        set_form_value(&workspace, cx, |form| &form.options, "");
+        let options = workspace.update(cx, |workspace, _| {
+            let form = workspace.form.as_mut().unwrap();
+            form.sslmode_picked = false;
+            form.sslmode_before_aws = None;
+            form.set_sslmode(crate::db::SslMode::Prefer);
+            form.options.clone()
+        });
+        cx.update(|window, cx| options.focus_handle(cx).focus(window, cx));
+        cx.simulate_input("authMechanism=MONGODB-AWS");
+        settle(cx);
+        let sslmode = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.form.as_ref().unwrap().sslmode)
+        };
+        assert_eq!(sslmode(cx), crate::db::SslMode::VerifyFull);
+        cx.simulate_input("2");
+        settle(cx);
+        assert_eq!(sslmode(cx), crate::db::SslMode::Prefer);
+
+        // Another cluster's URL brings none of this one's identity with it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.options_before_aws = Some("authSource=admin".into());
+            form.sslmode_before_aws = Some(crate::db::SslMode::Prefer);
+            let region = form.aws_region.clone();
+            region.update(cx, |input, cx| input.set_value("eu-west-3", window, cx));
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        cx.update(|_, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            assert_eq!(form.options_before_aws, None);
+            // Or leaving AWS IAM would undo the mode the URL asked for.
+            assert_eq!(form.sslmode_before_aws, None);
+            assert_eq!(form.aws_profile.read(cx).value(), "");
+            assert_eq!(form.aws_region.read(cx).value(), "");
+        });
+
+        quit(workspace, cx);
+    });
+}
+
+/// The AWS profile and region survive the save a running app makes, which
+/// writes each profile from its live config rather than from what it read.
+#[gpui::test]
+fn a_saved_mongodb_profile_keeps_its_aws_profile_and_region(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = 'atlas'\nname = 'Atlas'\nengine = 'mongodb'\n\
+             host = 'cluster.example.net'\ndatabase = ''\nuser = ''\nsrv = true\n\
+             options = 'authMechanism=MONGODB-AWS&authSource=%24external'\n\
+             aws_profile = 'company-sso/DeveloperAccess'\naws_region = 'eu-west-3'\n",
+        );
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        let file = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let saved = std::fs::read_to_string(file).unwrap();
+        let aws: Vec<&str> = saved.lines().filter(|line| line.contains("aws_")).collect();
+        assert_eq!(
+            aws,
+            [
+                "aws_profile = \"company-sso/DeveloperAccess\"",
+                "aws_region = \"eu-west-3\""
+            ],
+            "{saved}"
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A new server form starts on the engine's own host, typed in and editable,
 /// and follows the engine, a service and an SRV name only while it still
 /// holds that host. Blank is an error again.
@@ -14626,7 +15251,7 @@ fn an_unanswered_approval_expires_after_the_fixed_wait(cx: &mut TestAppContext) 
             answers.try_recv().ok(),
             Some(Reply {
                 status: Status::Expired,
-                text: "Nobody answered the approval in DBDelve within 5 minutes; the statement was not run."
+                text: "Nobody answered the approval in DBDelve within 5 minutes; the statement was not run. Ask the user before sending it again."
                     .to_string(),
             })
         );
@@ -15322,6 +15947,55 @@ fn the_kill_switch_answers_its_chord_on_every_surface(cx: &mut TestAppContext) {
         assert!(!listening(&workspace, cx));
         assert!(std::fs::symlink_metadata(&path).is_err());
         assert_eq!(saved_agent_access(), Some(false));
+        quit(workspace, cx);
+    });
+}
+
+/// Escape answers the agent's dialog drawn over the connection form, and
+/// leaves what was typed into the form standing.
+#[cfg(unix)]
+#[gpui::test]
+fn escape_over_the_connection_form_answers_the_agents_dialog_first(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_command(&workspace, cx, Command::NewConnection);
+        let form_open = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.form.is_some())
+        };
+        assert!(form_open(cx));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlWrites, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(form_open(cx), "the confirmation closes, not the form");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .settings
+                .agent_policy
+                .get(PolicyRow::ExecuteSqlWrites)),
+            PolicyLevel::Ask
+        );
+
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |cx| pending_calls(&workspace, cx).len() == 1);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-approval"));
+        cx.simulate_keystrokes("escape");
+        drive_until(cx, |_| held.is_finished());
+        let answer = held.join().expect("the client thread finished");
+        assert!(answer.contains(r#""status":"rejected""#), "{answer}");
+        assert!(form_open(cx), "the approval is denied, not the form closed");
         quit(workspace, cx);
     });
 }
@@ -16407,7 +17081,7 @@ fn front_approval_id(
 fn denied() -> crate::agent::Reply {
     crate::agent::Reply {
         status: crate::agent::Status::Rejected,
-        text: "The statement was denied in DBDelve and was not run.".to_string(),
+        text: "The statement was denied in DBDelve and was not run. Don't send it again; ask the user what they want instead.".to_string(),
     }
 }
 
@@ -18350,7 +19024,7 @@ fn an_answer_nobody_was_waiting_for_is_logged_as_having_no_requester(cx: &mut Te
 }
 
 #[test]
-fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
+fn a_log_line_reads_age_tool_connection_outcome_and_whether_anyone_was_waiting() {
     use super::{agent::LogEntry, agent_log_label};
     use crate::agent::{CallId, Status, tools::Tool};
 
@@ -18372,7 +19046,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000 + 125_000),
-        "2m ago \u{b7} execute_sql \u{b7} asked for \"Nope\" \u{b7} refused_by_gate"
+        "2m ago \u{b7} Run SQL \u{b7} asked for \"Nope\" \u{b7} blocked by DBDelve's safety rules"
     );
     let entry = LogEntry {
         resolved: Some("Orders".to_string()),
@@ -18383,7 +19057,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} execute_sql \u{b7} Orders \u{b7} executed \u{b7} no requester"
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran \u{b7} the agent had left"
     );
     let entry = LogEntry {
         resolved: None,
@@ -18393,7 +19067,7 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} list_connections \u{b7} executed"
+        "moments ago \u{b7} List connections \u{b7} ran"
     );
     let entry = LogEntry {
         resolved: Some("Orders".to_string()),
@@ -18403,7 +19077,26 @@ fn a_log_line_reads_age_tool_name_code_and_whether_anyone_was_waiting() {
     };
     assert_eq!(
         agent_log_label(&entry, 1_000_000),
-        "moments ago \u{b7} execute_sql \u{b7} Orders \u{b7} executed \u{b7} approved"
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} you approved \u{b7} ran"
+    );
+    let entry = LogEntry {
+        decision: None,
+        shown: Some(12),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} ran, 12 rows"
+    );
+    let entry = LogEntry {
+        status: Status::Failed,
+        shown: None,
+        error: Some("relation \"order_item\" does not exist\nhint: …".to_string()),
+        ..entry
+    };
+    assert_eq!(
+        agent_log_label(&entry, 1_000_000),
+        "moments ago \u{b7} Run SQL \u{b7} Orders \u{b7} failed: relation \"order_item\" does not exist"
     );
 }
 
@@ -18918,8 +19611,8 @@ fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut Test
             text.starts_with("status: executed\ntruncated: none (3 rows)\ncolumns: "),
             "{text}"
         );
-        assert!(text.contains("[\"1\","), "{text}");
-        assert!(text.contains("null]"), "{text}");
+        assert!(text.contains("\n[1,\"a@x\"]\n"), "{text}");
+        assert!(text.contains("\n[2,null]\n"), "{text}");
 
         assert_eq!(
             untouched(cx),
@@ -19010,7 +19703,11 @@ fn an_agent_walks_a_catalog_through_the_shim(cx: &mut TestAppContext) {
         );
         assert!(!failed, "{tables}");
         assert!(
-            tables.starts_with("status: executed\ntruncated: none\ntables: "),
+            tables.starts_with(
+                "status: executed\ntruncated: none\n\
+                 note: rows is null where the server keeps no estimate, which does not mean empty.\n\
+                 tables: "
+            ),
             "{tables}"
         );
         assert!(
@@ -19106,12 +19803,9 @@ fn an_agent_describes_a_table_through_the_shim(cx: &mut TestAppContext) {
             &lines[at + 1..]
         };
         let columns = after("columns");
-        assert_eq!(columns[0], "[\"id\",\"INTEGER\",\"false\",null]", "{text}");
-        assert_eq!(
-            columns[1], "[\"email\",\"TEXT\",\"false\",\"'x'\"]",
-            "{text}"
-        );
-        assert_eq!(columns[2], "[\"team\",\"INTEGER\",\"true\",null]", "{text}");
+        assert_eq!(columns[0], "[\"id\",\"INTEGER\",false,null]", "{text}");
+        assert_eq!(columns[1], "[\"email\",\"TEXT\",false,\"'x'\"]", "{text}");
+        assert_eq!(columns[2], "[\"team\",\"INTEGER\",true,null]", "{text}");
         assert_eq!(after("primary_key")[0], "[\"id\"]", "{text}");
         assert_eq!(
             after("foreign_keys")[0],
@@ -19237,6 +19931,37 @@ fn a_catalog_call_for_a_hidden_or_unknown_connection_is_refused_and_opens_nothin
 }
 
 #[gpui::test]
+fn a_misnamed_table_is_answered_with_the_tables_named_like_it(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(
+            cx,
+            "CREATE TABLE order_items (id INTEGER PRIMARY KEY);\
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
+            "",
+        );
+        cx.executor().allow_parking();
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT * FROM order_item");
+        let reply = answer_of(cx, &answers);
+        assert_eq!(reply.status, Status::Failed, "{}", reply.text);
+        assert!(
+            reply.text.ends_with(
+                "\nhint: no table is named order_item; tables with similar names: \
+                 main.order_items."
+            ),
+            "{}",
+            reply.text
+        );
+        // An error about no table reads no catalog and says nothing more.
+        let answers = inject_sql(&workspace, cx, "Orders", "SELECT 1 +");
+        let reply = answer_of(cx, &answers);
+        assert!(!reply.text.contains("hint:"), "{}", reply.text);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
     use crate::agent::Status;
 
@@ -19262,12 +19987,13 @@ fn a_read_keeps_the_first_rows_and_runs_as_written(cx: &mut TestAppContext) {
         let long = read("SELECT id FROM t ORDER BY id");
         assert_eq!(long.status, Status::Executed, "{}", long.text);
         assert!(
-            long.text
-                .starts_with("truncated: 100 of at least 100 rows shown (row cap)\ncolumns: "),
+            long.text.starts_with(
+                "truncated: 100 of at least 100 rows shown (row cap)\nnote: More rows"
+            ),
             "{}",
             long.text
         );
-        let row_lines = |text: &str| text.lines().filter(|line| line.starts_with("[\"")).count();
+        let row_lines = |text: &str| text.lines().filter(|line| line.starts_with('[')).count();
         assert_eq!(row_lines(&long.text), 100, "{}", long.text);
 
         let limited = read("SELECT id FROM t ORDER BY id LIMIT 3");
@@ -19770,11 +20496,11 @@ fn an_agent_read_on_a_duckdb_file_sees_the_latest_commit(cx: &mut TestAppContext
             answer.text
         };
         let first = count(cx);
-        assert!(first.contains("[\"1\"]"), "{first}");
+        assert!(first.contains("\n[1]\n"), "{first}");
         user.execute_batch("INSERT INTO t VALUES (2)")
             .expect("the user commits a row");
         let second = count(cx);
-        assert!(second.contains("[\"2\"]"), "{second}");
+        assert!(second.contains("\n[2]\n"), "{second}");
         drop(user);
         quit(workspace, cx);
     });
@@ -19847,7 +20573,7 @@ fn an_approved_read_of_a_file_runs_read_only_and_answers_rows(cx: &mut TestAppCo
             "{}",
             answer.text
         );
-        assert!(answer.text.contains("[\"3\"]"), "{}", answer.text);
+        assert!(answer.text.ends_with("\n[3]\n"), "{}", answer.text);
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.agent.writes.is_empty(), "a write was started");
             let entry = workspace.agent.log.front().expect("the call is logged");
@@ -19977,6 +20703,48 @@ fn a_read_shown_at_read_write_and_lowered_to_read_only_is_not_run(cx: &mut TestA
                 .any(|line| line["id"] == id.0 && line["phase"] == "started"),
             "a call that did not run was recorded as started"
         );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_waiting_its_turn_is_not_run_once_its_policy_row_denies_it(cx: &mut TestAppContext) {
+    use crate::agent::{
+        Reply, Status,
+        policy::{PolicyLevel, PolicyRow, sql_class_denied_text},
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "");
+        cx.executor().allow_parking();
+        // A read that holds the lane, so the next one waits behind it.
+        workspace.update(cx, |workspace, _| {
+            workspace.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (_, first_answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (id, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
+        workspace.read_with(cx, |workspace, _| {
+            let lane = workspace.agent.lanes.get("orders").expect("a lane");
+            assert_eq!(lane.waiting.len(), 1, "the second read waits its turn");
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx);
+        });
+        workspace.update(cx, |workspace, _| workspace.agent.opener = None);
+        cx.executor()
+            .advance_clock(super::agent_read::CALL_DEADLINE + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(answer_of(cx, &first_answers).status, Status::Failed);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::RefusedByPolicy,
+                text: sql_class_denied_text(PolicyRow::ExecuteSqlReads),
+            }
+        );
+        assert_eq!(logged(&workspace, cx, id), [Status::RefusedByPolicy]);
         quit(workspace, cx);
     });
 }
@@ -20701,7 +21469,7 @@ fn live_a_read_reopens_the_session_a_server_dropped_while_the_lane_was_idle(
         let (_, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
         let second = answer_of(cx, &answers);
         assert_eq!(second.status, Status::Executed, "{}", second.text);
-        assert!(second.text.contains("[\"2\"]"), "{}", second.text);
+        assert!(second.text.contains("[2]"), "{}", second.text);
         assert_eq!(LIVE_OPENS.load(Ordering::SeqCst), 2, "one reopen");
         quit(workspace, cx);
     });
@@ -21855,6 +22623,103 @@ fn a_call_that_finds_access_turned_off_elsewhere_is_answered_so(cx: &mut TestApp
         );
         assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
         assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_save_that_finds_access_turned_off_elsewhere_stops_serving(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()));
+
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("ai_features");
+        });
+        // Something unrelated is saved here first: its read of the file is
+        // the one that finds access turned off.
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |_| held.is_finished());
+        assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_queued_tab_open_is_refused_once_access_is_found_turned_off(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Reply, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .map_or(0, |profile| profile.session.queries.len())
+            })
+        };
+        let before = tabs(cx);
+
+        // Queued for the window, and drained when the update ends; another
+        // window turns access off in between.
+        let (reply, answers) = std::sync::mpsc::sync_channel(1);
+        let call = crate::agent::Inbound::Call {
+            id: crate::agent::CallId(u64::MAX),
+            tool: Tool::OpenQueryTab,
+            connection: Some("Orders".to_string()),
+            args: CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+            reply,
+            gone: Default::default(),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(call, cx);
+            assert_eq!(
+                workspace.agent.pending_ui_actions.len(),
+                1,
+                "the open is queued"
+            );
+            save_as_another_window(|saved| {
+                saved["settings"]
+                    .as_table_mut()
+                    .expect("settings are saved")
+                    .remove("ai_features");
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Rejected,
+                text: "Agent access was turned off in DBDelve.".to_string(),
+            }
+        );
+        assert_eq!(tabs(cx), before, "no tab was opened");
+        quit(workspace, cx);
     });
 }
 
@@ -32667,6 +33532,76 @@ fn leaving_an_edited_row_sends_its_update(cx: &mut TestAppContext) {
             Some("owl")
         );
         assert_eq!(ring_of(&grid, cx).map(|(row, _)| row), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_agents_tab_open_does_not_send_a_row_left_edited(cx: &mut TestAppContext) {
+    use crate::{
+        agent::{
+            CallArgs, Reply, Status,
+            policy::{PolicyLevel, PolicyRow},
+            tools::Tool,
+        },
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (_, grid) = open_in_row_mode(&workspace, cx);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update(cx, |workspace, cx| {
+            if let Some(profile) = workspace.profile_mut() {
+                profile.agent_visible = true;
+            }
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        save_visibility_as_another_window("e2e", true);
+
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("E2E"),
+            CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren"),
+            "the row was not sent"
+        );
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Failed,
+                text: super::agent_workspace::ROW_EDITED.to_string(),
+            }
+        );
+        assert_eq!(pending_of(&grid, cx), 1, "the edit stays");
+
+        // Opening a tab on another connection would close the form.
+        run_command(&workspace, cx, Command::NewConnection);
+        let (_, answers) = inject_call_with(
+            &workspace,
+            cx,
+            Tool::OpenQueryTab,
+            Some("E2E"),
+            CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+        );
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers).text,
+            super::agent_workspace::FORM_OPEN
+        );
+        assert!(workspace.read_with(cx, |workspace, _| workspace.form.is_some()));
         quit(workspace, cx);
     });
 }
@@ -44621,6 +45556,101 @@ fn home_draws_an_agents_approval_and_the_visibility_dialog(cx: &mut TestAppConte
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_held_update_says_how_many_rows_it_matches(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // In WAL mode, where a reader holds up no writer.
+        let schema = format!("PRAGMA journal_mode=wal; {ORDERS_SCHEMA}");
+        let (workspace, cx) = agent_sqlite(cx, &schema, "mode = \"read-write\"");
+        cx.executor().allow_parking();
+        let matched = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                match &workspace.agent.calls[0].approval {
+                    super::agent::Approval::Sql(approval) => approval.matched,
+                    super::agent::Approval::Tool(_) => None,
+                }
+            })
+        };
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        drive_until(cx, |cx| {
+            matched(&workspace, cx) != Some(super::agent::Matched::Counting)
+        });
+        assert_eq!(
+            matched(&workspace, cx),
+            Some(super::agent::Matched::Rows(2))
+        );
+        let facts = cx
+            .debug_bounds("agent-approval-facts")
+            .expect("the approval shows its facts");
+        assert!(facts.size.height > gpui::px(0.));
+        // Nothing was changed by counting.
+        assert_eq!(email_of(2), None);
+    });
+}
+
+#[gpui::test]
+fn a_held_statement_shows_the_agents_reason_and_where_it_runs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        let (id, _answers) = inject_call_with(
+            &workspace,
+            cx,
+            crate::agent::tools::Tool::ExecuteSql,
+            Some("Orders"),
+            crate::agent::CallArgs {
+                sql: Some(UPDATE_ONE.to_string()),
+                reason: Some("Fix the email the user reported.".to_string()),
+                client: Some("claude-code\u{7}".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pending_calls(&workspace, cx), [id], "the call is held");
+        settle(cx);
+        let reason = cx
+            .debug_bounds("agent-approval-reason")
+            .expect("the dialog shows the agent's reason");
+        assert!(reason.size.height > gpui::px(0.));
+        assert!(cx.debug_bounds("agent-approval-client").is_some());
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(
+                approval.reason.as_deref(),
+                Some("Fix the email the user reported.")
+            );
+            assert_eq!(approval.client.as_deref(), Some("claude-code"));
+        });
+    });
+}
+
+#[gpui::test]
+fn a_held_update_is_not_counted_where_the_count_would_hold_up_the_write(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // A rollback-journal file: a reader holds off the writer's commit.
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = 'q' WHERE id > 1",
+        );
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let super::agent::Approval::Sql(approval) = &workspace.agent.calls[0].approval else {
+                panic!("an SQL approval waits");
+            };
+            assert_eq!(approval.matched, None);
+        });
+    });
+}
+
 /// How long the stand-in write runner holds an approved write before it opens
 /// anything: the test moves the clock to let it start and land.
 #[cfg(unix)]
@@ -45162,6 +46192,42 @@ fn ai_features_settings_tab_renders_and_switches_act(cx: &mut TestAppContext) {
         assert!(!workspace.read_with(cx, |w, _| w.settings.ai_features));
         assert!(!listening(&workspace, cx));
         assert!(!agent_mark_drawn(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_ai_settings_tab_sets_what_agents_may_do(cx: &mut TestAppContext) {
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &sqlite_profile("orders", "Orders", "agent_visible = true"),
+        );
+        workspace.update(cx, |workspace, cx| workspace.set_ai_features(true, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_ai_settings(window, cx);
+        });
+        settle(cx);
+        for row in PolicyRow::ALL {
+            for level in row.choices() {
+                let selector: &'static str =
+                    format!("settings-policy-{}-{}", row.slug(), level.slug()).leak();
+                assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+            }
+        }
+        let deny = cx
+            .debug_bounds("settings-policy-open_tabs-deny")
+            .expect("the Open tabs row offers Deny");
+        cx.simulate_click(deny.center(), gpui::Modifiers::default());
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.settings.agent_policy.get(PolicyRow::OpenTabs),
+                PolicyLevel::Deny
+            );
+        });
         quit(workspace, cx);
     });
 }
@@ -46768,7 +47834,7 @@ fn key_tree_tab(
             row_panel_editing: false,
             row_panel_filter: Default::default(),
             row_panel_split: cx.new(|_| gpui_component::resizable::ResizableState::default()),
-            json_results: None,
+            result_views: Default::default(),
             count: crate::session::RowCount::Unasked,
             sent_from: None,
             key_tree: crate::key_tree::KeyTreeState::new(
@@ -46871,7 +47937,7 @@ fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
                 .profile()
                 .expect("a connection is in front")
                 .session
-                .offers_json_results(cx)),
+                .offers_result_views(cx)),
             "Tree offers no Table/JSON switch"
         );
 
@@ -46927,7 +47993,7 @@ fn the_key_tree_arrows_step_the_ring_and_select_keys(cx: &mut TestAppContext) {
                 .profile()
                 .expect("a connection is in front")
                 .session
-                .offers_json_results(cx)),
+                .offers_result_views(cx)),
             "Flat offers the grid's Table/JSON switch again"
         );
         workspace.update_in(cx, |workspace, window, cx| {

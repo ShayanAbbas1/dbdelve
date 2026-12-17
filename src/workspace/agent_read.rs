@@ -24,7 +24,16 @@ use std::{
 use super::agent::{AuditVerdict, CallFacts, Decision, audited_error, elapsed_ms};
 use super::*;
 use crate::{
-    agent::{CallId, Reply, Status, result, result::Total, tools::Tool},
+    agent::{
+        CallId, Reply, Status,
+        policy::{
+            AgentPolicy, PolicyLevel, PolicyRow, SqlPolicyDecision, resolve_sql,
+            sql_class_denied_text, tool_denied_text,
+        },
+        result,
+        result::Total,
+        tools::Tool,
+    },
     db::{
         CancelToken, Catalog, Connection, ConnectionConfig, DbError, ExplainMode, Fetch, IndexKind,
         QueryResult, RelationKind, Routine, RoutineKind, Structure,
@@ -69,15 +78,20 @@ const STATEMENT_STOPPED: &str = "The statement was stopped on the server.";
 const STATEMENT_NOT_STOPPED: &str = "DBDelve could not stop the statement on the server.";
 
 /// Agent-facing deadline text once `cancel` has finished.
-fn deadline_text(text: String, cancelled: Result<(), DbError>) -> String {
+fn deadline_text(text: String, stopped: bool) -> String {
     if text != DEADLINE_PASSED {
         return text;
     }
-    match cancelled {
-        Ok(()) => format!("{DEADLINE_PASSED} {STATEMENT_STOPPED}"),
-        Err(_) => format!("{DEADLINE_PASSED} {STATEMENT_NOT_STOPPED}"),
+    match stopped {
+        true => format!("{DEADLINE_PASSED} {STATEMENT_STOPPED}"),
+        false => format!("{DEADLINE_PASSED} {STATEMENT_NOT_STOPPED}"),
     }
 }
+
+/// How long a read past its deadline waits to hear that the server stopped
+/// it. A cancel can itself hang (Postgres opens a connection to send one),
+/// and the agent and the reads queued behind it are answered either way.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
 /// What opens the agent's connection to a profile and says what an error from
 /// it must not name. `None` in [`AgentState::opener`](super::agent::AgentState::opener)
@@ -385,10 +399,15 @@ impl AgentWork {
 pub(crate) const ACCESS_CHANGED: &str =
     "The connection's access level changed before the statement started, so it was not run.";
 
-/// Why `waiting` may not start on a profile that now holds `config` at `mode`,
-/// or `None` when it still may: it was admitted for another target, or the
-/// gate no longer gives its statement the verdict it was admitted under (a
-/// read it let run, or the approval a person gave).
+/// Said for a read the policy let run unasked whose row now asks first.
+pub(crate) const POLICY_CHANGED: &str = "DBDelve's AI Features settings changed before the \
+     statement started, so it was not run. Sent again, it is asked under the new settings.";
+
+/// Why `waiting` may not start on a profile that now holds `config` at `mode`
+/// under `policy`, or `None` when it still may: it was admitted for another
+/// target, the gate no longer gives its statement the verdict it was admitted
+/// under (a read it let run, or the approval a person gave), or its policy row
+/// now denies it, or asks first where nobody was asked.
 ///
 /// `known` is the server version known now; an approval is asked again on
 /// the version it was given on, so a version learned meanwhile changes
@@ -398,36 +417,66 @@ fn no_longer_admitted(
     config: &ConnectionConfig,
     mode: Mode,
     known: Option<u32>,
-) -> Option<(Status, &'static str)> {
+    policy: &AgentPolicy,
+) -> Option<(Status, String)> {
     if waiting.admitted.retargets(config) {
-        return Some((Status::Rejected, super::agent::NO_LONGER_AVAILABLE));
+        return Some((
+            Status::Rejected,
+            super::agent::NO_LONGER_AVAILABLE.to_string(),
+        ));
     }
+    let schema_denied = || {
+        (policy.get(PolicyRow::Schema) == PolicyLevel::Deny)
+            .then(|| (Status::RefusedByPolicy, tool_denied_text(waiting.tool)))
+    };
     let sql = match &waiting.work {
         AgentWork::Query { sql, .. } => sql,
-        AgentWork::Explain { statement } => statement,
+        AgentWork::Explain { statement } => {
+            if let Some(denied) = schema_denied() {
+                return Some(denied);
+            }
+            statement
+        }
         AgentWork::Databases
         | AgentWork::Catalog { .. }
         | AgentWork::Structure { .. }
         | AgentWork::Search { .. }
-        | AgentWork::Routine { .. } => return None,
+        | AgentWork::Routine { .. } => return schema_denied(),
     };
     let version = waiting
         .work
         .approved()
         .map_or(known, |approved| approved.server_version);
     let approved = waiting.work.approved().map(|approved| approved.verdict);
-    let now = AuditVerdict::held_by(agent_gate_on(
+    let was_asked = approved.is_some();
+    let verdict = agent_gate_on(
         config.engine(),
         config.agent_reads_are_held(),
         version,
         sql,
         mode,
-    ));
-    match (approved, now) {
+    );
+    let gate = match (approved, AuditVerdict::held_by(verdict.clone())) {
         (Some(AuditVerdict::Run), None) => None,
         (was, now) if was == now => None,
         (Some(_), _) => Some((Status::RefusedByGate, super::agent::CHANGED_SINCE_SHOWN)),
         (None, _) => Some((Status::RefusedByGate, ACCESS_CHANGED)),
+    };
+    if let Some((status, text)) = gate {
+        return Some((status, text.to_string()));
+    }
+    if !matches!(waiting.work, AgentWork::Query { .. }) {
+        return None;
+    }
+    // A person's approval stands unless the row now denies outright.
+    match resolve_sql(policy, &verdict) {
+        SqlPolicyDecision::RefuseByPolicy(row) => {
+            Some((Status::RefusedByPolicy, sql_class_denied_text(row)))
+        }
+        SqlPolicyDecision::Ask { .. } if !was_asked => {
+            Some((Status::RefusedByPolicy, POLICY_CHANGED.to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -569,18 +618,33 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
         .into_iter()
         .map(|(row, column, _, value)| ((row, column), value))
         .collect();
-    let rows: Vec<Vec<Option<String>>> = result
+    // Typed as the grid's JSON view types them: a cell's own type where the
+    // engine reports one per cell, otherwise its column's.
+    let rows: Vec<Vec<Option<result::Cell>>> = result
         .rows
         .iter()
         .enumerate()
         .map(|(at, row)| {
+            let tags = result.cell_types.get(at);
             row.iter()
                 .enumerate()
                 .map(|(column, cell)| {
-                    rendered
-                        .get(&(at, column))
-                        .cloned()
-                        .or_else(|| cell.map(str::to_string))
+                    if let Some(shown) = rendered.get(&(at, column)) {
+                        return Some(result::Cell::Text(shown.clone()));
+                    }
+                    let tag = tags.and_then(|tags| tags.get(column).copied()).or_else(|| {
+                        result
+                            .columns
+                            .get(column)
+                            .and_then(|column| column.data_type.as_deref())
+                    });
+                    cell.map(|text| match engine.json_cell(text, tag) {
+                        db::JsonCell::Text(text) => result::Cell::Text(text.to_string()),
+                        db::JsonCell::Raw(raw) => {
+                            result::Cell::Json(result::compact_json(raw.get()))
+                        }
+                        db::JsonCell::Value(value) => result::Cell::Json(value.to_string()),
+                    })
                 })
                 .collect()
         })
@@ -611,8 +675,16 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
 fn shaped(engine: Engine, result: &QueryResult) -> Shaped {
     let table = table_of(engine, result);
     let total = table.total;
+    let more = match total {
+        result::Total::Exact(total) => total > table.rows.len(),
+        result::Total::AtLeast(_) => true,
+    };
+    let note = more.then_some(
+        "More rows match than were sent. Narrow the read with WHERE, aggregate it, or page \
+         it with your own LIMIT and OFFSET.",
+    );
     // The rows the byte budget dropped were not sent, so they are not counted.
-    let (text, shown) = result::text_shown(&[table], result.rest.len(), None);
+    let (text, shown) = result::text_shown(&[table], result.rest.len(), note);
     Shaped {
         text,
         rows: Some((shown, total)),
@@ -768,23 +840,21 @@ impl Workspace {
         // here and never sent; one already running is left to finish, as the
         // mode it was sent under was in force when it was sent.
         let known = self.known_server_version(profile_id, &config);
+        let policy = self.settings.agent_policy.clone();
         let Some(lane) = self.agent.lanes.get_mut(profile_id) else {
             return;
         };
         let mut stale = Vec::new();
         let mut kept = VecDeque::new();
         for waiting in lane.waiting.drain(..) {
-            match no_longer_admitted(&waiting, &config, mode, known) {
+            match no_longer_admitted(&waiting, &config, mode, known, &policy) {
                 Some(why) => stale.push((waiting, why)),
                 None => kept.push_back(waiting),
             }
         }
         lane.waiting = kept;
         for (waiting, (status, text)) in stale {
-            let _ = waiting.reply.send(Reply {
-                status,
-                text: text.to_string(),
-            });
+            let _ = waiting.reply.send(Reply { status, text });
             self.agent.record(
                 waiting.id,
                 waiting.tool,
@@ -1120,14 +1190,24 @@ impl Workspace {
         if let Some((connection, cancel)) = stop {
             cancel.ask();
             // A thread of its own: the pool may be full of the very statements
-            // this stops. Wait for the cancel to finish before answering the
-            // agent so the server-side statement is actually stopped and the
-            // error can report whether stopping it succeeded.
+            // this stops. The agent is answered once the cancel has finished,
+            // so it is told whether the statement stopped, or after
+            // `CANCEL_WAIT`, as not known to have stopped. The connection is
+            // already dropped from the lane, so the next read opens its own.
             cx.spawn(async move |workspace, cx| {
-                let cancelled =
-                    spawn_cancel(cx.background_executor(), move || connection.cancel(&cancel))
-                        .await;
-                let text = deadline_text(text, cancelled);
+                let cancelling =
+                    spawn_cancel(cx.background_executor(), move || connection.cancel(&cancel));
+                let waited = cx.background_executor().timer(CANCEL_WAIT);
+                let stopped = match futures_util::future::select(
+                    std::pin::pin!(cancelling),
+                    std::pin::pin!(waited),
+                )
+                .await
+                {
+                    futures_util::future::Either::Left((cancelled, _)) => cancelled.is_ok(),
+                    futures_util::future::Either::Right(_) => false,
+                };
+                let text = deadline_text(text, stopped);
                 if status != Status::Cancelled {
                     // The caller may have hung up, and then nobody reads this.
                     let _ = reply.send(Reply { status, text });
@@ -1218,7 +1298,7 @@ impl Workspace {
 
 /// Open the agent's connection to a profile and hold it read-only, with the
 /// strings an error through it must not name.
-fn open_agent(
+pub(super) fn open_agent(
     executor: &gpui::BackgroundExecutor,
     config: ConnectionConfig,
     profile_id: String,
@@ -1226,8 +1306,10 @@ fn open_agent(
     spawn_blocking(executor, move || {
         let mut config = agent_config(&config);
         // A file engine has nothing to authenticate to, so it never reaches
-        // the keychain.
-        if let Some(slot) = config.password_mut()
+        // the keychain. Nor does an AWS IAM login, which a password left from before
+        // it would get refused.
+        if !config.signs_with_aws()
+            && let Some(slot) = config.password_mut()
             && slot.is_empty()
         {
             match store::password(&profile_id) {
@@ -1346,11 +1428,120 @@ fn read_on(
             ..Fetch::default()
         },
     );
+    let result = result
+        .map(|result| shaped(engine, &result))
+        .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
         connection,
         hidden,
-        result: result.map(|result| shaped(engine, &result)),
+        result,
     }
+}
+
+/// `error` with a line naming the tables close to the one it says does not
+/// exist, read from the catalog over the agent's own connection, so a
+/// statement that names a table wrong costs the agent no call to find the
+/// right one. Read only for an error that says a table is missing, and left as
+/// it was when the read fails.
+fn with_similar_tables(
+    connection: &Connection,
+    mut error: DbError,
+    cancel: &CancelToken,
+) -> DbError {
+    let Some(missing) = missing_table(&error.message) else {
+        return error;
+    };
+    let catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel);
+    if let Some(hint) = catalog
+        .ok()
+        .and_then(|catalog| similar_tables(&catalog, &missing))
+    {
+        error.message = format!("{}\n{hint}", error.message);
+    }
+    error
+}
+
+/// The table an error says does not exist, as each engine words it, without
+/// its schema or quotes. `None` for any other error, a missing column or a
+/// syntax error among them.
+fn missing_table(error: &str) -> Option<String> {
+    let lower = error.to_lowercase();
+    // (what comes before the name, what ends it)
+    const WORDINGS: &[(&str, &str)] = &[
+        ("relation \"", "\" does not exist"),
+        ("table '", "' doesn't exist"),
+        ("no such table: ", ""),
+        ("invalid object name '", "'"),
+        ("table with name ", " does not exist"),
+        ("object '", "' does not exist"),
+        ("table ", " does not exist"),
+        ("table ", " doesn't exist"),
+    ];
+    WORDINGS.iter().find_map(|(before, after)| {
+        let start = lower.find(before)? + before.len();
+        let rest = &error[start..];
+        let end = if after.is_empty() {
+            rest.find(char::is_whitespace).unwrap_or(rest.len())
+        } else {
+            rest.to_lowercase().find(after)?
+        };
+        let name = rest[..end].rsplit('.').next()?;
+        let name = name.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']' | '\''));
+        (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| name.to_string())
+    })
+}
+
+/// A line naming the tables whose names are close to `missing`: `order_item`
+/// for `order_items`, `ordrs` for `orders`, or the one spelled the same in
+/// another case, which a quoted name must match exactly. `None` when nothing
+/// is close.
+fn similar_tables(catalog: &Catalog, missing: &str) -> Option<String> {
+    let relations: Vec<(&str, &str)> = catalog
+        .schemas
+        .iter()
+        .flat_map(|schema| {
+            schema
+                .relations
+                .iter()
+                .map(move |relation| (schema.name.as_str(), relation.name.as_str()))
+        })
+        .collect();
+    // An error about something else that names a table that is there, such as
+    // Postgres's `column "a" of relation "t" does not exist`.
+    if relations.iter().any(|(_, name)| *name == missing) {
+        return None;
+    }
+    let cased: Vec<String> = relations
+        .iter()
+        .filter(|(_, name)| *name != missing && name.eq_ignore_ascii_case(missing))
+        .map(|(schema, name)| format!("{schema}.\"{name}\""))
+        .collect();
+    if !cased.is_empty() {
+        return Some(format!(
+            "hint: no table is named {missing} in that case; one is spelled {}: quote it as \
+             written.",
+            cased.join(", ")
+        ));
+    }
+    let mut fuzzy = crate::fuzzy::Fuzzy::new();
+    let query = crate::fuzzy::Query::new(missing);
+    let mut close: Vec<(u32, String)> = relations
+        .iter()
+        .filter(|(_, name)| name.chars().count() <= missing.chars().count() + 3)
+        .filter_map(|(schema, name)| {
+            let score = fuzzy.score(&query, name)?;
+            Some((score, format!("{schema}.{name}")))
+        })
+        .collect();
+    close.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    close.truncate(3);
+    (!close.is_empty()).then(|| {
+        let names: Vec<String> = close.into_iter().map(|(_, name)| name).collect();
+        format!(
+            "hint: no table is named {missing}; tables with similar names: {}.",
+            names.join(", ")
+        )
+    })
 }
 
 /// The blocking half of `explain_query`: send the composed EXPLAIN as it is
@@ -1372,10 +1563,13 @@ fn explain_on(
             ..Fetch::default()
         },
     );
+    let result = result
+        .map(|result| shaped_plan(engine, &result))
+        .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
         connection,
         hidden,
-        result: result.map(|result| shaped_plan(engine, &result)),
+        result,
     }
 }
 
@@ -1851,6 +2045,14 @@ fn plan_reply(engine: Engine, result: &QueryResult) -> (Status, String) {
 }
 
 fn table_of_names(heads: &[&str], rows: Vec<Vec<Option<String>>>) -> result::Table {
+    let rows: Vec<Vec<Option<result::Cell>>> = rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| cell.map(result::Cell::Text))
+                .collect()
+        })
+        .collect();
     result::Table {
         label: "columns",
         heads: heads
@@ -1908,12 +2110,29 @@ fn tables_text(
     let mut tables = table_of_names(&heads, rows);
     tables.label = "tables";
     let held: Vec<&Routine> = routines.unwrap_or_default().iter().collect();
-    let unread = "The schema's routines could not be read.";
-    let note = match (note, routines) {
-        (note, Some(_)) => note.map(str::to_string),
-        (Some(note), None) => Some(format!("{note} {unread}")),
-        (None, None) => Some(unread.to_string()),
-    };
+    // A null estimate is not an empty table: Postgres has none until a table
+    // is first analyzed, and a view never has one.
+    let unestimated = schema.relations.iter().any(|relation| {
+        relation.rows.is_none()
+            && matches!(
+                relation.kind,
+                RelationKind::Table | RelationKind::PartitionedTable
+            )
+    });
+    let note = [
+        note,
+        unestimated.then_some(
+            "rows is null where the server keeps no estimate, which does not mean empty.",
+        ),
+        routines
+            .is_none()
+            .then_some("The schema's routines could not be read."),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let note = (!note.is_empty()).then_some(note);
     let (text, kept) = result::text_kept(&[tables, signatures(&held)], 0, note.as_deref());
     Some((text, kept[0]))
 }
@@ -1930,18 +2149,40 @@ fn structure_text(described: &Described, note: Option<&str>) -> (String, usize) 
         table.label = label;
         table
     };
-    let columns = structure
+    // Comments are the schema's own documentation, so they come along, but
+    // only a table that has any spends a column on them.
+    let commented = structure
         .columns
         .iter()
-        .map(|column| {
-            vec![
-                Some(column.name.clone()),
-                Some(column.data_type.clone()),
-                Some(column.nullable.to_string()),
-                column.default.clone(),
-            ]
-        })
-        .collect();
+        .any(|column| column.comment.is_some());
+    let mut column_heads = vec!["name", "type", "nullable", "default"];
+    if commented {
+        column_heads.push("comment");
+    }
+    let mut columns = labelled(
+        "columns",
+        &column_heads,
+        structure
+            .columns
+            .iter()
+            .map(|column| {
+                let mut row = vec![
+                    Some(column.name.clone()),
+                    Some(column.data_type.clone()),
+                    None,
+                    column.default.clone(),
+                ];
+                if commented {
+                    row.push(column.comment.clone());
+                }
+                row
+            })
+            .collect(),
+    );
+    // `nullable` is a JSON boolean, as a query's booleans are.
+    for (row, column) in columns.rows.iter_mut().zip(&structure.columns) {
+        row[2] = Some(result::Cell::Json(column.nullable.to_string()));
+    }
     let primary_key = structure
         .primary_key()
         .into_iter()
@@ -1997,7 +2238,7 @@ fn structure_text(described: &Described, note: Option<&str>) -> (String, usize) 
     };
     let (mut text, kept) = result::text_kept(
         &[
-            labelled("columns", &["name", "type", "nullable", "default"], columns),
+            columns,
             labelled("primary_key", &["column"], primary_key),
             labelled(
                 "foreign_keys",
@@ -2447,6 +2688,67 @@ mod tests {
     }
 
     #[test]
+    fn a_misnamed_table_is_answered_with_the_tables_named_like_it() {
+        let catalog = Catalog {
+            schemas: vec![schema(
+                "public",
+                ["accounts", "orders", "order_items", "Events", "t"]
+                    .into_iter()
+                    .map(|name| relation(name, RelationKind::Table, None, None))
+                    .collect(),
+            )],
+            ..Catalog::default()
+        };
+        let hint = |error: &str| similar_tables(&catalog, &missing_table(error)?);
+        // Each engine's wording, as its server sends it.
+        for error in [
+            "relation \"order_item\" does not exist",
+            "relation \"public.order_item\" does not exist",
+            "Table 'dbdelve_dev.order_item' doesn't exist",
+            "no such table: order_item",
+            "no such table: main.order_item",
+            "Invalid object name 'order_item'.",
+            "Invalid object name 'dbo.order_item'.",
+            "Catalog Error: Table with name order_item does not exist!",
+            "Code: 60. DB::Exception: Table default.order_item does not exist. (UNKNOWN_TABLE)",
+            "SQL compilation error: Object 'DB.PUBLIC.ORDER_ITEM' does not exist or not authorized.",
+        ] {
+            assert_eq!(
+                hint(error).as_deref().map(str::to_lowercase).as_deref(),
+                Some(
+                    "hint: no table is named order_item; tables with similar names: \
+                     public.order_items."
+                ),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            hint("relation \"ordrs\" does not exist").as_deref(),
+            Some("hint: no table is named ordrs; tables with similar names: public.orders.")
+        );
+        // The name is there in another case: say how it is spelled.
+        assert_eq!(
+            hint("relation \"events\" does not exist").as_deref(),
+            Some(
+                "hint: no table is named events in that case; one is spelled \
+                 public.\"Events\": quote it as written."
+            )
+        );
+        // Not a missing table, a table that exists, or nothing close: nothing.
+        for error in [
+            "column \"ordr\" does not exist",
+            "column \"a\" of relation \"t\" does not exist",
+            "syntax error at or near \"order\"",
+            "You have an error in your SQL syntax; check the manual near 'ORDER BY created LIMT 1'",
+            "Unknown column 'created' in 'order clause'",
+            "permission denied for table orders",
+            "no such table: zzz",
+        ] {
+            assert_eq!(hint(error), None, "{error}");
+        }
+    }
+
+    #[test]
     fn tables_are_listed_with_their_kind_parent_estimate_and_size() {
         let catalog = Catalog {
             schemas: vec![schema(
@@ -2465,15 +2767,12 @@ mod tests {
         assert_eq!(
             text,
             "truncated: none\n\
-             tables: [{\"name\":\"name\",\"type\":null},{\"name\":\"kind\",\"type\":null},\
-             {\"name\":\"partition_of\",\"type\":null},{\"name\":\"rows\",\"type\":null},\
-             {\"name\":\"bytes\",\"type\":null}]\n\
+             note: rows is null where the server keeps no estimate, which does not mean empty.\n\
+             tables: [\"name\",\"kind\",\"partition_of\",\"rows\",\"bytes\"]\n\
              [\"orders\",\"table\",null,\"42\",null]\n\
              [\"orders_2024\",\"table\",\"orders\",null,null]\n\
              [\"v\",\"view\",null,null,null]\n\
-             routines: [{\"name\":\"name\",\"type\":null},{\"name\":\"kind\",\"type\":null},\
-             {\"name\":\"arguments\",\"type\":null},{\"name\":\"result_type\",\"type\":null},\
-             {\"name\":\"language\",\"type\":null}]\n"
+             routines: [\"name\",\"kind\",\"arguments\",\"result_type\",\"language\"]\n"
         );
         assert_eq!(tables_text(&catalog, "Public", Some(&[]), None), None);
         let routines = [routine("f", "a integer", "select 1")];
@@ -2484,7 +2783,7 @@ mod tests {
         );
         let (text, _) = tables_text(&catalog, "public", None, None).unwrap();
         assert!(
-            text.contains("note: The schema's routines could not be read."),
+            text.contains(" The schema's routines could not be read.\n"),
             "{text}"
         );
     }
@@ -2531,6 +2830,36 @@ mod tests {
             references_read: true,
             ddl: None,
         }
+    }
+
+    #[test]
+    fn column_comments_come_along_only_where_a_column_has_one() {
+        let mut commented = column("id", "integer", false, None);
+        commented.comment = Some("The account's own key.".to_string());
+        let described = |columns| {
+            structure_text(
+                &read(Structure {
+                    columns,
+                    ..Structure::default()
+                }),
+                None,
+            )
+            .0
+        };
+        let with = described(vec![commented, column("email", "text", true, None)]);
+        assert!(
+            with.contains(
+                "columns: [\"name\",\"type\",\"nullable\",\"default\",\"comment\"]\n\
+                 [\"id\",\"integer\",false,null,\"The account's own key.\"]\n\
+                 [\"email\",\"text\",true,null,null]\n"
+            ),
+            "{with}"
+        );
+        let without = described(vec![column("id", "integer", false, None)]);
+        assert!(
+            without.contains("columns: [\"name\",\"type\",\"nullable\",\"default\"]\n"),
+            "{without}"
+        );
     }
 
     #[test]
@@ -2609,8 +2938,8 @@ mod tests {
         assert_eq!(
             section(&text, "columns")[1..],
             [
-                "[\"id\",\"integer\",\"false\",null]",
-                "[\"email\",\"text\",\"true\",\"'x'\"]"
+                "[\"id\",\"integer\",false,null]",
+                "[\"email\",\"text\",true,\"'x'\"]"
             ]
         );
         assert_eq!(section(&text, "primary_key")[1..], ["[\"id\"]"]);
@@ -2745,7 +3074,7 @@ mod tests {
         assert_eq!(
             schemas_text(&catalog, None).0,
             "truncated: none (2 rows)\n\
-             columns: [{\"name\":\"name\",\"type\":null}]\n\
+             columns: [\"name\"]\n\
              [\"a\"]\n\
              [\"b\"]\n"
         );
@@ -2938,13 +3267,17 @@ mod tests {
             rows: vec![Row::new([Some(point), Some(point)]).expect("a row")],
             ..QueryResult::default()
         };
+        let text = |cell: &Option<result::Cell>| match cell {
+            Some(result::Cell::Text(text)) => text.clone(),
+            other => panic!("{other:?} is not text"),
+        };
         let table = table_of(Engine::Postgres, &result);
-        let geometry = table.rows[0][0].as_deref().expect("a cell");
+        let geometry = text(&table.rows[0][0]);
         assert!(geometry.starts_with("POINT"), "{geometry}");
-        assert_eq!(table.rows[0][1].as_deref(), Some(point));
+        assert_eq!(text(&table.rows[0][1]), point);
         // Another engine's cells are not read as EWKB.
         let other = table_of(Engine::MySql, &result);
-        assert_eq!(other.rows[0][0].as_deref(), Some(point));
+        assert_eq!(text(&other.rows[0][0]), point);
     }
 
     #[test]

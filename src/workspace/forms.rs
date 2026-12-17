@@ -361,20 +361,76 @@ impl Workspace {
                 } else {
                     bare(&form.password).mask_toggle()
                 };
-                connection.extend(
-                    [
-                        field_row(
-                            "database",
-                            "Database",
-                            &form.database,
-                            bare(&form.database),
-                            t,
-                        ),
-                        field_row("user", "User", &form.user, bare(&form.user), t),
-                        field_row("password", "Password", &form.password, password_input, t),
-                    ]
-                    .map(IntoElement::into_any_element),
+                connection.push(
+                    field_row(
+                        "database",
+                        "Database",
+                        &form.database,
+                        bare(&form.database),
+                        t,
+                    )
+                    .into_any_element(),
                 );
+                let aws_iam = form.uses_aws_iam(cx);
+                if form.target().takes_aws_iam() {
+                    connection.push(
+                        ui::option_row(
+                            "Authentication",
+                            Some(
+                                match aws_iam {
+                                    true => {
+                                        "Signed with AWS credentials, which the AWS SDK \
+                                         resolves at each login. DBDelve stores none."
+                                    }
+                                    false => {
+                                        "A user and password, or whatever mechanism Options \
+                                         names."
+                                    }
+                                }
+                                .into(),
+                            ),
+                            self.authentication_dropdown(aws_iam, cx),
+                            t,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                if aws_iam {
+                    if form.aws_profiles.is_none() && !form.aws_profiles_loading {
+                        let workspace = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = workspace
+                                .update(cx, |workspace, cx| workspace.load_aws_profiles(cx));
+                        });
+                    }
+                    connection.extend([
+                        field_row(
+                            "aws-profile",
+                            "AWS profile",
+                            &form.aws_profile,
+                            bare(&form.aws_profile),
+                            t,
+                        )
+                        .child(self.aws_profile_picker(t, cx))
+                        .into_any_element(),
+                        field_row(
+                            "aws-region",
+                            "AWS region",
+                            &form.aws_region,
+                            bare(&form.aws_region),
+                            t,
+                        )
+                        .into_any_element(),
+                    ]);
+                } else {
+                    connection.extend(
+                        [
+                            field_row("user", "User", &form.user, bare(&form.user), t),
+                            field_row("password", "Password", &form.password, password_input, t),
+                        ]
+                        .map(IntoElement::into_any_element),
+                    );
+                }
                 // Shown for every engine that takes one rather than only once
                 // typed, so no row leaves the screen with the focus in it.
                 if form.target().takes_password_command() {
@@ -1489,9 +1545,156 @@ impl Workspace {
             vec![SslMode::ALL.to_vec()],
             |mode| mode.label().into(),
             |_| None,
-            |form, mode| form.set_sslmode(mode),
+            |form, mode| {
+                form.sslmode_picked = true;
+                form.sslmode_before_aws = None;
+                form.set_sslmode(mode)
+            },
             cx,
         )
+    }
+
+    /// How the login proves who it is. The choice is the mechanism in the
+    /// Options field, read from there and written there, so it is shown once
+    /// and what a pasted URL said is what the picker says.
+    fn authentication_dropdown(&self, aws_iam: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = popup_theme(cx);
+        let label = |aws_iam: &bool| match aws_iam {
+            true => "AWS IAM (MONGODB-AWS)".into(),
+            // Not "User and password": Options may name X.509 or another.
+            false => "Default".into(),
+        };
+        let trigger = ui::picker("authentication", label(&aws_iam), t)
+            .border_1()
+            .border_color(t.border);
+        Self::with_menu(
+            trigger,
+            aws_iam,
+            vec![vec![false, true]],
+            label,
+            |_| None,
+            Self::pick_authentication,
+            cx,
+        )
+    }
+
+    pub(crate) fn pick_authentication(
+        &mut self,
+        aws_iam: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        // The checked entry can be chosen again, which changes nothing.
+        if aws_iam == form.uses_aws_iam(cx) {
+            return;
+        }
+        let options = form.options.read(cx).value().to_string();
+        let before = form.options_before_aws.take();
+        let rewritten = match (aws_iam, before) {
+            (true, _) => {
+                form.options_before_aws = Some(options.clone());
+                crate::db::with_aws_iam(&options, true)
+            }
+            (false, Some(before)) if crate::db::with_aws_iam(&before, true) == options => before,
+            (false, _) => crate::db::with_aws_iam(&options, false),
+        };
+        // The row with the focus may be one this takes away.
+        form.needs_focus = Some(match aws_iam {
+            true => form.aws_profile.clone(),
+            false => form.user.clone(),
+        });
+        form.follow_aws_iam(aws_iam);
+        form.options
+            .update(cx, |input, cx| input.set_value(rewritten, window, cx));
+        form.error = None;
+        form.test = None;
+    }
+
+    /// The profiles the AWS config files name, to put one in the field beside
+    /// it. Narrowed to what is typed there while that is not yet one of them,
+    /// which is the search; the field itself takes a name the files do not
+    /// list.
+    fn aws_profile_picker(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let form = self.form.as_ref().expect("drawn only on the form");
+        let typed = form.aws_profile.read(cx).value().trim().to_string();
+        let known = form.aws_profiles.clone().unwrap_or_default();
+        let sought = typed.to_lowercase();
+        let listed: Vec<String> = match known.contains(&typed) {
+            true => known,
+            false => known
+                .into_iter()
+                .filter(|name| name.to_lowercase().contains(&sought))
+                .collect(),
+        };
+        let trigger = icon_button(
+            "aws-profiles",
+            icon::CHEVRON_DOWN,
+            Tone::Quiet,
+            Control::Compact,
+            t,
+        )
+        .ml(px(layout::SPACE_SM))
+        .tooltip("Choose an AWS profile");
+        Self::with_menu(
+            trigger,
+            typed,
+            vec![vec![String::new()], listed],
+            |name| match name.as_str() {
+                "" => "Default credential chain".into(),
+                name => name.to_string().into(),
+            },
+            |_| None,
+            Self::pick_aws_profile,
+            cx,
+        )
+    }
+
+    pub(crate) fn pick_aws_profile(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.aws_profile
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        // `set_value` emits no change, so the last test would stand for an
+        // identity it never tried.
+        form.error = None;
+        form.test = None;
+    }
+
+    /// Read the AWS profile names once per form, off the UI thread: the files
+    /// may sit on a slow home directory.
+    fn load_aws_profiles(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        if form.aws_profiles.is_some() || form.aws_profiles_loading {
+            return;
+        }
+        form.aws_profiles_loading = true;
+        let asked = form.aws_profile.clone();
+        let profiles = spawn_blocking(cx.background_executor(), crate::db::aws_profiles);
+        cx.spawn(async move |workspace, cx| {
+            let profiles = profiles.await;
+            _ = workspace.update(cx, |workspace, cx| {
+                // Only the form that asked: another may have opened since.
+                if let Some(form) = &mut workspace.form
+                    && form.aws_profile == asked
+                {
+                    form.aws_profiles_loading = false;
+                    form.aws_profiles = Some(profiles);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn dialect_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3494,6 +3697,55 @@ impl Workspace {
         )
     }
 
+    /// One AI Features policy row: its label and a choice of its levels, in the
+    /// titlebar popover and in Settings alike. `id` keeps the two surfaces'
+    /// buttons apart; the debug selectors are the popover's.
+    pub(crate) fn render_policy_row(
+        &self,
+        row: crate::agent::policy::PolicyRow,
+        indented: bool,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = popup_theme(cx);
+        let current = self.settings.agent_policy.get(row);
+        let choices = row.choices();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(layout::SPACE_SM))
+            .when(indented, |el| el.pl(px(layout::SPACE_MD)))
+            .child(
+                div()
+                    .font_family(fonts(cx).chrome.clone())
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(if indented { t.text_muted } else { t.text })
+                    .child(row.label()),
+            )
+            .child(
+                ui::segmented(t).children(choices.iter().copied().map(|level| {
+                    let selected = level == current;
+                    let selector = format!("{id}-{}-{}", row.slug(), level.slug())
+                        .replace("agent-policy-", "policy-");
+                    div().debug_selector(move || selector.clone()).child(
+                        ui::segmented_choice(
+                            (id, row as usize * 3 + level as usize),
+                            level.label(),
+                            selected,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &gpui::ClickEvent, _, cx| {
+                                workspace.set_agent_policy(row, level, cx);
+                            },
+                        )),
+                    )
+                })),
+            )
+    }
+
     /// The titlebar MCP popover: status, waiting calls with Review, per-tool
     /// and per-class policy rows, registration command, Activity log, AI
     /// settings and Disconnect agents.
@@ -3525,41 +3777,7 @@ impl Workspace {
             .unwrap_or_else(|| "claude mcp add dbdelve -- dbdelve mcp".to_string());
 
         let policy_row_el = |row: PolicyRow, indented: bool, cx: &mut Context<Self>| {
-            let current = self.settings.agent_policy.get(row);
-            let choices = row.choices();
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(layout::SPACE_SM))
-                .when(indented, |el| el.pl(px(layout::SPACE_MD)))
-                .child(
-                    div()
-                        .font_family(fonts(cx).chrome.clone())
-                        .text_size(px(layout::chrome(layout::TEXT_XS)))
-                        .text_color(if indented { t.text_muted } else { t.text })
-                        .child(row.label()),
-                )
-                .child(
-                    ui::segmented(t).children(choices.iter().copied().map(|level| {
-                        let selected = level == current;
-                        let selector = format!("policy-{}-{}", row.slug(), level.slug());
-                        div().debug_selector(move || selector.clone()).child(
-                            ui::segmented_choice(
-                                ("agent-policy", row as usize * 3 + level as usize),
-                                level.label(),
-                                selected,
-                                true,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |workspace, _: &gpui::ClickEvent, _, cx| {
-                                    workspace.set_agent_policy(row, level, cx);
-                                },
-                            )),
-                        )
-                    })),
-                )
+            self.render_policy_row(row, indented, "agent-policy", cx)
         };
 
         let schema_rows: Vec<_> = [PolicyRow::Schema]
@@ -4184,7 +4402,6 @@ impl Workspace {
                 let size = size_fact(&approval.sql);
                 let facts = approval_facts(
                     engine,
-                    self.agent_mode(profile),
                     &approval.verdict,
                     &approval.sql,
                     approval.locks_the_file,
@@ -4193,19 +4410,54 @@ impl Workspace {
                 .into_iter()
                 .filter(|fact| *fact != size)
                 .map(|fact| div().child(fact));
+                // A count of none usually means a WHERE that misses, so it is
+                // drawn as a warning rather than one more fact.
+                let matched = approval.matched.map(|matched| {
+                    let line = div().child(matched.fact());
+                    if matched == agent::Matched::Rows(0) {
+                        line.text_color(t.danger)
+                    } else {
+                        line
+                    }
+                });
+                let reason = approval.reason.clone().map(|reason| {
+                    div()
+                        .debug_selector(|| "agent-approval-reason".into())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_color(t.text_muted)
+                                .child("The agent's note, not checked"),
+                        )
+                        .child(div().text_color(t.text).child(reason))
+                });
+                let database = approval.config.database_name();
                 let header = fixed()
                     .flex()
                     .gap(px(layout::SPACE_SM))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .child(div().text_color(t.text).child(profile.name.clone()))
-                    .child(div().text_color(t.text_muted).child(engine.label()));
+                    .child(div().text_color(t.text_muted).child(engine.label()))
+                    .children(
+                        database.map(|database| div().text_color(t.text_muted).child(database)),
+                    )
+                    .children(approval.client.clone().map(|client| {
+                        div()
+                            .debug_selector(|| "agent-approval-client".into())
+                            .text_color(t.text_muted)
+                            .child(format!("from {client}"))
+                    }));
                 let facts_div = fixed()
                     .debug_selector(|| "agent-approval-facts".into())
                     .flex()
                     .flex_col()
+                    .gap(px(layout::SPACE_XS))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .children(facts);
+                    .children(reason)
+                    .children(facts)
+                    .children(matched);
                 let block = div()
                     .id("agent-approval-sql")
                     .debug_selector(|| "agent-approval-sql".into())

@@ -270,7 +270,29 @@ mongodb = { version = "=3.9.1", default-features = false, features = [
     "compat-3-0-0",
     "rustls-tls",
     "dns-resolver",
+    "aws-auth",
 ] }
+# MONGODB-AWS. The driver's `aws-auth` signs the login and takes a credential
+# provider per client, which is how a profile picks its own AWS profile without
+# the process environment. It also turns on aws-config's `default-https-client`,
+# which is rustls on aws-lc-rs: the one place that provider enters the graph,
+# and with nothing here to turn it off. So rustls has two providers compiled
+# in and can no longer pick one itself; `tls::install_provider` names ring for
+# every driver that asks rustls for its default.
+#
+# `credentials-process` and `sso` are the two profile kinds the driver's own
+# feature set leaves out: `credential_process`, and IAM Identity Center.
+# `credentials-login` stays off.
+aws-config = { version = "=1.13.4", default-features = false, features = [
+    "credentials-process",
+    "sso",
+] }
+# Already in the graph under aws-config, named for the provider trait the
+# credential cache implements, and for the config files and the environment a
+# profile listing reads.
+aws-credential-types = "=1.3.1"
+aws-runtime = "=1.10.4"
+aws-types = "=1.7.0"
 # Redis, and what speaks its protocol (Valkey, KeyDB, Dragonfly). redis-rs's
 # blocking client, the sibling of `mysql` above rather than of the drivers
 # that own a runtime: `aio` and every `*-comp` feature stay off, so no tokio.

@@ -16,6 +16,7 @@ use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
 pub(crate) mod stable_import;
+pub(crate) mod window;
 
 const PROFILES_FILE: &str = "profiles.toml";
 /// The buffer file a build before per-tab buffers wrote. Read-only now, and
@@ -100,6 +101,13 @@ pub struct StoredProfile {
     /// profile off it. Absent until then, and for every other engine.
     #[serde(default)]
     pub login_database: Option<String>,
+    /// The AWS profile and region a MongoDB login signed with AWS credentials
+    /// resolves them with. Names, never the credentials. Absent is the AWS
+    /// SDK's own choice of each, and every other engine.
+    #[serde(default)]
+    pub aws_profile: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
     /// The schema unqualified names resolve in first, as picked in the
     /// titlebar. Absent leaves the server's `search_path` as it is, which is
     /// what every profile written before it could be picked connected with.
@@ -2719,7 +2727,7 @@ fn grid_path(profile_id: &str, key: &str) -> Result<PathBuf, String> {
 /// `Ok(None)` for a file that is not there, which every caller has a sensible
 /// answer for. A file that exists and could not be read does not get the same
 /// answer -- that is the one that sends a person looking for lost work.
-fn read_file(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_file(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -4367,6 +4375,8 @@ user = "shayan"
                 srv: None,
                 options: None,
                 login_database: None,
+                aws_profile: None,
+                aws_region: None,
                 schema: None,
                 service: None,
                 editor_font_size: None,
@@ -4444,6 +4454,8 @@ user = "shayan"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: Some(16.0),
@@ -4609,6 +4621,8 @@ open_objects = []
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -5848,6 +5862,8 @@ folder = "Hot"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -5952,6 +5968,8 @@ folder = "Hot"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: Some(14.0),
@@ -6042,6 +6060,8 @@ folder = "Hot"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -6178,6 +6198,8 @@ open_objects = []
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -6354,6 +6376,8 @@ open_objects = []
                     srv: None,
                     options: None,
                     login_database: None,
+                    aws_profile: None,
+                    aws_region: None,
                     schema: None,
                     service: None,
                     editor_font_size: None,
@@ -6411,6 +6435,8 @@ open_objects = []
                     srv: None,
                     options: None,
                     login_database: None,
+                    aws_profile: None,
+                    aws_region: None,
                     schema: None,
                     service: None,
                     editor_font_size: None,
@@ -7392,6 +7418,8 @@ active = true
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: Some(15.0),
@@ -8054,6 +8082,8 @@ name = \"accounts\"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -8200,6 +8230,8 @@ name = \"accounts\"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,

@@ -122,6 +122,12 @@ impl Target {
         self.driver == Driver::BuiltIn && self.engine == Engine::Postgres
     }
 
+    /// Whether a login can be signed with AWS credentials in place of a user
+    /// and password, which the form offers as a kind of authentication.
+    pub fn takes_aws_iam(self) -> bool {
+        self.driver == Driver::BuiltIn && self.engine == Engine::MongoDb
+    }
+
     /// Whether a profile can have a command print its password at each login.
     /// Every server login DBDelve performs itself, except MongoDB's: its driver
     /// redials with the credentials it parsed at connect, so a token would go

@@ -427,6 +427,18 @@ impl Tiles {
     }
 }
 
+#[cfg(test)]
+impl Tiles {
+    pub fn hold(&mut self, requester: EntityId, tiles: Vec<Tile>) {
+        self.dispatch.want(requester, tiles);
+    }
+
+    /// Whether a map shows `tile`, which keeps it from eviction.
+    pub fn is_shown(&self, tile: Tile) -> bool {
+        self.dispatch.is_wanted(tile)
+    }
+}
+
 fn url(tile: Tile) -> String {
     format!(
         "https://tile.openstreetmap.org/{}/{}/{}.png",

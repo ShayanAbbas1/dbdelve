@@ -53,8 +53,8 @@ use crate::{
     icons::{icon, saved_query_icon},
     import::Source,
     session::{
-        CatalogState, ObjectBody, Profile, QueryState, RowCount, Session, StructureState, Tab,
-        routine_name,
+        CatalogState, ObjectBody, Profile, QueryState, ResultView, RowCount, Session,
+        StructureState, Tab, routine_name,
     },
     sidebar::{
         ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, connection_row,
@@ -510,9 +510,9 @@ pub enum Command {
     ToggleResults,
     ToggleRowPanel,
     ToggleRowEdit,
-    /// Show the result in front as JSON (`true`) or as a table: the view
-    /// the row names, even if a chord flipped it while the palette was up.
-    ShowJsonResults(bool),
+    /// Show the result in front as the view the row names, even if a chord
+    /// flipped it while the palette was up.
+    ShowResults(ResultView),
     ResetEditorZoom,
     OpenSettings,
     /// Pick data files to open in DuckDB.
@@ -4483,7 +4483,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     ROWS,
                 ));
             }
-            if tab.takes_inserts(profile.config.target()) && !session.shows_json_results(cx) {
+            if tab.takes_inserts(profile.config.target()) && session.shows_table(cx) {
                 items.push(command("Insert…", icon::PLUS, Command::NewRow, ROWS));
             }
             if workspace.importable_object(cx).is_some() {
@@ -5321,17 +5321,26 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ),
         "toggle_row_edit",
     ));
-    if session.offers_json_results(cx) {
-        let json = !session.shows_json_results(cx);
-        let (label, icon) = if json {
-            ("Show results as JSON", icon::QUERIES_MONGO)
-        } else {
-            ("Show results as table", icon::TABLE)
-        };
-        items.push(bound(
-            command(label, icon, Command::ShowJsonResults(json), WINDOW),
-            "toggle_json_results",
-        ));
+    if session.offers_result_views(cx) {
+        let shown = session.shown_view(cx);
+        for view in ResultView::ALL {
+            let Some(binding) = view.binding().filter(|_| session.offers(view, cx)) else {
+                continue;
+            };
+            let to = match shown == view {
+                true => ResultView::Table,
+                false => view,
+            };
+            items.push(bound(
+                command(
+                    &format!("Show results {}", to.phrase()),
+                    to.icon(),
+                    Command::ShowResults(to),
+                    WINDOW,
+                ),
+                binding,
+            ));
+        }
     }
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(

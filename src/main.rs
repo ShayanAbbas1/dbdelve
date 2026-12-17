@@ -83,8 +83,9 @@ use actions::{
     SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
     ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
     SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
-    ToggleFilterJoin, ToggleJsonResults, ToggleNextJoin, TogglePinColumn, ToggleResults,
-    ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
+    ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn,
+    ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -342,7 +343,10 @@ fn main() {
         // `ui::titlebar` then draws the buttons itself; asking for
         // `WindowDecorations::Client` everywhere would drop the seam on KDE
         // and Sway too, at the cost of their native bar.
+        let (window_bounds, display_id) = store::window::restore(cx).unzip();
         let options = WindowOptions {
+            window_bounds,
+            display_id: display_id.flatten(),
             window_background: theme.window_background(),
             titlebar: Some(TitlebarOptions {
                 title: Some(channel::Channel::current().display_name().into()),
@@ -523,6 +527,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                 MenuItem::action("Toggle Row Panel", ToggleRowPanel),
                 MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),
                 MenuItem::action("Toggle Table / JSON", ToggleJsonResults),
+                MenuItem::action("Toggle Table / Map", ToggleMapResults),
                 MenuItem::action("Toggle Data / Structure", ToggleStructure),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomEditorIn),

@@ -341,29 +341,35 @@ pub(crate) fn read_saved_policy(path: &Path) -> AgentPolicy {
     )
 }
 
+/// What follows every policy refusal: the user's setting, not the statement,
+/// is what said no.
+const ASK_THE_USER: &str = " The user can change this in DBDelve's AI Features settings; ask them.";
+
 /// The message returned to an agent when a tool's row is denied by policy.
 pub(crate) fn tool_denied_text(tool: Tool) -> String {
     format!(
-        "The `{}` tool is denied by DBDelve's AI Features policy.",
+        "The `{}` tool is denied by DBDelve's AI Features policy.{ASK_THE_USER}",
         tool.name()
     )
 }
 
 /// The message returned to an agent when an `execute_sql` class is denied by
-/// policy.
+/// policy. A denied write can still go to the user as a tab they run.
 pub(crate) fn sql_class_denied_text(row: PolicyRow) -> String {
     match row {
         PolicyRow::ExecuteSqlReads => {
-            "Read statements are denied by DBDelve's AI Features policy.".to_string()
+            format!("Read statements are denied by DBDelve's AI Features policy.{ASK_THE_USER}")
         }
-        PolicyRow::ExecuteSqlWrites => {
-            "Write statements are denied by DBDelve's AI Features policy.".to_string()
-        }
-        PolicyRow::ExecuteSqlSensitiveReads => {
-            "Sensitive reads (files, URLs, or unlisted functions) are denied by DBDelve's AI Features policy.".to_string()
-        }
+        PolicyRow::ExecuteSqlWrites => format!(
+            "Write statements are denied by DBDelve's AI Features policy.{ASK_THE_USER} Or \
+             hand the statement to the user with open_query_tab."
+        ),
+        PolicyRow::ExecuteSqlSensitiveReads => format!(
+            "Sensitive reads (files, URLs, or unlisted functions) are denied by DBDelve's AI \
+             Features policy.{ASK_THE_USER}"
+        ),
         other => format!(
-            "{} are denied by DBDelve's AI Features policy.",
+            "{} are denied by DBDelve's AI Features policy.{ASK_THE_USER}",
             other.label()
         ),
     }

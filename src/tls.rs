@@ -136,6 +136,15 @@ impl SslMode {
     }
 }
 
+/// Name ring as the provider rustls hands to whoever asks for its default,
+/// which the MySQL and Redis drivers do, so each calls this before it dials. rustls picks one itself only while
+/// exactly one is compiled in, and panics otherwise; the AWS SDK brings
+/// aws-lc-rs in for its own HTTPS (see Cargo.toml), so there are two.
+pub fn install_provider() {
+    // Refused only when one is installed already, which is this one.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// The connector for a mode, or `None` for `disable`, which never negotiates.
 ///
 /// Built per connection rather than once: the roots depend on the profile's own
@@ -413,6 +422,14 @@ impl ServerCertVerifier for TrustChainOnly {
 
 #[cfg(test)]
 mod tests {
+    /// What the MySQL and Redis drivers call. With ring and aws-lc-rs both
+    /// compiled in, it panics unless a default has been named.
+    #[test]
+    fn rustls_has_a_default_provider_once_one_is_installed() {
+        super::install_provider();
+        let _ = rustls::ClientConfig::builder();
+    }
+
     use super::*;
 
     #[test]

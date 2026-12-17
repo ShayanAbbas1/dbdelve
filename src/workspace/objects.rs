@@ -227,7 +227,7 @@ impl Workspace {
                     structure: StructureState::Loading,
                     results: result_grid::new_grid(window, cx),
                     query: QueryState::Idle,
-                    json_results: None,
+                    result_views: Default::default(),
                     sort: Vec::new(),
                     sorting,
                     edit_mode,

@@ -789,6 +789,8 @@ fn connect(
     server: &ServerConfig,
     dial: Option<SocketAddr>,
 ) -> Result<::redis::Connection, DbError> {
+    // The driver builds its TLS on rustls's default provider.
+    crate::tls::install_provider();
     let (host, port) = match dial {
         Some(dial) => (dial.ip().to_string(), dial.port()),
         None => (
