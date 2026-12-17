@@ -127,11 +127,14 @@ impl MapView {
 
     /// Draws `layer` in place of the one drawn. The pan and zoom stay where
     /// the user left them while it covers the same ground, as the same rows
-    /// sorted do; any other layer is fitted afresh.
+    /// sorted do; any other layer is fitted afresh. A press begun on the old
+    /// layer picks nothing: its rows are not this one's.
     pub fn show(&mut self, layer: Layer, cx: &mut Context<Self>) {
         if !layer.same_ground(&self.layer) {
             self.viewport = None;
         }
+        self.pressed = None;
+        self.dragging = None;
         self.reach = layer.reach();
         self.layer = layer;
         self.thinned = Thinned::default();

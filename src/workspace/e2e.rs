@@ -6792,6 +6792,59 @@ fn the_map_keeps_its_place_whatever_the_row_panels_edit(cx: &mut TestAppContext)
     });
 }
 
+/// The result map's view, once a layer has landed.
+fn result_map_view(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::map_view::MapView> {
+    query_tab(workspace, cx, |tab, _, _| {
+        tab.result_views
+            .map
+            .as_ref()
+            .and_then(|map| map.view())
+            .expect("a layer has landed")
+            .clone()
+    })
+}
+
+/// A press begun on one layer and let go on another picks nothing: the row
+/// under it there is another row.
+#[gpui::test]
+fn a_click_across_a_new_layer_picks_no_row(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let selected = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, cx| {
+                tab.shown().1.read(cx).delegate().selected_row()
+            })
+        };
+        let before = selected(cx);
+        assert_ne!(before, Some(1));
+        let view = result_map_view(&workspace, cx);
+        let first = view.read_with(cx, |view, _| view.window_position_of(0).unwrap());
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(first, left, none);
+        // The same ground with the rows swapped: the second row is where the
+        // press went down.
+        let swapped = crate::map::column_layer(
+            "geometry",
+            [(0, "POINT (2.40 48.88)"), (1, "POINT (2.30 48.85)")],
+        );
+        view.update(cx, |view, cx| view.show(swapped, cx));
+        cx.simulate_mouse_up(first, left, none);
+        settle(cx);
+        assert_eq!(selected(cx), before);
+        quit(workspace, cx);
+    });
+}
+
 /// One row whose only column is a geometry holding `wkt`, selected, so the
 /// row panel draws its map.
 fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
