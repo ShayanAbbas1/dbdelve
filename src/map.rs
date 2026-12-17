@@ -10,6 +10,8 @@ pub mod tiles;
 /// multipolygon's; the wkt crate recurses once a level with no limit of its
 /// own, so a hostile value much deeper would take the stack with it.
 const MAX_NESTING: usize = 32;
+/// Screen points closer than this to the last kept are one point to the eye.
+const MIN_POINT_GAP: f64 = 0.75;
 
 /// A value as the map reads it.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +119,28 @@ impl Shape {
             Self::Point(at) => Box::new(std::iter::once(*at)),
             Self::Line(points) => Box::new(points.iter().copied()),
             Self::Polygon(rings) => Box::new(rings.iter().flatten().copied()),
+        }
+    }
+
+    /// The shape as a view of `scale` pixels to the unit draws it: thinned
+    /// to what the eye can tell apart, and drawn as a point at its middle
+    /// where it spans under two gaps each way. A ring that small can thin to
+    /// fewer than three points, which neither fill nor outline draws, and a
+    /// value counted as drawn must be seen and picked somewhere.
+    pub fn drawn(&self, scale: f64) -> Self {
+        let gap = MIN_POINT_GAP / scale;
+        if let Some(bounds) = Bounds::of(self.coords())
+            && bounds.max.x - bounds.min.x < 2.0 * gap
+            && bounds.max.y - bounds.min.y < 2.0 * gap
+        {
+            return Self::Point(bounds.centre());
+        }
+        match self {
+            Self::Point(at) => Self::Point(*at),
+            Self::Line(points) => Self::Line(thin(points, gap)),
+            Self::Polygon(rings) => {
+                Self::Polygon(rings.iter().map(|ring| thin(ring, gap)).collect())
+            }
         }
     }
 
@@ -383,7 +407,7 @@ pub fn column_layer<'a>(
 /// top: every point over every line over every polygon, as `map_view` paints
 /// them, and within a kind, later rows and then `on_top` over the rest. A
 /// point or line is hit within `slop` pixels of it, a polygon wherever it is
-/// filled or within `slop` of its edge.
+/// filled or within `slop` of its edge, each as `Shape::drawn` draws it.
 pub fn hit(
     layer: &Layer,
     view: Viewport,
@@ -404,11 +428,15 @@ pub fn hit(
                 .any(|pair| segment_distance(pair[0], pair[1], at) <= slop),
         }
     };
-    let candidates: Vec<&Feature> = layer
+    let candidates: Vec<(usize, Vec<Shape>)> = layer
         .drawing_order(on_top)
         .rev()
         .map(|index| &layer.features[index])
         .filter(|feature| feature.bounds.grown(reach).contains(world))
+        .map(|feature| {
+            let drawn = feature.shapes.iter().map(|shape| shape.drawn(view.scale));
+            (feature.row, drawn.collect())
+        })
         .collect();
     let kinds: [&dyn Fn(&Shape) -> bool; 3] = [
         &|shape| matches!(shape, Shape::Point(coord) if distance(screen(coord), at) <= slop),
@@ -423,8 +451,8 @@ pub fn hit(
     kinds.iter().find_map(|hits| {
         candidates
             .iter()
-            .find(|feature| feature.shapes.iter().any(hits))
-            .map(|feature| feature.row)
+            .find(|(_, shapes)| shapes.iter().any(hits))
+            .map(|(row, _)| *row)
     })
 }
 
@@ -461,7 +489,7 @@ pub fn filled(rings: &[Vec<Vec2>], at: Vec2) -> bool {
 /// Points thinned to what the eye can tell apart: none kept within `gap` of
 /// the last kept, on either axis, and the last always kept. A country's
 /// border has more vertices than the pane has pixels.
-pub fn thin(points: &[Vec2], gap: f64) -> Vec<Vec2> {
+fn thin(points: &[Vec2], gap: f64) -> Vec<Vec2> {
     let mut kept: Vec<Vec2> = Vec::with_capacity(points.len().min(4096));
     for (index, here) in points.iter().enumerate() {
         let near = kept
@@ -1455,6 +1483,40 @@ mod tests {
         assert_eq!(kept.last(), line.last());
         assert!(kept.len() <= 12, "{}", kept.len());
         assert_eq!(thin(&line, 0.01).len(), line.len());
+    }
+
+    #[test]
+    fn a_shape_smaller_than_the_eye_can_split_draws_and_is_picked_as_a_point() {
+        let tiny = Shape::Polygon(vec![vec![
+            Vec2::new(10.0, 10.0),
+            Vec2::new(10.4, 10.0),
+            Vec2::new(10.4, 10.4),
+            Vec2::new(10.0, 10.4),
+            Vec2::new(10.0, 10.0),
+        ]]);
+        assert_eq!(tiny.drawn(1.0), point(10.2, 10.2));
+        assert!(matches!(tiny.drawn(100.0), Shape::Polygon(rings) if rings[0].len() == 5));
+        let layer = Layer::new(
+            Crs::Planar,
+            [
+                (0, vec![tiny]),
+                (
+                    1,
+                    vec![Shape::Line(vec![
+                        Vec2::new(-50.0, 10.2),
+                        Vec2::new(50.0, 10.2),
+                    ])],
+                ),
+            ],
+        );
+        let view = Viewport {
+            centre: Vec2::default(),
+            scale: 1.0,
+        };
+        // Beside the polygon, on the line, as close to both: the point it
+        // draws as is on top of the line.
+        let beside = Vec2::new(200.0 + 10.2, 150.0 - 15.0);
+        assert_eq!(hit(&layer, view, PANE, beside, 6.0, None), Some(0));
     }
 
     #[test]

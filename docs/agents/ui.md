@@ -276,7 +276,8 @@ moves it.
   keeps its row.
 - **The selection is the grid's.** A click on a shape selects its row through
   `set_selected_row`, as a click on the row would; the selected row draws in
-  the accent and on top, every other quieter. `map::hit` picks in paint order:
+  the accent and on top, every other quieter, and a selected point a size up
+  and filled, so it is found in a dense cloud. `map::hit` picks in paint order:
   points over lines over polygons, later rows over earlier, the selected row
   over its kind.
 - **One crs a layer.** Degrees only while every value drawn would be degrees on
@@ -284,8 +285,10 @@ moves it.
 - **Parsed off the frame thread** (`spawn_blocking`), once per grid, column and
   fetched revision; a newer result drops the parse it outdated. Thinned
   vertices are kept per feature at the scale in front, so a pan reuses them and
-  a zoom thins afresh. A new layer over the same ground in the same crs, as a
-  sort in memory gives, keeps the pan and zoom; any other is fitted afresh.
+  a zoom thins afresh. A line or polygon too small to thin into a ring draws,
+  and is picked, as a point at its middle (`Shape::drawn`). A new layer over
+  the same ground in the same crs, as a sort in memory gives, keeps the pan
+  and zoom; any other is fitted afresh.
 - **Strokes share paths, fills do not.** A pass's strokes go into as few paths
   as lyon's `u16` vertex index allows, which took a quarter off a frame of
   3,000 polygons; one fill path of many rings measured five times slower than a

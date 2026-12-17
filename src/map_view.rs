@@ -34,14 +34,14 @@ const MARGIN: f64 = 24.0;
 /// What a wheel's vertical pixels do to the zoom, as the diagram has it.
 const WHEEL_ZOOM: f64 = 1.0 / 200.0;
 const POINT_RADIUS: f32 = 5.0;
+/// The selected row's point, a size up so it is found in a dense cloud.
+const SELECTED_POINT_RADIUS: f32 = 7.0;
 const STROKE: f32 = 2.0;
 /// How far from a shape a click still picks it, in pixels.
 const PICK_SLOP: f64 = POINT_RADIUS as f64 + 3.0;
 /// How far the pointer may travel between press and release and still be a
 /// click rather than a drag.
 const CLICK_TRAVEL: f32 = 3.0;
-/// Screen points closer than this to the last kept are one point to the eye.
-const MIN_POINT_GAP: f64 = 0.75;
 /// How much of the accent a row other than the selected one keeps: present,
 /// but quieter than the row the grid is on.
 const QUIET: f32 = 0.55;
@@ -347,7 +347,6 @@ impl MapView {
                 features: vec![None; self.layer.features.len()],
             };
         }
-        let gap = MIN_POINT_GAP / view.scale;
         let drawn: Vec<usize> = self
             .layer
             .drawing_order(self.selected)
@@ -358,13 +357,7 @@ impl MapView {
                 self.layer.features[index]
                     .shapes
                     .iter()
-                    .map(|shape| match shape {
-                        Shape::Point(at) => Shape::Point(*at),
-                        Shape::Line(points) => Shape::Line(map::thin(points, gap)),
-                        Shape::Polygon(rings) => {
-                            Shape::Polygon(rings.iter().map(|ring| map::thin(ring, gap)).collect())
-                        }
-                    })
+                    .map(|shape| shape.drawn(view.scale))
                     .collect()
             });
         }
@@ -440,6 +433,10 @@ impl MapView {
             paint_strokes(&lines, false, inks.halo(selected), ink, window);
         }
         for (selected, (ink, wash)) in passes {
+            let r = px(match selected {
+                true => SELECTED_POINT_RADIUS,
+                false => POINT_RADIUS,
+            });
             for shape in shapes(selected) {
                 let Shape::Point(coord) = shape else {
                     continue;
@@ -449,11 +446,23 @@ impl MapView {
                     continue;
                 }
                 let centre = at(local);
-                let r = px(POINT_RADIUS);
+                let disc = |r: Pixels| Bounds::new(centre - point(r, r), size(r * 2.0, r * 2.0));
+                // The halo a selected stroke gets, round the dot, so it
+                // stands off the points under it.
+                if let Some(halo) = inks.halo(selected) {
+                    let outer = r + px(2.0);
+                    window.paint_quad(gpui::fill(disc(outer), halo).corner_radii(outer));
+                }
+                // The selected point is filled in its ink: a solid dot among
+                // rings is found at a glance however dense the layer.
+                let fill = match selected {
+                    true => ink,
+                    false => wash,
+                };
                 window.paint_quad(quad(
-                    Bounds::new(centre - point(r, r), size(r * 2.0, r * 2.0)),
+                    disc(r),
                     Corners::all(r),
-                    wash,
+                    fill,
                     Edges::all(px(STROKE)),
                     ink,
                     BorderStyle::Solid,
