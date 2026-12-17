@@ -1313,8 +1313,7 @@ fn stream(
                         limit: None,
                         feed: Some(&feed),
                         reads_only: true,
-                        held: None,
-                        let_go: None,
+                        ..Fetch::default()
                     },
                     read_only,
                 );
