@@ -6892,6 +6892,49 @@ fn the_result_map_shows_only_the_layer_of_the_column_wanted(cx: &mut TestAppCont
     });
 }
 
+/// A parse that lands after a switch to another connection still settles the
+/// map that asked for it, so coming back finds the map drawn, not loading.
+#[gpui::test]
+fn a_result_map_read_while_another_connection_is_in_front_draws_on_return(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = format!(
+            "{}{}",
+            sqlite_profile("a", "A", ""),
+            sqlite_profile("b", "B", "")
+        );
+        let (workspace, cx) = launch_connections(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+            "",
+            &profiles,
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        let activate = |id: &str, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.profiles.iter().position(|p| p.id == id);
+                workspace.activate(index.expect("the profile is listed"), cx);
+            });
+        };
+        activate("a", cx);
+        settle(cx);
+        run_in_front(&workspace, cx, "select * from places");
+        let map = cx.debug_bounds("map-results").unwrap().center();
+        click_and_draw_unsettled(cx, map);
+        assert!(cx.debug_bounds("map-loading").is_some());
+
+        activate("b", cx);
+        settle(cx);
+        activate("a", cx);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("map-pane").is_some(),
+            "the parse that landed under B drew A's map"
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A press begun on one layer and let go on another picks nothing: the row
 /// under it there is another row.
 #[gpui::test]

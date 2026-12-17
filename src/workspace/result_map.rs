@@ -122,7 +122,10 @@ impl Workspace {
     /// Give the Map view in front the layer of its result, before the frame
     /// so render only reads it, and keep its selection on the grid's row.
     pub(crate) fn sync_result_map(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.profile().map(|profile| &profile.session) else {
+        let Some((owner, session)) = self
+            .profile()
+            .map(|profile| (profile.id.clone(), &profile.session))
+        else {
             return;
         };
         if session.shown_view(cx) != ResultView::Map {
@@ -179,7 +182,7 @@ impl Workspace {
             let (layer, count) = parse.await;
             workspace
                 .update(cx, |workspace, cx| {
-                    workspace.land_result_map(tab, source, layer, count, cx)
+                    workspace.land_result_map(&owner, tab, source, layer, count, cx)
                 })
                 .ok();
         });
@@ -188,20 +191,26 @@ impl Workspace {
 
     fn land_result_map(
         &mut self,
+        owner: &str,
         tab: Tab,
         source: Drawn,
         layer: Layer,
         count: Count,
         cx: &mut Context<Self>,
     ) {
+        // The profile that asked, not the one in front: a parse that lands
+        // after a switch must still clear its request, or that map waits on
+        // it for good once the user comes back.
+        let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == owner) else {
+            return;
+        };
         // A choice made since the parse was asked for, before a sync could
         // replace it, wants another layer.
-        let still_wanted = self.profile().is_some_and(|profile| {
-            profile.session.active == tab && wanted(&profile.session, cx) == Some(source)
-        });
-        let Some(map) = self
-            .profile_mut()
-            .and_then(|profile| profile.session.result_views_mut(tab))
+        let still_wanted =
+            profile.session.active == tab && wanted(&profile.session, cx) == Some(source);
+        let Some(map) = profile
+            .session
+            .result_views_mut(tab)
             .and_then(|views| views.map.as_mut())
             .filter(|map| {
                 map.asked
