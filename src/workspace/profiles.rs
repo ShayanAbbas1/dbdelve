@@ -819,7 +819,6 @@ impl Workspace {
             // Only a URL that replaced the Options they belong to.
             if mongo.is_some() {
                 form.options_before_aws = None;
-                form.sslmode_before_aws = None;
             }
             // A URL for another kind of engine unmounts the field it was
             // pasted into, and `set_target` hands focus on.
@@ -830,8 +829,11 @@ impl Workspace {
             }
             if let Some(sslmode) = sslmode {
                 // The URL's own mode, so pasting one that demands verification
-                // cannot land in a form still set to `prefer`.
+                // cannot land in a form still set to `prefer`. Nor may the
+                // picker later put back the mode it moved off before this:
+                // whatever the engine, the URL's is the newer word.
                 form.sslmode = sslmode;
+                form.sslmode_before_aws = None;
             }
             form.error = None;
         }

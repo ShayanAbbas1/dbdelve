@@ -12246,6 +12246,7 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
         workspace.update_in(cx, |workspace, window, cx| {
             let form = workspace.form.as_mut().unwrap();
             form.options_before_aws = Some("authSource=admin".into());
+            form.sslmode_before_aws = Some(crate::db::SslMode::Prefer);
             let region = form.aws_region.clone();
             region.update(cx, |input, cx| input.set_value("eu-west-3", window, cx));
             workspace.fill_from_url(window, cx)
@@ -12254,6 +12255,8 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
         cx.update(|_, cx| {
             let form = workspace.read(cx).form.as_ref().unwrap();
             assert_eq!(form.options_before_aws, None);
+            // Or leaving AWS IAM would undo the mode the URL asked for.
+            assert_eq!(form.sslmode_before_aws, None);
             assert_eq!(form.aws_profile.read(cx).value(), "");
             assert_eq!(form.aws_region.read(cx).value(), "");
         });
