@@ -1062,8 +1062,10 @@ Decided, and not to be re-litigated:
     may still be temporary ones a file or a process hands out undated.
   - The login is made over TLS or not at all: it carries a session token and
     a signed request, so `disable` is refused and `prefer` loses its plaintext
-    retry. Stricter than asked, never weaker. The picker moves a form still on
-    the default mode to `verify-full` and puts it back when turned off, and a
+    retry. Stricter than asked, never weaker. The form moves a mode still on
+    the default to `verify-full` when the mechanism arrives, by the picker or
+    typed into Options (`ConnectionForm::follow_aws_iam`), and puts it back
+    when it leaves, and a
     URL that sets no TLS option reads as `verify-full` too; `prefer` and `require` picked by the
     user stay what they are everywhere, TLS that does not check the server.
   - No AWS secret is stored. A session token in Options

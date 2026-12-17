@@ -1264,16 +1264,7 @@ impl Workspace {
             true => form.aws_profile.clone(),
             false => form.user.clone(),
         });
-        // The login hands the server a session token and a signed
-        // request, so the default stops being one that does not check
-        // who the server is. A mode the user picked stays theirs, and the
-        // one moved off comes back with the login it suited.
-        if aws_iam && !form.sslmode_picked && form.sslmode == SslMode::default() {
-            form.sslmode_before_aws = Some(form.sslmode);
-            form.set_sslmode(SslMode::VerifyFull);
-        } else if !aws_iam && let Some(before) = form.sslmode_before_aws.take() {
-            form.set_sslmode(before);
-        }
+        form.follow_aws_iam(aws_iam);
         form.options
             .update(cx, |input, cx| input.set_value(rewritten, window, cx));
         form.error = None;

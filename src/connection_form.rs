@@ -296,6 +296,24 @@ impl ConnectionForm {
         self.test = None;
     }
 
+    /// Encryption follows the login: one signed with AWS credentials hands
+    /// the server a session token and a signed request, so the default stops
+    /// being a mode that does not check who the server is, and comes back
+    /// with the login it suited. A mode the user picked stays theirs. Called
+    /// however the mechanism came to change, the picker or the Options text.
+    pub(crate) fn follow_aws_iam(&mut self, aws_iam: bool) {
+        // `set_sslmode` moves the focus off a field it unmounts, which is
+        // not where the keyboard is here.
+        let focus = self.needs_focus.take();
+        if aws_iam && !self.sslmode_picked && self.sslmode == SslMode::default() {
+            self.sslmode_before_aws = Some(self.sslmode);
+            self.set_sslmode(SslMode::VerifyFull);
+        } else if !aws_iam && let Some(before) = self.sslmode_before_aws.take() {
+            self.set_sslmode(before);
+        }
+        self.needs_focus = focus;
+    }
+
     pub(crate) fn set_sslmode(&mut self, mode: SslMode) {
         if self.sslmode == mode {
             return;
@@ -652,6 +670,17 @@ impl ConnectionForm {
             }
         }
 
+        subscriptions.push(
+            cx.subscribe(&options, |workspace, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(form) = &mut workspace.form
+                {
+                    let aws_iam = form.uses_aws_iam(cx);
+                    form.follow_aws_iam(aws_iam);
+                    cx.notify();
+                }
+            }),
+        );
         for input in [&ssm_aws_cli, &ssm_plugin] {
             subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -717,7 +746,8 @@ impl ConnectionForm {
             aws_profiles_loading: false,
             options_before_aws: None,
             sslmode_before_aws: None,
-            sslmode_picked: false,
+            // A profile saved as an AWS IAM login was saved with its mode.
+            sslmode_picked: mongo.is_some_and(MongoConfig::signs_with_aws),
             time_zone,
             properties,
             statement_timeout,

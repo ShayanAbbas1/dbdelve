@@ -229,6 +229,7 @@ fn read_rows(
             }
         };
         let mut stored_url = None;
+        let mut login_unread = false;
         if let Some(server) = imported.config.server_mut()
             && !row.id.is_empty()
         {
@@ -255,6 +256,9 @@ fn read_rows(
                     Ok(Some(Err(_))) | Err(_) => keychain_refused = true,
                 }
             }
+            // Asked for and not had, or not asked because an earlier row was
+            // refused: either way what it held is unknown, AWS keys included.
+            login_unread = row.password_mode == 0 && keychain_refused;
             if let Some(tunnel) = server.ssh.as_mut()
                 && row.ssh_uses_key
                 && tunnel.identity_file.is_none()
@@ -302,6 +306,15 @@ fn read_rows(
                         .into(),
                 ),
             }
+        }
+        // An AWS IAM row whose login could not be read is not one that has
+        // none: imported, it would log in as whoever the default chain finds.
+        if login_unread && imported.config.signs_with_aws() {
+            report.skipped.push(Skipped {
+                name: imported.name,
+                reason: "its saved login couldn't be read".into(),
+            });
+            continue;
         }
         report.imported.push(imported);
     }
@@ -781,6 +794,22 @@ mod tests {
             imported.notes,
             ["the saved connection string couldn't be read, so its login was left off"]
         );
+    }
+
+    #[test]
+    fn an_aws_row_whose_login_the_keychain_refused_is_skipped() {
+        let row = || {
+            mongo_row(json!({
+                "DatabaseHost": "mongodb://cluster.example.net/?authMechanism=MONGODB-AWS",
+                "DatabasePasswordMode": 0,
+            }))
+        };
+        // Nothing saved is a login that has none, and comes in.
+        let report = read(vec![named("m", "m", row())], |_| Ok(None));
+        assert!(report.imported[0].config.signs_with_aws());
+        let report = read(vec![named("m", "m", row())], |_| Err("denied".into()));
+        assert!(report.imported.is_empty());
+        assert_eq!(report.skipped[0].reason, "its saved login couldn't be read");
     }
 
     #[test]

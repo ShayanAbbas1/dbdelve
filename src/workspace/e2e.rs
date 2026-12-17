@@ -12242,6 +12242,27 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
             form.set_sslmode(crate::db::SslMode::Require);
         });
 
+        // Typed into Options, the mechanism moves Encryption as the picker
+        // does, and typing it away puts the mode back.
+        set_form_value(&workspace, cx, |form| &form.options, "");
+        let options = workspace.update(cx, |workspace, _| {
+            let form = workspace.form.as_mut().unwrap();
+            form.sslmode_picked = false;
+            form.sslmode_before_aws = None;
+            form.set_sslmode(crate::db::SslMode::Prefer);
+            form.options.clone()
+        });
+        cx.update(|window, cx| options.focus_handle(cx).focus(window, cx));
+        cx.simulate_input("authMechanism=MONGODB-AWS");
+        settle(cx);
+        let sslmode = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.form.as_ref().unwrap().sslmode)
+        };
+        assert_eq!(sslmode(cx), crate::db::SslMode::VerifyFull);
+        cx.simulate_input("2");
+        settle(cx);
+        assert_eq!(sslmode(cx), crate::db::SslMode::Prefer);
+
         // Another cluster's URL brings none of this one's identity with it.
         workspace.update_in(cx, |workspace, window, cx| {
             let form = workspace.form.as_mut().unwrap();
