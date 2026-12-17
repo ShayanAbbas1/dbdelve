@@ -194,6 +194,15 @@ struct TabSummary {
     rows: Option<usize>,
 }
 
+/// Said for a tab an agent asked to open while the user had a row edited in
+/// Row mode, which leaving the tab would send.
+pub(crate) const ROW_EDITED: &str = "The user is editing a row in DBDelve that opening another \
+     tab would save, so nothing was opened. Ask the user to save or discard the edit first.";
+
+/// Said for a tab an agent asked to open while the connection form was open.
+pub(crate) const FORM_OPEN: &str = "The user has the connection form open in DBDelve, so \
+     nothing was opened. Ask the user to finish with it first.";
+
 impl Workspace {
     /// Execute a workspace-control tool call that has already passed policy
     /// (either `Auto` or approved by the human). Tools that do not need
@@ -408,7 +417,25 @@ impl Workspace {
                 );
                 continue;
             }
+            // Leaving the front tab sends a Row view's edited row, and moving
+            // to another connection closes the form: both are the user's to do.
+            let busy = if self.form.is_some() {
+                Some(FORM_OPEN)
+            } else {
+                self.profile()
+                    .map(|profile| profile.session.active)
+                    .filter(|front| {
+                        self.profile().is_some_and(|profile| {
+                            profile.session.edit_mode(*front) == EditMode::Row
+                        }) && self.has_unapplied_edits(*front, cx)
+                    })
+                    .map(|_| ROW_EDITED)
+            };
             let answer = match tool {
+                _ if let Some(busy) = busy => Reply {
+                    status: Status::Failed,
+                    text: busy.to_string(),
+                },
                 Tool::OpenQueryTab => self.agent_open_query_tab(&profile_id, &args, window, cx),
                 Tool::OpenTable if args.view == Some(TableView::Diagram) => {
                     self.agent_open_diagram(&profile_id, &args, window, cx)
