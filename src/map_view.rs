@@ -140,10 +140,6 @@ impl MapView {
         self.selected
     }
 
-    pub fn crs(&self) -> Crs {
-        self.layer.crs
-    }
-
     fn pane(&self) -> Vec2 {
         vec2(point(self.bounds.size.width, self.bounds.size.height))
     }
@@ -167,7 +163,8 @@ impl MapView {
 
     /// What the street map is, or `None` where it cannot be under the shapes.
     fn street_map(&self, cx: &App) -> Option<MapTiles> {
-        self.crs()
+        self.layer
+            .crs
             .has_tiles()
             .then(|| self.tiles.read(cx).consent())
     }
@@ -186,7 +183,7 @@ impl MapView {
         let view = *self
             .viewport
             .get_or_insert_with(|| Viewport::fit(&self.layer, pane, MARGIN));
-        if self.crs().has_tiles() {
+        if self.layer.crs.has_tiles() {
             if bounds.intersects(&clipped) {
                 self.placed = map::visible_tiles(view, pane);
             }
@@ -248,7 +245,7 @@ impl MapView {
     }
 
     fn zoom(&mut self, at: gpui::Point<Pixels>, factor: f64, cx: &mut Context<Self>) {
-        let (anchor, pane, crs, reach) = (self.local(at), self.pane(), self.crs(), self.reach);
+        let (anchor, pane, crs, reach) = (self.local(at), self.pane(), self.layer.crs, self.reach);
         if let Some(view) = self.viewport.as_mut() {
             view.zoom_at(crs, anchor, pane, factor, reach);
             cx.notify();
@@ -269,7 +266,7 @@ impl MapView {
         // A layer per stage: within one, gpui paints every quad before every
         // image, which would put the grid over the tiles and the veil under them.
         window.paint_layer(bounds, |window| {
-            paint_grid(self.crs(), view, bounds, t, window)
+            paint_grid(self.layer.crs, view, bounds, t, window)
         });
         let placed: Vec<_> = {
             let tiles = self.tiles.read(cx);
