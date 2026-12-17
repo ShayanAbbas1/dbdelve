@@ -1447,6 +1447,7 @@ impl Workspace {
         let in_rows = session
             .active_results()
             .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx))
+            || session.view_focus.contains_focused(window, cx)
             || session.active_object().is_some_and(|tab| match &tab.body {
                 ObjectBody::Relation {
                     key_tree,

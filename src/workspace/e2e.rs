@@ -6845,6 +6845,49 @@ fn a_click_across_a_new_layer_picks_no_row(cx: &mut TestAppContext) {
     });
 }
 
+/// The results-focus chord goes from the buffer to the Map and back.
+#[gpui::test]
+fn the_results_focus_chord_leaves_the_map_for_the_buffer(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        click_selector(cx, "map-results");
+        let map_has_keyboard = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .profile()
+                    .unwrap()
+                    .session
+                    .view_focus
+                    .contains_focused(window, cx)
+            })
+        };
+        query_tab(&workspace, cx, |tab, _, _| tab.editor.clone())
+            .update_in(cx, |editor, window, cx| {
+                editor.focus_handle(cx).focus(window, cx)
+            });
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx), "back to the buffer");
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        assert!(map_has_keyboard(cx));
+        quit(workspace, cx);
+    });
+}
+
 /// One row whose only column is a geometry holding `wkt`, selected, so the
 /// row panel draws its map.
 fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
