@@ -1794,10 +1794,23 @@ impl Workspace {
     /// another one. A profile hidden this way has its waiting calls rejected,
     /// as a hide here does.
     /// The save holds [`store::lock_profiles`] from this read to its write.
-    pub(crate) fn adopt_saved_visibility(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Returns whether access was found turned off in another window, which
+    /// stopped this one serving. Every read checks, the save's included: a
+    /// read records the file's stamp, and the next one skips a file it has seen.
+    pub(crate) fn adopt_saved_visibility(&mut self, cx: &mut Context<Self>) -> bool {
         for id in self.read_saved_visibility() {
             self.reject_calls_for(&id, cx);
         }
+        // Turned off in another window: this one stops serving as if its own
+        // switch were used, without writing what the file already says.
+        let turned_off = self.agent.bridge.is_some()
+            && self.agent.access_choice.is_none()
+            && (!self.settings.ai_features || self.saved_agent_access() == Some(false));
+        if turned_off {
+            self.stop_serving(cx);
+        }
+        turned_off
     }
 
     /// The flags half of [`Self::adopt_saved_visibility`]: takes on what the
@@ -1877,16 +1890,7 @@ impl Workspace {
         if stamp.is_some() && stamp == self.agent.visibility_stamp {
             return false;
         }
-        self.adopt_saved_visibility(cx);
-        // Turned off in another window: this one stops serving as if its own
-        // switch were used, without writing what the file already says.
-        let turned_off = self.agent.bridge.is_some()
-            && self.agent.access_choice.is_none()
-            && (!self.settings.ai_features || self.saved_agent_access() == Some(false));
-        if turned_off {
-            self.stop_serving(cx);
-        }
-        turned_off
+        self.adopt_saved_visibility(cx)
     }
 
     /// The mode an agent's call to `profile` is judged under: the lower of the

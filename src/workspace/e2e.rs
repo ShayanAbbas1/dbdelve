@@ -21904,6 +21904,35 @@ fn a_call_that_finds_access_turned_off_elsewhere_is_answered_so(cx: &mut TestApp
 
 #[cfg(unix)]
 #[gpui::test]
+fn a_save_that_finds_access_turned_off_elsewhere_stops_serving(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        let path = crate::agent::socket_path().expect("the test home gives a socket path");
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some()));
+
+        save_as_another_window(|saved| {
+            saved["settings"]
+                .as_table_mut()
+                .expect("settings are saved")
+                .remove("ai_features");
+        });
+        // Something unrelated is saved here first: its read of the file is
+        // the one that finds access turned off.
+        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        assert!(workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_none()));
+
+        let held = raw_call(&path, &update_orders());
+        drive_until(cx, |_| held.is_finished());
+        assert!(pending_calls(&workspace, cx).is_empty(), "nothing waits");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn a_queued_tab_open_is_refused_once_access_is_found_turned_off(cx: &mut TestAppContext) {
     use crate::agent::{
         CallArgs, Reply, Status,
