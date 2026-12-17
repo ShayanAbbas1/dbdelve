@@ -53,8 +53,8 @@ use crate::{
     icons::{icon, saved_query_icon},
     import::Source,
     session::{
-        CatalogState, ObjectBody, Profile, QueryState, RowCount, Session, StructureState, Tab,
-        routine_name,
+        CatalogState, ObjectBody, Profile, QueryState, ResultView, RowCount, Session,
+        StructureState, Tab, routine_name,
     },
     sidebar::{
         ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, connection_row,
@@ -509,9 +509,9 @@ pub enum Command {
     ToggleResults,
     ToggleRowPanel,
     ToggleRowEdit,
-    /// Show the result in front as JSON (`true`) or as a table: the view
-    /// the row names, even if a chord flipped it while the palette was up.
-    ShowResults(crate::session::ResultView),
+    /// Show the result in front as the view the row names, even if a chord
+    /// flipped it while the palette was up.
+    ShowResults(ResultView),
     ResetEditorZoom,
     OpenSettings,
     /// Pick data files to open in DuckDB.
@@ -5283,31 +5283,22 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         "toggle_row_edit",
     ));
     if session.offers_result_views(cx) {
-        use crate::session::ResultView;
         let shown = session.shown_view(cx);
-        for (view, label, icon, binding) in [
-            (
-                ResultView::Json,
-                "Show results as JSON",
-                icon::QUERIES_MONGO,
-                "toggle_json_results",
-            ),
-            (
-                ResultView::Map,
-                "Show results on a map",
-                icon::MAP,
-                "toggle_map_results",
-            ),
-        ] {
-            if !session.offers(view, cx) {
+        for view in ResultView::ALL {
+            let Some(binding) = view.binding().filter(|_| session.offers(view, cx)) else {
                 continue;
-            }
-            let (label, icon, to) = match shown == view {
-                true => ("Show results as table", icon::TABLE, ResultView::Table),
-                false => (label, icon, view),
+            };
+            let to = match shown == view {
+                true => ResultView::Table,
+                false => view,
             };
             items.push(bound(
-                command(label, icon, Command::ShowResults(to), WINDOW),
+                command(
+                    &format!("Show results {}", to.phrase()),
+                    to.icon(),
+                    Command::ShowResults(to),
+                    WINDOW,
+                ),
                 binding,
             ));
         }

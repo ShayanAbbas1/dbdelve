@@ -238,7 +238,6 @@ pub mod icon {
     pub const LEAVE_PROJECT: &str = "icons/folder-minus.svg";
     pub const ADD_TO_PROJECT: &str = "icons/folder-plus.svg";
     pub const TABLE: &str = "icons/table.svg";
-    /// A result's Map view.
     pub const MAP: &str = "icons/map.svg";
     pub const PARTITIONED_TABLE: &str = "icons/layers.svg";
     pub const VIEW: &str = "icons/eye.svg";

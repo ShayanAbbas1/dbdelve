@@ -6662,8 +6662,8 @@ fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext)
                 tab.result_views
                     .map
                     .as_ref()
-                    .and_then(|map| map.drawn)
-                    .map(|(_, count)| count.label())
+                    .and_then(|map| map.count())
+                    .map(|count| count.label())
             })
         };
         assert_eq!(count(cx).as_deref(), Some("2 of 4 rows"));
@@ -6674,7 +6674,13 @@ fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext)
 
         // A click on robin's point selects robin's row in the grid.
         let view = query_tab(&workspace, cx, |tab, _, _| {
-            tab.result_views.map.as_ref().unwrap().view.clone().unwrap()
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
         });
         let robin = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
         cx.simulate_click(robin, gpui::Modifiers::default());
@@ -8820,7 +8826,7 @@ fn json_and_an_open_row_editor_explain_how_to_switch(cx: &mut TestAppContext) {
                 .unwrap()
                 .session
                 .view_blocked(crate::session::ResultView::Json, cx)),
-            Some("Close the row panel before opening JSON")
+            Some("Leave the row panel's Edit to show the result as JSON".into())
         );
         click_selector(cx, "json-results");
         assert!(cx.debug_bounds("json-result-pane").is_none());
@@ -8868,7 +8874,7 @@ fn json_preview_keeps_edits_in_the_table(cx: &mut TestAppContext) {
                     .profile()
                     .unwrap()
                     .session
-                    .shown_json_results(cx)
+                    .json_results()
                     .unwrap()
                     .editor
                     .focus_handle(cx)

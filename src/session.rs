@@ -2361,7 +2361,7 @@ impl Session {
     }
 
     /// The result pane's views of the tab in front.
-    pub(crate) fn result_views(&self) -> Option<&crate::views::ResultViews> {
+    pub(crate) fn result_views(&self) -> Option<&ResultViews> {
         match self.active_object() {
             Some(tab) => match &tab.body {
                 ObjectBody::Relation { result_views, .. } => Some(result_views),
@@ -2371,7 +2371,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn result_views_mut(&mut self, tab: Tab) -> Option<&mut crate::views::ResultViews> {
+    pub(crate) fn result_views_mut(&mut self, tab: Tab) -> Option<&mut ResultViews> {
         match tab {
             Tab::Query(id) => Some(&mut self.query_tab_mut(id)?.result_views),
             Tab::Object(id) => match &mut self.objects.iter_mut().find(|tab| tab.id == id)?.body {
@@ -2425,7 +2425,10 @@ impl Session {
 
     /// Why `view` cannot be opened now, or `None` when it can. Both JSON and
     /// the map show the rows as fetched, so neither opens over an edit.
-    pub(crate) fn view_blocked(&self, view: ResultView, cx: &App) -> Option<&'static str> {
+    pub(crate) fn view_blocked(&self, view: ResultView, cx: &App) -> Option<String> {
+        if view == ResultView::Table {
+            return None;
+        }
         let grid = self.active_results()?.read(cx).delegate();
         if self
             .insert_form
@@ -2435,11 +2438,10 @@ impl Session {
             || grid.input_open()
             || grid.sending_row().is_some()
         {
-            return match view {
-                ResultView::Table => None,
-                ResultView::Json => Some("Finish editing before opening JSON"),
-                ResultView::Map => Some("Finish editing before opening the map"),
-            };
+            return Some(format!(
+                "Finish editing to show the result {}",
+                view.phrase()
+            ));
         }
         let editing = match self.active_object() {
             Some(tab) => match &tab.body {
@@ -2454,14 +2456,12 @@ impl Session {
                 .active_query_tab()
                 .is_some_and(|tab| tab.row_panel_editing && !tab.row_panel_folded),
         };
-        if !editing || grid.selected_row().is_none() {
-            return None;
-        }
-        match view {
-            ResultView::Table => None,
-            ResultView::Json => Some("Close the row panel before opening JSON"),
-            ResultView::Map => Some("Leave the row panel's Edit before opening the map"),
-        }
+        (editing && grid.selected_row().is_some()).then(|| {
+            format!(
+                "Leave the row panel's Edit to show the result {}",
+                view.phrase()
+            )
+        })
     }
 
     /// What the result pane shows: the tab's own choice while that view is
@@ -2480,9 +2480,15 @@ impl Session {
         self.shown_view(cx) == ResultView::Table
     }
 
-    pub(crate) fn shown_json_results(&self, cx: &App) -> Option<&crate::views::JsonResults> {
-        self.json_results()
-            .filter(|_| self.shown_view(cx) == ResultView::Json)
+    /// What holds the keyboard for the result in front while it is shown
+    /// other than as a table: the JSON editor, or for the map, which takes
+    /// no keys, the switch over it.
+    pub(crate) fn view_focus_target(&self, cx: &App) -> Option<Focus> {
+        match self.shown_view(cx) {
+            ResultView::Table => None,
+            ResultView::Json => Some(Focus::Json(self.json_results()?.editor.clone())),
+            ResultView::Map => Some(Focus::Map(self.view_focus.clone())),
+        }
     }
 
     /// What a new row of the rows in front of the active query tab is
@@ -2976,6 +2982,58 @@ pub(crate) enum ResultView {
     Json,
     /// Every row's value of one spatial column, on one map.
     Map,
+}
+
+impl ResultView {
+    /// In the switch's order.
+    pub(crate) const ALL: [Self; 3] = [Self::Table, Self::Json, Self::Map];
+
+    /// The switch's word for it, which also names its debug selector.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Table => "Table",
+            Self::Json => "JSON",
+            Self::Map => "Map",
+        }
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Table => crate::icons::icon::TABLE,
+            Self::Json => crate::icons::icon::QUERIES_MONGO,
+            Self::Map => crate::icons::icon::MAP,
+        }
+    }
+
+    /// The keymap's name for the chord that flips Table and this view; the
+    /// table, the view every chord flips back to, has none of its own.
+    pub(crate) fn binding(self) -> Option<&'static str> {
+        match self {
+            Self::Table => None,
+            Self::Json => Some("toggle_json_results"),
+            Self::Map => Some("toggle_map_results"),
+        }
+    }
+
+    /// How a sentence says a result is shown this way: "show the result
+    /// on a map".
+    pub(crate) fn phrase(self) -> &'static str {
+        match self {
+            Self::Table => "as a table",
+            Self::Json => "as JSON",
+            Self::Map => "on a map",
+        }
+    }
+}
+
+/// The result pane's views of one open tab: which one is shown, and what
+/// the JSON and Map views keep once opened. Not persisted, like the rest of
+/// an open tab's panes.
+#[derive(Default)]
+pub(crate) struct ResultViews {
+    pub(crate) shown: ResultView,
+    pub(crate) json: Option<crate::views::JsonResults>,
+    pub(crate) map: Option<crate::workspace::ResultMap>,
 }
 
 /// How much of a server's roles is known, read on a side connection.
@@ -3765,7 +3823,7 @@ pub(crate) struct QueryTab {
     pub(crate) results_hidden: bool,
     /// Which view the result pane shows, and what the JSON and Map views
     /// keep, for this open tab only.
-    pub(crate) result_views: crate::views::ResultViews,
+    pub(crate) result_views: ResultViews,
     /// Whether this tab's row-inspector panel is folded away. Per tab, like
     /// the panel itself (see `RowPanel`), and not persisted.
     pub(crate) row_panel_folded: bool,
@@ -4866,7 +4924,7 @@ pub(crate) enum ObjectBody {
         structure: StructureState,
         results: Entity<TableState<ResultGrid>>,
         query: QueryState,
-        result_views: crate::views::ResultViews,
+        result_views: ResultViews,
         /// The `ORDER BY` the header clicks have built up. dbdelve owns this
         /// statement, so sorting regenerates it rather than editing text.
         sort: Vec<SortKey>,

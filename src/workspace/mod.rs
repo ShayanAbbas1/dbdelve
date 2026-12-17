@@ -64,7 +64,7 @@ pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
 pub(crate) use projects::project_name_refusal;
 pub(crate) use queries::error_in_buffer;
-pub(crate) use result_map::{ResultMap, drawn_column};
+pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
@@ -2100,9 +2100,9 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            // A run can remove the switch from any view, and a new result
-            // hides the JSON editor even where it lands before a frame could
-            // see the switch go.
+            // A run can remove the switch, which holds the keyboard for the
+            // map, and a new result hides the JSON editor, even where it lands
+            // before a frame could see either go.
             let session = &profile.session;
             let view_unmounted = (session.view_focus.contains_focused(window, cx)
                 && !session.offers_result_views(cx))
@@ -2135,12 +2135,7 @@ impl Render for Workspace {
                     Some(tab) => Focus::Buffer(tab.editor.clone()),
                     None => Focus::Window,
                 },
-                Tab::Object(_) if let Some(json) = profile.session.shown_json_results(cx) => {
-                    Focus::Json(json.editor.clone())
-                }
-                Tab::Object(_) if profile.session.shown_view(cx) == ResultView::Map => {
-                    Focus::Map(profile.session.view_focus.clone())
-                }
+                Tab::Object(_) if let Some(focus) = profile.session.view_focus_target(cx) => focus,
                 Tab::Object(id) => match profile
                     .session
                     .objects

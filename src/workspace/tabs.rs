@@ -311,16 +311,13 @@ impl Workspace {
             return;
         };
         if !session.offers_result_views(cx) {
-            let name = match view {
-                ResultView::Map => "on a map",
-                _ => "as JSON",
-            };
+            let phrase = view.phrase();
             // Tree mode is a view of the same rows, not a result without
             // JSON: the switch is there the moment Flat shows again.
             self.note(
                 match session.shows_key_tree(session.active) {
-                    true => format!("Switch to Flat to show the result {name}."),
-                    false => format!("There is no result to show {name}."),
+                    true => format!("Switch to Flat to show the result {phrase}."),
+                    false => format!("There is no result to show {phrase}."),
                 },
                 cx,
             );
@@ -334,7 +331,7 @@ impl Workspace {
             return;
         }
         if let Some(why) = session.view_blocked(view, cx) {
-            self.note(why.into(), cx);
+            self.note(why, cx);
             return;
         }
         self.show_result_view(view, window, cx);
@@ -1501,11 +1498,8 @@ impl Workspace {
     pub(super) fn front_grid(&self, cx: &App) -> Option<Focus> {
         let groups_keys = self.engine().groups_keys_as_tree();
         let session = &self.profile()?.session;
-        if let Some(json) = session.shown_json_results(cx) {
-            return Some(Focus::Json(json.editor.clone()));
-        }
-        if session.shown_view(cx) == ResultView::Map {
-            return Some(Focus::Map(session.view_focus.clone()));
+        if let Some(focus) = session.view_focus_target(cx) {
+            return Some(focus);
         }
         let has_rows = |grid: &Entity<gpui_component::table::TableState<ResultGrid>>| {
             !grid.read(cx).delegate().result().rows.is_empty()

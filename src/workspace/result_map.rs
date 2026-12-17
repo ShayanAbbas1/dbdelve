@@ -5,32 +5,52 @@
 //! column and fetched revision; the map then repaints only when a gesture, a
 //! tile or the selection changes (`map_view`).
 
-use gpui::{EntityId, Subscription, Task};
+use gpui::{Div, EntityId, Subscription, Task};
+use gpui_component::table::TableState;
 
 use super::*;
 use crate::map::{self, Layer};
 use crate::map_view::{MapView, Mount, Picked};
 use crate::session::ResultView;
+use crate::theme::{Theme, layout};
+use crate::ui::choice_button;
 
 /// What the Map view keeps for one open tab.
+#[derive(Default)]
 pub(crate) struct ResultMap {
     /// The column the user picked, by name, so a run that moves it keeps it;
     /// `None`, or a name the result no longer has, draws the first.
-    pub(crate) chosen: Option<String>,
+    chosen: Option<String>,
     /// `None` until the first layer lands: an empty map would fit the whole
     /// world and ask for its tiles only to jump away a moment later.
-    pub(crate) view: Option<Entity<MapView>>,
+    view: Option<Entity<MapView>>,
     /// What `view` draws, and how many of the result's rows it drew.
-    pub(crate) drawn: Option<(Drawn, Count)>,
+    drawn: Option<(Drawn, Count)>,
     /// What is being parsed. Replacing the task drops the one a newer result
     /// has made stale.
     asked: Option<(Drawn, Task<()>)>,
     _picked: Option<Subscription>,
 }
 
-/// A layer's source: the grid, the column's index and the grid's fetched
-/// revision.
-pub(crate) type Drawn = (EntityId, usize, (u64, u64));
+#[cfg(test)]
+impl ResultMap {
+    pub(crate) fn view(&self) -> Option<&Entity<MapView>> {
+        self.view.as_ref()
+    }
+
+    pub(crate) fn count(&self) -> Option<Count> {
+        self.drawn.map(|(_, count)| count)
+    }
+}
+
+/// Where a layer comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Drawn {
+    grid: EntityId,
+    column: usize,
+    /// The grid's fetched revision.
+    revision: (u64, u64),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Count {
@@ -55,21 +75,9 @@ impl Count {
     }
 }
 
-impl ResultMap {
-    pub(crate) fn new(chosen: Option<String>) -> Self {
-        Self {
-            chosen,
-            view: None,
-            drawn: None,
-            asked: None,
-            _picked: None,
-        }
-    }
-}
-
 /// The column a map of `grid` draws: the one named `chosen` while it is
 /// spatial, else the first spatial column.
-pub(crate) fn drawn_column(grid: &ResultGrid, chosen: Option<&str>) -> Option<usize> {
+fn drawn_column(grid: &ResultGrid, chosen: Option<&str>) -> Option<usize> {
     let mut spatial = grid.spatial_columns();
     let first = spatial.next()?;
     let named = |col: &usize| Some(grid.columns()[*col].name.as_str()) == chosen;
@@ -103,7 +111,11 @@ impl Workspace {
         let Some(col) = drawn_column(grid, chosen.as_deref()) else {
             return;
         };
-        let source: Drawn = (results.entity_id(), col, grid.fetched_revision());
+        let source = Drawn {
+            grid: results.entity_id(),
+            column: col,
+            revision: grid.fetched_revision(),
+        };
         let selected = grid.selected_row();
         let data_type = grid.columns()[col].data_type.clone().unwrap_or_default();
         let result = grid.shared_result();
@@ -113,7 +125,7 @@ impl Workspace {
         else {
             return;
         };
-        let map = views.map.get_or_insert_with(|| ResultMap::new(None));
+        let map = views.map.get_or_insert_default();
         if let Some(view) = &map.view
             && map.drawn.is_some_and(|(drawn, _)| drawn == source)
         {
@@ -201,9 +213,9 @@ impl Workspace {
             .result_views()
             .and_then(|views| views.map.as_ref())
             .and_then(|map| map.drawn)
-            .is_some_and(|((grid, _, revision), _)| {
-                grid == results.entity_id()
-                    && revision == results.read(cx).delegate().fetched_revision()
+            .is_some_and(|(drawn, _)| {
+                drawn.grid == results.entity_id()
+                    && drawn.revision == results.read(cx).delegate().fetched_revision()
             });
         if current {
             results.update(cx, |table, cx| table.set_selected_row(row, cx));
@@ -218,11 +230,94 @@ impl Workspace {
         let Some(views) = session.result_views_mut(session.active) else {
             return;
         };
-        match &mut views.map {
-            Some(map) => map.chosen = Some(column),
-            None => views.map = Some(ResultMap::new(Some(column))),
-        }
+        views.map.get_or_insert_default().chosen = Some(column);
         cx.notify();
+    }
+}
+
+/// The Map view's end of the switch row, and the pane it draws in the
+/// grid's place.
+pub(crate) fn render_result_map(
+    session: &Session,
+    results: &Entity<TableState<ResultGrid>>,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> (Div, Div) {
+    let map = session.result_views().and_then(|views| views.map.as_ref());
+    let grid = results.read(cx).delegate();
+    let drawn = drawn_column(grid, map.and_then(|map| map.chosen.as_deref()));
+    let spatial: Vec<(usize, String)> = grid
+        .spatial_columns()
+        .map(|col| (col, grid.columns()[col].name.clone()))
+        .collect();
+    let pane = render_pane(grid, map, t);
+    (render_chrome(spatial, drawn, map, t, cx), pane)
+}
+
+/// Which spatial column the map draws, where there is more than one, and
+/// how many rows drew.
+fn render_chrome(
+    spatial: Vec<(usize, String)>,
+    drawn: Option<usize>,
+    map: Option<&ResultMap>,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> Div {
+    let picker = (spatial.len() > 1).then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_XS))
+            .children(spatial.into_iter().map(|(col, name)| {
+                let selector = format!("map-column-{name}");
+                choice_button(("map-column", col), name.clone(), drawn == Some(col), t, cx)
+                    .accessibility_label(format!("Draw {name} on the map"))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                        workspace.choose_map_column(name.clone(), cx);
+                    }))
+            }))
+    });
+    let count = map
+        .and_then(|map| map.drawn)
+        .filter(|(source, _)| Some(source.column) == drawn)
+        .map(|(_, count)| {
+            div()
+                .text_color(t.text_faint)
+                .debug_selector(|| "map-count".into())
+                .child(count.label())
+        });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_MD))
+        .children(picker)
+        .children(count)
+}
+
+/// The map itself, or why there is nothing on it. Blank while the first
+/// layer is read, which takes a moment only on a very large result.
+fn render_pane(grid: &ResultGrid, map: Option<&ResultMap>, t: Theme) -> Div {
+    let pane = div().size_full().min_h_0().min_w_0().flex().flex_col();
+    let Some(map) = map else {
+        return pane;
+    };
+    match (&map.view, map.drawn) {
+        (Some(_), Some((source, count))) if count.drawn == 0 => pane
+            .items_center()
+            .justify_center()
+            .text_size(px(layout::chrome(layout::TEXT_SM)))
+            .text_color(t.text_muted)
+            .child(format!(
+                "No value of {} has a shape to draw.",
+                grid.columns()
+                    .get(source.column)
+                    .map_or("", |column| column.name.as_str())
+            )),
+        (Some(view), _) => pane
+            .debug_selector(|| "map-pane".into())
+            .child(view.clone()),
+        (None, _) => pane,
     }
 }
 

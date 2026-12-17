@@ -1733,57 +1733,30 @@ fn render_results(
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
     let shown = session.shown_view(cx);
-    let json = session.shown_json_results(cx);
     let switch = session.offers_result_views(cx).then(|| {
         control_row().border_b_1().border_color(t.border).children(
-            [
-                ("table-results", "Table", ResultView::Table),
-                ("json-results", "JSON", ResultView::Json),
-                ("map-results", "Map", ResultView::Map),
-            ]
-            .into_iter()
-            .filter(|(_, _, view)| session.offers(*view, cx))
-            .map(|(id, label, view)| {
-                let blocked = session.view_blocked(view, cx);
-                choice_button(id, label, shown == view, t, cx)
-                    .accessibility_label(format!("Show results as {label}"))
-                    .debug_selector(move || id.into())
-                    .disabled(blocked.is_some())
-                    .when_some(blocked, |button, why| button.tooltip(why))
-                    .on_click(cx.listener(move |workspace, _, window, cx| {
-                        workspace.show_result_view(view, window, cx);
-                    }))
-            }),
+            ResultView::ALL
+                .into_iter()
+                .filter(|view| session.offers(*view, cx))
+                .map(|view| {
+                    let blocked = session.view_blocked(view, cx);
+                    let selector = format!("{}-results", view.label().to_lowercase());
+                    choice_button(selector.clone(), view.label(), shown == view, t, cx)
+                        .accessibility_label(format!("Show results {}", view.phrase()))
+                        .debug_selector(move || selector)
+                        .disabled(blocked.is_some())
+                        .when_some(blocked, |button, why| button.tooltip(why))
+                        .on_click(cx.listener(move |workspace, _, window, cx| {
+                            workspace.show_result_view(view, window, cx);
+                        }))
+                }),
         )
     });
-    let map = match shown {
-        ResultView::Map => session.result_views().and_then(|views| views.map.as_ref()),
-        _ => None,
-    };
-    let body = |switch: Option<Div>, map_pane: Option<AnyElement>, cx: &mut Context<Workspace>| {
-        (
-            switch,
-            render_result_body(
-                engine,
-                disconnected,
-                query,
-                results,
-                query_tab,
-                folded,
-                editing,
-                split,
-                row_panel,
-                form,
-                import_invite,
-                key_tree,
-                map_pane,
-                scope,
-                cx,
-            ),
-        )
-    };
-    let (switch, content) = match (json, switch) {
-        (Some(json), Some(switch)) => {
+    // The map takes no keys, so the switch over it holds the keyboard, as it
+    // does over the table; it stays mounted when a message takes the map's
+    // place. JSON has no switch of its own: its pane holds the keyboard.
+    let (switch, json, map) = match (shown, switch) {
+        (ResultView::Json, Some(switch)) if let Some(json) = session.json_results() => {
             // Explain leaves Data in the grid but takes over its status line.
             let result = grid.result();
             let capped =
@@ -1799,35 +1772,36 @@ fn render_results(
                     )
                 },
             );
-            (
-                None,
-                render_json_results(results, json, controls, window, cx),
-            )
+            let json = render_json_results(results, json, controls, window, cx);
+            (None, Some(json), None)
         }
-        (None, Some(switch)) if shown == ResultView::Map => {
-            let chosen = map.and_then(|map| map.chosen.as_deref());
-            let drawn = crate::workspace::drawn_column(grid, chosen);
-            let spatial: Vec<(usize, String)> = grid
-                .spatial_columns()
-                .map(|col| (col, grid.columns()[col].name.clone()))
-                .collect();
-            let pane = render_map_pane(grid, map, t).into_any_element();
-            let switch = switch
-                .child(div().flex_1())
-                .child(render_map_chrome(spatial, drawn, map, t, cx));
-            // The switch rather than the map holds the keyboard: it stays
-            // mounted when a message takes the map's place.
-            body(
-                Some(switch.track_focus(&session.view_focus)),
-                Some(pane),
-                cx,
-            )
+        (ResultView::Map, Some(switch)) => {
+            let (chrome, pane) = crate::workspace::render_result_map(session, results, t, cx);
+            let switch = switch.child(div().flex_1()).child(chrome);
+            (Some(switch), None, Some(pane.into_any_element()))
         }
-        (_, switch) => body(
-            switch.map(|switch| switch.track_focus(&session.view_focus)),
-            None,
+        (_, switch) => (switch, None, None),
+    };
+    let pane = div().flex_1().min_h_0();
+    let pane = match json {
+        Some(json) => pane.track_focus(&session.view_focus).child(json),
+        None => pane.child(render_result_body(
+            engine,
+            disconnected,
+            query,
+            results,
+            query_tab,
+            folded,
+            editing,
+            split,
+            row_panel,
+            form,
+            import_invite,
+            key_tree,
+            map,
+            scope,
             cx,
-        ),
+        )),
     };
     div()
         .size_full()
@@ -1838,93 +1812,9 @@ fn render_results(
         .flex()
         .flex_col()
         .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
-        .children(switch)
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .when(json.is_some(), |pane| pane.track_focus(&session.view_focus))
-                .child(content),
-        )
+        .children(switch.map(|switch| switch.track_focus(&session.view_focus)))
+        .child(pane)
         .into_any_element()
-}
-
-/// The Map view's end of the switch row: which spatial column it draws,
-/// where there is more than one, and how many rows drew.
-fn render_map_chrome(
-    // Every spatial column, by index and name.
-    spatial: Vec<(usize, String)>,
-    drawn: Option<usize>,
-    map: Option<&crate::workspace::ResultMap>,
-    t: Theme,
-    cx: &mut Context<Workspace>,
-) -> Div {
-    let picker = (spatial.len() > 1).then(|| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(layout::SPACE_XS))
-            .children(spatial.into_iter().map(|(col, name)| {
-                let selector = format!("map-column-{name}");
-                choice_button(("map-column", col), name.clone(), drawn == Some(col), t, cx)
-                    .accessibility_label(format!("Draw {name} on the map"))
-                    .debug_selector(move || selector.clone())
-                    .on_click(cx.listener(move |workspace, _, _, cx| {
-                        workspace.choose_map_column(name.clone(), cx);
-                    }))
-            }))
-    });
-    let count = map
-        .and_then(|map| map.drawn)
-        .filter(|((_, col, _), _)| Some(*col) == drawn)
-        .map(|(_, count)| {
-            div()
-                .text_color(t.text_faint)
-                .debug_selector(|| "map-count".into())
-                .child(count.label())
-        });
-    div()
-        .flex()
-        .items_center()
-        .gap(px(layout::SPACE_MD))
-        .children(picker)
-        .children(count)
-}
-
-/// The map itself, or why there is nothing on it. Blank while the first
-/// layer is read, which takes a moment only on a very large result.
-fn render_map_pane(grid: &ResultGrid, map: Option<&crate::workspace::ResultMap>, t: Theme) -> Div {
-    let pane = div().size_full().min_h_0().min_w_0().flex().flex_col();
-    let Some(map) = map else {
-        return pane;
-    };
-    match (&map.view, map.drawn) {
-        (Some(_), Some(((_, col, _), count))) if count.drawn == 0 => pane
-            .items_center()
-            .justify_center()
-            .text_size(px(layout::chrome(layout::TEXT_SM)))
-            .text_color(t.text_muted)
-            .child(format!(
-                "No value of {} has a shape to draw.",
-                grid.columns()
-                    .get(col)
-                    .map_or("", |column| column.name.as_str())
-            )),
-        (Some(view), _) => pane
-            .debug_selector(|| "map-pane".into())
-            .child(view.clone()),
-        (None, _) => pane,
-    }
-}
-
-/// The result pane's views of one open tab: which one is shown, and what
-/// the JSON and Map views keep once opened. Not persisted, like the rest of
-/// an open tab's panes.
-#[derive(Default)]
-pub(crate) struct ResultViews {
-    pub(crate) shown: ResultView,
-    pub(crate) json: Option<JsonResults>,
-    pub(crate) map: Option<crate::workspace::ResultMap>,
 }
 
 pub(crate) struct JsonResults {
@@ -2237,7 +2127,6 @@ fn render_result_body(
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
-    // The Map view, drawn in the grid's place.
     map: Option<AnyElement>,
     scope: &str,
     cx: &mut Context<Workspace>,
@@ -2773,7 +2662,7 @@ fn result_chip(
         .child(label.to_string())
         .children(readout.map(|readout| div().text_color(tint).child(readout)))
         .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
-            let focused_json = workspace.profile().is_some_and(|profile| {
+            let focused_view = workspace.profile().is_some_and(|profile| {
                 let session = &profile.session;
                 !session.shows_table(cx)
                     && session.active_results().is_some_and(|results| {
@@ -2781,7 +2670,7 @@ fn result_chip(
                     })
             });
             workspace.show_queued_result(Tab::Query(id), index, cx);
-            if focused_json {
+            if focused_view {
                 workspace.focus_shown_result(window, cx);
             }
         }))
