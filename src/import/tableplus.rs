@@ -230,7 +230,9 @@ fn read_rows(
             }
         };
         let mut stored_url = None;
-        let mut login_unread = false;
+        // Until the lookup below says otherwise: a row with no ID has nothing
+        // to look up, which is not the same as a login that is "none" (2).
+        let mut login_unread = row.password_mode != 2;
         if let Some(server) = imported.config.server_mut()
             && !row.id.is_empty()
         {
@@ -822,6 +824,14 @@ mod tests {
         asked["DatabasePasswordMode"] = json!(1);
         let report = read(vec![named("m", "m", asked)], |_| Ok(None));
         assert_eq!(report.skipped[0].reason, UNREAD_AWS_LOGIN);
+        // No ID to look a login up by: unknown, unless the row says "none".
+        for (mode, comes_in) in [(0, false), (1, false), (2, true)] {
+            let mut unnamed = row();
+            unnamed["ID"] = json!("");
+            unnamed["DatabasePasswordMode"] = json!(mode);
+            let report = read(vec![unnamed], |_| Ok(None));
+            assert_eq!(report.imported.len(), usize::from(comes_in), "{mode}");
+        }
     }
 
     #[test]
