@@ -35,11 +35,11 @@ use tracing::span;
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Cell, Column, DbError, EditTarget, Engine, ExportDdl, Fetch,
-    GraphCancel, Index, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
-    ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
-    assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
-    assemble_structure, create_table, plain_error, required_cell, schema_literals,
-    split_foreign_keys, terminated,
+    GraphCancel, IncomingKey, Index, QueryResult, RelationKind, Row, RowMatch, SchemaGraph,
+    Sending, ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog,
+    assemble_databases, assemble_foreign_keys, assemble_references, assemble_schema_graph,
+    assemble_sequences, assemble_structure, create_table, plain_error, required_cell,
+    schema_literals, split_foreign_keys, terminated,
 };
 
 const DATABASES_SQL: &str = "
@@ -1343,6 +1343,26 @@ impl Connection {
         self.run(sql, Origin::Internal, Fetch::default(), false)
     }
 
+    /// [`Self::internal_query`] that registers with Cancel and drops unsent if
+    /// `cancel` has already been asked, for agent metadata calls whose deadline
+    /// must stop the server statement.
+    fn internal_query_cancellable(
+        &self,
+        sql: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        let held = || !cancel.is_asked();
+        self.run(
+            sql,
+            Origin::Internal,
+            Fetch {
+                held: Some(&held),
+                ..Fetch::default()
+            },
+            true,
+        )
+    }
+
     /// `cancellable` is apart from `origin` because only the bookkeeping Cancel
     /// reads depends on it: what runs around the statement is the origin's.
     fn run(
@@ -1352,10 +1372,11 @@ impl Connection {
         fetch: Fetch,
         cancellable: bool,
     ) -> Result<QueryResult, DbError> {
+        let skip_edit = fetch.skip_edit_target;
         let mut guard = self.acquire(cancellable)?;
         let (mut result, probed) =
-            self.run_held(&mut guard, sql, origin, fetch, cancellable, true)?;
-        if !probed.is_empty() {
+            self.run_held(&mut guard, sql, origin, fetch, cancellable, !skip_edit)?;
+        if !skip_edit && !probed.is_empty() {
             drop(guard);
             (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
         }
@@ -1742,8 +1763,23 @@ impl Connection {
         assemble_databases(&listed)
     }
 
+    pub fn databases_cancellable(
+        &self,
+        cancel: &super::CancelToken,
+    ) -> Result<super::Databases, DbError> {
+        let listed = self.internal_query_cancellable(DATABASES_SQL, cancel)?;
+        assemble_databases(&listed)
+    }
+
     pub fn catalog(&self) -> Result<Catalog, DbError> {
         assemble_catalog(self.internal_query(RELATIONS_SQL)?, QueryResult::default())
+    }
+
+    pub fn catalog_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            self.internal_query_cancellable(RELATIONS_SQL, cancel)?,
+            QueryResult::default(),
+        )
     }
 
     pub fn routines(&self) -> Result<Catalog, DbError> {
@@ -1753,8 +1789,22 @@ impl Connection {
         )
     }
 
+    pub fn routines_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            QueryResult::default(),
+            self.internal_query_cancellable(
+                &ROUTINES_SQL.replace("{type}", &type_sql(false)),
+                cancel,
+            )?,
+        )
+    }
+
     pub fn sequences(&self) -> Result<Catalog, DbError> {
         assemble_sequences(self.internal_query(SEQUENCES_SQL)?)
+    }
+
+    pub fn sequences_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_sequences(self.internal_query_cancellable(SEQUENCES_SQL, cancel)?)
     }
 
     /// `CREATE SEQUENCE` for `schema.name`, composed from `sys.sequences`.
@@ -1780,7 +1830,7 @@ impl Connection {
         ))
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query(&structure_sql(
             REFERENCES_SQL,
             schema,
@@ -1788,8 +1838,31 @@ impl Connection {
         ))?)
     }
 
+    pub fn references_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Vec<IncomingKey>, DbError> {
+        assemble_references(
+            &self.internal_query_cancellable(
+                &structure_sql(REFERENCES_SQL, schema, relation),
+                cancel,
+            )?,
+        )
+    }
+
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        self.structure_for(schema, relation, false)
+        self.structure_for(schema, relation, false, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_for(schema, relation, false, Some(cancel))
     }
 
     /// Cancel stops it only on a connection of its own ([`Self::alongside`]):
@@ -1818,21 +1891,31 @@ impl Connection {
         })
     }
 
-    fn structure_for(&self, schema: &str, relation: &str, ddl: bool) -> Result<Structure, DbError> {
+    fn structure_for(
+        &self,
+        schema: &str,
+        relation: &str,
+        ddl: bool,
+        cancel: Option<&super::CancelToken>,
+    ) -> Result<Structure, DbError> {
         let types = type_sql(ddl);
         let (column, ddl) = match ddl {
             true => ("QUOTENAME(c.name, '\"')", "1"),
             false => ("c.name", "0"),
         };
         let query = |template: &str| {
-            self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 &template
                     .replace("{type}", &types)
                     .replace("{column}", column)
                     .replace("{ddl}", ddl),
                 schema,
                 relation,
-            ))
+            );
+            match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel),
+                None => self.internal_query(&sql),
+            }
         };
         let columns = query(STRUCTURE_COLUMNS_SQL)?;
         let indexes = query(STRUCTURE_INDEXES_SQL)?;
@@ -1856,13 +1939,25 @@ impl Connection {
     /// key and reading `sys.xml_indexes` / `sys.spatial_index_tessellations`
     /// are the upgrade paths.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
-        Ok(self.render_ddl(schema, relation, kind, false)?.create)
+        Ok(self.render_ddl(schema, relation, kind, false, None)?.create)
+    }
+
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: &super::CancelToken,
+    ) -> Result<String, DbError> {
+        Ok(self
+            .render_ddl(schema, relation, kind, false, Some(cancel))?
+            .create)
     }
 
     /// A table's DDL with its foreign keys left to statements of their own,
     /// each as enforced as it is.
     pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
-        self.render_ddl(schema, relation, RelationKind::Table, true)
+        self.render_ddl(schema, relation, RelationKind::Table, true, None)
     }
 
     /// `added`, the `ALTER TABLE … ADD CONSTRAINT` of each of the table's
@@ -1922,14 +2017,19 @@ impl Connection {
         relation: &str,
         kind: RelationKind,
         keys_apart: bool,
+        cancel: Option<&super::CancelToken>,
     ) -> Result<ExportDdl, DbError> {
         let name = Engine::SqlServer.qualified(schema, relation);
         if let RelationKind::View | RelationKind::MaterializedView = kind {
-            let result = self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 "SELECT OBJECT_DEFINITION({object}) AS definition",
                 schema,
                 relation,
-            ))?;
+            );
+            let result = match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel)?,
+                None => self.internal_query(&sql)?,
+            };
             return result
                 .rows
                 .first()
@@ -1941,7 +2041,7 @@ impl Connection {
                 .ok_or_else(|| plain_error(format!("{name} has no definition to show.")));
         }
 
-        let structure = self.structure_for(schema, relation, true)?;
+        let structure = self.structure_for(schema, relation, true, cancel)?;
         // Every SQL Server table has a column, so none means no such table.
         if structure.columns.is_empty() {
             return Err(plain_error(format!("{schema} has no relation {relation}.")));
@@ -2988,6 +3088,10 @@ fn connect_error(error: &tiberius::error::Error, server: &ServerConfig) -> DbErr
 }
 
 fn query_error(error: &tiberius::error::Error, sql: &str) -> DbError {
+    // The socket broke before the server answered: the batch may have run.
+    if matches!(error, tiberius::error::Error::Io { .. }) {
+        return super::lost_reply(&describe(error));
+    }
     DbError {
         message: describe(error),
         // SQL Server names a line rather than a character, so the offset is
@@ -3675,6 +3779,17 @@ mod tests {
     /// A default-schema lookup that loses its session, as one that times out
     /// does, hands back a new login rather than the lost session, which
     /// would fail its first statement without sending it.
+    #[test]
+    fn a_broken_socket_is_a_lost_reply_and_a_server_error_is_not() {
+        let reset = tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::ConnectionReset,
+            message: "connection reset by peer".into(),
+        };
+        assert!(query_error(&reset, "UPDATE t SET a = 1").lost_reply());
+        let conversion = tiberius::error::Error::Conversion("bad value".into());
+        assert!(!query_error(&conversion, "UPDATE t SET a = 1").lost_reply());
+    }
+
     #[test]
     #[ignore = "needs a live SQL Server: set dbdelve_MSSQL_URL"]
     fn live_a_session_the_schema_lookup_lost_is_replaced() {
@@ -7287,6 +7402,7 @@ mod tests {
         row_limit_drains_an_ineligible_read,
         capped_read_keeps_the_users_transaction,
         read_only_session_refuses_a_write,
+        comment_forms_agree_with_the_server,
         generated_writes_round_trip,
         generated_draft_round_trip,
         verified_draft_round_trip,
