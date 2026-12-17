@@ -742,7 +742,7 @@ fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
 }
 
 /// What a pending call is told when the kill switch ends it.
-const TURNED_OFF: &str = "Agent access was turned off in DBDelve.";
+pub(super) const TURNED_OFF: &str = "Agent access was turned off in DBDelve.";
 
 /// Said when the kill switch could not save `agent_access = false`: calls are
 /// refused, but the socket stays bound, and so does the lock, until it can.

@@ -21902,6 +21902,74 @@ fn a_call_that_finds_access_turned_off_elsewhere_is_answered_so(cx: &mut TestApp
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_queued_tab_open_is_refused_once_access_is_found_turned_off(cx: &mut TestAppContext) {
+    use crate::agent::{
+        CallArgs, Reply, Status,
+        policy::{PolicyLevel, PolicyRow},
+        tools::Tool,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_with_profiles(cx, &sqlite_profile("orders", "Orders", VISIBLE_RW));
+        cx.executor().allow_parking();
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .map_or(0, |profile| profile.session.queries.len())
+            })
+        };
+        let before = tabs(cx);
+
+        // Queued for the window, and drained when the update ends; another
+        // window turns access off in between.
+        let (reply, answers) = std::sync::mpsc::sync_channel(1);
+        let call = crate::agent::Inbound::Call {
+            id: crate::agent::CallId(u64::MAX),
+            tool: Tool::OpenQueryTab,
+            connection: Some("Orders".to_string()),
+            args: CallArgs {
+                sql: Some("SELECT 1;".to_string()),
+                ..Default::default()
+            },
+            reply,
+            gone: Default::default(),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.on_agent_message(call, cx);
+            assert_eq!(
+                workspace.agent.pending_ui_actions.len(),
+                1,
+                "the open is queued"
+            );
+            save_as_another_window(|saved| {
+                saved["settings"]
+                    .as_table_mut()
+                    .expect("settings are saved")
+                    .remove("ai_features");
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            answer_of(cx, &answers),
+            Reply {
+                status: Status::Rejected,
+                text: "Agent access was turned off in DBDelve.".to_string(),
+            }
+        );
+        assert_eq!(tabs(cx), before, "no tab was opened");
+        quit(workspace, cx);
+    });
+}
+
 /// `profiles.toml` as another window would leave it with profile `id` saved
 /// as agent-visible or not.
 fn save_visibility_as_another_window(id: &str, visible: bool) {

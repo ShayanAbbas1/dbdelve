@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    agent::{CallFacts, Decision, NO_LONGER_AVAILABLE, elapsed_ms},
+    agent::{CallFacts, Decision, NO_LONGER_AVAILABLE, TURNED_OFF, elapsed_ms},
     *,
 };
 use crate::{
@@ -375,11 +375,14 @@ impl Workspace {
                 drop(reply);
                 continue;
             }
-            self.adopt_saved_visibility_for_read(cx);
+            // Popped before the read that may find access turned off in
+            // another window, so the shutdown's sweep cannot answer it.
+            let turned_off =
+                self.adopt_saved_visibility_for_read(cx) || self.agent.access_choice == Some(false);
             let still_ok = self
                 .sole_profile(&profile_id)
                 .is_some_and(|p| p.agent_visible && p.config == expected_config);
-            if !still_ok {
+            if turned_off || !still_ok {
                 self.agent_answered(
                     id,
                     tool,
@@ -388,7 +391,12 @@ impl Workspace {
                     &reply,
                     Reply {
                         status: Status::Rejected,
-                        text: NO_LONGER_AVAILABLE.to_string(),
+                        text: if turned_off {
+                            TURNED_OFF
+                        } else {
+                            NO_LONGER_AVAILABLE
+                        }
+                        .to_string(),
                     },
                     CallFacts {
                         sql: args.sql,
