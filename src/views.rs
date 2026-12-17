@@ -20,7 +20,7 @@ use std::{
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
     Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, RenderOnce, SharedString, Stateful,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
@@ -39,6 +39,7 @@ use gpui_component::{
     },
     menu::DropdownMenu,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    scroll::Scrollbar,
     spinner::Spinner,
     table::{DataTable, TableDelegate, TableState},
     tooltip::Tooltip,
@@ -56,10 +57,14 @@ use crate::{
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
-    explain::{self, LabelPart},
+    explain::{
+        self, LabelPart,
+        analysis::{Basis, Direction, Misestimate, Tier, percent_text},
+    },
     explorer::ROW_LIMITS,
     filter::{Conjunction, FilterRow, Operator},
     icons::{icon, saved_query_icon},
+    map_view::MapView,
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
@@ -122,6 +127,32 @@ pub struct RowPanel {
     /// whenever the panel is folded or off screen, so reopening it scrolls
     /// again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// The maps of the selected row's spatial fields, built before the frame
+    /// by `sync_row_panel_maps`.
+    pub maps: Option<RowMaps>,
+}
+
+/// One map per spatial field of the selected row, drawn from the grid's whole
+/// cell rather than the inspector's clipped copy of it.
+pub struct RowMaps {
+    pub grid: Entity<TableState<ResultGrid>>,
+    pub row: usize,
+    /// The grid's `fetched_revision` when these were drawn: an applied edit,
+    /// or a value rendered after it arrived, changes a cell in place.
+    pub revision: (u64, u64),
+    /// One slot per column, empty where the field is not spatial or its text
+    /// does not draw.
+    pub views: Vec<Option<Entity<MapView>>>,
+}
+
+impl RowMaps {
+    /// Whether these are still the maps of `row` of `results` as it holds its
+    /// cells now.
+    pub fn of(&self, results: &Entity<TableState<ResultGrid>>, row: usize, cx: &gpui::App) -> bool {
+        self.grid == *results
+            && self.row == row
+            && self.revision == results.read(cx).delegate().fetched_revision()
+    }
 }
 
 /// One row's inputs, rebuilt whenever the grid or the row they were made for
@@ -426,6 +457,7 @@ fn render_query_surface(
                 .as_ref()
                 .filter(|form| form.tab == Tab::Query(tab.id)),
             None,
+            None,
             &scope,
             bottom_corners,
             window,
@@ -531,23 +563,15 @@ fn render_plan(
     let code = fonts(cx).editor.clone();
     let syntax = cx.theme().highlight_theme.clone();
     let Explained {
-        plan, mode, sql, ..
+        plan,
+        analysis,
+        mode,
+        sql,
+        ..
     } = explained;
-    // What every bar is a share of. A plan with no timings draws none, and the
-    // guard against zero is what keeps a 0ms plan from dividing by it.
-    let total = plan.total_ms.filter(|total| *total > 0.0);
-    // The slowest node earns the one warm colour in the pane. Scanning for it
-    // is the reason most people open a plan at all.
-    let slowest = total.and_then(|_| {
-        plan.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| node.self_ms.map(|ms| (index, ms)))
-            .filter(|(_, ms)| *ms > 0.0)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(index, _)| index)
-    });
-
+    // What every bar is a share of. A plan with nothing to weigh its nodes by
+    // has no total, so it draws none.
+    let total = analysis.total;
     let metric = |label: &'static str, value: String, tone: gpui::Hsla| {
         div()
             .flex()
@@ -557,11 +581,7 @@ fn render_plan(
     };
 
     let rows = plan.nodes.iter().enumerate().map(|(index, node)| {
-        let hottest = slowest == Some(index);
-        let share = match (node.self_ms, total) {
-            (Some(ms), Some(total)) => (ms / total).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
+        let drawn = &analysis.nodes[index];
 
         div()
             .flex()
@@ -570,34 +590,45 @@ fn render_plan(
             .px(px(layout::SPACE_SM))
             .py(px(layout::SPACE_XS))
             .rounded(px(layout::RADIUS_CONTROL))
-            .when(hottest, |row| row.bg(t.element_hover))
             // The bar column is fixed and leads the row, so every bar starts at
-            // the same x and the longest one is found by looking down an edge
-            // rather than by reading. It is drawn only where the plan carried
-            // timings at all -- SQLite reports none, and an empty track on every
-            // row of its plans is a column of nothing to read past.
+            // the same x and the heaviest one is found by looking down an edge
+            // rather than by reading. It is drawn only where the plan has
+            // something to weigh its nodes by -- SQLite reports nothing, and an
+            // empty track on every row of its plans is a column of nothing to
+            // read past. The percentage is printed beside the bar because a
+            // colour alone is not something every reader can tell apart.
             .children(total.map(|_| {
+                let tone = drawn.tier.map(|tier| tier_colour(tier, &t));
                 div()
-                    .w(px(72.))
-                    .min_w(px(72.))
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
                     .flex_shrink_0()
-                    .pt(px(4.))
+                    .pt(px(1.))
                     .child(
                         div()
-                            .w_full()
+                            .w(px(64.))
+                            .min_w(px(64.))
                             .h(px(6.))
                             .rounded(px(3.))
                             .bg(t.element_active)
-                            .child(
+                            .children(drawn.share.zip(tone).map(|(share, tone)| {
                                 div()
                                     .h_full()
                                     .rounded(px(3.))
                                     .w(gpui::relative(share as f32))
-                                    .bg(match hottest {
-                                        true => t.danger,
-                                        false => t.accent,
-                                    }),
-                            ),
+                                    .bg(tone)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .min_w(px(46.))
+                            .flex()
+                            .justify_end()
+                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                            .text_color(t.text_muted)
+                            .children(drawn.share.map(|share| div().child(percent_text(share)))),
                     )
             }))
             .child(
@@ -611,13 +642,18 @@ fn render_plan(
                     // drawn rules: a rule per level is a lot of ink for a depth
                     // that is usually three.
                     .pl(px(node.depth as f32 * 14.))
+                    // The `CTE big` / `SubPlan 2` line that opens this subtree,
+                    // kept above the node it introduced.
+                    .children(node.heading.as_ref().map(|heading| {
+                        div()
+                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                            .text_color(t.text_faint)
+                            .child(heading.clone())
+                    }))
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(match hottest {
-                                true => t.danger,
-                                false => t.text,
-                            })
+                            .text_color(t.text)
                             .child(plan_label(&node.label, &t)),
                     )
                     .children(node.detail.iter().map(|line| {
@@ -648,11 +684,27 @@ fn render_plan(
                                     t.success.into(),
                                 )
                             }))
-                            .children(plan.misestimate(index).map(|factor| {
-                                div().text_color(t.danger).child(format!(
-                                    "×{} misestimate",
-                                    group_thousands(factor.round() as u64)
-                                ))
+                            .children(drawn.parallel.filter(|parallel| parallel.gathers).map(
+                                |parallel| {
+                                    plan_chip(
+                                        plan_id("plan-parallel", scope, index),
+                                        format!("parallel ×{} workers", parallel.workers),
+                                        t.text_muted.into(),
+                                        parallel_tooltip(parallel.workers),
+                                    )
+                                },
+                            ))
+                            .children(drawn.misestimate.map(|miss| {
+                                plan_chip(
+                                    plan_id("plan-miss", scope, index),
+                                    misestimate_text(&miss),
+                                    tier_colour(miss.tier, &t),
+                                    misestimate_tooltip(
+                                        &miss,
+                                        node.estimated.map(|estimated| estimated.rows),
+                                        node.actual.map(|actual| actual.rows),
+                                    ),
+                                )
                             }))
                             .children(node.estimated.map(|estimated| {
                                 metric(
@@ -660,13 +712,18 @@ fn render_plan(
                                     format!(
                                         "cost {:.2} · {} rows",
                                         estimated.total_cost,
-                                        group_thousands(estimated.rows)
+                                        round_count(estimated.rows)
                                     ),
                                     t.syntax_number.into(),
                                 )
                             }))
-                            .children(node.self_ms.filter(|_| total.is_some()).map(|ms| {
-                                metric("self", format!("{ms:.3} ms"), t.text_muted.into())
+                            .children(drawn.value.map(|value| match analysis.basis {
+                                Basis::Measured => {
+                                    metric("self", format!("{value:.3} ms"), t.text_muted.into())
+                                }
+                                _ => {
+                                    metric("self", format!("cost {value:.2}"), t.text_muted.into())
+                                }
                             })),
                     ),
             )
@@ -704,6 +761,14 @@ fn render_plan(
                         .font_weight(FontWeight::MEDIUM)
                         .child(mode.label()),
                 )
+                // What the figures below are: which engine printed them, and
+                // whether they are measurements, the planner's cost or neither.
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(t.text_muted)
+                        .child(analysis.label.clone()),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -712,14 +777,46 @@ fn render_plan(
                         .text_color(t.text_muted)
                         .child(one_line(sql)),
                 )
-                .children(plan.summary.iter().map(|(label, value)| {
+                // Time the server measured that no node carries, so that bars
+                // summing to less than the statement's own time are explained
+                // rather than looking like a mistake. Both figures are set
+                // together, and zipping them needs no unwrap.
+                .children(
+                    analysis
+                        .outside_nodes_ms
+                        .zip(analysis.execution_ms)
+                        .map(|(outside, execution)| {
+                            plan_chip(
+                                plan_id("plan-outside", scope, 0),
+                                format!("not in any node {outside:.1} ms"),
+                                t.text_muted.into(),
+                                format!(
+                                    "Execution Time was {execution:.3} ms; the nodes' times add up to {:.3} ms",
+                                    execution - outside
+                                ),
+                            )
+                            .flex_shrink_0()
+                        }),
+                )
+                .children(plan.summary.iter().enumerate().map(|(index, (label, value))| {
+                    // A `JIT` or `Planning` line can run to a paragraph, and the
+                    // header is one line. The whole value is a hover away.
+                    let clipped = clip_summary(value);
+                    let shown = clipped.clone().unwrap_or_else(|| value.clone());
                     div()
+                        .id(plan_id("plan-summary", scope, index))
                         .flex_shrink_0()
                         .flex()
                         .gap(px(layout::SPACE_XS))
                         .text_size(px(layout::chrome(layout::TEXT_XS)))
                         .child(div().text_color(t.text_faint).child(label.clone()))
-                        .child(div().text_color(t.text).child(value.clone()))
+                        .child(div().text_color(t.text).child(shown))
+                        .when(clipped.is_some(), |entry| {
+                            let whole = format!("{label} {value}");
+                            entry.tooltip(move |window, cx| {
+                                Tooltip::new(whole.clone()).build(window, cx)
+                            })
+                        })
                 }))
                 .child(match plan_copied {
                     true => div()
@@ -770,6 +867,97 @@ fn render_plan(
                 .children(rows),
         )
         .into_any_element()
+}
+
+/// The colour a tier is drawn in: one hue ramp from the quiet text colour up to
+/// the danger colour, so that the order reads in every theme. The two middle
+/// steps are the danger colour thinned over the plane the pane sits on.
+fn tier_colour(tier: Tier, t: &Theme) -> Hsla {
+    match tier {
+        Tier::Quiet => t.text_faint.into(),
+        Tier::Warm => t.danger.over(t.bg, 0.40).into(),
+        Tier::Hot => t.danger.over(t.bg, 0.70).into(),
+        Tier::Danger => t.danger.into(),
+    }
+}
+
+/// What the parallel chip says about its workers. The count is read from the
+/// server's plan text, so it can be as large as a `u32`, and the leader is
+/// added without overflowing it.
+fn parallel_tooltip(workers: u32) -> String {
+    format!(
+        "Times below are per-worker averages over {} participants: {workers} workers and the leader",
+        u64::from(workers) + 1,
+    )
+}
+
+/// An id for an element of the plan pane that carries a tooltip, from the tab
+/// it is in and the node or entry it belongs to.
+fn plan_id(kind: &'static str, scope: &str, index: usize) -> gpui::ElementId {
+    gpui::ElementId::from((
+        gpui::ElementId::from(kind),
+        SharedString::from(format!("{scope}-{index}")),
+    ))
+}
+
+/// A short tinted label with a sentence behind it. The sentence is a tooltip
+/// because the label is the thing read at a glance and the explanation is what
+/// is wanted once, the first time.
+fn plan_chip(id: gpui::ElementId, text: String, tone: Hsla, tooltip: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(layout::SPACE_XS))
+        .rounded(px(layout::RADIUS_CONTROL))
+        .text_color(tone)
+        .bg(tone.opacity(0.12))
+        .child(text)
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+}
+
+/// How much of a summary value the header draws before it clips.
+const SUMMARY_LIMIT: usize = 40;
+
+/// A summary value cut to [`SUMMARY_LIMIT`] characters and an ellipsis, or
+/// `None` when it already fits and nothing is dropped.
+fn clip_summary(value: &str) -> Option<String> {
+    let (at, _) = value.char_indices().nth(SUMMARY_LIMIT)?;
+    Some(format!("{}…", &value[..at]))
+}
+
+/// `↓ ×340` when the planner expected fewer rows than it got, `↑ ×12` when it
+/// expected more. The factor is floored, because rounding would print a figure
+/// the chip's colour disagrees with: 99.6 would read `×100`, which is Hot, on a
+/// Warm chip. The one band flooring cannot fix is just above 1000, which is
+/// Danger and would print `×1,000`, a Hot figure, so there the next whole
+/// number is printed. The tier is read from the misestimate rather than derived
+/// from the factor, so the text and the colour come from one field.
+fn misestimate_text(miss: &Misestimate) -> String {
+    let arrow = match miss.direction {
+        Direction::Under => "↓",
+        Direction::Over => "↑",
+    };
+    let mut whole = miss.factor.floor() as u64;
+    if whole == 1000 && miss.tier == Tier::Danger {
+        whole = 1001;
+    }
+    format!("{arrow} ×{}", group_thousands(whole))
+}
+
+/// What a misestimate chip says in words, since an arrow is a direction and not
+/// a sentence.
+fn misestimate_tooltip(miss: &Misestimate, estimated: Option<f64>, actual: Option<f64>) -> String {
+    let which = match miss.direction {
+        Direction::Under => "fewer",
+        Direction::Over => "more",
+    };
+    match estimated.zip(actual) {
+        Some((estimated, actual)) => format!(
+            "planner expected {which} rows: estimated {}, got {} per loop",
+            round_count(estimated),
+            round_count(actual)
+        ),
+        None => format!("planner expected {which} rows"),
+    }
 }
 
 /// A plan line, bounded. The server will happily print every output column of a
@@ -924,7 +1112,7 @@ fn render_object(
                     .border_color(t.border)
                     .child(div().flex_1())
                     .children(diagram_button(tab, draws_diagrams, cx))
-                    .child(relation_controls(true, false, cx)),
+                    .child(relation_controls(true, false, None, cx)),
             )
             .child(
                 div()
@@ -947,14 +1135,26 @@ fn render_object(
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
+        key_tree,
+        key_tree_focus,
+        key_delimiter_input,
         ..
     } = &tab.body
     else {
         return render_routine(tab, &scope, bottom_corners, cx);
     };
 
-    let takes_inserts = tab.takes_inserts(target) && !profile.session.shows_json_results(cx);
-    let controls = relation_controls(false, takes_inserts, cx).into_any_element();
+    let tab_id = tab.id;
+    let key_tree_enabled = engine.groups_keys_as_tree() && key_tree.enabled;
+    // The tree draws only fetched keys, so a row added under it would be one
+    // nobody can see.
+    let takes_inserts =
+        tab.takes_inserts(target) && !key_tree_enabled && !profile.session.shows_json_results(cx);
+    let key_tree_controls = engine
+        .groups_keys_as_tree()
+        .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
+    let controls =
+        relation_controls(false, takes_inserts, key_tree_controls, cx).into_any_element();
     div()
         .size_full()
         .flex()
@@ -980,6 +1180,7 @@ fn render_object(
             row_panel,
             form,
             import_invite,
+            key_tree_enabled.then_some((tab_id, key_tree, key_tree_focus)),
             &scope,
             bottom_corners,
             window,
@@ -1523,6 +1724,7 @@ fn render_results(
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
     import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
@@ -1586,6 +1788,7 @@ fn render_results(
                 row_panel,
                 form,
                 import_invite,
+                key_tree,
                 scope,
                 cx,
             ),
@@ -1922,11 +2125,11 @@ fn render_result_body(
     row_panel: &RowPanel,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
+    key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
-    let code = fonts(cx).editor.clone();
     let grid = fonts(cx).grid.clone();
     let centered = |child: AnyElement| {
         div()
@@ -2044,50 +2247,15 @@ fn render_result_body(
                 (None, Some(position)) => format!(" (at byte {position})"),
                 _ => String::new(),
             };
-            Some(
-                div()
-                    .size_full()
-                    .p(px(layout::SPACE_LG))
-                    .flex()
-                    .flex_col()
-                    .gap(px(layout::SPACE_MD))
-                    .child(
-                        div()
-                            .font_family(code)
-                            .text_color(t.danger)
-                            .child(format!("{}{position}", error.message)),
-                    )
-                    .when_some(at, |pane, at| {
-                        pane.child(
-                            div().flex().child(
-                                button(
-                                    "jump-to-error",
-                                    format!(
-                                        "Go to line {}, column {}",
-                                        at.line + 1,
-                                        at.character + 1
-                                    ),
-                                    Tone::Quiet,
-                                    Control::Compact,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    |workspace, _, window, cx| {
-                                        workspace.jump_to_error(window, cx);
-                                    },
-                                )),
-                            ),
-                        )
-                    })
-                    .when(disconnected, |pane| {
-                        pane.child(
-                            div()
-                                .flex()
-                                .child(reconnect_button("reconnect-from-error", t)),
-                        )
-                    })
-                    .into_any_element(),
-            )
+            let jump =
+                at.map(|at| format!("Go to line {}, column {}", at.line + 1, at.character + 1));
+            Some(render_query_error(
+                &error.message,
+                &position,
+                jump,
+                disconnected,
+                cx,
+            ))
         }
         // A restored snapshot written before it kept a row count is `Complete`
         // over zero rows it can nonetheless show, so the count alone cannot
@@ -2270,7 +2438,12 @@ fn render_result_body(
                         .child(overlay),
                 )
                 .into_any_element(),
-            None => grid,
+            None => match key_tree {
+                Some((tab_id, kt, focus)) => {
+                    render_key_tree(tab_id, results, query, kt, focus, scope, cx)
+                }
+                None => grid,
+            },
         },
     };
 
@@ -2501,6 +2674,85 @@ fn result_chip(
         .into_any_element()
 }
 
+/// The pane under a run's selectable text: its messages or its error.
+///
+/// Copy is `Root`'s, which reads the window's selection, and a focused buffer
+/// or grid would take the keystroke for a copy of its own first, so a press
+/// hands focus to the window's floor, which has no copy of its own.
+///
+/// `SelectableText` emits its selection's change without asking for a frame,
+/// so the highlight would lag the pointer until something else repainted.
+/// Hence a frame on every press (a double click's word) and on every move
+/// with the button held (a drag).
+fn selectable_text_floor<E: InteractiveElement>(pane: E, cx: &mut Context<Workspace>) -> E {
+    pane.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
+            workspace.focus.focus(window, cx);
+            cx.notify();
+        }),
+    )
+    .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+        if event.pressed_button == Some(MouseButton::Left) {
+            cx.notify();
+        }
+    }))
+}
+
+/// A failed run's error, selectable and copyable so it can be searched for.
+/// Copy takes the server's words alone, without the byte offset DBDelve adds.
+fn render_query_error(
+    message: &str,
+    position: &str,
+    jump: Option<String>,
+    disconnected: bool,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let code = fonts(cx).editor.clone();
+    let copied = message.to_string();
+    selectable_text_floor(div(), cx)
+        .size_full()
+        .p(px(layout::SPACE_LG))
+        .flex()
+        .flex_col()
+        .gap(px(layout::SPACE_MD))
+        .child(
+            div()
+                .font_family(code)
+                .text_color(t.danger)
+                .child(SelectableText::new(
+                    "query-error",
+                    format!("{message}{position}"),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    button("copy-error", "Copy error", Tone::Quiet, Control::Compact, t)
+                        .debug_selector(|| "copy-error".into())
+                        .on_click(move |_, _, cx| {
+                            copy_to_clipboard(ClipboardItem::new_string(copied.clone()), cx)
+                        }),
+                )
+                .when_some(jump, |row, label| {
+                    row.child(
+                        button("jump-to-error", label, Tone::Quiet, Control::Compact, t).on_click(
+                            cx.listener(|workspace, _, window, cx| {
+                                workspace.jump_to_error(window, cx);
+                            }),
+                        ),
+                    )
+                })
+                .when(disconnected, |row| {
+                    row.child(reconnect_button("reconnect-from-error", t))
+                }),
+        )
+        .into_any_element()
+}
+
 /// What the server said running a run's statements, as it said it, read top
 /// to bottom like the log it is. In the editor's face, as an error is: it
 /// quotes the server. Under a heading per statement only when more than one
@@ -2554,8 +2806,7 @@ fn render_messages(
                 }))
         })
         .collect();
-    div()
-        .id(id)
+    selectable_text_floor(div().id(id), cx)
         .size_full()
         .min_h_0()
         .overflow_y_scroll()
@@ -2565,15 +2816,6 @@ fn render_messages(
         .flex_col()
         .gap(px(layout::SPACE_MD))
         .font_family(code)
-        // Copy is `Root`'s, which reads the window's selection, and a focused
-        // buffer or grid would take the keystroke for a copy of its own
-        // first. The window's floor has no copy of its own to take it with.
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|workspace, _: &MouseDownEvent, window, cx| {
-                workspace.focus.focus(window, cx)
-            }),
-        )
         .children(groups)
         .children(tail.map(|tail| div().font_family(chrome).child(tail)))
         .into_any_element()
@@ -2674,6 +2916,10 @@ fn render_row_inspector(
         .inputs
         .as_ref()
         .filter(|inputs| editing && inputs.name(results, row_ix, cx));
+    let maps = row_panel
+        .maps
+        .as_ref()
+        .filter(|maps| maps.of(results, row_ix, cx));
     // A selection can outlive the rows it was made against.
     if fields.is_empty() {
         return None;
@@ -2896,6 +3142,11 @@ fn render_row_inspector(
                                 )
                                 .into_any_element()
                         });
+                        // The stored value, drawn: a staged edit has no map
+                        // until it is applied.
+                        let map = maps
+                            .filter(|_| field.edit.is_none())
+                            .and_then(|maps| maps.views.get(col_ix)?.clone());
                         let current = active.is_some_and(|(_, col)| col == col_ix);
                         let input = inputs
                             .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
@@ -2972,6 +3223,7 @@ fn render_row_inspector(
                                             .children(copy),
                                     ),
                             )
+                            .children(map)
                             .map(|row| match input {
                                 Some(input) => {
                                     let at = order.binary_search_by_key(&ix, |(at, _)| *at).ok();
@@ -4492,6 +4744,7 @@ fn render_query_toolbar(
 fn relation_controls(
     structure: bool,
     takes_inserts: bool,
+    key_tree: Option<(bool, Option<&Entity<InputState>>)>,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let t = *theme(cx);
@@ -4500,6 +4753,33 @@ fn relation_controls(
         .flex()
         .items_center()
         .gap(px(layout::SPACE_SM))
+        .when_some(key_tree, |row, (tree_enabled, delimiter_input)| {
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_XS))
+                    .child(preview_tab(
+                        "Flat",
+                        icon::TABLE,
+                        !tree_enabled,
+                        Command::ToggleKeyTree(false),
+                        cx,
+                    ))
+                    .child(preview_tab(
+                        "Tree",
+                        icon::FOLDER,
+                        tree_enabled,
+                        Command::ToggleKeyTree(true),
+                        cx,
+                    ))
+                    .when(tree_enabled, |row| {
+                        row.when_some(delimiter_input, |row, input| {
+                            row.child(div().w(px(44.0)).child(Input::new(input).small()))
+                        })
+                    }),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -4520,6 +4800,298 @@ fn relation_controls(
                 )),
         )
         .children(takes_inserts.then(|| insert_button("new-row", "Insert".into(), t)))
+}
+
+fn render_key_tree(
+    tab_id: u64,
+    results: &Entity<TableState<ResultGrid>>,
+    query: &QueryState,
+    key_tree: &crate::key_tree::KeyTreeState,
+    focus: &gpui::FocusHandle,
+    scope: &str,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let t = *theme(cx);
+    let grid_font = fonts(cx).grid.clone();
+    let Some(tree) = &key_tree.tree else {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(match query {
+                        QueryState::Running { .. } => "Loading keys…",
+                        _ => "No keys to display.",
+                    }),
+            )
+            .into_any_element();
+    };
+
+    if key_tree.visible.is_empty() {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .key_context("DataTable")
+            .track_focus(focus)
+            .child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child("No keys to display."),
+            )
+            .into_any_element();
+    }
+
+    let visible = key_tree.visible.clone();
+    let tree = tree.clone();
+    let rows_id = key_tree.rows_id;
+    // One answer for drawing the ring and for every key that moves or acts on
+    // it: the tree's own cursor once it has been reached, else the key the
+    // grid shows. A folder has no row of its own, so the fallback never names
+    // one.
+    let ring = key_tree.ring(results.read(cx).delegate().current_row());
+    let scroll = key_tree.scroll.clone();
+    let results_entity = results.clone();
+    let workspace = cx.entity().clone();
+    let count = visible.len();
+
+    div()
+        .size_full()
+        // The tree's own handle: Tree mode unmounts the grid, and borrowing
+        // its handle would leave the grid's own actions on the dispatch path
+        // for keys meant for the list.
+        .key_context("DataTable")
+        .track_focus(focus)
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectDown, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, 1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectUp, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.step_key_tree(tab_id, rows_id, -1, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectNextColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(true), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &SelectPrevColumn, _, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, Some(false), None, cx)
+                });
+            }
+        })
+        .on_action({
+            let workspace = workspace.clone();
+            move |_: &crate::actions::EditCell, window: &mut Window, cx: &mut gpui::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_key_tree(tab_id, rows_id, None, Some(window), cx)
+                });
+            }
+        })
+        .relative()
+        .child(
+            // Per tab, so each keeps its own scroll position.
+            gpui::uniform_list(
+                format!("redis-key-tree:{scope}"),
+                count,
+                move |range, _window, cx| {
+                    let grid = results_entity.read(cx).delegate();
+                    let type_col = grid.column_named("type");
+                    let ttl_col = grid.column_named("ttl");
+                    range
+                        .map(|ix| {
+                            let row = visible[ix];
+                            let is_ringed = ring == Some(ix);
+                            let indent = px((row.depth as f32) * 16.0 + 8.0);
+                            match tree.node(row.node_index) {
+                                Some(crate::key_tree::KeyNode::Folder {
+                                    prefix,
+                                    segment,
+                                    key_count,
+                                    ..
+                                }) => {
+                                    let prefix = prefix.clone();
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let chevron = if row.is_expanded {
+                                        icon::CHEVRON_DOWN
+                                    } else {
+                                        icon::CHEVRON_RIGHT
+                                    };
+                                    div()
+                                        .id(("key-tree-folder", ix))
+                                        .h(px(26.0))
+                                        .pl(indent)
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |_, _, cx| {
+                                                let prefix = prefix.clone();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace
+                                                        .toggle_key_tree_folder(tab_id, prefix, cx);
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            icon(chevron)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            icon(icon::FOLDER)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                // A real segment spelled `(empty)`
+                                                // keeps the text, not the styling.
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                .text_color(t.text_muted)
+                                                .child(key_count.to_string()),
+                                        )
+                                        .into_any_element()
+                                }
+                                Some(crate::key_tree::KeyNode::Key {
+                                    segment, row_index, ..
+                                }) => {
+                                    let row_index = *row_index;
+                                    let placeholder = segment.is_empty();
+                                    let label = crate::key_tree::segment_label(segment);
+                                    let kind = type_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let ttl = ttl_col
+                                        .and_then(|c| grid.cell(row_index, c))
+                                        .filter(|v| !v.is_empty() && *v != "-1")
+                                        .map(str::to_string);
+                                    div()
+                                        .id(("key-tree-leaf", ix))
+                                        .h(px(26.0))
+                                        .pl(indent + px(16.0))
+                                        .pr(px(layout::SPACE_SM))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .when(is_ringed, |el| el.bg(t.selection))
+                                        .hover(|el| el.bg(t.element_hover))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |event: &ClickEvent, window, cx| {
+                                                let clicks = event.click_count();
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if clicks >= 2 {
+                                                        workspace.open_key_tree_row(
+                                                            tab_id, rows_id, row_index, window, cx,
+                                                        );
+                                                    } else {
+                                                        workspace.select_key_tree_row(
+                                                            tab_id, rows_id, row_index, cx,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(grid_font.clone())
+                                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                                .text_color(t.text)
+                                                .when(placeholder, |el| {
+                                                    el.italic().text_color(t.text_muted)
+                                                })
+                                                .child(label),
+                                        )
+                                        .when_some(ttl, |el, ttl| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(format!("TTL {ttl}")),
+                                            )
+                                        })
+                                        .when(!kind.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                    .text_color(t.text_muted)
+                                                    .child(kind),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                                None => div().h(px(26.0)).into_any_element(),
+                            }
+                        })
+                        .collect()
+                },
+            )
+            // The tab's own handle, so leaving it and coming back finds the
+            // list where it was left.
+            .track_scroll(&scroll)
+            .size_full()
+            // Flat draws a bar over its rows; without one a tree taller than
+            // the pane said nothing about the keys below. Its gutter is
+            // reserved so the labels do not sit under the bar.
+            .pr(Scrollbar::width()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(Scrollbar::width())
+                .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
+        )
+        .into_any_element()
 }
 
 /// A table's neighbourhood in its schema's diagram, where the profile draws
@@ -4721,6 +5293,16 @@ mod tests {
         assert_eq!(apply_label(None), "Apply edits");
     }
 
+    #[test]
+    fn a_parallel_chip_for_the_largest_worker_count_counts_the_leader_without_overflow() {
+        assert_eq!(
+            parallel_tooltip(u32::MAX),
+            "Times below are per-worker averages over 4294967296 participants: \
+             4294967295 workers and the leader"
+        );
+        assert!(parallel_tooltip(2).contains("over 3 participants: 2 workers"));
+    }
+
     struct CompletionEditors {
         query: Entity<EditorState>,
         filters: [Entity<EditorState>; 2],
@@ -4864,5 +5446,74 @@ mod tests {
             assert_eq!(editor.read(cx).value(), "customer_name");
             assert_eq!(submissions.get(), 1);
         });
+    }
+
+    fn missed(direction: Direction, factor: f64) -> Misestimate {
+        Misestimate {
+            factor,
+            direction,
+            tier: Tier::of_misestimate(factor).expect("a factor of ten or more has a tier"),
+        }
+    }
+
+    #[test]
+    fn a_misestimate_reads_as_an_arrow_and_a_grouped_factor() {
+        for (direction, factor, text) in [
+            (Direction::Under, 340.0, "↓ ×340"),
+            (Direction::Over, 12.0, "↑ ×12"),
+            (Direction::Under, 1234.4, "↓ ×1,234"),
+            (Direction::Over, 10.0, "↑ ×10"),
+            // Warm: the band a rounding helper printed as `×100`.
+            (Direction::Under, 99.6, "↓ ×99"),
+            (Direction::Under, 99.99, "↓ ×99"),
+            (Direction::Under, 100.0, "↓ ×100"),
+            // Hot through exactly 1000, Danger only above it.
+            (Direction::Over, 1000.0, "↑ ×1,000"),
+            (Direction::Under, 1000.3, "↓ ×1,001"),
+            (Direction::Under, 1000.49, "↓ ×1,001"),
+        ] {
+            assert_eq!(
+                misestimate_text(&missed(direction, factor)),
+                text,
+                "{factor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_printed_factor_never_crosses_its_tier_boundary() {
+        let above_a_thousand = f64::from_bits(1000.0f64.to_bits() + 1);
+        let sweep = (1000..=200_000).map(|i| i as f64 / 100.0);
+        for factor in sweep.chain([above_a_thousand]) {
+            let miss = missed(Direction::Under, factor);
+            let digits: String = misestimate_text(&miss)
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
+            let printed: u64 = digits.parse().expect("the chip prints a whole number");
+            assert_eq!(
+                Tier::of_misestimate(printed as f64),
+                Some(miss.tier),
+                "{factor} printed as {printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_summary_value_is_clipped_to_forty_characters_and_a_short_one_is_not() {
+        let long = "Functions: 12 · Options: Inlining false, Optimization false, Expressions true";
+        let clipped = clip_summary(long).expect("longer than forty characters");
+        assert_eq!(clipped.chars().count(), 41);
+        assert!(clipped.ends_with('…'));
+        assert!(long.starts_with(&clipped[..clipped.len() - '…'.len_utf8()]));
+
+        let exactly_forty = "x".repeat(40);
+        assert_eq!(clip_summary(&exactly_forty), None);
+        assert_eq!(clip_summary("0.123 ms"), None);
+        // Multi-byte characters are counted, not their bytes.
+        assert_eq!(
+            clip_summary(&"é".repeat(41)),
+            Some(format!("{}…", "é".repeat(40)))
+        );
     }
 }

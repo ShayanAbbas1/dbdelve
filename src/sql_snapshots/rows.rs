@@ -453,6 +453,7 @@ fn column(name: &str, default: Option<&str>) -> ColumnDefinition {
         data_type: "text".to_owned(),
         nullable: true,
         default: default.map(str::to_owned),
+        comment: None,
     }
 }
 

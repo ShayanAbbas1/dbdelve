@@ -450,6 +450,44 @@ pub(crate) fn insert_row(
     table: &str,
     columns: &[(&str, Option<&str>)],
 ) -> Result<String, String> {
+    insert_spelled(schema, table, columns, &|_, text| quoted(text))
+}
+
+/// [`insert_row`] for a row as it was read: a value tagged [`BYTES`] is the
+/// driver's spelling of bytes that are not UTF-8, already one word, so it
+/// goes in as it is rather than quoted as text.
+pub(crate) fn insert_fetched_row(
+    schema: &str,
+    table: &str,
+    columns: &[(&str, Option<&str>)],
+    tags: &[(&str, &str)],
+) -> Result<String, String> {
+    insert_spelled(
+        schema,
+        table,
+        columns,
+        &|column, text| match fetched_word(tags, column, text) {
+            Some(word) => word,
+            None => quoted(text),
+        },
+    )
+}
+
+/// `text` as it stands when `column` is tagged [`BYTES`] and reads as one
+/// word: the driver spelled it, so quoting it again would store the spelling.
+pub(crate) fn fetched_word(tags: &[(&str, &str)], column: &str, text: &str) -> Option<String> {
+    let bytes = tags
+        .iter()
+        .any(|&(name, tag)| name == column && tag == BYTES);
+    (bytes && matches!(split(text).as_deref(), Ok([_]))).then(|| text.to_string())
+}
+
+fn insert_spelled(
+    schema: &str,
+    table: &str,
+    columns: &[(&str, Option<&str>)],
+    spell: &dyn Fn(&str, &str) -> String,
+) -> Result<String, String> {
     if schema == STRING {
         return Err("A string holds one value: edit it rather than adding a row.".into());
     }
@@ -472,7 +510,7 @@ pub(crate) fn insert_row(
     }
     let required = |column: &str| -> Result<String, String> {
         match filled(column) {
-            Some(Some(text)) => Ok(quoted(text)),
+            Some(Some(text)) => Ok(spell(column, text)),
             Some(None) => Err(format!(
                 "{column} cannot be NULL: Redis has no NULL to store."
             )),

@@ -1,7 +1,7 @@
 # First in the file: the release scripts read the version from the first line
 # that starts with `version`, and the plugin crates under plugins/ share it.
 [workspace.package]
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -141,6 +141,9 @@ mysql = { version = "28", default-features = false, features = [
 # but receives readable WKT rather than binary rendered as hexadecimal.
 geozero = { version = "=0.15.1", default-features = false, features = ["with-wkb"] }
 hex = "=0.4.3"
+# The row panel's map reads the WKT the boundary renders. The version geozero
+# already compiles, with the features it already turns on.
+wkt = "=0.14.0"
 
 # TLS. The driver ships none of its own -- `Client::connect` takes a connector,
 # and `NoTls` is a real type that refuses -- so this is what makes `sslmode`
@@ -223,7 +226,9 @@ tiberius = { version = "=0.12.3", default-features = false, features = [
 # The runtime tiberius is driven on, and the adapter from tokio's socket to the
 # `futures` I/O traits tiberius speaks. Pinned to the versions already locked,
 # so naming them adds no copy. `rt-multi-thread`, `sync` and `macros` are for
-# MongoDB's runtime, below, which already enables all three itself.
+# MongoDB's runtime, below, which already enables all three itself. `io-util`
+# is for the `dbdelve mcp` shim, which reads and writes its socket and stdio
+# through tokio's I/O traits.
 tokio = { version = "=1.53.1", default-features = false, features = [
     "rt",
     "rt-multi-thread",
@@ -231,6 +236,7 @@ tokio = { version = "=1.53.1", default-features = false, features = [
     "time",
     "sync",
     "macros",
+    "io-util",
 ] }
 tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
 # `try_next` over tiberius's result stream. Already linked through tiberius.
@@ -423,6 +429,9 @@ gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 # accept and CI-strict behaviour instead of hand-rolled golden files; no
 # default features, so the colored-diff console stack stays out.
 insta = { version = "=1.49.0", default-features = false }
+# A directory of its own that goes when a test ends, passed or failed. The
+# version Cargo.lock already holds through other crates.
+tempfile = "=3.27.0"
 
 # The Job Object that ends an SSH tunnel's ssh.exe when DBDelve exits,
 # MoveFileExW for atomic no-overwrite query renames, and the file identity the
@@ -449,6 +458,10 @@ zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 # Pinned to the version already locked.
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"
+# The MCP server of the `dbdelve mcp` shim process only. `macros` is off
+# because the tool table is written by hand, and the exact pin follows the
+# rest of the manifest.
+rmcp = { version = "=3.7.0", default-features = false, features = ["server", "transport-io"] }
 
 # Checking a downloaded update against the key releases are signed with. Zero
 # dependencies. The platforms that update themselves.
@@ -514,6 +527,15 @@ winresource = "=0.1.31"
 # DirectX reserve the Vec at its size. A far zoom over a wide diagram draws
 # millions a frame, and macOS kept each frame's realloc'd block in the
 # footprint. Drop these once upstream sizes the buffer up front.
+#
+# The DirectWrite text system (Windows) lays a right-to-left run out from its
+# right edge (`DrawGlyphRun` in direct_write.rs). Upstream lays every run out
+# left to right, so Arabic and Hebrew came out mirrored; cosmic-text (Linux)
+# and Core Text (macOS) order the runs themselves. Drop it once upstream
+# honours the run's bidi level. Glyphs in visual order put byte indices out of
+# order, which gpui-pre's caret, hit test, split and style-run painting assumed
+# they never were (line_layout.rs, line.rs); those take another path when they
+# are, on every platform, and keep upstream's for any other line.
 # The vendored wgpu renderer is a member only so CI can run its tests, and the
 # plugin crates so they share this lockfile and target directory;
 # default-members stays the root package, so plain cargo commands are unchanged.

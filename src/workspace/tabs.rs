@@ -7,6 +7,8 @@ use super::sidebar::front_row_id;
 use super::*;
 use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
 use crate::explorer::Shortcut;
+use crate::map::{self, Crs};
+use crate::map_view::MapView;
 use crate::session::{AfterEdits, PendingDiscard};
 use crate::sidebar::{ViewMode, connection_row};
 use crate::tab_drag::{self, Drag, Slot};
@@ -237,7 +239,7 @@ impl Workspace {
         if show && !session.can_show_json_results(cx) {
             return;
         }
-        let Some(json) = session.json_results_mut() else {
+        let Some(json) = session.json_results_mut(session.active) else {
             return;
         };
         if show {
@@ -252,6 +254,51 @@ impl Workspace {
         }
         session.editor_needs_focus = false;
         cx.notify();
+    }
+
+    /// Table ↔ JSON on the result in front, from the keyboard. Said rather
+    /// than ignored when JSON cannot show, as the disabled switch's tooltip says.
+    pub(crate) fn toggle_json_results(
+        &mut self,
+        _: &crate::actions::ToggleJsonResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let json = self
+            .profile()
+            .is_some_and(|profile| !profile.session.shows_json_results(cx));
+        self.set_json_results(json, window, cx);
+    }
+
+    /// The palette's row names the view it shows, so a chord that flipped it
+    /// while the palette was up does not turn the row into its opposite.
+    pub(crate) fn set_json_results(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.profile().map(|profile| &profile.session) else {
+            return;
+        };
+        if !session.offers_json_results(cx) {
+            // Tree mode is a view of the same rows, not a result without
+            // JSON: the switch is there the moment Flat shows again.
+            self.note(
+                match session.shows_key_tree(session.active) {
+                    true => "Switch to Flat to show the result as JSON.",
+                    false => "There is no result to show as JSON.",
+                }
+                .into(),
+                cx,
+            );
+            return;
+        }
+        if show && let Some(why) = session.json_blocked(cx) {
+            self.note(why.into(), cx);
+            return;
+        }
+        self.show_json_results(show, window, cx);
     }
 
     pub(crate) fn toggle_row_panel(
@@ -350,6 +397,67 @@ impl Workspace {
                 _ => None,
             },
         }
+    }
+
+    /// Draw a map for every spatial field of the selected row, before the
+    /// frame so render only reads them. Drawn again when the grid, the row or
+    /// the cells in place change.
+    pub(crate) fn sync_row_panel_maps(&mut self, cx: &mut Context<Self>) {
+        let shown = self.active_row_panel().is_some_and(|(folded, ..)| !*folded);
+        let target = shown
+            .then(|| {
+                let results = self.profile()?.session.active_results()?.clone();
+                let row = results.read(cx).delegate().selected_row()?;
+                Some((results, row))
+            })
+            .flatten();
+        let Some((results, row)) = target else {
+            self.row_panel.maps = None;
+            return;
+        };
+        if self
+            .row_panel
+            .maps
+            .as_ref()
+            .is_some_and(|maps| maps.of(&results, row, cx))
+        {
+            return;
+        }
+        // ponytail: parsed on the frame thread, about 75 ms for a value of a
+        // million vertices, once per row and revision rather than per frame.
+        // Parsing in `spawn_blocking` and installing the views when it lands
+        // is the upgrade, once a placeholder keeps the panel from jumping.
+        let (revision, shapes) = {
+            let grid = results.read(cx).delegate();
+            let shapes: Vec<_> = grid
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(col, column)| {
+                    let data_type = column
+                        .data_type
+                        .as_deref()
+                        .filter(|data_type| db::is_spatial_type(data_type))?;
+                    let geometry = map::parse(grid.cell(row, col)?)?;
+                    let crs = Crs::detect(data_type, &geometry);
+                    (!geometry.shapes.is_empty()).then_some((crs, geometry.shapes))
+                })
+                .collect();
+            (grid.fetched_revision(), shapes)
+        };
+        let views = shapes
+            .into_iter()
+            .map(|drawn| {
+                let (crs, shapes) = drawn?;
+                Some(cx.new(|cx| MapView::new(shapes, crs, cx)))
+            })
+            .collect();
+        self.row_panel.maps = Some(views::RowMaps {
+            grid: results,
+            row,
+            revision,
+            views,
+        });
     }
 
     /// Give Edit mode an input for every editable field of the selected row,
@@ -1159,6 +1267,9 @@ impl Workspace {
         if self.close_palette(window, cx) {
             return;
         }
+        if self.close_agent_popover(cx) {
+            return;
+        }
         if self.reference_popup.take().is_some() {
             cx.notify();
             return;
@@ -1189,6 +1300,11 @@ impl Workspace {
             self.cancel_quit(cx);
             return;
         }
+        // Drawn over the connection form, so it closes before the form does,
+        // and before the project naming drawn in it.
+        if self.form.is_some() && self.close_agent_audit(cx) {
+            return;
+        }
         // Backs out of naming a new project to the list, as its × does,
         // rather than out of everything typed into the form.
         if let Some(form) = &mut self.form
@@ -1215,7 +1331,9 @@ impl Workspace {
         // settings panel beside it -- so `escape` backs out of them in that
         // order, one at a time. The palette stays first so that picking a
         // font from inside settings closes the font list and leaves the panel
-        // it was opened from standing.
+        // it was opened from standing. An agent's approval is drawn behind every
+        // dialog, so it backs out last, and only denies; the activity dialog is
+        // drawn over it, so it goes first of the two.
         if self.cancel_stale_edit(cx) {
             return;
         }
@@ -1228,6 +1346,11 @@ impl Workspace {
         }
         if self.render_pending_run(cx).is_some() {
             self.cancel_pending_run(cx);
+            return;
+        }
+        // The extension warning first: it is asked after the export question,
+        // so it is the one on top.
+        if self.cancel_extension_warning(cx) {
             return;
         }
         if self.cancel_pending_export(cx) {
@@ -1256,6 +1379,12 @@ impl Workspace {
         if self.cancel_discard_close(cx) {
             return;
         }
+        if self.cancel_agent_visibility(cx) {
+            return;
+        }
+        if self.cancel_agent_writes_auto(cx) {
+            return;
+        }
         if self.cancel_delete_query(cx) {
             return;
         }
@@ -1279,6 +1408,12 @@ impl Workspace {
             return;
         }
         if self.close_filter_picker(cx) {
+            return;
+        }
+        if self.close_agent_audit(cx) {
+            return;
+        }
+        if self.deny_front_approval(cx) {
             return;
         }
         // Only from inside the panel: it sits beside the workspace rather than
@@ -1365,7 +1500,15 @@ impl Workspace {
         let editor = session.editor(session.active);
         let in_rows = session
             .active_results()
-            .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx));
+            .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx))
+            || session.active_object().is_some_and(|tab| match &tab.body {
+                ObjectBody::Relation {
+                    key_tree,
+                    key_tree_focus,
+                    ..
+                } => key_tree.enabled && key_tree_focus.contains_focused(window, cx),
+                _ => false,
+            });
         let target = match (in_rows, editor) {
             (true, Some(editor)) => Focus::Buffer(editor),
             (_, editor) => match (self.front_grid(cx), editor) {
@@ -1379,7 +1522,9 @@ impl Workspace {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
-            Focus::Diagram(handle) | Focus::Users(handle) => handle.focus(window, cx),
+            Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle) => {
+                handle.focus(window, cx)
+            }
             Focus::Buffer(editor) | Focus::Json(editor) => {
                 editor.focus_handle(cx).focus(window, cx)
             }
@@ -1398,6 +1543,7 @@ impl Workspace {
             Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
                 result_grid::take_keyboard(table, window, cx)
             }),
+            Some(Focus::KeyTree(handle)) => handle.focus(window, cx),
             _ => {
                 self.refocus_front();
                 return;
@@ -1412,6 +1558,7 @@ impl Workspace {
     /// The result in front that can take the keyboard. A table needs a row
     /// for the ring to sit on, while the JSON editor can also show an empty array.
     pub(super) fn front_grid(&self, cx: &App) -> Option<Focus> {
+        let groups_keys = self.engine().groups_keys_as_tree();
         let session = &self.profile()?.session;
         if let Some(json) = session.shown_json_results(cx) {
             return Some(Focus::Json(json.editor.clone()));
@@ -1432,6 +1579,13 @@ impl Workspace {
             return (drawn && has_rows(grid)).then(|| Focus::Grid(grid.clone()));
         };
         match &tab.body {
+            // The list is the rows' whole surface in Tree mode; a grid that
+            // is not drawn cannot hold the keyboard for it.
+            ObjectBody::Relation {
+                key_tree,
+                key_tree_focus,
+                ..
+            } if groups_keys && key_tree.enabled => Some(Focus::KeyTree(key_tree_focus.clone())),
             ObjectBody::Relation { query, results, .. } => {
                 (!matches!(query, QueryState::Failed(_)) && has_rows(results))
                     .then(|| Focus::Grid(results.clone()))

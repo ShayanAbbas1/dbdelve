@@ -2111,7 +2111,7 @@ checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
 
 [[package]]
 name = "dbdelve"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aes 0.8.4",
  "arrow-array",
@@ -2156,6 +2156,7 @@ dependencies = [
  "redis",
  "resvg 0.46.0",
  "ring",
+ "rmcp",
  "rusqlite",
  "rustls 0.23.46",
  "rustls-native-certs 0.8.4",
@@ -2166,6 +2167,7 @@ dependencies = [
  "sqlparser",
  "ssm-tunnel",
  "tar",
+ "tempfile",
  "tiberius",
  "time",
  "tokio",
@@ -2191,12 +2193,13 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg",
  "winresource",
+ "wkt",
  "zip",
 ]
 
 [[package]]
 name = "dbdelve-plugin-echo"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2209,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "dbdelve-plugin-odbc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2219,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "dbdelve-plugin-protocol"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -7746,6 +7749,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmcp"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ece64e19631fc38758181e637c15509a2c2709ee53bfde1e1d58f9dc991f919e"
+dependencies = [
+ "chrono",
+ "futures",
+ "indexmap",
+ "libc",
+ "pastey 0.2.3",
+ "pin-project-lite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "roaring"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8151,6 +8176,7 @@ version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "687274d293b6cdc6e73e0fee520bf2049650090d7164f87672d212a3c530cf4a"
 dependencies = [
+ "chrono",
  "dyn-clone",
  "indexmap",
  "ref-cast",

@@ -2563,6 +2563,20 @@ impl Workspace {
             {
                 query.last_query = None;
             }
+            // New rows open as a table. A JSON view carried over would have
+            // nothing to show while they run, and flip over once they land.
+            // Only over the result on screen: a batch's next statement runs
+            // into another grid while the reader stays on an earlier one.
+            let replaces_shown = match tab {
+                Tab::Query(id) => profile
+                    .session
+                    .query_tab(id)
+                    .is_some_and(|query| *query.shown().1 == results),
+                Tab::Object(_) => true,
+            };
+            if replaces_shown && let Some(Some(json)) = profile.session.json_results_mut(tab) {
+                json.visible = false;
+            }
             results.update(cx, |table, cx| {
                 *table.delegate_mut() = ResultGrid::empty();
                 // Rows dropped from the gutter's multi-row selection too, for
@@ -2880,8 +2894,7 @@ impl Workspace {
                 limit,
                 feed: fed.as_ref(),
                 reads_only,
-                held: None,
-                let_go: None,
+                ..Fetch::default()
             };
             // A verified Row send's row, read inside the transaction that
             // wrote it.
@@ -3922,14 +3935,15 @@ impl Workspace {
                             && let Tab::Query(query) = tab
                             && let Some(tab) = profile.session.query_tab_mut(query)
                         {
-                            tab.plan = Some(Explained {
+                            tab.plan = Some(Explained::new(
+                                engine,
                                 plan,
                                 mode,
-                                sql: explained.unwrap_or_default(),
-                                typed: typed.is_some(),
+                                explained.unwrap_or_default(),
+                                typed.is_some(),
                                 columns,
                                 rows,
-                            });
+                            ));
                             tab.showing_plan = true;
                             // The form and review were for another result.
                             if tab.show_slot() {
@@ -3951,6 +3965,14 @@ impl Workspace {
                     // marked again from the structure the tab already holds.
                     if succeeded && let Tab::Object(object) = tab {
                         workspace.mark_columns(object, cx);
+                    }
+                    // Every result a relation lands replaces its grid, so the
+                    // folder tree is rebuilt here rather than only on the
+                    // toggle: the first read, a filter, a clear and a refresh
+                    // all arrive through this one landing. A failed stream that
+                    // emptied the grid is rebuilt down to no keys too.
+                    if let Tab::Object(object) = tab {
+                        workspace.sync_key_tree_on(&id, generation, object, cx);
                     }
                     if lost && bound_db.is_none() {
                         // The connection's row says it failed.

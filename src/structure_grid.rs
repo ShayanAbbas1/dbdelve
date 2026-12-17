@@ -18,7 +18,7 @@ use crate::{
     db::{IndexKind, Structure, Syntax},
     icons::icon,
     theme::{layout, theme},
-    ui::{Code, code_highlights},
+    ui::{Code, code_highlights, one_line},
 };
 
 /// One part of a relation's definition, shown alone in the Structure grid.
@@ -68,15 +68,22 @@ impl Section {
     }
 
     /// Indexes leave out `where` when none is partial, which on most engines
-    /// none can be.
+    /// none can be, and Columns `comment` when none has one, which on most
+    /// schemas none does.
     fn headers(self, structure: &Structure) -> Vec<(&'static str, f32)> {
         match self {
-            Section::Columns => vec![
-                ("name", 220.),
-                ("type", 200.),
-                ("nullable", 100.),
-                ("default", 320.),
-            ],
+            Section::Columns => {
+                let mut headers = vec![
+                    ("name", 220.),
+                    ("type", 200.),
+                    ("nullable", 100.),
+                    ("default", 320.),
+                ];
+                if commented(structure) {
+                    headers.push(("comment", 400.));
+                }
+                headers
+            }
             Section::Indexes => {
                 let mut headers = vec![("name", 240.), ("kind", 90.), ("columns", 240.)];
                 if partial(structure) {
@@ -106,23 +113,30 @@ impl Section {
 
     fn rows(self, structure: &Structure) -> Vec<Vec<SharedString>> {
         match self {
-            Section::Columns => structure
-                .columns
-                .iter()
-                .map(|column| {
-                    vec![
-                        column.name.clone().into(),
-                        column.data_type.clone().into(),
-                        if column.nullable {
-                            "nullable"
-                        } else {
-                            "not null"
+            Section::Columns => {
+                let commented = commented(structure);
+                structure
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        let mut row = vec![
+                            column.name.clone().into(),
+                            column.data_type.clone().into(),
+                            if column.nullable {
+                                "nullable"
+                            } else {
+                                "not null"
+                            }
+                            .into(),
+                            column.default.clone().unwrap_or_default().into(),
+                        ];
+                        if commented {
+                            row.push(column.comment.clone().unwrap_or_default().into());
                         }
-                        .into(),
-                        column.default.clone().unwrap_or_default().into(),
-                    ]
-                })
-                .collect(),
+                        row
+                    })
+                    .collect()
+            }
             Section::Indexes => {
                 let partial = partial(structure);
                 structure
@@ -185,6 +199,13 @@ fn partial(structure: &Structure) -> bool {
         .indexes
         .iter()
         .any(|index| index.predicate.is_some())
+}
+
+fn commented(structure: &Structure) -> bool {
+    structure
+        .columns
+        .iter()
+        .any(|column| column.comment.is_some())
 }
 
 fn named(definitions: &[crate::db::NamedDefinition]) -> Vec<Vec<SharedString>> {
@@ -473,6 +494,10 @@ impl TableDelegate for StructureGrid {
                         Some(highlights) => {
                             cell.child(StyledText::new(value).with_highlights(highlights))
                         }
+                        // A comment or a default can span lines, and a row
+                        // one line tall would show the middle one. Copy keeps
+                        // the original.
+                        None if value.contains(['\n', '\r']) => cell.child(one_line(&value)),
                         None => cell.child(value),
                     }),
             )
@@ -530,7 +555,7 @@ impl TableDelegate for StructureGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Index;
+    use crate::db::{ColumnDefinition, Index};
 
     fn index(name: &str, kind: IndexKind, columns: &[&str], predicate: Option<&str>) -> Index {
         Index {
@@ -586,6 +611,44 @@ mod tests {
         assert_eq!(names(&structure), ["name", "kind", "columns", "definition"]);
         assert!(
             Section::Indexes
+                .rows(&structure)
+                .iter()
+                .all(|row| row.len() == 4)
+        );
+    }
+
+    #[test]
+    fn the_comment_column_shows_only_when_a_column_has_a_comment() {
+        let column = |name: &str, comment: Option<&str>| ColumnDefinition {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: true,
+            default: None,
+            comment: comment.map(Into::into),
+        };
+        let mut structure = Structure {
+            columns: vec![column("id", None), column("email", Some("Login address"))],
+            ..Structure::default()
+        };
+        let names = |structure: &Structure| -> Vec<&str> {
+            Section::Columns
+                .headers(structure)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(
+            names(&structure),
+            ["name", "type", "nullable", "default", "comment"]
+        );
+        let rows = Section::Columns.rows(&structure);
+        assert_eq!(rows[0][4], "");
+        assert_eq!(rows[1][4], "Login address");
+
+        structure.columns[1].comment = None;
+        assert_eq!(names(&structure), ["name", "type", "nullable", "default"]);
+        assert!(
+            Section::Columns
                 .rows(&structure)
                 .iter()
                 .all(|row| row.len() == 4)
