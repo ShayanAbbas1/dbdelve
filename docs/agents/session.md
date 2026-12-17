@@ -1551,6 +1551,11 @@ one waiting on a column ignores whatever is typed into it.
   profiles gain protection on save. Direct and SSH profiles keep their format.
   A proxied profile has a guard of its own (`engine = { proxy = { … } }`),
   for the reasons in `ssh-tunnels.md`'s Proxy section.
+- **The window's frame** is `window.toml` beside `profiles.toml`
+  (`store::window`): GPUI's `window_bounds()` and the display's UUID,
+  tracked by `observe_window_bounds` and written on quit and window close.
+  Launch passes them back to `open_window`; with the display gone, the size
+  is centred on the primary display.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
   SSH key's passphrase and a proxy's password, each as an item per profile in

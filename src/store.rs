@@ -16,6 +16,7 @@ use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
 pub(crate) mod stable_import;
+pub(crate) mod window;
 
 const PROFILES_FILE: &str = "profiles.toml";
 /// The buffer file a build before per-tab buffers wrote. Read-only now, and
@@ -2561,7 +2562,7 @@ fn grid_path(profile_id: &str, key: &str) -> Result<PathBuf, String> {
 /// `Ok(None)` for a file that is not there, which every caller has a sensible
 /// answer for. A file that exists and could not be read does not get the same
 /// answer -- that is the one that sends a person looking for lost work.
-fn read_file(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_file(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
