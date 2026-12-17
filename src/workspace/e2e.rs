@@ -20654,7 +20654,7 @@ fn live_a_read_reopens_the_session_a_server_dropped_while_the_lane_was_idle(
         let (_, answers) = inject_orders_read(&workspace, cx, "SELECT 2");
         let second = answer_of(cx, &answers);
         assert_eq!(second.status, Status::Executed, "{}", second.text);
-        assert!(second.text.contains("[\"2\"]"), "{}", second.text);
+        assert!(second.text.contains("[2]"), "{}", second.text);
         assert_eq!(LIVE_OPENS.load(Ordering::SeqCst), 2, "one reopen");
         quit(workspace, cx);
     });
