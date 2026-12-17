@@ -434,6 +434,183 @@ fn startup_honors_a_saved_system_appearance_opt_in(cx: &mut TestAppContext) {
     );
 }
 
+/// Launches on `settings` and confirms Select Theme rows by name.
+struct ThemePicks<'a> {
+    workspace: Entity<Workspace>,
+    path: std::path::PathBuf,
+    cx: &'a mut VisualTestContext,
+}
+
+impl<'a> ThemePicks<'a> {
+    fn launch(settings: &str, cx: &'a mut TestAppContext) -> Self {
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        store::write_file(
+            &path,
+            &format!("[settings]\ncheck_for_updates = false\n{settings}"),
+        )
+        .unwrap();
+        let (workspace, cx) = launch(cx);
+        settle(cx);
+        Self {
+            workspace,
+            path,
+            cx,
+        }
+    }
+
+    fn shown(&mut self) -> theme::Theme {
+        self.cx.update(|_, cx| *theme::theme(cx))
+    }
+
+    fn saved(&self) -> store::StoredSettings {
+        let text = std::fs::read_to_string(&self.path).unwrap();
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        doc["settings"].clone().try_into().unwrap()
+    }
+
+    fn wear(&mut self, accent: Option<theme::color::Srgb>) {
+        self.workspace.update_in(self.cx, |workspace, window, cx| {
+            workspace.wear_system_accent(accent, window, cx);
+        });
+    }
+
+    fn highlight(&mut self, row: &str) {
+        self.workspace.update_in(self.cx, |workspace, window, cx| {
+            workspace.select_theme(&crate::actions::SelectTheme, window, cx);
+        });
+        settle(self.cx);
+        self.cx.simulate_input(row);
+        settle(self.cx);
+    }
+
+    fn press(&mut self, key: &str) {
+        self.cx.simulate_keystrokes(key);
+        settle(self.cx);
+    }
+
+    fn pick(&mut self, row: &str) {
+        self.highlight(row);
+        self.press("enter");
+    }
+}
+
+#[gpui::test]
+fn system_colors_follow_the_accent_over_the_saved_theme(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks = ThemePicks::launch(
+            "theme = \"DBDelve Dark Glass\"\nmatch_system_appearance = false\n\
+             [settings.theme_opacity]\n\"DBDelve Dark Glass\" = 0.65\n",
+            cx,
+        );
+        let accent = theme::system::accent;
+        let base = picks.shown();
+        assert!(base.is_glass);
+        assert!((base.opacity - 0.65).abs() < f32::EPSILON);
+        picks.pick("match system colors");
+        assert_eq!(picks.shown(), base);
+        assert_eq!(picks.saved().match_system_colors, Some(true));
+        assert_eq!(picks.saved().match_system_appearance, Some(false));
+
+        picks.wear(accent(0.6, 0.85, 0.2));
+        let first = picks.shown();
+        assert_ne!(first.accent, base.accent);
+        assert_eq!(first.opacity, base.opacity);
+        assert_eq!(picks.saved().theme.as_deref(), Some(base.name));
+        picks.wear(None);
+        assert_eq!(picks.shown(), base, "a lost accent leaves the theme");
+
+        picks.highlight("dracula");
+        let preview = picks.shown();
+        assert_eq!(preview.name, "Dracula");
+        picks.wear(accent(0.9, 0.5, 0.9));
+        assert_eq!(picks.shown(), preview);
+        picks.press("escape");
+        let second = picks.shown();
+        assert_eq!(second.name, base.name);
+        assert_ne!(second.accent, first.accent);
+        assert_eq!(second.opacity, base.opacity);
+
+        picks.pick("dbdelve dark glass");
+        assert_eq!(picks.shown(), base);
+        assert_eq!(picks.saved().match_system_colors, None);
+        picks.pick("match system colors");
+        assert_eq!(
+            picks.shown(),
+            base,
+            "the accent before the opt-out is stale"
+        );
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn system_colors_lead_the_list_for_the_side_the_system_is_on(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks = ThemePicks::launch(
+            "match_system_appearance = true\nlight_theme = \"GitHub Light\"\n\
+             dark_theme = \"Dracula\"\n",
+            cx,
+        );
+        let base = picks.shown();
+        picks.pick("match system colors");
+        picks.wear(theme::system::accent(0.9, 0.5, 0.2));
+        assert_ne!(picks.shown().accent, base.accent);
+        assert_eq!(picks.saved().match_system_appearance, Some(true));
+        let sides = |saved: store::StoredSettings| (saved.light_theme, saved.dark_theme);
+        let named = |name: &str| Some(name.to_string());
+        assert_eq!(
+            sides(picks.saved()),
+            (named("GitHub Light"), named("Dracula"))
+        );
+
+        let other = match base.appearance {
+            theme::Appearance::Light => "Gruvbox Light",
+            theme::Appearance::Dark => "Gruvbox Dark",
+        };
+        picks.pick(other);
+        assert_eq!(picks.shown().name, other);
+        assert_eq!(picks.saved().match_system_colors, None);
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn a_system_colors_choice_that_failed_to_save_is_saved_when_confirmed_again(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        let aside = picks.path.with_extension("aside");
+        for (row, saved) in [("match system colors", Some(true)), ("dracula", None)] {
+            // A directory where the file goes refuses the write.
+            std::fs::rename(&picks.path, &aside).unwrap();
+            std::fs::create_dir(&picks.path).unwrap();
+            picks.pick(row);
+            std::fs::remove_dir(&picks.path).unwrap();
+            std::fs::rename(&aside, &picks.path).unwrap();
+            assert_ne!(picks.saved().match_system_colors, saved);
+            picks.pick(row);
+            assert_eq!(picks.saved().match_system_colors, saved);
+        }
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn startup_restores_system_colors_with_the_saved_theme_as_fallback(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks = ThemePicks::launch(
+            "theme = \"Dracula\"\nmatch_system_appearance = false\nmatch_system_colors = true\n",
+            cx,
+        );
+        assert_eq!(picks.shown(), theme::Theme::dracula());
+        picks.wear(theme::system::accent(0.9, 0.5, 0.2));
+        assert_ne!(picks.shown().accent, theme::Theme::dracula().accent);
+        quit(picks.workspace, picks.cx);
+    });
+}
+
 /// A theme file in the test home's theme directory, written whole.
 fn write_user_theme(file: &str, name: &str, appearance: &str, surface: &str) {
     let path = store::dbdelve_directory()

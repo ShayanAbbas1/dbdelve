@@ -321,6 +321,7 @@ impl Workspace {
                     .name
                     .to_string(),
             ),
+            match_system_colors: self.matches_system_colors().then_some(true),
             match_system_appearance: Some(self.settings.match_system_appearance),
             light_theme: Some(self.settings.light_theme.clone()),
             dark_theme: Some(self.settings.dark_theme.clone()),

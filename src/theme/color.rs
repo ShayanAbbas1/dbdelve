@@ -189,8 +189,7 @@ impl Srgb {
 ///
 /// AA wants 4.5 for body text and 3.0 for large text; AAA wants 7.0.
 ///
-/// The shipped palettes are *checked* with this, not painted with. At runtime
-/// it only fills in what a theme imported from Zed or VS Code leaves unnamed.
+/// Used to check shipped palettes and adapt imported and desktop colors.
 pub fn contrast_ratio(a: Srgb, b: Srgb) -> f32 {
     let (l1, l2) = (a.relative_luminance(), b.relative_luminance());
     let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };

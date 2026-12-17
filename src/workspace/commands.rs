@@ -464,7 +464,14 @@ impl Workspace {
         let first = match mode {
             PaletteMode::Theme(side) => {
                 let picked = crate::palette::picked_theme(self, side, cx);
-                crate::palette::listed_themes(side).position(|candidate| candidate.name == picked)
+                // Match system colors leads the list.
+                if self.matches_system_colors() {
+                    Some(0)
+                } else {
+                    crate::palette::listed_themes(side)
+                        .position(|candidate| candidate.name == picked)
+                        .map(|index| index + 1)
+                }
             }
             PaletteMode::ImportTheme(source, side) => {
                 let picked = crate::palette::picked_theme(self, side, cx);
@@ -514,6 +521,7 @@ impl Workspace {
         cx.subscribe_in(&palette, window, Self::on_palette_event)
             .detach();
         self.palette = Some(palette);
+        self.refresh_system_color_watch(window, cx);
         cx.notify();
     }
 
@@ -649,6 +657,10 @@ impl Workspace {
         let Some(palette) = self.palette.take() else {
             return false;
         };
+        // Once the confirmed row has run, which may be what keeps the watch.
+        cx.defer_in(window, |workspace, window, cx| {
+            workspace.refresh_system_color_watch(window, cx);
+        });
         let mode = palette.read(cx).mode();
         let picks_setting = matches!(
             mode,
@@ -1032,6 +1044,7 @@ impl Workspace {
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
             Command::ExportSchema(database, name) => self.open_schema_export(database, name, cx),
+            Command::MatchSystemColors => self.match_system_colors(window, cx),
             // The row holds the theme as the list opened on it; a file
             // rewritten since must not be put back on screen and kept there.
             Command::SetTheme(side, theme) => {
