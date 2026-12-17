@@ -62,6 +62,14 @@ pub struct Picked(pub usize);
 
 impl EventEmitter<Picked> for MapView {}
 
+/// Each feature's shapes thinned for `scale`, by index, filled in as
+/// features come into view: a pan reuses them, a zoom starts over.
+#[derive(Default)]
+struct Thinned {
+    scale: f64,
+    features: Vec<Option<Vec<Shape>>>,
+}
+
 pub struct MapView {
     id: EntityId,
     layer: Layer,
@@ -74,9 +82,7 @@ pub struct MapView {
     /// `None` until the pane has a size, and again after a double-click, so
     /// the next frame fits.
     viewport: Option<Viewport>,
-    /// Each feature's shapes thinned for the scale in front, by index, filled
-    /// in as features come into view: a pan reuses them, a zoom starts over.
-    thinned: (f64, Vec<Option<Vec<Shape>>>),
+    thinned: Thinned,
     bounds: Bounds<Pixels>,
     /// The street map's tiles under the pane as `place` last laid them out,
     /// which paint draws.
@@ -109,7 +115,7 @@ impl MapView {
             selected,
             mount,
             viewport: None,
-            thinned: (0.0, Vec::new()),
+            thinned: Thinned::default(),
             bounds: Bounds::default(),
             placed: Vec::new(),
             dragging: None,
@@ -124,7 +130,7 @@ impl MapView {
         self.reach = layer.reach();
         self.layer = layer;
         self.viewport = None;
-        self.thinned = (0.0, Vec::new());
+        self.thinned = Thinned::default();
         cx.notify();
     }
 
@@ -329,8 +335,13 @@ impl MapView {
             min: view.to_world(clip.min, pane),
             max: view.to_world(clip.max, pane),
         };
-        if self.thinned.0 != view.scale || self.thinned.1.len() != self.layer.features.len() {
-            self.thinned = (view.scale, vec![None; self.layer.features.len()]);
+        if self.thinned.scale != view.scale
+            || self.thinned.features.len() != self.layer.features.len()
+        {
+            self.thinned = Thinned {
+                scale: view.scale,
+                features: vec![None; self.layer.features.len()],
+            };
         }
         let gap = MIN_POINT_GAP / view.scale;
         let drawn: Vec<usize> = self
@@ -339,7 +350,7 @@ impl MapView {
             .filter(|index| self.layer.features[*index].bounds.intersects(in_view))
             .collect();
         for &index in &drawn {
-            self.thinned.1[index].get_or_insert_with(|| {
+            self.thinned.features[index].get_or_insert_with(|| {
                 self.layer.features[index]
                     .shapes
                     .iter()
@@ -385,7 +396,7 @@ impl MapView {
                 .filter(move |&&index| {
                     (Some(self.layer.features[index].row) == self.selected) == selected
                 })
-                .filter_map(|&index| self.thinned.1[index].as_ref())
+                .filter_map(|&index| self.thinned.features[index].as_ref())
                 .flatten()
         };
         let passes = [(false, inks.quiet), (true, inks.selected)];
