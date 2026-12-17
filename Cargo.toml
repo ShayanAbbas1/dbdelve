@@ -460,7 +460,7 @@ tempfile = "=3.27.0"
 # updater compares. Pinned to the version already locked, so naming it adds no
 # copy.
 [target.'cfg(windows)'.dependencies]
-# System personalization accent, through the bindings GPUI already uses.
+# The system accent, through the bindings GPUI already uses.
 windows = { version = "=0.62.2", default-features = false, features = ["UI_ViewManagement", "Win32_System_Com"] }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
@@ -497,11 +497,11 @@ minisign-verify = "=0.3.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 tar = { version = "=0.4.46", default-features = false }
 flate2 = "=1.1.9"
-# The desktop accent through the same portal client as GPUI.
+# The desktop accent, through the portal client GPUI already uses.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# The AppKit accent, pinned to GPUI's locked bindings.
+# The system accent, through the bindings GPUI already uses.
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSColor", "NSColorSpace", "objc2-core-foundation"] }
 
 # Signing the updater's test files the way the release pipeline's minisign

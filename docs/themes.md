@@ -19,19 +19,15 @@ While it is on, Select Theme lists the themes of the side the system is on now
 and changes that side's theme. Turning it off keeps whichever theme is
 showing.
 
-Choose **Match system colors** in the Theme picker to follow your desktop
-colors. DBDelve uses the accent color when the system provides one, for example
-on Windows, macOS, and Linux desktops that expose an accent through the
-Settings portal. A desktop palette can also supply background and text colors.
-For example, DBDelve reads the active palette on Omarchy 4. Glass themes keep
-their surfaces.
+To follow your desktop's accent color, choose **Match system colors** at the
+top of the Theme picker. It works on Windows, macOS, and Linux desktops that
+share an accent through the XDG Settings portal. The accent colors links,
+buttons and selections. Your chosen theme supplies everything else, and its own
+accent returns if the desktop stops sharing one. DBDelve can lighten or darken
+the accent to keep text readable.
 
-Your chosen theme supplies the remaining colors and serves as the fallback
-when desktop colors are unavailable at launch. If they become unavailable
-while DBDelve is open, it keeps the last desktop colors it read until new ones
-arrive or you pick a regular theme. **Match system colors** is off by
-default and keeps your **Match system appearance** preference. Pick a regular
-theme in the Theme picker to stop following desktop colors.
+**Match system colors** is off by default and works with **Match system
+appearance** on or off. Pick a theme for the side on screen to turn it off.
 
 ## Importing
 

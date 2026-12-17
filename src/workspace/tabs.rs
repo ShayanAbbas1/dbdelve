@@ -974,7 +974,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_palette(PaletteMode::Theme(None), window, cx);
+        // While the theme matches the system, the list is the side the system
+        // is on, so a light theme is never filed as the dark one.
+        let side = self
+            .settings
+            .list_side(None, theme::Appearance::of_system(window.appearance()));
+        self.open_palette(PaletteMode::Theme(side), window, cx);
     }
 
     /// Put back the theme the picker opened over. Every way out of the palette
@@ -1007,6 +1012,7 @@ impl Workspace {
         let unchanged = slot.is_none_or(|slot| self.settings.theme_for(slot) == theme.name)
             && (!shows || !self.matches_system_colors() && theme::theme(cx).name == theme.name);
         if unchanged {
+            self.retry_theme_choice(cx);
             return;
         }
         if let Some(slot) = slot {
@@ -1024,8 +1030,22 @@ impl Workspace {
             let label = side.map_or("Theme", theme::Appearance::theme_label);
             self.note(format!("{label}: {}", theme.name), cx);
         }
-        self.remember_profiles(cx);
+        self.remember_theme_choice(cx);
         cx.refresh_windows();
+    }
+
+    /// A choice the write failed for stays pending, so confirming it again or
+    /// quitting writes it.
+    fn remember_theme_choice(&mut self, cx: &mut Context<Self>) {
+        if !self.remember_profiles(cx) {
+            self.profiles_unsaved = true;
+        }
+    }
+
+    fn retry_theme_choice(&mut self, cx: &mut Context<Self>) {
+        if self.profiles_unsaved {
+            self.remember_theme_choice(cx);
+        }
     }
 
     fn switch_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
@@ -1042,21 +1062,25 @@ impl Workspace {
 
     pub(crate) fn system_colors_preview(&self, base: Theme) -> Theme {
         let base = self.system_color_base.unwrap_or(base);
-        self.system_colors.map_or(base, |colors| colors.apply(base))
+        self.system_accent
+            .map_or(base, |accent| theme::system::apply(accent, base))
     }
 
     pub(crate) fn match_system_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.matches_system_colors() {
+            self.retry_theme_choice(cx);
             return;
         }
         let base = *theme::theme(cx);
         self.system_color_base = Some(base);
         self.install_refreshed_theme(self.system_colors_preview(base), window, cx);
         self.refresh_system_color_watch(window, cx);
-        self.remember_profiles(cx);
+        self.remember_theme_choice(cx);
         cx.notify();
     }
 
+    /// The accent is followed while it is worn or a theme list can preview
+    /// it, and forgotten with the watch, so it never comes back stale.
     pub(crate) fn refresh_system_color_watch(
         &mut self,
         window: &mut Window,
@@ -1065,43 +1089,41 @@ impl Workspace {
         let picking = self
             .palette
             .as_ref()
-            .is_some_and(|palette| palette.read(cx).mode() == PaletteMode::Theme(None));
+            .is_some_and(|palette| matches!(palette.read(cx).mode(), PaletteMode::Theme(_)));
         if !self.matches_system_colors() && !picking {
             self.system_color_watch = None;
+            self.system_accent = None;
         } else if self.system_color_watch.is_none() && !cx.background_executor().is_test() {
-            // ponytail: reuse the theme reload cadence for native snapshots.
-            // One task serves the picker and the active theme, and dropping it
-            // ends the reads. Native notifications would avoid idle polling.
-            let mut previous = self.system_colors;
             self.system_color_watch = Some(cx.spawn_in(window, async move |workspace, cx| {
-                loop {
-                    let executor = cx.background_executor().clone();
-                    let colors = theme::system::read(&executor, previous).await;
-                    previous = colors;
-                    if workspace
+                let executor = cx.background_executor().clone();
+                theme::system::watch(&executor, |accent| {
+                    workspace
                         .update_in(cx, |workspace, window, cx| {
-                            workspace.wear_system_colors(colors, window, cx);
+                            workspace.wear_system_accent(accent, window, cx);
                         })
-                        .is_err()
-                    {
-                        return;
-                    }
-                    executor.timer(super::THEME_RECHECK).await;
-                }
+                        .is_ok()
+                })
+                .await;
+                // A desktop that could not be watched is tried again the next
+                // time a list opens.
+                workspace
+                    .update(cx, |workspace, _| workspace.system_color_watch = None)
+                    .ok();
             }));
         }
     }
 
-    pub(crate) fn wear_system_colors(
+    /// `None` when the desktop has no accent, which puts the chosen theme back.
+    pub(crate) fn wear_system_accent(
         &mut self,
-        colors: Option<theme::system::Colors>,
+        accent: Option<theme::color::Srgb>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if colors.is_none() || colors == self.system_colors {
+        if accent == self.system_accent {
             return;
         }
-        self.system_colors = colors;
+        self.system_accent = accent;
         let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
         let fresh = if self.matches_system_colors() {
             self.system_colors_preview(shown)
@@ -1140,7 +1162,7 @@ impl Workspace {
             return;
         };
         let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
-        if theme.name == shown.name && theme.appearance == shown.appearance {
+        if theme.name == shown.name {
             return;
         }
         if self.matches_system_colors() {

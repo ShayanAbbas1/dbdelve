@@ -50,7 +50,7 @@ use std::collections::{HashMap, HashSet};
 /// rather than watched: reading a few small files a second costs nothing measurable, and
 /// a watcher would add a dependency and per-platform event quirks (an atomic
 /// replace arrives as create, rename and remove) for no gain at this size.
-const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 use crate::export::{ExportFormat, InsertTarget};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -597,7 +597,10 @@ pub(crate) struct Workspace {
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
     system_color_watch: Option<gpui::Task<()>>,
-    system_colors: Option<theme::system::Colors>,
+    /// The desktop accent last read, while [`Self::system_color_watch`] runs.
+    system_accent: Option<theme::color::Srgb>,
+    /// The chosen theme while it wears the desktop accent, `None` while it
+    /// does not.
     system_color_base: Option<Theme>,
     /// The [`theme::user::revision`] this window last wore.
     themes_revision: u64,
@@ -839,7 +842,7 @@ impl Workspace {
             about: None,
             theme_reloads: None,
             system_color_watch: None,
-            system_colors: None,
+            system_accent: None,
             system_color_base: None,
             themes_revision: 0,
             profiles_unsaved: false,

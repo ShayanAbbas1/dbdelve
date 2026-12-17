@@ -841,7 +841,11 @@ pub struct StoredFonts {
 pub struct StoredSettings {
     #[serde(default)]
     pub theme: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub match_system_colors: Option<bool>,
     /// Whether the theme follows the system between `light_theme` and
     /// `dark_theme`. `theme` is still written while it does, as the one on
@@ -3345,6 +3349,21 @@ pub(crate) mod tests {
                 1,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_system_colors_choice_costs_only_that_field() {
+        for value in ["'yes'", "1", "[true]"] {
+            let text = format!(
+                "{}\n[settings]\ntheme = 'Dracula'\nmatch_system_colors = {value}\n",
+                supported_stub(Some("postgres"), "")
+            );
+            let list = decode_profiles(&text, &[]).expect(value);
+            let settings = list.settings.expect(value);
+            assert_eq!(settings.theme.as_deref(), Some("Dracula"));
+            assert_eq!(settings.match_system_colors, None);
+            assert_eq!(list.profiles.len(), 1);
         }
     }
 

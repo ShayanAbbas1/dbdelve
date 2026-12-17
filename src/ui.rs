@@ -981,7 +981,7 @@ impl Tone {
         match self {
             Tone::Primary => t.text,
             Tone::Quiet => t.text_muted,
-            Tone::Danger => t.on_status(),
+            Tone::Danger => t.on_accent,
         }
     }
 }

@@ -464,14 +464,13 @@ impl Workspace {
         let first = match mode {
             PaletteMode::Theme(side) => {
                 let picked = crate::palette::picked_theme(self, side, cx);
-                if side.is_none() && self.matches_system_colors() {
+                // Match system colors leads the list.
+                if self.matches_system_colors() {
                     Some(0)
                 } else {
-                    crate::palette::listed_themes(crate::palette::theme_picker_side(
-                        self, side, window,
-                    ))
-                    .position(|candidate| candidate.name == picked)
-                    .map(|index| index + usize::from(side.is_none()))
+                    crate::palette::listed_themes(side)
+                        .position(|candidate| candidate.name == picked)
+                        .map(|index| index + 1)
                 }
             }
             PaletteMode::ImportTheme(source, side) => {
@@ -658,7 +657,10 @@ impl Workspace {
         let Some(palette) = self.palette.take() else {
             return false;
         };
-        self.refresh_system_color_watch(window, cx);
+        // Once the confirmed row has run, which may be what keeps the watch.
+        cx.defer_in(window, |workspace, window, cx| {
+            workspace.refresh_system_color_watch(window, cx);
+        });
         let mode = palette.read(cx).mode();
         let picks_setting = matches!(
             mode,

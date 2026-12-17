@@ -1322,9 +1322,9 @@ impl Palette {
     ) -> Self {
         let mut items = match (mode, workspace.profile()) {
             (Mode::Theme(side), _) => theme_items(
-                theme_picker_side(workspace, side, window),
+                side,
                 picked_theme(workspace, side, cx),
-                side.is_none().then(|| workspace.matches_system_colors()),
+                workspace.matches_system_colors(),
             ),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
             (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
@@ -3407,18 +3407,6 @@ fn on_side(side: Option<Appearance>, candidate: &Theme) -> bool {
     side.is_none_or(|side| candidate.appearance == side)
 }
 
-pub(crate) fn theme_picker_side(
-    workspace: &Workspace,
-    side: Option<Appearance>,
-    window: &Window,
-) -> Option<Appearance> {
-    side.or_else(|| {
-        workspace
-            .settings
-            .list_side(None, Appearance::of_system(window.appearance()))
-    })
-}
-
 pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Theme> {
     Theme::all()
         .into_iter()
@@ -3428,22 +3416,20 @@ pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Th
 /// Every theme [`listed_themes`] lists, the one picked marked the way the
 /// font list marks its family. The ways to import one follow under their own
 /// header, so the list opens on a theme and reads as themes first.
-fn theme_items(side: Option<Appearance>, picked: &str, system_colors: Option<bool>) -> Vec<Item> {
-    let automatic = system_colors.map(|active| {
-        Item::new(
-            crate::theme::system::LABEL,
-            icon::THEME,
-            Command::MatchSystemColors,
-        )
-        .hint(if active {
-            "current"
-        } else {
-            "Use desktop colors"
-        })
-        .group(Group::Named("Themes"))
-    });
+fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> Vec<Item> {
+    let automatic = Item::new(
+        crate::theme::system::LABEL,
+        icon::THEME,
+        Command::MatchSystemColors,
+    )
+    .hint(if system_colors {
+        "current"
+    } else {
+        "Use the desktop accent"
+    })
+    .group(Group::Named("Themes"));
     let themes = listed_themes(side).map(|candidate| {
-        let hint = if system_colors != Some(true) && candidate.name == picked {
+        let hint = if !system_colors && candidate.name == picked {
             "current"
         } else {
             ""
@@ -3464,7 +3450,10 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: Option<boo
         )
         .group(Group::Named("Import"))
     });
-    automatic.into_iter().chain(themes).chain(imports).collect()
+    std::iter::once(automatic)
+        .chain(themes)
+        .chain(imports)
+        .collect()
 }
 
 pub(crate) fn listed_imports(
@@ -5711,8 +5700,9 @@ mod tests {
     #[test]
     fn a_side_list_holds_that_side_and_imports_for_it() {
         let light = Some(Appearance::Light);
-        let items = theme_items(light, "GitHub Light", None);
-        for item in &items {
+        let items = theme_items(light, "GitHub Light", false);
+        assert!(matches!(items[0].command, Command::MatchSystemColors));
+        for item in &items[1..] {
             match &item.command {
                 Command::SetTheme(side, candidate) => {
                     assert_eq!(*side, light);
@@ -5728,6 +5718,9 @@ mod tests {
             .map(|item| item.label.as_str())
             .collect();
         assert_eq!(picked, ["GitHub Light"]);
+        let matching = theme_items(light, "GitHub Light", true);
+        assert_eq!(matching[0].hint.as_ref(), "current");
+        assert_eq!(hint_of(&matching, "GitHub Light"), "");
     }
 
     #[test]

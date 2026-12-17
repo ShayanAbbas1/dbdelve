@@ -811,8 +811,6 @@ pub struct Theme {
 
     pub accent: Srgb,
     pub on_accent: Srgb,
-    // A desktop accent can need a different ink from the base theme's status fills.
-    status_ink: Option<Srgb>,
     pub selection: Rgba,
     pub cursor: Srgb,
     /// A grid cell the user has changed and not yet applied. A wash under the
@@ -854,10 +852,6 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub(crate) fn on_status(self) -> Srgb {
-        self.status_ink.unwrap_or(self.on_accent)
-    }
-
     /// Every theme in the order the theme picker lists them: the built-in
     /// ones, then the user's own and the imported.
     pub fn all() -> Vec<Self> {
@@ -1229,7 +1223,7 @@ impl Theme {
             component.colors.accent = self.element_active.into();
             component.colors.accent_foreground = self.text.into();
             component.colors.danger = self.danger.into();
-            component.colors.danger_foreground = self.on_status().into();
+            component.colors.danger_foreground = self.on_accent.into();
             component.colors.danger_hover = self.element_hover.flatten(self.danger).into();
             component.colors.danger_active = self.element_active.flatten(self.danger).into();
             // Same split as `button_primary`: left unset, a `Button::danger()` is
@@ -1240,7 +1234,7 @@ impl Theme {
             component.colors.button_danger_hover = component.colors.danger_hover;
             component.colors.button_danger_active = component.colors.danger_active;
             component.colors.success = self.success.into();
-            component.colors.success_foreground = self.on_status().into();
+            component.colors.success_foreground = self.on_accent.into();
             component.colors.success_hover = self.element_hover.flatten(self.success).into();
             component.colors.success_active = self.element_active.flatten(self.success).into();
             component.colors.list = self.surface.into();
@@ -1498,7 +1492,6 @@ impl Theme {
             // margin from the same move.
             accent: Oklch::new(0.70, 0.15, 250.0).to_srgb(),
             on_accent: neutral(0.14),
-            status_ink: None,
             selection: Oklch::new(0.68, 0.15, 250.0).to_srgb().alpha(0.28),
             cursor: Oklch::new(0.72, 0.14, 250.0).to_srgb(),
             edited: Oklch::new(0.60, 0.15, 75.0).to_srgb().alpha(0.32),
@@ -1552,7 +1545,6 @@ impl Theme {
 
             accent: Oklch::new(0.52, 0.17, 250.0).to_srgb(),
             on_accent: WHITE,
-            status_ink: None,
             selection: Oklch::new(0.52, 0.17, 250.0).to_srgb().alpha(0.20),
             cursor: Oklch::new(0.48, 0.18, 250.0).to_srgb(),
             edited: Oklch::new(0.80, 0.14, 75.0).to_srgb().alpha(0.30),
@@ -2407,13 +2399,7 @@ mod tests {
             check(t, "danger on panel", t.danger, t.panel, AA_TEXT);
             check(t, "success on surface", t.success, t.surface, AA_LARGE);
             check(t, "on_accent over accent", t.on_accent, t.accent, AA_LARGE);
-            check(
-                t,
-                "status ink over danger",
-                t.on_status(),
-                t.danger,
-                AA_LARGE,
-            );
+            check(t, "on_accent over danger", t.on_accent, t.danger, AA_LARGE);
             // Button labels are body-size UI text on the control tone.
             check(t, "text on control", t.text, t.control, AA_TEXT);
             // A changed cell is still a cell in the dense grid: the wash marks

@@ -181,9 +181,18 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   screen; the two names say what to put on next (`Settings::system_theme`).
   Select Theme opens the list for the side the system is on now, so a side is
   only offered themes of its own appearance and the theme picked is the theme
-  shown. The general picker also previews Match system colors, which layers
-  desktop colors over the chosen theme. A change that lands during a preview
-  updates `theme_before_preview` and the palette's fallback.
+  shown. A change that lands while a theme list is previewing goes into
+  `theme_before_preview` and the palette's fallback, never over the preview.
+- **Match system colors**: the desktop's accent over the chosen theme
+  (`theme::system::apply`), every other colour the theme's own. The accent
+  moves in lightness until it reads on every plane and under the theme's
+  `on_accent`, or matches the luminance, and so the contrast, of the theme's
+  own accent; the selection is held to the contrast the theme's own reaches.
+  `system_color_base` is the theme underneath, the name that is saved, and what
+  a lost accent puts back. `theme::system::watch` runs only while the accent is
+  worn or a theme list is open. Linux subscribes to the portal and asks again
+  when the portal stops or starts. Windows and macOS poll once a second
+  (`THEME_RECHECK`), as the user themes' reload does.
 - **User themes reload**: `Workspace::reload_themes` polls
   `store::theme_directory` every second (`theme::user::reload`): a read and a
   hash per file, and a parse only for a file whose bytes moved; metadata is
