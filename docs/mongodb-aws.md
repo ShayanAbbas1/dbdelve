@@ -83,8 +83,10 @@ login fails and says to sign in again.
 An AWS IAM login is made only over TLS, since it sends a session token and a
 signed request to the server: with Encryption off it is refused, and Prefer
 does not fall back to a plain connection. Choosing AWS IAM moves Encryption
-from its default to Verify full, so the server's certificate is checked too;
-Prefer and Require do not check it, and stay available if you pick them.
+from its default to Verify full, so the server's certificate is checked too,
+and choosing Default again puts it back; a pasted URL that asks for AWS IAM
+and sets no TLS option means Verify full as well. Prefer and Require do not
+check the certificate, and stay available if you pick them.
 
 DBDelve stores no AWS secret. A connection URL that carries access keys, or
 Options that carry a session token (`authMechanismProperties=AWS_SESSION_TOKEN:…`),

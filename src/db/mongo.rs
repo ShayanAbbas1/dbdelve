@@ -234,7 +234,9 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
         Some(false) => SslMode::Disable,
         // A seed list's TLS is off unless asked for, and dbdelve's default
         // tries it anyway; an SRV name's is on, so its URL means verified.
-        None if !srv && !tls_keys => SslMode::default(),
+        // Not for an AWS IAM login, which hands the server a session token:
+        // its URL means verified whatever the scheme.
+        None if !srv && !tls_keys && !uses_aws_iam(&options) => SslMode::default(),
         Some(true) | None if unchecked => SslMode::Require,
         Some(true) | None if any_name => SslMode::VerifyCa,
         Some(true) | None => SslMode::VerifyFull,
@@ -384,6 +386,12 @@ pub(super) fn target_options(options: &str) -> String {
     kept.sort();
     kept.join("&")
 }
+
+/// Said by the form before it saves, and by the connect for a profile no form
+/// wrote.
+pub const AWS_NEEDS_TLS: &str = "Encryption is off, and an AWS IAM login sends AWS credentials to \
+                                 the server: it is made only over TLS. Pick another Encryption \
+                                 setting.";
 
 /// What the Authentication picker writes into `options` for AWS IAM.
 const AWS_IAM_OPTIONS: &str = "authMechanism=MONGODB-AWS&authSource=%24external";
@@ -660,11 +668,7 @@ impl Connection {
         // The login carries an AWS session token and a signed request, so it
         // is made over TLS or not at all: stricter than asked, never weaker.
         if config.signs_with_aws() && server.sslmode == SslMode::Disable {
-            return Err(plain_error(
-                "Encryption is off, and an AWS IAM login sends AWS credentials to the server: \
-                 it is made only over TLS. Pick another Encryption setting."
-                    .into(),
-            ));
+            return Err(plain_error(AWS_NEEDS_TLS.into()));
         }
         if let Some(error) = owned_option(
             &config.options,
@@ -3535,6 +3539,7 @@ mod tests {
             ));
             assert!(uses_aws_iam(&config.options), "{scheme}");
             assert_eq!(config.srv, scheme == "mongodb+srv");
+            assert_eq!(config.server.sslmode, SslMode::VerifyFull, "{scheme}");
             assert_eq!(
                 config.options,
                 "authSource=%24external&authMechanism=MONGODB-AWS&retryWrites=true"

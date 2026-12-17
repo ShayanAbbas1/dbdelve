@@ -12208,10 +12208,20 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
         );
         // Chosen again, which must not forget what to put back.
         assert_eq!(picked(true, cx).0, aws);
+        // Back with the mode it moved off, which suited the other login.
         assert_eq!(
-            picked(false, cx).0,
-            "authSource=admin&authMechanism=SCRAM-SHA-256"
+            picked(false, cx),
+            (
+                "authSource=admin&authMechanism=SCRAM-SHA-256".to_string(),
+                crate::db::SslMode::Prefer
+            )
         );
+        // The same mode, once the user chose it, is theirs.
+        workspace.update(cx, |workspace, _| {
+            workspace.form.as_mut().unwrap().sslmode_picked = true;
+        });
+        assert_eq!(picked(true, cx), (aws.clone(), crate::db::SslMode::Prefer));
+        picked(false, cx);
         workspace.update(cx, |workspace, _| {
             workspace
                 .form
@@ -12220,6 +12230,17 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
                 .set_sslmode(crate::db::SslMode::Require);
         });
         assert_eq!(picked(true, cx), (aws, crate::db::SslMode::Require));
+
+        // And with it off, the form refuses what the connect would.
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.set_sslmode(crate::db::SslMode::Disable);
+            assert_eq!(
+                form.config(cx).err().as_deref(),
+                Some(crate::db::AWS_NEEDS_TLS)
+            );
+            form.set_sslmode(crate::db::SslMode::Require);
+        });
 
         // Another cluster's URL brings none of this one's identity with it.
         workspace.update_in(cx, |workspace, window, cx| {

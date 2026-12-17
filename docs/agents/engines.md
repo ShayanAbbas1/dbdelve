@@ -1041,8 +1041,8 @@ Decided, and not to be re-litigated:
   that fails after its `updateOne` landed is told as written with the read
   failing (`read_back_after_write`), never as a refusal that keeps the edits.
 - **MongoDB's AWS IAM login takes its credentials from a provider per client**
-  (`src/db/aws.rs`), never from the process environment: a profile names its
-  own AWS profile and region (`MongoConfig::aws_profile`, `aws_region`), so two
+  (`src/db/aws.rs`), and DBDelve never writes the process environment to pick
+  one: a profile names its own AWS profile and region (`MongoConfig::aws_profile`, `aws_region`), so two
   connections on two identities run at once. Neither is a connection-string
   option and neither reaches the driver's URI. The mechanism itself is written
   in one place, the Options text (`mongo::uses_aws_iam`): the form's
@@ -1063,7 +1063,8 @@ Decided, and not to be re-litigated:
   - The login is made over TLS or not at all: it carries a session token and
     a signed request, so `disable` is refused and `prefer` loses its plaintext
     retry. Stricter than asked, never weaker. The picker moves a form still on
-    the default mode to `verify-full`; `prefer` and `require` picked by the
+    the default mode to `verify-full` and puts it back when turned off, and a
+    URL that sets no TLS option reads as `verify-full` too; `prefer` and `require` picked by the
     user stay what they are everywhere, TLS that does not check the server.
   - No AWS secret is stored. A session token in Options
     (`authMechanismProperties=AWS_SESSION_TOKEN:…`) is refused by the form, by

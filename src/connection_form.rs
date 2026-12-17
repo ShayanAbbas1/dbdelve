@@ -126,6 +126,11 @@ pub(crate) struct ConnectionForm {
     /// when it is turned off with nothing edited in between: the mechanism and
     /// source it replaced are not ones it can write again.
     pub(crate) options_before_aws: Option<String>,
+    /// The Encryption the picker moved off when it turned AWS IAM on, to put
+    /// back with it, and whether the user chose the mode themselves, which the
+    /// picker then leaves alone.
+    pub(crate) sslmode_before_aws: Option<SslMode>,
+    pub(crate) sslmode_picked: bool,
     /// The session time zone, where `Target::takes_time_zone`. Blank is none.
     /// Kept, not read, under any other target, as another engine's fields are.
     pub(crate) time_zone: Entity<InputState>,
@@ -711,6 +716,8 @@ impl ConnectionForm {
             aws_profiles: None,
             aws_profiles_loading: false,
             options_before_aws: None,
+            sslmode_before_aws: None,
+            sslmode_picked: false,
             time_zone,
             properties,
             statement_timeout,
@@ -937,6 +944,9 @@ impl ConnectionForm {
                 let options = read(&self.options);
                 if let Some(secret) = crate::db::aws_secret_in(&options) {
                     return Err(secret);
+                }
+                if aws_iam && server.sslmode == SslMode::Disable {
+                    return Err(crate::db::AWS_NEEDS_TLS.into());
                 }
                 if aws_iam {
                     server.user.clear();

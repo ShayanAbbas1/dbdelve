@@ -78,7 +78,7 @@ pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
 
 pub use aws::aws_profiles;
-pub use mongo::{MongoConfig, aws_secret_in, uses_aws_iam, with_aws_iam};
+pub use mongo::{AWS_NEEDS_TLS, MongoConfig, aws_secret_in, uses_aws_iam, with_aws_iam};
 pub use postgres::PostgresConfig;
 pub use snowflake::{SnowflakeConfig, account_identifier, normalize_host};
 #[cfg(test)]

@@ -1203,7 +1203,11 @@ impl Workspace {
             vec![SslMode::ALL.to_vec()],
             |mode| mode.label().into(),
             |_| None,
-            |form, mode| form.set_sslmode(mode),
+            |form, mode| {
+                form.sslmode_picked = true;
+                form.sslmode_before_aws = None;
+                form.set_sslmode(mode)
+            },
             cx,
         )
     }
@@ -1262,9 +1266,13 @@ impl Workspace {
         });
         // The login hands the server a session token and a signed
         // request, so the default stops being one that does not check
-        // who the server is. A mode the user picked stays theirs.
-        if aws_iam && form.sslmode == SslMode::default() {
+        // who the server is. A mode the user picked stays theirs, and the
+        // one moved off comes back with the login it suited.
+        if aws_iam && !form.sslmode_picked && form.sslmode == SslMode::default() {
+            form.sslmode_before_aws = Some(form.sslmode);
             form.set_sslmode(SslMode::VerifyFull);
+        } else if !aws_iam && let Some(before) = form.sslmode_before_aws.take() {
+            form.set_sslmode(before);
         }
         form.options
             .update(cx, |input, cx| input.set_value(rewritten, window, cx));

@@ -816,7 +816,11 @@ impl Workspace {
         let has_server = config.server().is_some();
         let srv = mongo.is_some_and(|mongo| mongo.srv);
         if let Some(form) = &mut self.form {
-            form.options_before_aws = None;
+            // Only a URL that replaced the Options they belong to.
+            if mongo.is_some() {
+                form.options_before_aws = None;
+                form.sslmode_before_aws = None;
+            }
             // A URL for another kind of engine unmounts the field it was
             // pasted into, and `set_target` hands focus on.
             form.set_target(crate::db::Target::built_in(engine));
