@@ -125,11 +125,15 @@ impl MapView {
         }
     }
 
-    /// Draws `layer` in place of the one drawn, fitted afresh.
+    /// Draws `layer` in place of the one drawn. The pan and zoom stay where
+    /// the user left them while it covers the same ground, as the same rows
+    /// sorted do; any other layer is fitted afresh.
     pub fn show(&mut self, layer: Layer, cx: &mut Context<Self>) {
+        if !layer.same_ground(&self.layer) {
+            self.viewport = None;
+        }
         self.reach = layer.reach();
         self.layer = layer;
-        self.viewport = None;
         self.thinned = Thinned::default();
         cx.notify();
     }

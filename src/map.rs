@@ -326,6 +326,12 @@ impl Layer {
         self.bounds.map_or(0.0, Bounds::reach)
     }
 
+    /// Whether a view of this layer suits `other` as well: the same ground in
+    /// the same CRS, as a layer of the same rows in another order has.
+    pub fn same_ground(&self, other: &Layer) -> bool {
+        self.crs == other.crs && self.bounds == other.bounds
+    }
+
     /// The feature of `row`, if it draws.
     fn of_row(&self, row: usize) -> Option<usize> {
         self.features
@@ -840,6 +846,25 @@ mod tests {
 
     fn layer(crs: Crs, shapes: &[Shape]) -> Layer {
         Layer::new(crs, [(0, shapes.to_vec())])
+    }
+
+    #[test]
+    fn a_layer_of_the_same_rows_reordered_covers_the_same_ground() {
+        let rows = [point(2.30, 48.85), point(2.40, 48.88), point(2.20, 48.80)];
+        let of = |crs, order: [usize; 3]| {
+            Layer::new(
+                crs,
+                order
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &value)| (row, vec![rows[value].clone()])),
+            )
+        };
+        let sorted = of(Crs::LonLat, [0, 1, 2]);
+        assert!(sorted.same_ground(&of(Crs::LonLat, [2, 0, 1])));
+        assert!(!sorted.same_ground(&of(Crs::Planar, [0, 1, 2])));
+        let fewer = Layer::new(Crs::LonLat, [(0, vec![rows[0].clone()])]);
+        assert!(!sorted.same_ground(&fewer));
     }
 
     #[test]
