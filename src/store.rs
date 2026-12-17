@@ -262,6 +262,8 @@ pub struct StoredProfile {
     /// kept in the Keychain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<crate::db::proxy::Proxy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<crate::db::K8sTunnel>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -301,6 +303,7 @@ pub enum StoredEngine {
     Plain(String),
     Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
+    Kubernetes { kubernetes: GuardedEngine },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -315,9 +318,11 @@ impl std::ops::Deref for StoredEngine {
     fn deref(&self) -> &str {
         match self {
             Self::Plain(engine) => engine,
-            Self::Ssm { ssm: guarded } | Self::Proxy { proxy: guarded } => {
-                guarded.engine.as_deref().unwrap_or("postgres")
-            }
+            Self::Ssm { ssm: guarded }
+            | Self::Proxy { proxy: guarded }
+            | Self::Kubernetes {
+                kubernetes: guarded,
+            } => guarded.engine.as_deref().unwrap_or("postgres"),
         }
     }
 }
@@ -337,11 +342,15 @@ impl From<&str> for StoredEngine {
 impl StoredEngine {
     /// `engine` behind the guard a profile with these transports is written
     /// with, or `None` for one that needs none.
-    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool) -> Option<Self> {
+    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool, kubernetes: bool) -> Option<Self> {
         let guarded = GuardedEngine {
             engine: engine.map(str::to_owned),
         };
-        if proxy {
+        if kubernetes {
+            Some(Self::Kubernetes {
+                kubernetes: guarded,
+            })
+        } else if proxy {
             Some(Self::Proxy { proxy: guarded })
         } else if ssm {
             Some(Self::Ssm { ssm: guarded })
@@ -357,6 +366,7 @@ impl StoredProfile {
             self.engine.as_deref(),
             self.ssm.is_some(),
             self.proxy.is_some(),
+            self.kubernetes.is_some(),
         )
         .or_else(|| self.engine.clone())
     }
@@ -380,7 +390,16 @@ impl<'de> Deserialize<'de> for StoredProfile {
             Some(StoredEngine::Proxy { .. }) if profile.proxy.is_none() => {
                 Err(serde::de::Error::custom("proxy engine requires a proxy"))
             }
-            Some(StoredEngine::Ssm { ssm: guarded } | StoredEngine::Proxy { proxy: guarded }) => {
+            Some(StoredEngine::Kubernetes { .. }) if profile.kubernetes.is_none() => Err(
+                serde::de::Error::custom("Kubernetes engine requires a Kubernetes tunnel"),
+            ),
+            Some(
+                StoredEngine::Ssm { ssm: guarded }
+                | StoredEngine::Proxy { proxy: guarded }
+                | StoredEngine::Kubernetes {
+                    kubernetes: guarded,
+                },
+            ) => {
                 profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
                 Ok(profile)
             }
@@ -890,6 +909,12 @@ pub struct StoredSettings {
     /// written while the default is classic. A scalar, above the tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_mode: Option<String>,
+    /// Whether the map under a spatial value may fetch street tiles from
+    /// openstreetmap.org: `allowed` or `declined`. Absent, or a slug this build
+    /// cannot read, is unasked, and nothing is fetched. Not written while it is
+    /// unasked. A scalar, above the tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_tiles: Option<String>,
     /// How the sidebar's Files group orders its rows: `name` or `added`.
     /// Absent, or a slug this build cannot read, reads as name. Not written
     /// while it is name. A scalar, above the tables.
@@ -1040,6 +1065,7 @@ impl Serialize for UnavailableProfile {
                 spelled.and_then(toml::Value::as_str),
                 self.table.contains_key("ssm"),
                 self.table.contains_key("proxy"),
+                self.table.contains_key("kubernetes"),
             )
         {
             let mut table = self.table.clone();
@@ -1493,10 +1519,110 @@ fn interleaved<'a>(
 }
 
 pub fn save_profiles(list: &ProfileList) -> Result<(), String> {
-    write_file(
-        &dbdelve_directory()?.join(PROFILES_FILE),
-        &encode_profiles(list)?,
-    )
+    let path = dbdelve_directory()?.join(PROFILES_FILE);
+    let encoded = encode_profiles(list)?;
+    // What a newer build saved that this one has no field for is written back
+    // as the file holds it now, so switching builds never wipes a newer
+    // build's settings.
+    let encoded = match fs::read_to_string(&path) {
+        Ok(saved) => keeping_unknown_keys(&saved, &encoded),
+        Err(_) => encoded,
+    };
+    write_file(&path, &encoded)
+}
+
+/// The keys of `[settings]`, and of each profile, that `saved` holds and this
+/// build reads no field from.
+#[derive(Default)]
+struct UnknownKeys {
+    settings: toml::Table,
+    /// By profile id, for an id the file holds once.
+    profiles: HashMap<String, toml::Table>,
+}
+
+/// A table read as `T`, with what `T` did not take set aside. Serde hands a
+/// flattened struct its own fields first, so `rest` holds only the others.
+#[derive(Deserialize)]
+struct Rest<T> {
+    #[serde(flatten)]
+    _known: T,
+    #[serde(flatten)]
+    rest: toml::Table,
+}
+
+#[derive(Deserialize)]
+struct SavedFile {
+    #[serde(default)]
+    settings: Option<Rest<StoredSettings>>,
+    #[serde(default)]
+    profiles: Vec<toml::Table>,
+}
+
+fn unknown_keys(saved: &str) -> UnknownKeys {
+    let Ok(file) = toml::from_str::<SavedFile>(saved) else {
+        return UnknownKeys::default();
+    };
+    let mut profiles: HashMap<String, Option<toml::Table>> = HashMap::new();
+    for table in file.profiles {
+        let Some(id) = table
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let rest = toml::Value::Table(table)
+            .try_into::<Rest<StoredProfile>>()
+            .ok()
+            .map(|read| read.rest);
+        profiles
+            .entry(id)
+            // A repeated id cannot say which entry a key was saved on.
+            .and_modify(|seen| *seen = None)
+            .or_insert(rest);
+    }
+    UnknownKeys {
+        settings: file.settings.map(|read| read.rest).unwrap_or_default(),
+        profiles: profiles
+            .into_iter()
+            .filter_map(|(id, rest)| Some((id, rest?)))
+            .filter(|(_, rest)| !rest.is_empty())
+            .collect(),
+    }
+}
+
+/// `encoded` with the keys only `saved` knows put back: into `[settings]`, and
+/// into the profile of the same id. `encoded` as it is when there are none, or
+/// when it cannot be read back.
+fn keeping_unknown_keys(saved: &str, encoded: &str) -> String {
+    let unknown = unknown_keys(saved);
+    if unknown.settings.is_empty() && unknown.profiles.is_empty() {
+        return encoded.to_string();
+    }
+    let Ok(mut file) = toml::from_str::<toml::Table>(encoded) else {
+        return encoded.to_string();
+    };
+    if !unknown.settings.is_empty() {
+        let settings = file
+            .entry("settings")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(settings) = settings.as_table_mut() {
+            for (key, value) in unknown.settings {
+                settings.entry(key).or_insert(value);
+            }
+        }
+    }
+    if let Some(profiles) = file.get_mut("profiles").and_then(toml::Value::as_array_mut) {
+        for profile in profiles.iter_mut().filter_map(toml::Value::as_table_mut) {
+            let id = profile.get("id").and_then(toml::Value::as_str);
+            if let Some(rest) = id.and_then(|id| unknown.profiles.get(id)) {
+                for (key, value) in rest {
+                    profile.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    toml::to_string_pretty(&file).unwrap_or_else(|_| encoded.to_string())
 }
 
 pub fn profile_id(name: &str, existing: &[String]) -> String {
@@ -2659,6 +2785,12 @@ pub(crate) fn theme_directory() -> Result<PathBuf, String> {
     Ok(dbdelve_directory()?.join("themes"))
 }
 
+/// Where map tiles fetched from the tile server are kept between runs. A
+/// cache: deleting it costs a download and nothing else.
+pub(crate) fn tile_directory() -> Result<PathBuf, String> {
+    Ok(dbdelve_directory()?.join("tiles"))
+}
+
 /// Zed's native themes directory, then its Flatpak's on Linux.
 pub(crate) fn zed_theme_directories() -> Result<Vec<PathBuf>, String> {
     #[cfg(target_os = "macos")]
@@ -2910,6 +3042,59 @@ pub(crate) mod tests {
         format!(
             "[[profiles]]\nid = 'a'\nname = 'A'\nhost = 'h'\ndatabase = 'd'\nuser = 'u'\n{engine}{extra}\n"
         )
+    }
+
+    #[test]
+    fn a_save_keeps_what_a_newer_build_saved_and_this_one_does_not_read() {
+        let saved = format!(
+            "[settings]\ntheme = 'Old'\nai_features = true\n\n\
+             [settings.agent_policy]\nexecute_sql_writes = 'ask'\n\n{}",
+            supported_stub(None, "agent_visible = true\n")
+        );
+        // This window's own list: a theme changed here, and nothing of the
+        // keys it has no field for.
+        let mut list = decode_profiles(&saved, &[]).expect("the file loads");
+        list.settings.as_mut().expect("settings").theme = Some("New".to_string());
+        let written: toml::Table = toml::from_str(&keeping_unknown_keys(
+            &saved,
+            &encode_profiles(&list).unwrap(),
+        ))
+        .expect("the save is TOML");
+        let settings = written["settings"].as_table().expect("settings");
+        assert_eq!(
+            settings["theme"].as_str(),
+            Some("New"),
+            "this build's own value"
+        );
+        assert_eq!(settings["ai_features"].as_bool(), Some(true));
+        assert_eq!(
+            settings["agent_policy"]["execute_sql_writes"].as_str(),
+            Some("ask")
+        );
+        let profile = &written["profiles"][0];
+        assert_eq!(profile["agent_visible"].as_bool(), Some(true));
+        assert_eq!(profile["name"].as_str(), Some("A"));
+        // Reads back as it did, and saving again changes nothing more.
+        let again = toml::to_string_pretty(&written).unwrap();
+        assert_eq!(
+            decode_profiles(&again, &[]).unwrap(),
+            decode_profiles(&encode_profiles(&list).unwrap(), &[]).unwrap()
+        );
+        assert_eq!(
+            keeping_unknown_keys(&again, &encode_profiles(&list).unwrap()),
+            again
+        );
+
+        // A file with nothing unknown is written exactly as encoded.
+        let plain = encode_profiles(&list).unwrap();
+        assert_eq!(keeping_unknown_keys(&plain, &plain), plain);
+        // A repeated id cannot say which entry a key belongs to.
+        let twice = format!(
+            "{}{}",
+            supported_stub(None, "agent_visible = true\n"),
+            supported_stub(None, "")
+        );
+        assert!(unknown_keys(&twice).profiles.is_empty());
     }
 
     #[test]
@@ -3808,6 +3993,7 @@ user = "shayan"
                 open_query: None,
                 ssm: None,
                 proxy: None,
+                kubernetes: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
                 recent_added: Vec::new(),
@@ -3885,6 +4071,7 @@ user = "shayan"
             open_query: Some("daily".into()),
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4050,6 +4237,7 @@ open_objects = []
             open_query: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4950,6 +5138,54 @@ folder = "Hot"
     }
 
     #[test]
+    fn kubernetes_profiles_are_unreadable_by_readers_without_kubernetes() {
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum ProxyAwareEngine {
+            Plain(String),
+            Ssm { ssm: ProxyAwareGuard },
+            Proxy { proxy: ProxyAwareGuard },
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct ProxyAwareGuard {
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct ProxyAwareProfile {
+            #[serde(default)]
+            engine: Option<ProxyAwareEngine>,
+        }
+
+        let k8s = crate::db::K8sTunnel {
+            resource_kind: crate::db::K8sResourceKind::StatefulSet,
+            kubeconfig: Some("/tmp/kubeconfig".into()),
+            kubectl: Some("/opt/homebrew/bin/kubectl".into()),
+            ..crate::db::k8s::test_tunnel()
+        };
+        for engine in [None, Some("postgres"), Some("mysql"), Some("plugin:odbc")] {
+            let mut profile = a_stored_profile();
+            profile.engine = engine.map(Into::into);
+            profile.kubernetes = Some(k8s.clone());
+            let text = toml::to_string(&profile).unwrap();
+            assert!(
+                toml::from_str::<ProxyAwareProfile>(&text).is_err(),
+                "{text}"
+            );
+            assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
+        }
+
+        let missing_table = stub("k8s", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { kubernetes = { engine = 'postgres' } }",
+        );
+        assert!(decode_profiles(&missing_table, &[]).is_err());
+    }
+
+    #[test]
     fn an_ssh_tunnel_with_every_field_survives_the_round_trip_through_toml() {
         let profile = StoredProfile {
             ssm: None,
@@ -5188,6 +5424,7 @@ folder = "Hot"
             open_query: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5292,6 +5529,7 @@ folder = "Hot"
             open_query: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5382,6 +5620,7 @@ folder = "Hot"
             open_query: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5518,6 +5757,7 @@ open_objects = []
             open_query: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5627,6 +5867,7 @@ open_objects = []
                 grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
+                map_tiles: Some("allowed".into()),
                 files_order: Some("added".into()),
                 custom_keybindings: Some(HashMap::from([(
                     "apply_edits".to_string(),
@@ -5686,6 +5927,7 @@ open_objects = []
                     open_query: None,
                     ssm: None,
                     proxy: None,
+                    kubernetes: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -5743,6 +5985,7 @@ open_objects = []
                     open_query: None,
                     ssm: None,
                     proxy: None,
+                    kubernetes: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -6651,6 +6894,7 @@ active = true
             open_query: Some("daily".into()),
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -7313,6 +7557,7 @@ name = \"accounts\"
             open_query: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -7459,6 +7704,7 @@ name = \"accounts\"
             open_query: None,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),

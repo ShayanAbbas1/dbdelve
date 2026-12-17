@@ -272,6 +272,7 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -660,6 +661,9 @@ impl Connection {
     pub fn open(config: &MongoConfig) -> Result<Self, DbError> {
         if config.server.ssm.is_some() {
             return Err(plain_error("SSM is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
+        }
+        if config.server.kubernetes.is_some() {
+            return Err(plain_error("Kubernetes port forwarding is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
         }
         let server = &config.server;
         if let Some(secret) = aws_secret_in(&config.options).or_else(|| config.aws_keys()) {
@@ -3972,6 +3976,13 @@ mod tests {
             unreachable_through_a_tunnel(&mongo("h1:1,h2:2", None)).map(|error| error.message),
             None
         );
+
+        let mut k8s = mongo("localhost", None);
+        k8s.server.kubernetes = Some(crate::db::k8s::test_tunnel());
+        let Err(error) = Connection::open(&k8s) else {
+            panic!("kubernetes on MongoDB connected");
+        };
+        assert!(error.message.contains("Kubernetes"), "{}", error.message);
     }
 
     #[test]

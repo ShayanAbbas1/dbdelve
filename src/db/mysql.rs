@@ -4161,21 +4161,32 @@ ORDER BY 1, 2
 
     #[test]
     fn ssm_does_not_weaken_mysql_hostname_verification() {
-        let server = ServerConfig {
-            host: "db.example.test".into(),
-            sslmode: SslMode::VerifyFull,
-            ssm: Some(crate::db::SsmTunnel {
-                target: "i-0123456789abcdef0".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let error = Connection::open(&server, Engine::MySql).err().unwrap();
-        assert!(
-            error
-                .message
-                .contains("cannot be honoured through an SSM tunnel")
-        );
+        for (server, phrase) in [
+            (
+                ServerConfig {
+                    host: "db.example.test".into(),
+                    sslmode: SslMode::VerifyFull,
+                    ssm: Some(crate::db::SsmTunnel {
+                        target: "i-0123456789abcdef0".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "cannot be honoured through an SSM tunnel",
+            ),
+            (
+                ServerConfig {
+                    host: "localhost".into(),
+                    sslmode: SslMode::VerifyFull,
+                    kubernetes: Some(crate::db::k8s::test_tunnel()),
+                    ..Default::default()
+                },
+                "cannot be honoured through a Kubernetes port forward on MySQL",
+            ),
+        ] {
+            let error = Connection::open(&server, Engine::MySql).err().unwrap();
+            assert!(error.message.contains(phrase), "{}", error.message);
+        }
     }
 
     #[test]

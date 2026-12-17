@@ -7,6 +7,8 @@ use super::sidebar::front_row_id;
 use super::*;
 use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
 use crate::explorer::Shortcut;
+use crate::map::{self, Crs};
+use crate::map_view::MapView;
 use crate::session::{AfterEdits, PendingDiscard};
 use crate::sidebar::{ViewMode, connection_row};
 use crate::tab_drag::{self, Drag, Slot};
@@ -395,6 +397,67 @@ impl Workspace {
                 _ => None,
             },
         }
+    }
+
+    /// Draw a map for every spatial field of the selected row, before the
+    /// frame so render only reads them. Drawn again when the grid, the row or
+    /// the cells in place change.
+    pub(crate) fn sync_row_panel_maps(&mut self, cx: &mut Context<Self>) {
+        let shown = self.active_row_panel().is_some_and(|(folded, ..)| !*folded);
+        let target = shown
+            .then(|| {
+                let results = self.profile()?.session.active_results()?.clone();
+                let row = results.read(cx).delegate().selected_row()?;
+                Some((results, row))
+            })
+            .flatten();
+        let Some((results, row)) = target else {
+            self.row_panel.maps = None;
+            return;
+        };
+        if self
+            .row_panel
+            .maps
+            .as_ref()
+            .is_some_and(|maps| maps.of(&results, row, cx))
+        {
+            return;
+        }
+        // ponytail: parsed on the frame thread, about 75 ms for a value of a
+        // million vertices, once per row and revision rather than per frame.
+        // Parsing in `spawn_blocking` and installing the views when it lands
+        // is the upgrade, once a placeholder keeps the panel from jumping.
+        let (revision, shapes) = {
+            let grid = results.read(cx).delegate();
+            let shapes: Vec<_> = grid
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(col, column)| {
+                    let data_type = column
+                        .data_type
+                        .as_deref()
+                        .filter(|data_type| db::is_spatial_type(data_type))?;
+                    let geometry = map::parse(grid.cell(row, col)?)?;
+                    let crs = Crs::detect(data_type, &geometry);
+                    (!geometry.shapes.is_empty()).then_some((crs, geometry.shapes))
+                })
+                .collect();
+            (grid.fetched_revision(), shapes)
+        };
+        let views = shapes
+            .into_iter()
+            .map(|drawn| {
+                let (crs, shapes) = drawn?;
+                Some(cx.new(|cx| MapView::new(shapes, crs, cx)))
+            })
+            .collect();
+        self.row_panel.maps = Some(views::RowMaps {
+            grid: results,
+            row,
+            revision,
+            views,
+        });
     }
 
     /// Give Edit mode an input for every editable field of the selected row,

@@ -6297,6 +6297,113 @@ fn ticking_run_once_s_box_runs_the_next_unreadable_statement_unasked(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn the_row_panel_s_map_follows_a_value_rendered_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // What a fed Postgres row holds until its types arrive: the server's
+        // EWKB, which the map cannot read, rendered to WKT in place after.
+        let ewkb = "0101000020E6100000000000000000F03F0000000000000040";
+        show_spatial_row(&workspace, cx, ewkb);
+        let drawn = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let maps = workspace
+                    .row_panel
+                    .maps
+                    .as_ref()
+                    .expect("a row is selected");
+                maps.views[0].is_some()
+            })
+        };
+        assert!(!drawn(cx));
+
+        let grid = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_results()
+                .unwrap()
+                .clone()
+        });
+        grid.update(cx, |grid, cx| {
+            grid.delegate_mut()
+                .apply_rendered(vec![(0, 0, ewkb.into(), "POINT (1 2)".into())]);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(drawn(cx));
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        // Tall enough to draw the General tab's rows, which are drawn only
+        // while in view.
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(2000.)));
+        let saved = || {
+            store::peek_profiles(&[])
+                .and_then(|list| list.settings)
+                .and_then(|settings| settings.map_tiles)
+        };
+        show_spatial_row(&workspace, cx, "POINT (2.35 48.85)");
+        assert_eq!(saved(), None, "nothing was answered");
+
+        click_selector(cx, "map-decline");
+        assert_eq!(saved().as_deref(), Some("declined"));
+        assert!(cx.debug_bounds("map-allow").is_none(), "asked once");
+
+        // No map on screen when tiles are allowed, so nothing asks for one.
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.row_panel.maps.is_none())
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_settings(window, cx)
+        });
+        settle(cx);
+        click_selector(cx, "street-map");
+        assert_eq!(saved().as_deref(), Some("allowed"));
+
+        quit(workspace, cx);
+    });
+}
+
+/// One row whose only column is a geometry holding `wkt`, selected, so the
+/// row panel draws its map.
+fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
+    let grid = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .profile()
+            .unwrap()
+            .session
+            .active_results()
+            .unwrap()
+            .clone()
+    });
+    grid.update(cx, |grid, cx| {
+        *grid.delegate_mut() = crate::result_grid::ResultGrid::new(
+            crate::db::QueryResult {
+                columns: vec![crate::db::Column {
+                    name: "shape".into(),
+                    data_type: Some("geometry".into()),
+                }],
+                rows: crate::db::rows(vec![vec![Some(wkt.into())]]),
+                ..Default::default()
+            },
+            crate::sql::Mode::ReadOnly,
+        );
+        grid.delegate_mut().select_row(0);
+        cx.notify();
+    });
+    settle(cx);
+}
+
 /// Birds and the sightings that reference them, with the keyboard on the
 /// first bird's key.
 fn launch_on_a_referenced_key(
@@ -11651,6 +11758,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 statement_timeout: timeout,
                 ssm: None,
                 proxy: None,
+                kubernetes: None,
                 ssh,
             })
         };
@@ -16363,6 +16471,308 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
                 })
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn kubernetes_form_keeps_login_separate_from_forward_and_reopens(cx: &mut TestAppContext) {
+    use crate::connection_form::{K8sCache, K8sDiscovery};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let scroll = |cx: &mut VisualTestContext, anchor: &'static str, dy: f32| {
+            let bounds = cx.debug_bounds(anchor).expect("anchor drawn");
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+        };
+
+        assert!(cx.debug_bounds("host").is_some());
+        // Never consult the machine's kubeconfig. A failed lookup proves a fetch ran.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_kubectl.update(cx, |i, cx| {
+                i.set_value(
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                    window,
+                    cx,
+                )
+            });
+        });
+        select(cx, "tunnel-kind-4");
+        select(cx, "tunnel-kind-0");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        select(cx, "tunnel-kind-4");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            assert!(matches!(
+                form.k8s_contexts_state(cx),
+                Some(K8sDiscovery::Failed(_))
+            ));
+            let tools_key = form.k8s_tools_key(cx);
+            form.k8s_contexts = Some(K8sCache {
+                pending: None,
+                key: tools_key,
+                state: K8sDiscovery::Loaded(crate::db::k8s::KubeConfigSummary {
+                    current_context: Some("prod".into()),
+                    contexts: vec![crate::db::k8s::KubeContext {
+                        name: "prod".into(),
+                        cluster: "cluster".into(),
+                        namespace: Some("db".into()),
+                    }],
+                }),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("host").is_some());
+        let k8s_context = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .k8s_context
+                .clone()
+        });
+        assert!(cx.update(|window, cx| k8s_context.focus_handle(cx).is_focused(window)));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "db");
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("other", window, cx));
+            assert!(form.k8s_resource_key(cx).is_none());
+            form.k8s_namespace
+                .update(cx, |i, cx| i.set_value("custom", window, cx));
+            form.k8s_context
+                .update(cx, |i, cx| i.set_value("prod", window, cx));
+            assert_eq!(form.k8s_resource_key(cx).unwrap().3, "custom");
+            form.k8s_namespace
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            let ns_key = form.k8s_namespace_key(cx).unwrap();
+            let res_key = form.k8s_resource_key(cx).unwrap();
+            form.k8s_namespaces = Some(K8sCache {
+                pending: None,
+                key: ns_key,
+                state: K8sDiscovery::Loaded(vec!["db".into()]),
+            });
+            form.k8s_resources = Some(K8sCache {
+                pending: None,
+                key: res_key,
+                state: K8sDiscovery::Loaded(vec![crate::db::k8s::K8sResource {
+                    name: "pg-rw".into(),
+                    ports: vec![
+                        crate::db::k8s::K8sPort {
+                            port: 5432,
+                            name: Some("postgresql".into()),
+                        },
+                        crate::db::k8s::K8sPort {
+                            port: 9187,
+                            name: Some("metrics".into()),
+                        },
+                    ],
+                }]),
+            });
+            form.k8s_resource
+                .update(cx, |i, cx| i.set_value("pg-rw", window, cx));
+            form.user
+                .update(cx, |i, cx| i.set_value("reader", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_some());
+        assert!(cx.debug_bounds("k8s-port-chip-1").is_some());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("91", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_some());
+        assert!(cx.debug_bounds("k8s-port-chip-1").is_none());
+
+        scroll(cx, "tunnel-kind-4", -320.0);
+        select(cx, "k8s-port-chip-0");
+        assert_eq!(
+            cx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .form
+                    .as_ref()
+                    .unwrap()
+                    .k8s_port
+                    .read(cx)
+                    .value()
+                    .to_string()
+            }),
+            "9187"
+        );
+
+        let (loaded, port, resource) = workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("09187", window, cx));
+            let loaded = form.k8s_resources.take();
+            cx.notify();
+            (loaded, form.k8s_port.clone(), form.k8s_resource.clone())
+        });
+        settle(cx);
+        select(cx, "k8s-explore-resources");
+        workspace.update(cx, |workspace, cx| {
+            workspace.form.as_mut().unwrap().k8s_resources = loaded;
+            workspace.refresh_k8s_palette(cx);
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(cx.update(|window, cx| port.focus_handle(cx).is_focused(window)));
+        assert_eq!(cx.update(|_, cx| port.read(cx).value().to_string()), "9187");
+
+        // A superseded debounce for the same key cannot replace the loaded list.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Loaded(_))
+        )));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.k8s_port
+                .update(cx, |i, cx| i.set_value("15432", window, cx));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("k8s-port-chip-0").is_none());
+
+        select(cx, "k8s-explore-resources");
+        assert!(workspace.read_with(cx, |workspace, cx| matches!(
+            workspace.form.as_ref().unwrap().k8s_resources_state(cx),
+            Some(K8sDiscovery::Failed(_))
+        )));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.update(|window, cx| resource.focus_handle(cx).is_focused(window)));
+
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            if let Some(mut key) = form.k8s_resource_key(cx) {
+                key.4 = crate::db::K8sResourceKind::Pod;
+                form.k8s_resources = Some(K8sCache {
+                    pending: None,
+                    key,
+                    state: K8sDiscovery::Loaded(Vec::new()),
+                });
+            }
+        });
+        select(cx, "k8s-kind-1");
+        let built = workspace.read_with(cx, |workspace, cx| {
+            workspace.form.as_ref().unwrap().config(cx).unwrap()
+        });
+        let server = built.1.server().unwrap();
+        assert_eq!(server.host, "localhost");
+        assert_eq!(server.port, None);
+        let k8s = server.kubernetes.as_ref().unwrap();
+        assert_eq!(k8s.context, "prod");
+        assert_eq!(k8s.namespace, "db");
+        assert_eq!(k8s.resource_kind, crate::db::K8sResourceKind::Pod);
+        assert_eq!(k8s.resource, "pg-rw");
+        assert_eq!(k8s.remote_port, 15432);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.password_command
+                .update(cx, |i, cx| i.set_value("token %HOSTNAME%", window, cx));
+            form.host.update(cx, |i, cx| i.set_value("", window, cx));
+            assert!(form.server(cx).is_err());
+            form.host
+                .update(cx, |i, cx| i.set_value("db.example.test", window, cx));
+            assert_eq!(form.server(cx).unwrap().host, "db.example.test");
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("host").is_some());
+
+        scroll(cx, "k8s-kind-1", 320.0);
+        select(cx, "tunnel-kind-0");
+        assert!(cx.debug_bounds("host").is_some());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .form
+                .as_mut()
+                .unwrap()
+                .set_target(crate::db::Target::built_in(Engine::MongoDb));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("tunnel-kind-4").is_none());
+
+        let saved_k8s = crate::db::K8sTunnel {
+            kubeconfig: Some("/tmp/kc".into()),
+            ..crate::db::k8s::test_tunnel()
+        };
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "db.example.test".into(),
+                password_command: Some(crate::db::PasswordCommand {
+                    command: "token %HOSTNAME%".into(),
+                    expires: 0,
+                }),
+                port: Some(5432),
+                user: "reader".into(),
+                kubernetes: Some(saved_k8s.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Cluster PG".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.set_target(crate::db::Target::built_in(Engine::MongoDb));
+            assert_eq!(form.active_transport(), Transport::Direct);
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+            assert_eq!(form.active_transport(), Transport::Kubernetes);
+            let (_, restored) = form.config(cx).unwrap();
+            assert_eq!(restored.kubernetes(), Some(&saved_k8s));
+            assert_eq!(restored.server().unwrap().host, "db.example.test");
+        });
+
         quit(workspace, cx);
     });
 }

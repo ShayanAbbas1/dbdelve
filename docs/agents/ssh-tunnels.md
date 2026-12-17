@@ -406,3 +406,21 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
   field, and with it every password in the vault, so a downgrade costs
   nothing until a proxy password exists, and then says why. Deleting the
   last one, with its profile or as an orphan, writes version 1 again.
+
+## Kubernetes
+
+`TunnelConfig::Kubernetes` (`src/db/k8s.rs`) forwards to an ephemeral local port
+(`0:<remote_port>`) and connects through `localhost`, so no static host port is
+configured or persisted on the form (`Fields::Server` hides `Host` and `Port`).
+It shares `Target::takes_k8s_tunnel` with `takes_ssm_tunnel`, refusing MongoDB for
+the same reason (its driver opens sockets directly without dialing the tunnel).
+
+- **Stdout readiness and clean forwarding errors.** Readiness waits for the
+  IPv4 `Forwarding from 127.0.0.1:<port>` stdout line rather than probing the
+  port, then clears pre-readiness stderr so `explain` only reports failures from
+  active forwarding.
+- **Process lifecycle.** Unix reuses `ssh::WATCHDOG` and `ssh::unmask_signals`;
+  Windows assigns `ssh::kill_on_close_job`; spawns serialize on `db::spawn` and
+  `dial` re-checks `try_wait`. Discovery runs via `spawn_blocking` keyed to tool
+  paths, context, namespace, and resource kind, with `StoredEngine::Kubernetes`
+  preventing older builds from dialing `localhost` unguarded.
