@@ -506,9 +506,8 @@ fn relative_timeouts(options: &[Vec<u8>]) -> impl Iterator<Item = String> + '_ {
 
 /// The words of `command` where it takes its options, so that a key, value,
 /// field or stream entry spelled like an option is not read as one: after the
-/// value on `SET`, after the key on `GETEX`, between the key and `FIELDS` on
-/// `HSETEX` and `HGETEX`, and between the key and the entry ID on `XADD`.
-/// Every word after the name on any other command.
+/// value on `SET`, after the key on `GETEX`, and between the key and `FIELDS`
+/// on `HSETEX` and `HGETEX`. Every word after the name on any other command.
 fn options(command: &Command) -> &[Vec<u8>] {
     let words = command.words.as_slice();
     let from = |at: usize| words.get(at..).unwrap_or_default();
@@ -523,29 +522,33 @@ fn options(command: &Command) -> &[Vec<u8>] {
                 .unwrap_or(options.len());
             &options[..fields]
         }
-        // The ID is `*` or `<ms>`, `<ms>-<seq>` or `<ms>-*`; the options are
-        // what comes before the first word shaped like one. A `MAXLEN` or
-        // `MINID` threshold can be shaped like one too, but it follows the
-        // word that makes the command a trim, which is kept. `IDMP`'s two
-        // ids and `IDMPAUTO`'s one can be digits, so they are stepped over.
-        "XADD" => {
-            let options = from(2);
-            let mut at = 0;
-            while let Some(word) = options.get(at) {
-                at += if word.eq_ignore_ascii_case(b"IDMP") {
-                    3
-                } else if word.eq_ignore_ascii_case(b"IDMPAUTO") {
-                    2
-                } else if entry_id(word) {
-                    break;
-                } else {
-                    1
-                };
-            }
-            &options[..at.min(options.len())]
-        }
         _ => from(1),
     }
+}
+
+/// Whether an `XADD` trims: a `MAXLEN` or `MINID` among its options, which
+/// end at the entry ID, `*` or `<ms>`, `<ms>-<seq>` or `<ms>-*`. A trim's
+/// threshold can be shaped like an ID too, but it follows the word that makes
+/// the command a trim. `IDMP`'s two ids and `IDMPAUTO`'s one are stepped
+/// over unread: they can be digits, or spelled `MAXLEN`. With no ID found the
+/// whole line is options, which fails safe.
+fn stream_add_trims(command: &Command) -> bool {
+    let options = command.words.get(2..).unwrap_or_default();
+    let mut at = 0;
+    while let Some(word) = options.get(at) {
+        if word.eq_ignore_ascii_case(b"IDMP") {
+            at += 3;
+        } else if word.eq_ignore_ascii_case(b"IDMPAUTO") {
+            at += 2;
+        } else if word.eq_ignore_ascii_case(b"MAXLEN") || word.eq_ignore_ascii_case(b"MINID") {
+            return true;
+        } else if entry_id(word) {
+            return false;
+        } else {
+            at += 1;
+        }
+    }
+    false
 }
 
 /// Whether `word` is a stream entry ID as `XADD` takes one.
@@ -573,7 +576,7 @@ fn removes_data(command: &Command) -> bool {
         "EXPIRE" | "PEXPIRE" | "HEXPIRE" | "HPEXPIRE" => !keeps_the_key(&word(&command.words, 2)),
         // An `XADD` that trims is an `XTRIM`, and `LIMIT` only ever follows
         // `MAXLEN` or `MINID`. A field named `MAXLEN` after the ID is data.
-        "XADD" => has_option(options(command), &["MAXLEN", "MINID"]),
+        "XADD" => stream_add_trims(command),
         // Unlike `SET`, these take a zero `EX` or `PX` and delete the field
         // at once (checked on Redis 8.10.3). Read before `FIELDS` only.
         "HSETEX" | "HGETEX" => relative_timeouts(options(command)).any(|t| !keeps_the_key(&t)),
@@ -1610,6 +1613,9 @@ mod tests {
             "XADD s 5-* f MAXLEN",
             "XADD s NOMKSTREAM 7 MAXLEN ~ 10",
             "XADD MAXLEN * f v",
+            // The ids are stepped over unread, whatever they spell.
+            "XADD s IDMP 123 MAXLEN * f v",
+            "XADD s IDMPAUTO MINID * f v",
         ] {
             assert!(!removes(text), "{text}");
         }

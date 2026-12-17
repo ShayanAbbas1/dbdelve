@@ -36,9 +36,6 @@ import time
 # The DBDelve variant whose app the evals talk to: its own settings and socket.
 # Unset, the app would be the installed DBDelve on the user's own settings.
 VARIANT = os.environ.get("DBDELVE_VARIANT")
-if not VARIANT:
-    sys.exit("Set DBDELVE_VARIANT, the same for the app and the eval: "
-             "DBDELVE_VARIANT=mcpeval target/debug/dbdelve")
 
 CONNECTION = "dbdelve_dev"
 
@@ -303,6 +300,9 @@ def main():
     parser.add_argument("--save", help="write the result here")
     parser.add_argument("--compare", help="a saved result to compare against")
     args = parser.parse_args()
+    if not VARIANT:
+        sys.exit("Set DBDELVE_VARIANT, the same for the app and the eval: "
+                 "DBDELVE_VARIANT=mcpeval target/debug/dbdelve")
     binary = os.path.abspath(args.binary)
     result = probe(binary) if args.suite == "probe" else agent(binary, args.runs, args.model, args.only)
     baseline = None
