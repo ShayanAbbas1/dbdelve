@@ -1353,8 +1353,12 @@ impl Workspace {
                 })
             })
             .map(|routine| routine.definition.clone());
-        if let Some(definition) = definition {
-            self.copy_routine_definition(&node.name, definition, cx);
+        match definition {
+            Some(definition) => self.copy_routine_definition(&node.name, definition, cx),
+            None => {
+                self.clear_notice();
+                self.note(format!("{} is no longer in the catalog.", node.name), cx);
+            }
         }
     }
 

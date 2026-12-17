@@ -2248,6 +2248,31 @@ fn a_routines_definition_copies_from_its_menu_and_from_its_tab(cx: &mut TestAppC
         assert_eq!(clipboard_text(cx), "CREATE FUNCTION twice(a text)");
         swap(cx);
 
+        // One that lands with it gone says so rather than copying nothing.
+        let dropped = workspace.update(cx, |workspace, _| {
+            let CatalogState::Loaded(catalog, _) = &mut workspace.profile_mut().unwrap().catalog
+            else {
+                panic!("the catalog is read");
+            };
+            catalog.schemas[0].routines.remove(1)
+        });
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        run(overload, crate::sidebar::NodeAction::CopyDdl, cx);
+        assert_eq!(clipboard_text(cx), "before");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.notice.clone()
+            }),
+            Some("twice is no longer in the catalog.".into())
+        );
+        workspace.update(cx, |workspace, _| {
+            let CatalogState::Loaded(catalog, _) = &mut workspace.profile_mut().unwrap().catalog
+            else {
+                panic!("the catalog is read");
+            };
+            catalog.schemas[0].routines.insert(1, dropped);
+        });
+
         run(overload, crate::sidebar::NodeAction::ShowDdl, cx);
         assert_eq!(objects(cx), 1);
         let copy = cx
