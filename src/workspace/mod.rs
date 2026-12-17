@@ -422,6 +422,9 @@ pub(crate) struct Workspace {
     /// hold it. Comparing against this rather than against `sidebar_width`
     /// itself is what tells a real drag from that squeeze settling back out.
     pub(crate) sidebar_last_size: std::cell::Cell<gpui::Pixels>,
+    /// Where the window is, kept as it moves so that quitting, which has no
+    /// window to ask, can save it for the next launch.
+    pub(crate) window_place: store::window::StoredWindow,
     /// The list a reference arrow opens, and which lookup it is waiting on.
     pub(crate) reference_popup: Option<ReferencePopup>,
     pub(crate) reference_checks: u64,
@@ -740,6 +743,7 @@ impl Workspace {
             sidebar_width: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
             sidebar_container: std::cell::Cell::new(px(0.)),
             sidebar_last_size: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
+            window_place: window_place(window, cx),
             reference_popup: None,
             reference_checks: 0,
             row_panel: views::RowPanel {
@@ -1149,6 +1153,10 @@ impl Workspace {
                 .update(cx, |workspace, cx| workspace.may_quit(cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_bounds(window, |workspace, window, cx| {
+            workspace.window_place = window_place(window, cx);
+        })
+        .detach();
         // Finish the buffers and profiles synchronously: the process is going,
         // and nothing would wait for background work to finish (the keychain's
         // queue alone is waited for, by `main`). The profiles only when a
@@ -1158,6 +1166,7 @@ impl Workspace {
         // The agent socket file goes with the window; the user's choice stays
         // saved, so the next launch listens again only if access was on.
         cx.on_app_quit(|workspace: &mut Self, cx: &mut Context<Self>| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
@@ -1178,6 +1187,7 @@ impl Workspace {
         .detach();
         // Window release also persists when the window closes without Quit.
         cx.on_release(|workspace, cx| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
@@ -1839,6 +1849,14 @@ enum SidebarSettle {
 /// was too narrow to hold `target` in full -- that squeeze must resolve
 /// through `Resize`, never `Adopt`, or widening the window again could never
 /// recover the width the user actually asked for.
+fn window_place(window: &Window, cx: &App) -> store::window::StoredWindow {
+    let display = window
+        .display(cx)
+        .and_then(|display| display.uuid().ok())
+        .map(|uuid| uuid.to_string());
+    store::window::StoredWindow::new(window.window_bounds(), display)
+}
+
 fn sidebar_settle(
     container: gpui::Pixels,
     last_container: gpui::Pixels,

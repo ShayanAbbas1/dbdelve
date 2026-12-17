@@ -342,7 +342,10 @@ fn main() {
         // `ui::titlebar` then draws the buttons itself; asking for
         // `WindowDecorations::Client` everywhere would drop the seam on KDE
         // and Sway too, at the cost of their native bar.
+        let (window_bounds, display_id) = store::window::restore(cx).unzip();
         let options = WindowOptions {
+            window_bounds,
+            display_id: display_id.flatten(),
             window_background: theme.window_background(),
             titlebar: Some(TitlebarOptions {
                 title: Some(channel::Channel::current().display_name().into()),
