@@ -124,6 +124,21 @@ struct Cancelling {
     /// lets go of its connection, and never reaches what runs there next.
     /// Taken before the lock on this, never under it.
     sending: Arc<Mutex<()>>,
+    /// Requests out under this run that registered no handle, which a cancel
+    /// cannot stop on the server and so must not report stopped.
+    untracked: usize,
+}
+
+/// A request out under a run with no handle a cancel can reach:
+/// [`CancelToken::untracked`].
+pub(super) struct Untracked(CancelToken);
+
+impl Drop for Untracked {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.0.0.lock() {
+            running.untracked -= 1;
+        }
+    }
 }
 
 impl CancelToken {
@@ -155,6 +170,20 @@ impl CancelToken {
     /// Whether a cancel has been asked for this run.
     pub fn is_asked(&self) -> bool {
         self.0.lock().is_ok_and(|running| running.asked)
+    }
+
+    /// Counts requests the engine sends with no handle a cancel can reach,
+    /// for as long as the returned guard is held.
+    pub(super) fn untracked(&self) -> Untracked {
+        if let Ok(mut running) = self.0.lock() {
+            running.untracked += 1;
+        }
+        Untracked(self.clone())
+    }
+
+    /// Whether a request with no handle is out under this run.
+    pub(super) fn has_untracked(&self) -> bool {
+        self.0.lock().is_ok_and(|running| running.untracked > 0)
     }
 
     /// Mark the run cancelled and `send` to the connections it is running on,
@@ -9831,6 +9860,18 @@ mod tests {
             });
             assert!(!config.agent_reads_are_held(), "{speaks:?}");
         }
+    }
+
+    #[test]
+    fn a_request_with_no_handle_is_counted_while_it_is_out() {
+        let token = CancelToken::default();
+        assert!(!token.has_untracked());
+        let first = token.untracked();
+        let second = token.clone().untracked();
+        drop(first);
+        assert!(token.has_untracked(), "one is still out");
+        drop(second);
+        assert!(!token.has_untracked());
     }
 
     #[test]
