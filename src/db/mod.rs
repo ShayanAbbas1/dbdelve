@@ -2611,6 +2611,11 @@ impl Connection {
             }),
             config => Self::open(config.with_read_only_hold()),
         }?;
+        // Somewhere other than the profile names, an unqualified name would
+        // read another database's table and answer as if it were the one meant.
+        if let Some(unpicked) = connection.unpicked() {
+            return Err(plain_error(unpicked.message.clone()));
+        }
         connection.set_read_only(true)?;
         connection.probe_elevated_privileges();
         Ok(connection)
@@ -9826,6 +9831,30 @@ mod tests {
             });
             assert!(!config.agent_reads_are_held(), "{speaks:?}");
         }
+    }
+
+    #[test]
+    fn an_agent_connection_does_not_open_where_the_profile_did_not_pick() {
+        let directory =
+            std::env::temp_dir().join(format!("dbdelve-unpicked-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("home.duckdb");
+        drop(::duckdb::Connection::open(&path).unwrap());
+        let config = |database: &str| ConnectionConfig::DuckDb {
+            path: path.display().to_string(),
+            statement_timeout: 0,
+            database: database.into(),
+            schema: None,
+        };
+        let refused = Connection::open_for_agent(config("gone"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(refused.message.contains("gone"), "{}", refused.message);
+        assert!(
+            Connection::open_for_agent(config("")).is_ok(),
+            "no pick opens at home"
+        );
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]
