@@ -223,44 +223,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Show the result in front as `view`, and give the keyboard to what
-    /// shows it: the JSON editor, the grid, or for the map, which takes no
-    /// keys, the pane that holds it.
-    pub(crate) fn show_result_view(
-        &mut self,
-        view: ResultView,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
-        let session = &mut profile.session;
-        let Some(results) = session.active_results().cloned() else {
-            return;
-        };
-        if !session.offers(view, cx) || session.view_blocked(view, cx).is_some() {
-            return;
-        }
-        let view_focus = session.view_focus.clone();
-        let Some(shown) = session.result_views_mut(session.active) else {
-            return;
-        };
-        shown.shown = view;
-        match view {
-            ResultView::Table => results.focus_handle(cx).focus(window, cx),
-            ResultView::Json => shown
-                .json
-                .get_or_insert_with(|| views::JsonResults::new(window, cx))
-                .editor
-                .focus_handle(cx)
-                .focus(window, cx),
-            ResultView::Map => view_focus.focus(window, cx),
-        }
-        session.editor_needs_focus = false;
-        cx.notify();
-    }
-
     /// Table ↔ JSON on the result in front, from the keyboard. Said rather
     /// than ignored when JSON cannot show, as the disabled switch's tooltip says.
     pub(crate) fn toggle_json_results(
@@ -299,8 +261,10 @@ impl Workspace {
         self.set_result_view(next, window, cx);
     }
 
-    /// The palette's row names the view it shows, so a chord that flipped it
-    /// while the palette was up does not turn the row into its opposite.
+    /// Show the result in front as `view`, from the switch, a chord or the
+    /// palette, or say why not. The palette's row names the view it shows,
+    /// so a chord that flipped it while the palette was up does not turn the
+    /// row into its opposite.
     pub(crate) fn set_result_view(
         &mut self,
         view: ResultView,
@@ -330,11 +294,47 @@ impl Workspace {
             );
             return;
         }
-        if let Some(why) = session.view_blocked(view, cx) {
+        // The map and JSON show the rows as fetched, so what the row panel's
+        // Edit holds is staged first, which blocks them below as any staged
+        // edit does, and the Edit is left: off the table it has no row to edit.
+        let refused = view != ResultView::Table && self.stage_row_inputs(cx).1;
+        let Some(session) = self.profile_mut().map(|profile| &mut profile.session) else {
+            return;
+        };
+        if let Some(why) = session
+            .view_blocked(view, cx)
+            .or_else(|| refused.then(|| view.after_editing()))
+        {
             self.note(why, cx);
             return;
         }
-        self.show_result_view(view, window, cx);
+        let Some(results) = session.active_results().cloned() else {
+            return;
+        };
+        let view_focus = session.view_focus.clone();
+        let Some(result_views) = session.result_views_mut(session.active) else {
+            return;
+        };
+        result_views.shown = view;
+        // The keyboard goes to what shows the result: the grid, the JSON
+        // editor, or for the map, which takes no keys, the switch over it.
+        match view {
+            ResultView::Table => results.focus_handle(cx).focus(window, cx),
+            ResultView::Json => result_views
+                .json
+                .get_or_insert_with(|| views::JsonResults::new(window, cx))
+                .editor
+                .focus_handle(cx)
+                .focus(window, cx),
+            ResultView::Map => view_focus.focus(window, cx),
+        }
+        session.editor_needs_focus = false;
+        if view != ResultView::Table
+            && let Some((_, editing, _)) = self.active_row_panel()
+        {
+            *editing = false;
+        }
+        cx.notify();
     }
 
     pub(crate) fn toggle_row_panel(
@@ -364,6 +364,15 @@ impl Workspace {
             .is_some_and(|(_, editing, _)| *editing);
         if !editing && !self.require(Mode::ReadWrite, cx) {
             return;
+        }
+        // The table can be in front for want of the view the tab chose, which
+        // would take its place the moment a run brings it back: editing
+        // chooses the table.
+        if !editing
+            && let Some(session) = self.profile_mut().map(|profile| &mut profile.session)
+            && let Some(views) = session.result_views_mut(session.active)
+        {
+            views.shown = ResultView::Table;
         }
         if let Some((folded, editing, _)) = self.active_row_panel() {
             *editing = !*editing;

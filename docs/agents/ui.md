@@ -266,7 +266,9 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
 The result pane's Map view (`workspace/result_map.rs`) is the same `MapView`
 over every fetched row of one spatial column, in the grid's place beside the
 row panel. The switch offers Map only while the result has a spatial column;
-with several, the switch row picks one, by name, so a rerun keeps it.
+with several, the switch row picks one by place and name: the place tells
+apart two of one name (`select a.geom, b.geom`), the name finds it after a run
+moves it.
 
 - **One layer, one view.** A value in the row panel is a one-row `map::Layer`
   whose row is the selected one, so both maps share the paint, the tiles, the
@@ -282,15 +284,20 @@ with several, the switch row picks one, by name, so a rerun keeps it.
 - **Parsed off the frame thread** (`spawn_blocking`), once per grid, column and
   fetched revision; a newer result drops the parse it outdated. Thinned
   vertices are kept per feature at the scale in front, so a pan reuses them and
-  a zoom thins afresh.
+  a zoom thins afresh. A new layer over the same ground in the same crs, as a
+  sort in memory gives, keeps the pan and zoom; any other is fitted afresh.
 - **Strokes share paths, fills do not.** A pass's strokes go into as few paths
   as lyon's `u16` vertex index allows, which took a quarter off a frame of
   3,000 polygons; one fill path of many rings measured five times slower than a
   path apiece, so fills stay one per polygon. Only the selected row gets a
   halo. Measured on 3,000 nine-vertex polygons all in view, a whole-window
   frame costs about 12 ms with the crate optimized, 10,000 points about 2 ms.
-- **Rows as fetched.** Like JSON, Map does not open over an edit in progress,
-  and a new run returns the pane to Table.
+- **Rows as fetched.** Like JSON, Map does not open over a staged edit, an
+  open input or a row being sent, and a new run returns the pane to Table.
+  The row panel's Edit is the table's: opening JSON or Map stages what it
+  holds and leaves it, the panel offers no pencil over the map, and turning
+  Edit on chooses Table, so the map never trades places with the grid on its
+  own (`Workspace::set_result_view`).
 
 - **What lives where.** `map.rs` is pure: WKT parsing (the `wkt` crate), the shape
   model, Web Mercator, fitting a viewport, which tiles and graticule lines lie

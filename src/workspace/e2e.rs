@@ -6722,6 +6722,76 @@ fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext)
     });
 }
 
+/// The map shows the rows as fetched, so the row panel offers no Edit over
+/// it, and Edit, however it was left, never swaps the grid in for the map.
+#[gpui::test]
+fn the_map_keeps_its_place_whatever_the_row_panels_edit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table places (id integer primary key, spot geometry);
+             insert into places values (1, 'POINT (2.30 48.85)'), (2, 'POINT (2.40 48.88)');",
+        );
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        run_in_front(&workspace, cx, "select * from places");
+        let grid = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone())
+        };
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
+        let first = grid(cx);
+        focus_grid(&first, cx);
+        ring_on(&first, cx, 0, 1);
+        press(cx, "secondary-shift-e");
+        assert!(editing(cx));
+        // A run takes the selection and leaves Edit on.
+        run_in_front(&workspace, cx, "select * from places");
+        assert!(editing(cx));
+
+        click_selector(cx, "map-results");
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(!editing(cx), "the map leaves Edit");
+        let view = query_tab(&workspace, cx, |tab, _, _| {
+            tab.result_views
+                .map
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .clone()
+        });
+        let second = view.read_with(cx, |view, _| view.window_position_of(1).unwrap());
+        cx.simulate_click(second, gpui::Modifiers::default());
+        settle(cx);
+        let rows = grid(cx);
+        assert_eq!(
+            rows.read_with(cx, |table, _| table.delegate().selected_row()),
+            Some(1)
+        );
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert!(
+            cx.debug_bounds("edit-row-inspector").is_none(),
+            "the row panel offers no Edit over the map"
+        );
+        press(cx, "secondary-shift-e");
+        assert!(!editing(cx));
+        assert!(cx.debug_bounds("map-pane").is_some());
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Switch to Table to edit a row.")
+        );
+
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("edit-row-inspector").is_some());
+        quit(workspace, cx);
+    });
+}
+
 /// One row whose only column is a geometry holding `wkt`, selected, so the
 /// row panel draws its map.
 fn show_spatial_row(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, wkt: &str) {
@@ -7632,7 +7702,7 @@ fn a_batch_moving_on_leaves_an_earlier_result_in_json(cx: &mut TestAppContext) {
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.show_result_view(crate::session::ResultView::Json, window, cx)
+            workspace.set_result_view(crate::session::ResultView::Json, window, cx)
         });
         settle(cx);
         assert!(cx.debug_bounds("json-result-pane").is_some());
@@ -8823,31 +8893,52 @@ fn live_empty_mongo_results_refresh_the_statement_that_produced_them(cx: &mut Te
 }
 
 #[gpui::test]
-fn json_and_an_open_row_editor_explain_how_to_switch(cx: &mut TestAppContext) {
+fn opening_json_stages_and_leaves_the_row_panels_edit(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
         let id = open_own_table(&workspace, cx, "birds");
         let grid = relation_grid(&workspace, cx, id);
+        let editing = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace
+                    .active_row_panel()
+                    .is_some_and(|(_, editing, _)| *editing)
+            })
+        };
         focus_grid(&grid, cx);
         ring_on(&grid, cx, 0, 1);
         settle(cx);
         press(cx, "secondary-shift-e");
-        assert_eq!(pending_of(&grid, cx), 0);
-        assert_eq!(
-            workspace.read_with(cx, |workspace, cx| workspace
-                .profile()
-                .unwrap()
-                .session
-                .view_blocked(crate::session::ResultView::Json, cx)),
-            Some("Leave the row panel's Edit to show the result as JSON".into())
-        );
-        click_selector(cx, "json-results");
-        assert!(cx.debug_bounds("json-result-pane").is_none());
-        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        assert!(editing(cx));
+
+        // What Edit holds is staged on the way, and a staged edit keeps JSON
+        // shut.
+        let input = workspace.read_with(cx, |workspace, _| {
+            let inputs = workspace.row_panel.inputs.as_ref().expect("Edit mode");
+            inputs.fields[1].as_ref().expect("an input").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value("robin", window, cx));
+        });
         settle(cx);
         click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_none());
+        assert_eq!(pending_of(&grid, cx), 1);
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("Finish editing to show the result as JSON")
+        );
+
+        focus_grid(&grid, cx);
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        assert!(editing(cx));
+        click_selector(cx, "json-results");
+        assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx), "JSON leaves Edit");
         press(cx, "secondary-shift-e");
         assert!(cx.debug_bounds("json-result-pane").is_some());
+        assert!(!editing(cx));
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
             Some("Switch to Table to edit a row.")

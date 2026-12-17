@@ -1747,7 +1747,7 @@ fn render_results(
                         .disabled(blocked.is_some())
                         .when_some(blocked, |button, why| button.tooltip(why))
                         .on_click(cx.listener(move |workspace, _, window, cx| {
-                            workspace.show_result_view(view, window, cx);
+                            workspace.set_result_view(view, window, cx);
                         }))
                 }),
         )
@@ -2131,6 +2131,8 @@ fn render_result_body(
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
+    // The map shows the rows as fetched; Edit is the table's.
+    let edit = map.is_none().then_some(editing);
     let t = *theme(cx);
     let grid = fonts(cx).grid.clone();
     let centered = |child: AnyElement| {
@@ -2457,7 +2459,7 @@ fn render_result_body(
     let panel = match form {
         _ if query_tab.is_some_and(QueryTab::messages_shown) => None,
         Some(form) => Some((render_new_row_panel(engine, form, scope, cx), false)),
-        None => render_row_inspector(results, folded, editing, row_panel, scope, cx)
+        None => render_row_inspector(results, folded, edit, row_panel, scope, cx)
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
@@ -2872,13 +2874,15 @@ fn import_invite_line(chord: &str, t: Theme, cx: &mut Context<Workspace>) -> Any
 fn render_row_inspector(
     results: &Entity<TableState<ResultGrid>>,
     folded: bool,
-    editing: bool,
+    // Whether Edit is on; `None` where the view in front edits nothing.
+    edit: Option<bool>,
     row_panel: &RowPanel,
     scope: &str,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
     let t = *theme(cx);
     let grid = fonts(cx).grid.clone();
+    let editing = edit == Some(true);
 
     let (row_ix, rows, fields, active, row_editable, chips) = {
         let table = results.read(cx);
@@ -2991,7 +2995,7 @@ fn render_row_inspector(
 
     row_panel.searched.set(true);
     let table = results.clone();
-    let edit_toggle = row_editable.then(|| {
+    let edit_toggle = (row_editable && edit.is_some()).then(|| {
         icon_button(
             "edit-row-inspector",
             icon::EDIT,
@@ -3006,6 +3010,7 @@ fn render_row_inspector(
             true => "Done editing",
             false => "Edit this row",
         })
+        .debug_selector(|| "edit-row-inspector".into())
         .on_click(cx.listener(|workspace, _, _, cx| {
             workspace.toggle_row_panel_edit(cx);
         }))

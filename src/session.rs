@@ -2424,44 +2424,19 @@ impl Session {
     }
 
     /// Why `view` cannot be opened now, or `None` when it can. Both JSON and
-    /// the map show the rows as fetched, so neither opens over an edit.
+    /// the map show the rows as fetched, so neither opens over an edit. The
+    /// row panel's Edit alone is no edit: opening either view leaves it
+    /// (`Workspace::set_result_view`).
     pub(crate) fn view_blocked(&self, view: ResultView, cx: &App) -> Option<String> {
-        if view == ResultView::Table {
-            return None;
-        }
         let grid = self.active_results()?.read(cx).delegate();
-        if self
+        let editing = self
             .insert_form
             .as_ref()
             .is_some_and(|form| form.tab == self.active)
             || grid.has_pending()
             || grid.input_open()
-            || grid.sending_row().is_some()
-        {
-            return Some(format!(
-                "Finish editing to show the result {}",
-                view.phrase()
-            ));
-        }
-        let editing = match self.active_object() {
-            Some(tab) => match &tab.body {
-                ObjectBody::Relation {
-                    row_panel_editing,
-                    row_panel_folded,
-                    ..
-                } => *row_panel_editing && !*row_panel_folded,
-                _ => false,
-            },
-            None => self
-                .active_query_tab()
-                .is_some_and(|tab| tab.row_panel_editing && !tab.row_panel_folded),
-        };
-        (editing && grid.selected_row().is_some()).then(|| {
-            format!(
-                "Leave the row panel's Edit to show the result {}",
-                view.phrase()
-            )
-        })
+            || grid.sending_row().is_some();
+        (view != ResultView::Table && editing).then(|| view.after_editing())
     }
 
     /// What the result pane shows: the tab's own choice while that view is
@@ -3023,6 +2998,11 @@ impl ResultView {
             Self::Json => "as JSON",
             Self::Map => "on a map",
         }
+    }
+
+    /// Why it does not open over an edit.
+    pub(crate) fn after_editing(self) -> String {
+        format!("Finish editing to show the result {}", self.phrase())
     }
 }
 
