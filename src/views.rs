@@ -3052,6 +3052,17 @@ fn render_row_inspector(
                                     div()
                                         .font_family(grid.clone())
                                         .text_size(px(layout::grid(layout::TEXT_SM)))
+                                        // Off the grid, as in `render_messages`: the grid
+                                        // would take ⌘C for a copy of its own cell before
+                                        // `Root` copies the selection.
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                |workspace, _: &MouseDownEvent, window, cx| {
+                                                    workspace.focus.focus(window, cx)
+                                                },
+                                            ),
+                                        )
                                         .map(|value| {
                                             // Selectable, so part of a value can be copied and
                                             // not only the whole of it; keyed by tab and row as

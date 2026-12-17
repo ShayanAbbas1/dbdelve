@@ -84,19 +84,23 @@ impl Element for SelectableStyledText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        // Kept across frames, so a selection survives the repaint it causes.
+        // Kept across frames, so a selection survives the repaint it causes,
+        // but only while the text is the same: the same id can be drawn over
+        // another value, and a selection must not carry over onto it.
         let handle = window.with_element_state(
             global_id.expect("SelectableStyledText has an id"),
-            |retained: Option<(TextSelectionHandle, Rc<Subscription>)>, window| {
-                let (handle, repaint) = retained.unwrap_or_else(|| {
-                    let handle = TextSelectionHandle::new(self.text.clone(), cx);
-                    // The layer moves the selection on every mouse move but
-                    // repaints nothing, so without this a drag is invisible
-                    // until the button comes up.
-                    let repaint = Rc::new(handle.refresh_window_on_change(window, cx));
-                    (handle, repaint)
-                });
-                (handle.clone(), (handle, repaint))
+            |retained: Option<(SharedString, TextSelectionHandle, Rc<Subscription>)>, window| {
+                let (text, handle, repaint) = retained
+                    .filter(|(text, ..)| *text == self.text)
+                    .unwrap_or_else(|| {
+                        let handle = TextSelectionHandle::new(self.text.clone(), cx);
+                        // The layer moves the selection on every mouse move but
+                        // repaints nothing, so without this a drag is invisible
+                        // until the button comes up.
+                        let repaint = Rc::new(handle.refresh_window_on_change(window, cx));
+                        (self.text.clone(), handle, repaint)
+                    });
+                (handle.clone(), (text, handle, repaint))
             },
         );
         let (layout_id, ()) = self
