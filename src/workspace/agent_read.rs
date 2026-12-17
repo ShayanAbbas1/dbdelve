@@ -78,15 +78,20 @@ const STATEMENT_STOPPED: &str = "The statement was stopped on the server.";
 const STATEMENT_NOT_STOPPED: &str = "DBDelve could not stop the statement on the server.";
 
 /// Agent-facing deadline text once `cancel` has finished.
-fn deadline_text(text: String, cancelled: Result<(), DbError>) -> String {
+fn deadline_text(text: String, stopped: bool) -> String {
     if text != DEADLINE_PASSED {
         return text;
     }
-    match cancelled {
-        Ok(()) => format!("{DEADLINE_PASSED} {STATEMENT_STOPPED}"),
-        Err(_) => format!("{DEADLINE_PASSED} {STATEMENT_NOT_STOPPED}"),
+    match stopped {
+        true => format!("{DEADLINE_PASSED} {STATEMENT_STOPPED}"),
+        false => format!("{DEADLINE_PASSED} {STATEMENT_NOT_STOPPED}"),
     }
 }
+
+/// How long a read past its deadline waits to hear that the server stopped
+/// it. A cancel can itself hang (Postgres opens a connection to send one),
+/// and the agent and the reads queued behind it are answered either way.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
 /// What opens the agent's connection to a profile and says what an error from
 /// it must not name. `None` in [`AgentState::opener`](super::agent::AgentState::opener)
@@ -1185,14 +1190,24 @@ impl Workspace {
         if let Some((connection, cancel)) = stop {
             cancel.ask();
             // A thread of its own: the pool may be full of the very statements
-            // this stops. Wait for the cancel to finish before answering the
-            // agent so the server-side statement is actually stopped and the
-            // error can report whether stopping it succeeded.
+            // this stops. The agent is answered once the cancel has finished,
+            // so it is told whether the statement stopped, or after
+            // `CANCEL_WAIT`, as not known to have stopped. The connection is
+            // already dropped from the lane, so the next read opens its own.
             cx.spawn(async move |workspace, cx| {
-                let cancelled =
-                    spawn_cancel(cx.background_executor(), move || connection.cancel(&cancel))
-                        .await;
-                let text = deadline_text(text, cancelled);
+                let cancelling =
+                    spawn_cancel(cx.background_executor(), move || connection.cancel(&cancel));
+                let waited = cx.background_executor().timer(CANCEL_WAIT);
+                let stopped = match futures_util::future::select(
+                    std::pin::pin!(cancelling),
+                    std::pin::pin!(waited),
+                )
+                .await
+                {
+                    futures_util::future::Either::Left((cancelled, _)) => cancelled.is_ok(),
+                    futures_util::future::Either::Right(_) => false,
+                };
+                let text = deadline_text(text, stopped);
                 if status != Status::Cancelled {
                     // The caller may have hung up, and then nobody reads this.
                     let _ = reply.send(Reply { status, text });
