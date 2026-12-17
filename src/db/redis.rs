@@ -1822,42 +1822,45 @@ fn client_rows(list: &str) -> Grid {
     union(clients)
 }
 
-/// `XRANGE`'s entries: the id, then every field any entry holds. A field
-/// list is a flat run of names and values, or a map.
+/// `XRANGE`'s entries: the entry ID, then every field any entry holds.
+/// A payload field named `id` keeps its own column after the entry's.
+/// A field list is a flat run of names and values, or a map.
 fn stream_rows(entries: &[Value]) -> Option<Grid> {
-    let entries = entries
-        .iter()
-        .map(|entry| {
-            let Value::Array(parts) = entry else {
-                return None;
-            };
-            let [id, fields] = parts.as_slice() else {
-                return None;
-            };
-            let fields: Vec<(String, Cell)> = match fields {
-                Value::Map(pairs) => pairs
-                    .iter()
-                    .map(|(field, value)| (text(field).unwrap_or_default(), cell(value)))
-                    .collect(),
-                Value::Array(flat) => flat
-                    .chunks(2)
-                    .map(|pair| {
-                        (
-                            pair.first().and_then(text).unwrap_or_default(),
-                            pair.get(1).and_then(cell),
-                        )
-                    })
-                    .collect(),
-                _ => return None,
-            };
-            Some(
-                std::iter::once(("id".to_string(), cell(id)))
-                    .chain(fields)
-                    .collect(),
-            )
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(union(entries))
+    let mut ids = Vec::with_capacity(entries.len());
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Value::Array(parts) = entry else {
+            return None;
+        };
+        let [id, fields] = parts.as_slice() else {
+            return None;
+        };
+        let fields = match fields {
+            Value::Map(pairs) => pairs
+                .iter()
+                .map(|(field, value)| (text(field).unwrap_or_default(), cell(value)))
+                .collect(),
+            Value::Array(flat) => flat
+                .chunks(2)
+                .map(|pair| {
+                    (
+                        pair.first().and_then(text).unwrap_or_default(),
+                        pair.get(1).and_then(cell),
+                    )
+                })
+                .collect(),
+            _ => return None,
+        };
+        ids.push(cell(id));
+        records.push(fields);
+    }
+
+    let (mut columns, mut rows) = union(records);
+    columns.insert(0, "id".into());
+    for (row, id) in rows.iter_mut().zip(ids) {
+        row.insert(0, id);
+    }
+    Some((columns, rows))
 }
 
 /// Records of named cells as one grid, under every name any of them has, in
@@ -2202,6 +2205,22 @@ mod tests {
                 some(&["2-0", "2", "ada"])
             ]
         );
+    }
+
+    #[test]
+    fn a_stream_keeps_the_payload_id_after_the_entry_id() {
+        let reply = Value::Array(vec![Value::Array(vec![
+            bulk("1-0"),
+            Value::Array(vec![
+                bulk("id"),
+                bulk("order-42"),
+                bulk("status"),
+                bulk("ready"),
+            ]),
+        ])]);
+        let (columns, rows) = grid("XRANGE s - +", reply);
+        assert_eq!(columns, ["id", "id", "status"]);
+        assert_eq!(rows, [some(&["1-0", "order-42", "ready"])]);
     }
 
     #[test]
