@@ -92,9 +92,13 @@ already set up on the machine.
     config's `BatchMode yes` would block it too, and the command line wins).
     With a passphrase alone, `PasswordAuthentication=no` and
     `KbdInteractiveAuthentication=no` follow, so the only prompt left is the
-    key's own; with a password, both are `yes` and
-    `NumberOfPasswordPrompts=1`, since the answer never changes and every
-    wrong one counts against the login. ssh runs with `SSH_ASKPASS` set to
+    key's own; with a password, both are `yes`, `NumberOfPasswordPrompts=1`,
+    since the answer never changes and every wrong one counts against the
+    login, and `PreferredAuthentications` is ssh's own default order said
+    outright, so a config that puts `password` first cannot send it before a
+    key is tried. ssh counts password and keyboard-interactive attempts apart,
+    so the askpass itself gives the password at most once per session
+    (`answer`'s `password_given`); the passphrase as often as asked. ssh runs with `SSH_ASKPASS` set to
     DBDelve's own executable and `SSH_ASKPASS_REQUIRE=force`; `main` answers
     as askpass before anything else starts when `DBDELVE_ASKPASS` is set.
   - **No secret enters ssh's environment or arguments**, which last as long
@@ -117,18 +121,40 @@ already set up on the machine.
     The passphrase answers only a prompt starting with `Enter passphrase for
     key` and a space. The password answers only the SSH login's own:
     `user@host's password: `, which ssh writes whole, or a
-    keyboard-interactive prompt behind `(user@host) ` that reads as a
-    password's (ending `password:`, as PAM's does), never a one-time code's.
-    `user@host` is what `ssh -G` resolves over the session's own arguments
-    (`login_of`: `user`, and `hostkeyalias` in the host's place where set,
-    else `hostname`), because that is what ssh's prompts print; one ssh could
-    not resolve is refused at connect rather than guessed from the form. A
+    keyboard-interactive prompt behind `(user@host) ` that reads as the
+    login's password: `password:` after nothing but a short allowlist of
+    words (`asks_for_a_password`), so a one-time password, a new password and
+    a code are refused. `user@host` is what `ssh -G` resolves over the
+    session's own arguments, `-N`, the forward and a bridge's command
+    included, since a `Match` can turn on them (`configured` returns the
+    resolution; `login_of`: `user`, and `hostkeyalias` in the host's place
+    where set, else `hostname`), because that is what ssh's prompts print;
+    one ssh could not resolve is refused at connect rather than guessed from
+    the form. A
     host key question, another login's prompt and a hardware key's PIN exit
     non-zero without connecting. A `ProxyJump` hop is its own ssh without our
     `-o` options, so it is this filter, not the options, that keeps both
     secrets from it, and it holds because OpenSSH 8.5 begins a server's
     keyboard-interactive prompt with `(user@host)`, so no hop's server can
     spell either prompt.
+  - **A hop that logs in as the SSH login's `user@host` is refused before any
+    password is served** (`hop_refusal`). The prompts carry no port, so a hop
+    on another port of the same machine would pass the filter. Every
+    `ProxyJump` hop, and each hop's own, is resolved with `ssh -G` (under the
+    session's `-F`, which ssh hands its hops) and compared; one that cannot be
+    resolved, a chain deeper than `DEEPEST_HOP`, and a `ProxyCommand` that may
+    run ssh (`runs_ssh`, which leans wide) are refused too. The refusal names
+    `HostKeyAlias` as the way to tell them apart.
+  - **With a password, a host key not yet known is refused, never accepted**
+    (`configured`): an effective `ask` or `accept-new` becomes `yes`, since
+    trusting a host on first sight would hand it the password. `login_hint`
+    says to connect once with ssh in a terminal.
+  - **A saved SSH password belongs to the login it was typed for**
+    (`SshTunnel::same_login`: host, port and user). An edit that changes any
+    of them, like one that drops the tunnel, deletes it unless a new one was
+    typed (`drops_saved_ssh_password`), and Test never fills it in for a form
+    moved elsewhere. The delete is skipped while another profile of the same
+    id still tunnels.
   - **A secret is refused on an ssh older than OpenSSH 8.5**, naming it, from
     `ssh -V` (read once per process, and only when a secret is set;
     `OpenSSH_for_Windows_` counts). Before 8.4 ssh ignores

@@ -1412,6 +1412,14 @@ impl Workspace {
             }
         };
         let editing = form.editing.clone();
+        // A saved SSH password belongs to the login it was typed for: one the
+        // form has moved elsewhere is never handed it, even by a Test.
+        let saved_ssh_password_applies = editing
+            .as_ref()
+            .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
+            .and_then(|profile| profile.config.ssh())
+            .zip(config.ssh())
+            .is_some_and(|(saved, ssh)| saved.same_login(ssh));
         let (mode, confirmed) = editing
             .as_ref()
             .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
@@ -1450,6 +1458,7 @@ impl Workspace {
                         ssh.passphrase = passphrase;
                     }
                     if ssh.password.is_empty()
+                        && saved_ssh_password_applies
                         && let Some(password) = store::ssh_password(id)?
                     {
                         ssh.password = password;
@@ -1530,7 +1539,9 @@ impl Workspace {
         let profile = &mut self.profiles[index];
         let target_changed = profile.config.needs_reconnect(&config);
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
-        let orphaned_ssh_password = drops_saved_ssh_password(&profile.config, &config);
+        // One typed with the edit is saved over it instead.
+        let orphaned_ssh_password =
+            ssh_password.is_none() && drops_saved_ssh_password(&profile.config, &config);
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);
@@ -1611,7 +1622,13 @@ impl Workspace {
             if orphaned_proxy_password {
                 saves.push(store::delete_proxy_password(id));
             }
-            if orphaned_ssh_password {
+            // The item is keyed by profile id alone, which a hand-edited file
+            // can give another profile that still tunnels.
+            let shared =
+                self.profiles.iter().enumerate().any(|(at, other)| {
+                    at != index && other.id == id && other.config.ssh().is_some()
+                });
+            if orphaned_ssh_password && !shared {
                 saves.push(store::delete_ssh_password(id));
             }
         }
