@@ -381,6 +381,8 @@ pub enum Command {
     ExportResults,
     /// Select the format the tab in front writes its result in.
     SetExportFormat(ExportFormat),
+    /// Open the dialog over how every CSV and TSV file is written.
+    CsvExportOptions,
     /// Write the diagram in front to a file, as its toolbar's Export menu does.
     ExportDiagram(DiagramFile),
     CopyDiagramMermaid,
@@ -3667,7 +3669,8 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     .collect()
 }
 
-/// The theme and font lists, Settings, and the Help menu's commands.
+/// The theme and font lists, Settings, the CSV options and the Help menu's
+/// commands: the app-wide rows, listed with a connection in front or none.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     let mut items = vec![with_chord(
         command(
@@ -3695,6 +3698,13 @@ fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         command("Settings", icon::SETTINGS, Command::OpenSettings, WINDOW),
         "open_settings",
         overrides,
+    ));
+    // Set before there is anything to export, so never only over a result.
+    items.push(command(
+        "Export: CSV Options…",
+        icon::SAVE,
+        Command::CsvExportOptions,
+        RESULTS,
     ));
     items.extend(help_items(overrides));
     items
@@ -5491,6 +5501,18 @@ mod tests {
             "Oct 11 · cancelled"
         );
         assert_eq!(hint(at(400 * 24 * 60 * minute)), "Sep 26, 2024");
+    }
+
+    #[test]
+    fn the_csv_options_are_listed_with_a_connection_or_none_and_a_result_or_none() {
+        // Both the welcome palette and a connection's list every app-wide row,
+        // whether or not a result is in front.
+        let labels: Vec<_> = appearance_items(&HashMap::new())
+            .into_iter()
+            .filter(|item| matches!(item.command, Command::CsvExportOptions))
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(labels, ["Export: CSV Options…"]);
     }
 
     #[test]

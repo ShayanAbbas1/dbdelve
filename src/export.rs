@@ -289,7 +289,7 @@ struct CopiedColumn<'a> {
 
 impl<'a> CopiedRows<'a> {
     pub fn new(columns: &'a [Column], rows: &[Row], cell_types: &'a [Vec<&'a str>]) -> Self {
-        let writer = Writer::with_shape(Vec::new(), Shape::json(columns, &COMPACT_JSON), columns);
+        let writer = Writer::with_shape(Vec::new(), Shape::json(columns, &COMPACT_JSON));
         let json = rendered(writer, rows, cell_types);
         Self {
             rows: Some(RawValue::from_string(json).expect("the JSON writer writes JSON")),
@@ -317,7 +317,11 @@ impl<'a> CopiedRows<'a> {
 
 #[cfg(test)]
 pub(crate) fn render_delimited(delimiter: char, columns: &[Column], rows: &[Row]) -> String {
-    let writer = Writer::with_shape(Vec::new(), Shape::Delimited(delimiter, true), columns);
+    let options = Delimited {
+        delimiter,
+        ..Delimited::default()
+    };
+    let writer = Writer::with_shape(Vec::new(), Shape::delimited(options, columns));
     rendered(writer, rows, &[])
 }
 
@@ -371,6 +375,119 @@ pub(crate) fn csv_field(delimiter: char, value: &str) -> String {
     }
 }
 
+/// How a CSV or TSV file is written: the user's CSV Options. The default is
+/// what every delimited file was before there were options, byte for byte,
+/// since scripts read those files. Only a file is written with them; the
+/// clipboard keeps the defaults, which a paste into the grid reads back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delimited {
+    pub delimiter: char,
+    pub header: bool,
+    /// What a NULL is written as. Empty is an empty field, which an empty
+    /// string is told apart from by its quotes.
+    pub null: String,
+    pub quote: Quoting,
+    pub line_end: LineEnd,
+}
+
+impl Default for Delimited {
+    fn default() -> Self {
+        Self {
+            delimiter: ',',
+            header: true,
+            null: String::new(),
+            quote: Quoting::AsNeeded,
+            line_end: LineEnd::Lf,
+        }
+    }
+}
+
+impl Delimited {
+    /// These options as `format` writes them: TSV is named for its tab, so it
+    /// keeps it, and takes every other choice from the CSV options.
+    pub fn for_format(&self, format: ExportFormat) -> Self {
+        match format {
+            ExportFormat::Tsv => Self {
+                delimiter: '\t',
+                ..self.clone()
+            },
+            _ => self.clone(),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Why these options would write a file Import Rows cannot read back as
+    /// it was written, if they would.
+    pub fn check(&self) -> Result<(), &'static str> {
+        match self.delimiter {
+            '"' => return Err("The delimiter cannot be a double quote."),
+            '\r' | '\n' | '\0' => return Err("The delimiter cannot be a line break or NUL."),
+            _ => {}
+        }
+        // A tab is refused whatever the delimiter: TSV writes these same
+        // options with one.
+        if self.null.contains(['"', '\t', '\r', '\n', '\0']) {
+            return Err("The NULL text cannot contain quotes, tabs, line breaks or NUL.");
+        }
+        if self.null.contains(self.delimiter) {
+            return Err("The NULL text cannot contain the delimiter.");
+        }
+        // Import Rows matches its NULL word trimmed.
+        if self.null.trim() != self.null {
+            return Err("The NULL text cannot start or end with a space.");
+        }
+        Ok(())
+    }
+}
+
+/// Which fields a delimited file puts in quotes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quoting {
+    /// Those that would otherwise be misread.
+    #[default]
+    AsNeeded,
+    /// Every field that holds a value. A NULL is still written bare, as
+    /// nothing else tells it from the text it is spelled as.
+    All,
+}
+
+impl Quoting {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::AsNeeded => "as-needed",
+            Self::All => "all",
+        }
+    }
+}
+
+/// What ends each line of a delimited file. A line break inside a quoted
+/// value is written as it is, whichever this is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineEnd {
+    #[default]
+    Lf,
+    CrLf,
+}
+
+impl LineEnd {
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Lf => b"\n",
+            Self::CrLf => b"\r\n",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Lf => "lf",
+            Self::CrLf => "crlf",
+        }
+    }
+}
+
 /// A file written as its rows come: the header when it is made, each batch of
 /// rows as it is handed over, and whatever closes the format at `finish`.
 /// [`render`] is this over a `Vec`, so the file an export streams to disk and
@@ -390,8 +507,14 @@ pub struct Writer<W: Write> {
 }
 
 enum Shape {
-    /// The delimiter, and whether the columns are named first.
-    Delimited(char, bool),
+    /// The header is written with the first row, or at `finish` when there is
+    /// none, rather than when the writer is made: a file export hands the
+    /// user's options over after that, and they say whether there is one.
+    Delimited {
+        options: Delimited,
+        names: Vec<String>,
+        header_written: bool,
+    },
     /// Each column's key, already spelled as a JSON string, and the spacing
     /// between the pieces.
     Json(Vec<String>, &'static JsonLayout),
@@ -452,6 +575,14 @@ const COMPACT_JSON: JsonLayout = JsonLayout {
 };
 
 impl Shape {
+    fn delimited(options: Delimited, columns: &[Column]) -> Self {
+        Shape::Delimited {
+            options,
+            names: columns.iter().map(|column| column.name.clone()).collect(),
+            header_written: false,
+        }
+    }
+
     fn json(columns: &[Column], layout: &'static JsonLayout) -> Self {
         Shape::Json(
             json_keys(columns)
@@ -641,8 +772,13 @@ impl<W: Write> Writer<W> {
     ) -> io::Result<Self> {
         let names = || columns.iter().map(|column| column.name.clone()).collect();
         let shape = match format {
-            ExportFormat::Tsv => Shape::Delimited('\t', header),
-            ExportFormat::Csv => Shape::Delimited(',', header),
+            ExportFormat::Tsv | ExportFormat::Csv => Shape::delimited(
+                Delimited {
+                    header,
+                    ..Delimited::default().for_format(format)
+                },
+                columns,
+            ),
             ExportFormat::Json => Shape::json(columns, &PRETTY_JSON),
             ExportFormat::Inserts => match (engine.syntax(), &target.relation) {
                 (Syntax::Mongo, relation) => Shape::MongoInserts {
@@ -673,7 +809,7 @@ impl<W: Write> Writer<W> {
                 Shape::Table(Box::new(TableSpool::new(format, engine, columns)?))
             }
         };
-        let mut writer = Self::with_shape(out, shape, columns)?;
+        let mut writer = Self::with_shape(out, shape)?;
         if format == ExportFormat::Markdown && !columns.is_empty() {
             let numeric = ExportFormat::numeric_columns(engine, columns);
             let header: Vec<String> = columns
@@ -706,16 +842,16 @@ impl<W: Write> Writer<W> {
         self
     }
 
-    fn with_shape(mut out: W, shape: Shape, columns: &[Column]) -> io::Result<Self> {
-        if let Shape::Delimited(delimiter, true) = shape {
-            for (index, column) in columns.iter().enumerate() {
-                if index > 0 {
-                    write_char(&mut out, delimiter)?;
-                }
-                write_field(&mut out, delimiter, &column.name)?;
-            }
-            out.write_all(b"\n")?;
+    /// A CSV or TSV file written with the user's options, given before any
+    /// row. Every other format is left as it is.
+    pub fn delimited(mut self, options: Delimited) -> Self {
+        if let Shape::Delimited { options: own, .. } = &mut self.shape {
+            *own = options;
         }
+        self
+    }
+
+    fn with_shape(out: W, shape: Shape) -> io::Result<Self> {
         Ok(Self {
             out,
             shape,
@@ -735,11 +871,19 @@ impl<W: Write> Writer<W> {
                 .is_some_and(|tag| *tag == MISSING)
         };
         match &mut self.shape {
-            Shape::Delimited(delimiter, _) => {
+            Shape::Delimited {
+                options,
+                names,
+                header_written,
+            } => {
+                if !*header_written {
+                    write_header(out, options, names)?;
+                    *header_written = true;
+                }
                 for row in rows {
                     for (index, cell) in row.iter().enumerate() {
                         if index > 0 {
-                            write_char(out, *delimiter)?;
+                            write_char(out, options.delimiter)?;
                         }
                         match cell {
                             // Postgres's own COPY CSV convention: NULL is
@@ -748,7 +892,7 @@ impl<W: Write> Writer<W> {
                             // two apart on the way back in, so an empty string
                             // is forced into quotes even though the general
                             // quoting rule would otherwise leave it bare.
-                            None => {}
+                            None => out.write_all(options.null.as_bytes())?,
                             Some("") => out.write_all(b"\"\"")?,
                             Some(value) if self.refuse_nul && value.contains('\0') => {
                                 return Err(io::Error::new(
@@ -756,10 +900,10 @@ impl<W: Write> Writer<W> {
                                     "CSV and TSV cannot round-trip a NUL character. Choose JSON or INSERTs to preserve the value.",
                                 ));
                             }
-                            Some(value) => write_field(out, *delimiter, value)?,
+                            Some(value) => write_field(out, options, value)?,
                         }
                     }
-                    out.write_all(b"\n")?;
+                    out.write_all(options.line_end.bytes())?;
                 }
             }
             // A document's missing field is left out of its object rather
@@ -968,6 +1112,11 @@ impl<W: Write> Writer<W> {
                 ..
             }) if self.written > 0 => self.out.write_all(after.as_bytes())?,
             Shape::Table(table) => table.finish(&mut self.out, stop)?,
+            Shape::Delimited {
+                options,
+                names,
+                header_written: false,
+            } => write_header(&mut self.out, options, names)?,
             _ => {}
         }
         self.out.flush()?;
@@ -979,9 +1128,28 @@ fn write_char(out: &mut impl Write, value: char) -> io::Result<()> {
     out.write_all(value.encode_utf8(&mut [0; 4]).as_bytes())
 }
 
-/// [`csv_field`], written out rather than built.
-fn write_field(out: &mut impl Write, delimiter: char, value: &str) -> io::Result<()> {
-    if !value.contains(['"', delimiter, '\n', '\r']) {
+/// The column names as the first line, where the options ask for them.
+fn write_header(out: &mut impl Write, options: &Delimited, names: &[String]) -> io::Result<()> {
+    if !options.header {
+        return Ok(());
+    }
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            write_char(out, options.delimiter)?;
+        }
+        write_field(out, options, name)?;
+    }
+    out.write_all(options.line_end.bytes())
+}
+
+/// [`csv_field`], written out rather than built, under the user's options.
+/// Text that reads as the NULL word is quoted, since Import Rows reads only a
+/// bare field as NULL, and matches the word trimmed.
+fn write_field(out: &mut impl Write, options: &Delimited, value: &str) -> io::Result<()> {
+    let quoted = options.quote == Quoting::All
+        || value.contains(['"', options.delimiter, '\n', '\r'])
+        || (!options.null.is_empty() && value.trim() == options.null);
+    if !quoted {
         return out.write_all(value.as_bytes());
     }
     out.write_all(b"\"")?;
@@ -2288,8 +2456,7 @@ mod tests {
                 String::from_utf8(writer.finish().unwrap()).unwrap(),
                 expected
             );
-            let compact =
-                Writer::with_shape(Vec::new(), Shape::json(&columns, &COMPACT_JSON), &columns);
+            let compact = Writer::with_shape(Vec::new(), Shape::json(&columns, &COMPACT_JSON));
             let parsed: serde_json::Value = serde_json::from_str(&expected).unwrap();
             assert_eq!(
                 rendered(compact, &rows, &cell_types),
@@ -2338,6 +2505,633 @@ mod tests {
         assert_eq!(
             render(Format::Tsv, &result),
             "a\tb\n\"has\ttab\"\thas,comma\n"
+        );
+    }
+
+    /// Columns and rows holding every case the delimited quoting rules tell
+    /// apart: NULL against an empty string, quotes, both delimiters, CR, LF
+    /// and text past ASCII, in names as well as values.
+    fn golden_fixture() -> (Vec<Column>, Vec<Row>) {
+        let columns = vec![column("id"), column("NULL"), column("a,b"), column("note")];
+        let rows = rows(vec![
+            vec![
+                Some("1".into()),
+                None,
+                Some(String::new()),
+                Some("plain".into()),
+            ],
+            vec![
+                Some("2".into()),
+                Some("say \"hi\"".into()),
+                Some("a,b".into()),
+                Some("line1\nline2".into()),
+            ],
+            vec![
+                Some("3".into()),
+                Some("cr\rx".into()),
+                Some("tab\there".into()),
+                Some("ünïcödé 日本".into()),
+            ],
+        ]);
+        (columns, rows)
+    }
+
+    /// The bytes an export to a file writes, as `file_writer` builds its
+    /// writer, before anything is asked of it beyond the format.
+    fn file_bytes(format: Format, columns: &[Column], rows: &[Row]) -> String {
+        let mut writer = format
+            .writer(
+                Vec::new(),
+                Engine::Postgres,
+                &InsertTarget::default(),
+                columns,
+                true,
+            )
+            .unwrap()
+            .refusing_nul();
+        writer.rows(rows, &[]).unwrap();
+        String::from_utf8(writer.finish().unwrap()).unwrap()
+    }
+
+    /// What 0.8.2 wrote, byte for byte. Export options must leave a file
+    /// written at their defaults exactly this, since scripts read these files.
+    const GOLDEN_CSV: &str = "id,NULL,\"a,b\",note\n\
+        1,,\"\",plain\n\
+        2,\"say \"\"hi\"\"\",\"a,b\",\"line1\nline2\"\n\
+        3,\"cr\rx\",tab\there,ünïcödé 日本\n";
+    const GOLDEN_TSV: &str = "id\tNULL\ta,b\tnote\n\
+        1\t\t\"\"\tplain\n\
+        2\t\"say \"\"hi\"\"\"\ta,b\t\"line1\nline2\"\n\
+        3\t\"cr\rx\"\t\"tab\there\"\tünïcödé 日本\n";
+
+    #[test]
+    fn default_options_write_the_bytes_0_8_2_wrote() {
+        let (columns, rows) = golden_fixture();
+        assert_eq!(file_bytes(Format::Csv, &columns, &rows), GOLDEN_CSV);
+        assert_eq!(file_bytes(Format::Tsv, &columns, &rows), GOLDEN_TSV);
+        // No rows: the header alone. No columns either: one empty line.
+        let header = |golden: &str| golden.split_inclusive('\n').next().unwrap().to_string();
+        assert_eq!(file_bytes(Format::Csv, &columns, &[]), header(GOLDEN_CSV));
+        assert_eq!(file_bytes(Format::Tsv, &columns, &[]), header(GOLDEN_TSV));
+        assert_eq!(file_bytes(Format::Csv, &[], &[]), "\n");
+        assert_eq!(file_bytes(Format::Tsv, &[], &[]), "\n");
+    }
+
+    #[test]
+    fn the_default_delimited_options_are_what_0_8_2_wrote() {
+        let options = Delimited::default();
+        assert_eq!(
+            options,
+            Delimited {
+                delimiter: ',',
+                header: true,
+                null: String::new(),
+                quote: Quoting::AsNeeded,
+                line_end: LineEnd::Lf,
+            }
+        );
+        assert!(options.is_default());
+        assert_eq!(options.check(), Ok(()));
+    }
+
+    #[test]
+    fn any_change_from_the_defaults_is_not_default() {
+        let changed = [
+            Delimited {
+                delimiter: ';',
+                ..Delimited::default()
+            },
+            Delimited {
+                header: false,
+                ..Delimited::default()
+            },
+            Delimited {
+                null: "NULL".into(),
+                ..Delimited::default()
+            },
+            Delimited {
+                quote: Quoting::All,
+                ..Delimited::default()
+            },
+            Delimited {
+                line_end: LineEnd::CrLf,
+                ..Delimited::default()
+            },
+        ];
+        for options in changed {
+            assert!(!options.is_default(), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn tsv_keeps_its_tab_and_every_other_choice() {
+        let options = Delimited {
+            delimiter: '|',
+            header: false,
+            null: "\\N".into(),
+            quote: Quoting::All,
+            line_end: LineEnd::CrLf,
+        };
+        assert_eq!(
+            options.for_format(Format::Tsv),
+            Delimited {
+                delimiter: '\t',
+                ..options.clone()
+            }
+        );
+        assert_eq!(options.for_format(Format::Csv), options);
+        assert_eq!(Delimited::default().for_format(Format::Tsv).delimiter, '\t');
+    }
+
+    #[test]
+    fn a_delimiter_that_would_break_a_field_or_a_line_is_refused() {
+        let with = |delimiter| {
+            Delimited {
+                delimiter,
+                ..Delimited::default()
+            }
+            .check()
+        };
+        assert_eq!(with('"'), Err("The delimiter cannot be a double quote."));
+        for delimiter in ['\r', '\n', '\0'] {
+            assert_eq!(
+                with(delimiter),
+                Err("The delimiter cannot be a line break or NUL."),
+                "{delimiter:?}"
+            );
+        }
+        for delimiter in [',', ';', '\t', '|', '^', 'a', ' ', '§'] {
+            assert_eq!(with(delimiter), Ok(()), "{delimiter:?}");
+        }
+    }
+
+    #[test]
+    fn null_text_that_would_not_read_back_as_null_is_refused() {
+        let with = |delimiter, null: &str| {
+            Delimited {
+                delimiter,
+                null: null.into(),
+                ..Delimited::default()
+            }
+            .check()
+        };
+        for null in ["a\"b", "a\tb", "a\nb", "a\rb", "a\0b", "\""] {
+            assert_eq!(
+                with(',', null),
+                Err("The NULL text cannot contain quotes, tabs, line breaks or NUL."),
+                "{null:?}"
+            );
+        }
+        for (delimiter, null) in [(',', "a,b"), (';', "N;A"), ('|', "|"), ('§', "x§")] {
+            assert_eq!(
+                with(delimiter, null),
+                Err("The NULL text cannot contain the delimiter."),
+                "{delimiter:?} {null:?}"
+            );
+        }
+        // Import Rows matches its NULL word trimmed, so a word with spaces
+        // around it could never be told apart from the word without them.
+        for null in [" NULL", "NULL ", " "] {
+            assert_eq!(
+                with(',', null),
+                Err("The NULL text cannot start or end with a space."),
+                "{null:?}"
+            );
+        }
+        for null in ["", "NULL", "\\N", "(null)", "n/a", "NO VALUE", "日本"] {
+            assert_eq!(with(',', null), Ok(()), "{null:?}");
+        }
+        // A delimiter a word holds is fine where the word is not written.
+        assert_eq!(with(';', "a,b"), Ok(()));
+    }
+
+    #[test]
+    fn line_endings_and_quoting_name_themselves_for_the_settings_file() {
+        assert_eq!(LineEnd::Lf.bytes(), b"\n");
+        assert_eq!(LineEnd::CrLf.bytes(), b"\r\n");
+        assert_eq!(LineEnd::Lf.slug(), "lf");
+        assert_eq!(LineEnd::CrLf.slug(), "crlf");
+        assert_eq!(Quoting::AsNeeded.slug(), "as-needed");
+        assert_eq!(Quoting::All.slug(), "all");
+    }
+
+    /// [`file_bytes`] with the user's options, given as a file export gives
+    /// them: after the writer is made.
+    fn delimited_bytes(
+        format: Format,
+        options: &Delimited,
+        columns: &[Column],
+        rows: &[Row],
+    ) -> String {
+        let mut writer = format
+            .writer(
+                Vec::new(),
+                Engine::Postgres,
+                &InsertTarget::default(),
+                columns,
+                true,
+            )
+            .unwrap()
+            .refusing_nul()
+            .delimited(options.for_format(format));
+        writer.rows(rows, &[]).unwrap();
+        String::from_utf8(writer.finish().unwrap()).unwrap()
+    }
+
+    fn options(delimiter: char, null: &str, quote: Quoting, line_end: LineEnd) -> Delimited {
+        Delimited {
+            delimiter,
+            header: true,
+            null: null.into(),
+            quote,
+            line_end,
+        }
+    }
+
+    #[test]
+    fn every_record_holds_one_field_per_column_whatever_the_options() {
+        let (columns, rows) = golden_fixture();
+        for options in [
+            Delimited::default(),
+            options(';', "", Quoting::AsNeeded, LineEnd::Lf),
+            options('|', "NULL", Quoting::All, LineEnd::CrLf),
+            options('\t', "\\N", Quoting::AsNeeded, LineEnd::CrLf),
+            options('§', "NULL", Quoting::AsNeeded, LineEnd::Lf),
+        ] {
+            let text = delimited_bytes(Format::Csv, &options, &columns, &rows);
+            let records = crate::import_rows::records(&text, options.delimiter, '"', 1).unwrap();
+            assert_eq!(records.len(), rows.len() + 1, "{options:?}");
+            for record in records {
+                assert_eq!(record.fields.len(), columns.len(), "{options:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn null_is_written_bare_and_an_empty_string_in_quotes() {
+        let (columns, rows) = golden_fixture();
+        let first_row = |options: &Delimited| {
+            delimited_bytes(Format::Csv, options, &columns, &rows[..1])
+                .split_inclusive('\n')
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            first_row(&options(';', "", Quoting::AsNeeded, LineEnd::Lf)),
+            "1;;\"\";plain\n"
+        );
+        assert_eq!(
+            first_row(&options(';', "NULL", Quoting::AsNeeded, LineEnd::Lf)),
+            "1;NULL;\"\";plain\n"
+        );
+        assert_eq!(
+            first_row(&options(';', "NULL", Quoting::All, LineEnd::Lf)),
+            "\"1\";NULL;\"\";\"plain\"\n"
+        );
+        assert_eq!(
+            first_row(&options(',', "", Quoting::All, LineEnd::Lf)),
+            "\"1\",,\"\",\"plain\"\n"
+        );
+    }
+
+    #[test]
+    fn quote_all_quotes_every_name_and_every_value() {
+        let (columns, rows) = golden_fixture();
+        let all = options(',', "", Quoting::All, LineEnd::Lf);
+        assert_eq!(
+            delimited_bytes(Format::Csv, &all, &columns, &rows),
+            "\"id\",\"NULL\",\"a,b\",\"note\"\n\
+             \"1\",,\"\",\"plain\"\n\
+             \"2\",\"say \"\"hi\"\"\",\"a,b\",\"line1\nline2\"\n\
+             \"3\",\"cr\rx\",\"tab\there\",\"ünïcödé 日本\"\n"
+        );
+        assert_eq!(
+            delimited_bytes(Format::Tsv, &all, &columns, &rows[..1]),
+            "\"id\"\t\"NULL\"\t\"a,b\"\t\"note\"\n\"1\"\t\t\"\"\t\"plain\"\n"
+        );
+    }
+
+    #[test]
+    fn a_value_that_reads_as_the_null_text_is_quoted() {
+        let columns = vec![column("a")];
+        let rows = rows(vec![
+            vec![Some("NULL".into())],
+            vec![Some(" NULL ".into())],
+            vec![Some("null".into())],
+            vec![None],
+        ]);
+        let null = options(',', "NULL", Quoting::AsNeeded, LineEnd::Lf);
+        assert_eq!(
+            delimited_bytes(Format::Csv, &null, &columns, &rows),
+            "a\n\"NULL\"\n\" NULL \"\nnull\nNULL\n"
+        );
+        // A column named as the NULL text is quoted too, so that a file read
+        // without a header does not take the name for a NULL.
+        let (columns, _) = golden_fixture();
+        assert_eq!(
+            delimited_bytes(Format::Csv, &null, &columns, &[]),
+            "id,\"NULL\",\"a,b\",note\n"
+        );
+        // With NULL as an empty field there is no word to mistake.
+        assert_eq!(
+            delimited_bytes(Format::Csv, &Delimited::default(), &columns, &[]),
+            "id,NULL,\"a,b\",note\n"
+        );
+    }
+
+    #[test]
+    fn line_endings_end_every_line_and_leave_breaks_inside_values() {
+        let (columns, rows) = golden_fixture();
+        let crlf = options(',', "", Quoting::AsNeeded, LineEnd::CrLf);
+        assert_eq!(
+            delimited_bytes(Format::Csv, &crlf, &columns, &rows),
+            "id,NULL,\"a,b\",note\r\n\
+             1,,\"\",plain\r\n\
+             2,\"say \"\"hi\"\"\",\"a,b\",\"line1\nline2\"\r\n\
+             3,\"cr\rx\",tab\there,ünïcödé 日本\r\n"
+        );
+        assert_eq!(
+            delimited_bytes(Format::Csv, &Delimited::default(), &columns, &rows),
+            GOLDEN_CSV
+        );
+        assert_eq!(
+            delimited_bytes(Format::Tsv, &Delimited::default(), &columns, &rows),
+            GOLDEN_TSV
+        );
+    }
+
+    #[test]
+    fn without_a_header_the_file_starts_at_the_first_row() {
+        let (columns, rows) = golden_fixture();
+        let headless = Delimited {
+            header: false,
+            ..Delimited::default()
+        };
+        let body = GOLDEN_CSV.split_once('\n').unwrap().1;
+        assert_eq!(
+            delimited_bytes(Format::Csv, &headless, &columns, &rows),
+            body
+        );
+        assert_eq!(delimited_bytes(Format::Csv, &headless, &columns, &[]), "");
+        assert_eq!(delimited_bytes(Format::Csv, &headless, &[], &[]), "");
+    }
+
+    #[test]
+    fn the_header_is_written_once_however_the_rows_are_handed_over() {
+        let (columns, rows) = golden_fixture();
+        let semicolon = options(';', "", Quoting::AsNeeded, LineEnd::Lf);
+        let mut writer = Format::Csv
+            .writer(
+                Vec::new(),
+                Engine::Postgres,
+                &InsertTarget::default(),
+                &columns,
+                true,
+            )
+            .unwrap()
+            .delimited(semicolon.clone());
+        writer.rows(&[], &[]).unwrap();
+        writer.rows(&rows[..1], &[]).unwrap();
+        writer.rows(&[], &[]).unwrap();
+        writer.rows(&rows[1..], &[]).unwrap();
+        assert_eq!(
+            String::from_utf8(writer.finish().unwrap()).unwrap(),
+            delimited_bytes(Format::Csv, &semicolon, &columns, &rows)
+        );
+    }
+
+    #[test]
+    fn delimited_options_leave_every_other_format_as_it_was() {
+        let (columns, rows) = golden_fixture();
+        let custom = options(';', "NULL", Quoting::All, LineEnd::CrLf);
+        for format in [
+            Format::Json,
+            Format::Inserts,
+            Format::Markdown,
+            Format::AsciiTable,
+            Format::OneRow,
+        ] {
+            assert_eq!(
+                delimited_bytes(format, &custom, &columns, &rows),
+                file_bytes(format, &columns, &rows),
+                "{format:?}"
+            );
+        }
+    }
+
+    /// Every combination of the options a user can pick, over delimiters that
+    /// are ASCII, a tab, and past ASCII.
+    fn option_grid() -> Vec<Delimited> {
+        let mut grid = Vec::new();
+        for delimiter in [',', ';', '\t', '|', '^', '§'] {
+            for header in [true, false] {
+                for null in ["", "NULL", "\\N"] {
+                    for quote in [Quoting::AsNeeded, Quoting::All] {
+                        for line_end in [LineEnd::Lf, LineEnd::CrLf] {
+                            grid.push(Delimited {
+                                delimiter,
+                                header,
+                                null: null.into(),
+                                quote,
+                                line_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    /// Values a delimited file can misread: each delimiter of the grid, quotes,
+    /// line breaks, and text that looks like a NULL word. Laid out so each one
+    /// is in every column, under names that need quoting themselves.
+    fn adversarial_table() -> (Vec<Column>, Vec<Row>, Vec<Vec<Option<String>>>) {
+        let values: Vec<Option<&str>> = vec![
+            None,
+            Some(""),
+            Some("plain"),
+            Some(" "),
+            Some("a,b"),
+            Some("a;b"),
+            Some("a\tb"),
+            Some("a|b"),
+            Some("a^b"),
+            Some("a§b"),
+            Some("say \"hi\""),
+            Some("\""),
+            Some("line1\nline2"),
+            Some("cr\rx"),
+            Some("crlf\r\nx"),
+            Some("NULL"),
+            Some(" NULL "),
+            Some("\\N"),
+            Some("null"),
+            Some("ünïcödé 日本"),
+            Some("trailing,"),
+            Some(",leading"),
+        ];
+        let columns = vec![column("plain"), column("NULL"), column("a,b;c|d^e§f")];
+        let cells: Vec<Vec<Option<String>>> = (0..values.len())
+            .map(|i| {
+                (0..columns.len())
+                    .map(|c| values[(i + c) % values.len()].map(str::to_string))
+                    .collect()
+            })
+            .collect();
+        let rows = rows(cells.clone());
+        (columns, rows, cells)
+    }
+
+    /// Import Rows set up to read a file written with `options` back.
+    fn import_options(options: &Delimited) -> crate::import_rows::Options {
+        use crate::import_rows::{Delimiter, EmptyField, Format as ImportFormat, Options};
+        Options {
+            header: options.header,
+            delimiter: Delimiter::Custom(options.delimiter),
+            quote: '"',
+            empty: EmptyField::Null,
+            null_word: options.null.clone(),
+            trim: false,
+            ..Options::detected(ImportFormat::Csv, b"")
+        }
+    }
+
+    #[test]
+    fn every_option_combination_reads_back_through_import_rows() {
+        use crate::import_rows::{Rule, Value, read, value};
+        let (columns, rows, cells) = adversarial_table();
+        let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+        for options in option_grid() {
+            assert_eq!(options.check(), Ok(()), "{options:?}");
+            let text = delimited_bytes(Format::Csv, &options, &columns, &rows);
+            let import = import_options(&options);
+            let table = read(text.as_bytes(), &import)
+                .unwrap_or_else(|error| panic!("{options:?}: {error}"));
+            assert!(
+                table.problems.is_empty(),
+                "{options:?}: {:?}",
+                table.problems
+            );
+            if options.header {
+                assert_eq!(table.columns, names, "{options:?}");
+            }
+            assert_eq!(table.rows.len(), cells.len(), "{options:?}");
+            for (read_row, written) in table.rows.iter().zip(&cells) {
+                let read_back: Vec<Option<String>> = read_row
+                    .cells
+                    .iter()
+                    .map(|cell| {
+                        match value(cell, &Rule::AsIs, &import, Some("text"), Engine::Postgres) {
+                            Ok(Some(Value::Null)) => None,
+                            Ok(Some(Value::Text(text))) => Some(text),
+                            other => panic!("{options:?}: {cell:?} read as {other:?}"),
+                        }
+                    })
+                    .collect();
+                assert_eq!(&read_back, written, "{options:?}");
+            }
+        }
+    }
+
+    /// The clipboard never takes the options: its CSV and TSV, and every
+    /// fixed copy that writes them, are what 0.8.2 put there.
+    #[test]
+    fn the_clipboard_keeps_the_bytes_0_8_2_copied() {
+        let (columns, rows) = golden_fixture();
+        let body = |golden: &str| golden.split_once('\n').unwrap().1.to_string();
+        assert_eq!(render_rows(Format::Csv, &columns, &rows, &[]), GOLDEN_CSV);
+        assert_eq!(render_rows(Format::Tsv, &columns, &rows, &[]), GOLDEN_TSV);
+        let result = QueryResult {
+            columns,
+            rows,
+            ..QueryResult::default()
+        };
+        assert_eq!(
+            render_rows_as(FixedCopy::CsvWithHeader, Engine::Postgres, None, &result),
+            GOLDEN_CSV
+        );
+        assert_eq!(
+            render_rows_as(FixedCopy::Csv, Engine::Postgres, None, &result),
+            body(GOLDEN_CSV)
+        );
+    }
+
+    /// Rows per second a CSV file is written at, over a million rows handed
+    /// over in the batches an export of every row holds (`HELD_ROWS`). One
+    /// batch is reused so the time is the writer's and the disk's, not the
+    /// rows' making.
+    fn csv_rows_per_second(options: &Delimited) -> f64 {
+        const BATCH: usize = 4_096;
+        const BATCHES: usize = 1_000_000 / BATCH + 1;
+        let columns: Vec<Column> = ["id", "name", "note", "amount", "created"]
+            .into_iter()
+            .map(column)
+            .collect();
+        let batch: Vec<Row> = (0..BATCH)
+            .map(|i| {
+                Row::new([
+                    Some(i.to_string()),
+                    Some(format!("name {i}")),
+                    (i % 7 != 0).then(|| format!("a note, with \"quotes\" {i}")),
+                    Some(format!("{}.{:02}", i * 13, i % 100)),
+                    Some("2026-12-17 10:20:30".to_string()),
+                ])
+                .unwrap()
+            })
+            .collect();
+        let file = BufWriter::new(tempfile::tempfile().unwrap());
+        let started = std::time::Instant::now();
+        let mut writer = Format::Csv
+            .writer(
+                file,
+                Engine::Postgres,
+                &InsertTarget::default(),
+                &columns,
+                true,
+            )
+            .unwrap()
+            .refusing_nul()
+            .delimited(options.clone());
+        for _ in 0..BATCHES {
+            writer.rows(&batch, &[]).unwrap();
+        }
+        writer
+            .finish()
+            .unwrap()
+            .into_inner()
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        (BATCH * BATCHES) as f64 / started.elapsed().as_secs_f64()
+    }
+
+    /// Timing, so run by hand in a release build:
+    /// `cargo test --release a_million_row_csv_export -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_million_row_csv_export_keeps_pace() {
+        let custom = Delimited {
+            delimiter: ';',
+            null: "NULL".into(),
+            quote: Quoting::All,
+            line_end: LineEnd::CrLf,
+            ..Delimited::default()
+        };
+        // Interleaved, best of each: a run on this machine varies by about
+        // a third, more than the margin asserted, and a busy spell then
+        // slows both kinds alike.
+        let (mut default_best, mut custom_best) = (0f64, 0f64);
+        for _ in 0..5 {
+            default_best = default_best.max(csv_rows_per_second(&Delimited::default()));
+            custom_best = custom_best.max(csv_rows_per_second(&custom));
+        }
+        println!("csv export, default options: {default_best:.0} rows/s");
+        println!("csv export, custom options: {custom_best:.0} rows/s");
+        assert!(
+            custom_best >= default_best / 1.10,
+            "custom options wrote {custom_best:.0} rows/s, more than 10% under {default_best:.0}"
         );
     }
 }

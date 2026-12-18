@@ -301,6 +301,7 @@ impl Workspace {
                 .then(|| self.settings.files_order.slug().into()),
             custom_keybindings: Some(self.settings.custom_keybindings.clone()),
             theme_opacity: Some(self.settings.theme_opacity.clone()),
+            csv_export: stored_csv_export(&self.settings.csv_export),
         };
         store::save_profiles(&store::ProfileList {
             profiles,

@@ -897,6 +897,30 @@ pub struct StoredSettings {
     /// below the scalars.
     #[serde(default)]
     pub theme_opacity: Option<HashMap<String, f32>>,
+    /// The CSV Options a file export is written with. Absent while every
+    /// option is its default, and then only the options that differ: an
+    /// older build ignores the table, and a default set writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csv_export: Option<StoredCsvExport>,
+}
+
+/// `[settings.csv_export]`: strings and bools only, read field by field in
+/// `workspace`, so one value this build cannot read costs that option alone.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredCsvExport {
+    /// Exactly one character. TOML has no character type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null: Option<String>,
+    /// `as-needed` or `all`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// `lf` or `crlf`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<String>,
 }
 
 impl StoredSettings {
@@ -3958,6 +3982,61 @@ user = "shayan"
     }
 
     #[test]
+    fn settings_without_csv_options_read_as_none() {
+        let settings = toml::from_str::<ProfileFile>("[settings]\ntheme = \"Dark\"\n")
+            .expect("settings must decode")
+            .settings
+            .expect("settings were written");
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn csv_options_read_back_field_by_field() {
+        let settings = toml::from_str::<ProfileFile>(
+            "[settings]\n[settings.csv_export]\ndelimiter = \";\"\nline_end = \"crlf\"\n",
+        )
+        .expect("settings must decode")
+        .settings
+        .expect("settings were written");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                delimiter: Some(";".into()),
+                line_end: Some("crlf".into()),
+                ..StoredCsvExport::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_settings_table_this_build_does_not_know_still_decodes() {
+        // What v0.8.2 meets in a file a later build wrote: `[settings]` has no
+        // `deny_unknown_fields`, so `csv_export` is skipped like this one.
+        let list = decode_profiles(
+            "[settings]\ntheme = \"Dark\"\n[settings.future]\nanything = 1\n",
+            &[],
+        )
+        .expect("an unknown settings table must not fail the file");
+        let settings = list.settings.expect("settings were written");
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn default_settings_write_no_csv_options_table() {
+        let text = encode_profiles(&ProfileList {
+            profiles: Vec::new(),
+            active: None,
+            fonts: None,
+            settings: Some(StoredSettings::default()),
+            projects: Vec::new(),
+            unavailable: Vec::new(),
+        })
+        .expect("settings must encode");
+        assert!(!text.contains("csv_export"), "{text}");
+    }
+
+    #[test]
     fn a_profile_written_before_a_field_existed_still_loads() {
         // Every field added after the first release is `serde(default)`, and this
         // is the file already on disk for anyone who has run dbdelve before. A
@@ -5612,6 +5691,13 @@ open_objects = []
                     "cmd-shift-s".to_string(),
                 )])),
                 theme_opacity: Some(HashMap::from([("Dark".to_string(), 0.6)])),
+                csv_export: Some(StoredCsvExport {
+                    delimiter: Some(";".into()),
+                    header: Some(false),
+                    null: Some("\\N".into()),
+                    quote: Some("all".into()),
+                    line_end: Some("crlf".into()),
+                }),
             }),
             projects: vec![
                 StoredProject {

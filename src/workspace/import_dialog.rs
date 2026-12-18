@@ -777,7 +777,7 @@ fn option_dropdown<T: Clone + PartialEq + 'static>(
     )
 }
 
-fn delimiter_name(delimiter: char) -> String {
+pub(crate) fn delimiter_name(delimiter: char) -> String {
     match delimiter {
         ',' => "comma".into(),
         ';' => "semicolon".into(),
