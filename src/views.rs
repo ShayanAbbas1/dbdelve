@@ -331,9 +331,9 @@ fn render_editor_surface(
                 .line_height(px(font_size * 1.55))
                 // The builder replaces the built-in menu rather than extending
                 // it, so the edit items are restated to keep them. Gone with the
-                // default are Go to Definition and Show Code Actions, which this
-                // editor drew permanently greyed -- dbdelve registers neither
-                // provider, and no language server is coming.
+                // default are Go to Definition, which answers only a relation's
+                // name and is reached by Ctrl-click on one, and Show Code
+                // Actions, which nothing provides.
                 .context_menu(|menu, _, cx| {
                     menu.menu("Cut", Box::new(input::Cut))
                         .menu("Copy", Box::new(input::Copy))

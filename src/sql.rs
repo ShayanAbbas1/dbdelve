@@ -5542,6 +5542,67 @@ pub(crate) fn bare_words(engine: Engine, sql: &str) -> Option<Vec<String>> {
     )
 }
 
+/// One part of a dotted name as the server reads it: unquoted, and whether it
+/// was quoted, which is what decides whether its case counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamePart {
+    pub value: String,
+    pub quoted: bool,
+}
+
+/// The dotted name `offset` falls on or at either end of, with the byte range
+/// the whole name covers: `public.companies`, `"Foo"`, `companies`. `None` in
+/// a string or a comment, on anything else that is not a name, past where the
+/// tokenizer stopped reading, and off SQL.
+///
+/// Read with the dialect's own tokenizer, so a quote means what the server
+/// would take it to: `"x"` is a name on Postgres and a string on MySQL, and
+/// `[x]` a name on SQL Server.
+pub(crate) fn name_at(
+    engine: Engine,
+    sql: &str,
+    offset: usize,
+) -> Option<(Range<usize>, Vec<NamePart>)> {
+    let dialect = dialect(engine)?;
+    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
+    // Each name so far, and whether a `.` has been read after its last part.
+    let mut names: Vec<(Range<usize>, Vec<NamePart>, bool)> = Vec::new();
+    let mut joined = false;
+    for (token, range) in tokens {
+        match token {
+            Token::Word(word) => {
+                let part = NamePart {
+                    value: word.value,
+                    quoted: word.quote_style.is_some(),
+                };
+                match names.last_mut() {
+                    Some((whole, parts, dotted)) if joined && *dotted => {
+                        whole.end = range.end;
+                        parts.push(part);
+                        *dotted = false;
+                    }
+                    _ => names.push((range, vec![part], false)),
+                }
+                joined = true;
+            }
+            Token::Period if joined => match names.last_mut() {
+                Some((whole, _, dotted)) if !*dotted => {
+                    whole.end = range.end;
+                    *dotted = true;
+                }
+                _ => joined = false,
+            },
+            _ => joined = false,
+        }
+    }
+    names
+        .into_iter()
+        // A name that ends in a dot is still being typed.
+        .filter(|(_, _, dotted)| !dotted)
+        .find(|(range, _, _)| range.start <= offset && offset <= range.end)
+        .map(|(range, parts, _)| (range, parts))
+}
+
 /// Whether `sql` is nothing but queries that only read: no `SET`, `USE`,
 /// transaction control, declaration or `SELECT … INTO`, no call that reads or
 /// changes what only its session holds, and nothing `classify` cannot read.
@@ -15947,5 +16008,60 @@ mod tests {
                 "{engine:?}"
             );
         }
+    }
+
+    /// [`name_at`] for a caret at `|`, as each part's text and whether it was
+    /// quoted, and the text the whole name covers.
+    fn name_at_caret(engine: Engine, sql: &str) -> Option<(String, Vec<(String, bool)>)> {
+        let offset = sql.find('|').expect("the test must mark the caret");
+        let sql = sql.replace('|', "");
+        let (range, parts) = name_at(engine, &sql, offset)?;
+        let parts = parts
+            .into_iter()
+            .map(|part| (part.value, part.quoted))
+            .collect();
+        Some((sql[range].to_string(), parts))
+    }
+
+    #[test]
+    fn the_name_at_a_caret_is_the_whole_dotted_name_unquoted() {
+        let pg = Engine::Postgres;
+        let bare = |name: &str| (name.to_string(), false);
+        let quoted = |name: &str| (name.to_string(), true);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public.comp|anies WHERE id = 1"),
+            Some((
+                "public.companies".to_string(),
+                vec![bare("public"), bare("companies")]
+            ))
+        );
+        // Either end of a name is on it, as a click on its last half-letter is.
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM |companies"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM companies|;"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM \"Fo|o\""),
+            Some(("\"Foo\"".to_string(), vec![quoted("Foo")]))
+        );
+
+        assert_eq!(name_at_caret(pg, "SELECT |* FROM companies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 'compa|nies'"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 1 -- compa|nies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM public|."), None);
+
+        // A double quote opens a string where the dialect says so.
+        let mysql = Engine::MySql;
+        assert_eq!(name_at_caret(mysql, "SELECT \"compa|nies\""), None);
+        assert_eq!(
+            name_at_caret(mysql, "SELECT * FROM `compa|nies`"),
+            Some(("`companies`".to_string(), vec![quoted("companies")]))
+        );
+        let mongo = Engine::MongoDb;
+        assert_eq!(name_at_caret(mongo, "db.comp|anies.find()"), None);
     }
 }
