@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod agent;
 mod channel;
 mod completion;
 mod connection_form;
@@ -18,6 +19,8 @@ mod import;
 mod import_rows;
 mod instance;
 mod key_tree;
+mod map;
+mod map_view;
 // Nothing calls it until the MongoDB engine is wired in (phase 1b).
 #[cfg_attr(not(test), allow(dead_code))]
 mod mql;
@@ -26,6 +29,7 @@ mod prompt;
 mod redis_cmd;
 mod result_grid;
 mod scroller;
+mod selectable;
 mod session;
 mod settings_panel;
 mod sidebar;
@@ -80,8 +84,9 @@ use actions::{
     SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
     ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
     SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
-    ToggleFilterJoin, ToggleJsonResults, ToggleNextJoin, TogglePinColumn, ToggleResults,
-    ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
+    ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn,
+    ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -213,10 +218,12 @@ fn connection_config_from(
         statement_timeout: 0,
         ssm: None,
         proxy: None,
+        kubernetes: None,
         ssh: None,
         schema: None,
         time_zone: None,
         properties: Properties::default(),
+        read_only: false,
     })))
 }
 
@@ -228,6 +235,11 @@ fn main() {
     // which must answer and exit before anything else starts.
     if let Some(status) = db::askpass(std::env::args_os().nth(1).as_deref()) {
         std::process::exit(status);
+    }
+    // The agent shim speaks MCP on stdio and must never open a window or reach
+    // GPUI, on any OS, so it is decided before anything else starts.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
+        std::process::exit(agent::shim::run());
     }
     logging::install_panic_log();
     logging::install();
@@ -332,7 +344,10 @@ fn main() {
         // `ui::titlebar` then draws the buttons itself; asking for
         // `WindowDecorations::Client` everywhere would drop the seam on KDE
         // and Sway too, at the cost of their native bar.
+        let (window_bounds, display_id) = store::window::restore(cx).unzip();
         let options = WindowOptions {
+            window_bounds,
+            display_id: display_id.flatten(),
             window_background: theme.window_background(),
             titlebar: Some(TitlebarOptions {
                 title: Some(channel::Channel::current().display_name().into()),
@@ -513,6 +528,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                 MenuItem::action("Toggle Row Panel", ToggleRowPanel),
                 MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),
                 MenuItem::action("Toggle Table / JSON", ToggleJsonResults),
+                MenuItem::action("Toggle Table / Map", ToggleMapResults),
                 MenuItem::action("Toggle Data / Structure", ToggleStructure),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomEditorIn),

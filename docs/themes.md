@@ -19,6 +19,16 @@ While it is on, Select Theme lists the themes of the side the system is on now
 and changes that side's theme. Turning it off keeps whichever theme is
 showing.
 
+To follow your desktop's accent color, choose **Match system colors** at the
+top of the Theme picker. It works on Windows, macOS, and Linux desktops that
+share an accent through the XDG Settings portal. The accent colors links,
+buttons and selections. Your chosen theme supplies everything else, and its own
+accent returns if the desktop stops sharing one. DBDelve can lighten or darken
+the accent to keep text readable.
+
+**Match system colors** is off by default and works with **Match system
+appearance** on or off. Pick a theme for the side on screen to turn it off.
+
 ## Importing
 
 Open the theme picker and choose **Import from Zed…** or **Import from VS
@@ -127,4 +137,6 @@ The colours from `bg` to `syntax_operator` are solid. If you give one an alpha,
 it is flattened over `surface`. The last six are washes painted over whatever
 sits under them, so give them a low alpha, as above.
 
-Restart DBDelve to pick up a file you changed by hand.
+DBDelve reloads changes to theme files while it is open, usually within a
+second. If an edit makes a theme file invalid, DBDelve keeps its last valid
+version until the file can be read again.

@@ -50,7 +50,7 @@ impl Workspace {
     /// with the cells about what is editable.
     pub(crate) fn has_editable_cell(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
-            !profile.session.shows_json_results(cx)
+            profile.session.shows_table(cx)
                 && profile.session.active_results().is_some_and(|results| {
                     let grid = results.read(cx);
                     grid.delegate()
@@ -69,7 +69,7 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return 0;
         };
-        if profile.session.shows_json_results(cx) {
+        if !profile.session.shows_table(cx) {
             return 0;
         }
         let target = profile.config.target();
@@ -97,7 +97,7 @@ impl Workspace {
     /// [`Workspace::nameable_rows`] is.
     pub(crate) fn has_markable_row(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
-            if profile.session.shows_json_results(cx) {
+            if !profile.session.shows_table(cx) {
                 return false;
             }
             let tab = profile.session.active;
@@ -117,7 +117,7 @@ impl Workspace {
     /// header-only CSV is a truthful answer to it.
     pub(crate) fn has_active_cell(&self, cx: &App) -> bool {
         self.profile().is_some_and(|profile| {
-            !profile.session.shows_json_results(cx)
+            profile.session.shows_table(cx)
                 && profile
                     .session
                     .active_results()
@@ -1412,7 +1412,7 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
-        let leaving_json = showing && profile.session.shows_json_results(cx);
+        let leaving_view = showing && !profile.session.shows_table(cx);
         let Tab::Query(id) = profile.session.active else {
             return;
         };
@@ -1441,7 +1441,7 @@ impl Workspace {
                 .take_if(|form| form.tab == Tab::Query(id));
             profile.session.drop_apply_review_of(Tab::Query(id));
         }
-        if leaving_json {
+        if leaving_view {
             profile.session.editor_needs_focus = true;
         }
         cx.notify();
@@ -2563,8 +2563,8 @@ impl Workspace {
             {
                 query.last_query = None;
             }
-            // New rows open as a table. A JSON view carried over would have
-            // nothing to show while they run, and flip over once they land.
+            // New rows open as a table. A JSON or Map view carried over would
+            // have nothing to show while they run, and flip over once they land.
             // Only over the result on screen: a batch's next statement runs
             // into another grid while the reader stays on an earlier one.
             let replaces_shown = match tab {
@@ -2574,8 +2574,8 @@ impl Workspace {
                     .is_some_and(|query| *query.shown().1 == results),
                 Tab::Object(_) => true,
             };
-            if replaces_shown && let Some(Some(json)) = profile.session.json_results_mut(tab) {
-                json.visible = false;
+            if replaces_shown && let Some(views) = profile.session.result_views_mut(tab) {
+                views.shown = crate::session::ResultView::Table;
             }
             results.update(cx, |table, cx| {
                 *table.delegate_mut() = ResultGrid::empty();
@@ -2894,8 +2894,7 @@ impl Workspace {
                 limit,
                 feed: fed.as_ref(),
                 reads_only,
-                held: None,
-                let_go: None,
+                ..Fetch::default()
             };
             // A verified Row send's row, read inside the transaction that
             // wrote it.
@@ -3936,14 +3935,15 @@ impl Workspace {
                             && let Tab::Query(query) = tab
                             && let Some(tab) = profile.session.query_tab_mut(query)
                         {
-                            tab.plan = Some(Explained {
+                            tab.plan = Some(Explained::new(
+                                engine,
                                 plan,
                                 mode,
-                                sql: explained.unwrap_or_default(),
-                                typed: typed.is_some(),
+                                explained.unwrap_or_default(),
+                                typed.is_some(),
                                 columns,
                                 rows,
-                            });
+                            ));
                             tab.showing_plan = true;
                             // The form and review were for another result.
                             if tab.show_slot() {

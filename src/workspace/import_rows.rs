@@ -104,7 +104,7 @@ impl Workspace {
     pub(crate) fn importable_object(&self, cx: &App) -> Option<&ObjectTab> {
         let profile = self.profile()?;
         profile.session.active_object().filter(|tab| {
-            tab.takes_imports(profile.config.target()) && !profile.session.shows_json_results(cx)
+            tab.takes_imports(profile.config.target()) && profile.session.shows_table(cx)
         })
     }
 

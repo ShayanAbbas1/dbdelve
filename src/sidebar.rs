@@ -480,6 +480,9 @@ pub(crate) enum NodeAction {
     NewQueryHere,
     /// The name as the catalog lists it, so what is copied is what is read.
     CopyName(String),
+    /// A routine's definition, as its tab shows it. A relation's is read from
+    /// the server, through [`crate::explorer::relation_copies`].
+    CopyDdl,
     ShowDdl,
     ShowGrants,
     Refresh,
@@ -529,7 +532,7 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
             }
             actions
         }
-        NodeKind::Routine => vec![copy, NodeAction::ShowDdl],
+        NodeKind::Routine => vec![copy, NodeAction::CopyDdl, NodeAction::ShowDdl],
     }
 }
 
@@ -539,6 +542,7 @@ impl NodeAction {
         match self {
             NodeAction::NewQueryHere => "New Query Here",
             NodeAction::CopyName(_) => "Copy Name",
+            NodeAction::CopyDdl => "Copy DDL",
             NodeAction::ShowDdl => "Show DDL",
             NodeAction::ShowGrants => "Show Grants",
             NodeAction::Refresh => "Refresh",
@@ -580,6 +584,9 @@ pub(crate) struct SelectedNode {
     pub(crate) name: String,
     /// The schema an object is in.
     pub(crate) schema: Option<String>,
+    /// A routine's argument types, which tell it from its overloads once a
+    /// catalog read has moved what `leaf` points at.
+    pub(crate) arguments: Option<String>,
     pub(crate) leaf: Option<ExplorerLeaf>,
 }
 
@@ -3453,7 +3460,7 @@ mod tests {
         );
         assert_eq!(
             on(NodeKind::Routine, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl]
+            [copy(), NodeAction::CopyDdl, NodeAction::ShowDdl]
         );
         assert_eq!(
             on(NodeKind::Database, Engine::Postgres),

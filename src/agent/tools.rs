@@ -1,0 +1,537 @@
+//! The agent's tool list. The set never varies with what is visible or what
+//! state the app is in, because a list that changed under the agent would be a
+//! tool the agent had approved turning into another; the one exception is a
+//! tool the owner set to Deny, which is left out of the list
+//! (`AgentPolicy::tool_listed`). Only results vary.
+//!
+//! Each tool answers one question an agent asks while working on a database,
+//! and a question is never split across two tools the agent would always call
+//! together: `describe_table` carries incoming references and, on request, the
+//! DDL; `list_tables` carries the schema's routines; `list_connections` carries
+//! what the window shows of each connection.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// A tool the agent can call, spelled on the wire as its MCP name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Tool {
+    ListConnections,
+    ListDatabases,
+    ListSchemas,
+    ListTables,
+    SearchSchema,
+    DescribeTable,
+    DescribeRoutine,
+    ExecuteSql,
+    ExplainQuery,
+    ListTabs,
+    ReadQueryTab,
+    OpenQueryTab,
+    OpenTable,
+}
+
+/// Which view `open_table` opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TableView {
+    #[default]
+    Data,
+    Structure,
+    Diagram,
+}
+
+impl TableView {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Data => "data",
+            Self::Structure => "structure",
+            Self::Diagram => "diagram",
+        }
+    }
+}
+
+/// The type of one argument, as its JSON Schema says it.
+#[derive(Clone, Copy)]
+enum Kind {
+    String,
+    Boolean,
+    View,
+    /// A list of names, at most [`MOST_NAMES`].
+    Names,
+}
+
+/// The most tables one `describe_table` call takes: each is its own call to
+/// the app, and ten answers stay inside what an agent reads at once.
+pub(crate) const MOST_NAMES: usize = 10;
+
+impl Tool {
+    /// Every tool, in the order the agent is shown them: the order it would
+    /// reach for them in.
+    pub(crate) const ALL: [Tool; 13] = [
+        Tool::ListConnections,
+        Tool::ListDatabases,
+        Tool::ListSchemas,
+        Tool::ListTables,
+        Tool::SearchSchema,
+        Tool::DescribeTable,
+        Tool::DescribeRoutine,
+        Tool::ExecuteSql,
+        Tool::ExplainQuery,
+        Tool::ListTabs,
+        Tool::ReadQueryTab,
+        Tool::OpenQueryTab,
+        Tool::OpenTable,
+    ];
+
+    /// The name the agent calls it by: the spelling serde writes for it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Tool::ListConnections => "list_connections",
+            Tool::ListDatabases => "list_databases",
+            Tool::ListSchemas => "list_schemas",
+            Tool::ListTables => "list_tables",
+            Tool::SearchSchema => "search_schema",
+            Tool::DescribeTable => "describe_table",
+            Tool::DescribeRoutine => "describe_routine",
+            Tool::ExecuteSql => "execute_sql",
+            Tool::ExplainQuery => "explain_query",
+            Tool::ListTabs => "list_tabs",
+            Tool::ReadQueryTab => "read_query_tab",
+            Tool::OpenQueryTab => "open_query_tab",
+            Tool::OpenTable => "open_table",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Tool> {
+        Tool::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    /// The short name a client shows a person.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Tool::ListConnections => "List connections",
+            Tool::ListDatabases => "List databases",
+            Tool::ListSchemas => "List schemas",
+            Tool::ListTables => "List tables and routines",
+            Tool::SearchSchema => "Search schema",
+            Tool::DescribeTable => "Describe table",
+            Tool::DescribeRoutine => "Describe routine",
+            Tool::ExecuteSql => "Run SQL",
+            Tool::ExplainQuery => "Explain query",
+            Tool::ListTabs => "List open tabs",
+            Tool::ReadQueryTab => "Read query tab",
+            Tool::OpenQueryTab => "Open query tab",
+            Tool::OpenTable => "Open table",
+        }
+    }
+
+    /// Whether the tool changes nothing: not the database, not the window.
+    pub(crate) fn read_only(self) -> bool {
+        !matches!(
+            self,
+            Tool::ExecuteSql | Tool::OpenQueryTab | Tool::OpenTable
+        )
+    }
+
+    /// Whether the tool reads a query buffer or puts something in the window,
+    /// rather than reading the database.
+    pub(crate) fn is_workspace(self) -> bool {
+        matches!(
+            self,
+            Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenQueryTab | Tool::OpenTable
+        )
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Tool::ListConnections => {
+                "Lists the DBDelve connections the user has shared with agents. Each has its name (the `connection` every other tool takes), engine, access mode (read-only connections refuse every write), state, current database and schema, project, whether it is the one in front, and how many tabs it has open. Call it first unless you already know the connection's name and will only read."
+            }
+            Tool::ListDatabases => {
+                "Lists the databases on a connection's server and marks the one the connection is on. The catalog tools and execute_sql read only that current database; pass another one's name as `database` to open_query_tab or open_table to show it to the user."
+            }
+            Tool::ListSchemas => "Lists a connection's schemas, in name order.",
+            Tool::ListTables => {
+                "Lists one schema's tables and views, with each one's kind, the table it is a partition of, its estimated row count and its size in bytes (null where the database keeps none), followed by the schema's functions and procedures with their arguments, result type and language, one row per overload."
+            }
+            Tool::SearchSchema => {
+                "Finds schemas, tables, views, functions and procedures whose names match `query`, best match first, across the whole connection. The match is fuzzy: the query's characters in order, not necessarily together. Column names are not searched; describe_table gives a table's columns."
+            }
+            Tool::DescribeTable => {
+                "Describes a table or view, or several with `tables`: its columns with type, nullability and default, its primary key, its foreign keys, its indexes, and the foreign keys in other tables that point at it. With `ddl` true it also returns the CREATE statement, which carries what the sections do not, such as CHECK constraints, a view's query and table options."
+            }
+            Tool::DescribeRoutine => {
+                "Gives the definition of a function or procedure: every overload of that name in the schema, each with its arguments, result type, language and whole body."
+            }
+            Tool::ExecuteSql => {
+                "Runs one statement exactly as written; DBDelve never adds a LIMIT, so write your own. A read answers at once with at most 100 rows, header first; the first line says whether rows or long cells were left out. A statement that changes data, reads a file or URL, or calls a function DBDelve does not know is held for the user to approve in the DBDelve window, or refused outright, as the user's AI settings say; a held call returns when they answer. Each held statement is its own approval, so put many rows in one INSERT. DELETE, DROP, TRUNCATE, ALTER other than ADD COLUMN, session and transaction statements, and more than one statement per call are always refused: put such a statement in open_query_tab for the user to run instead."
+            }
+            Tool::ExplainQuery => {
+                "Returns the plan the database would use for one statement, findings first and then the plan tree. Pass the statement itself, not wrapped in EXPLAIN. With `analyze` true it runs the statement to measure it, which only a read may do; without it nothing is run."
+            }
+            Tool::ListTabs => {
+                "Lists the tabs open in the DBDelve window on one connection: each tab's `tab_id`, kind, title, whether it is in front, whether it has unsaved changes, its database and schema, and a query tab's state and row count. No query text; read_query_tab gives that."
+            }
+            Tool::ReadQueryTab => {
+                "Reads the SQL text and state of one open query tab, to see what the user is working on. Waits for the user's approval unless they allowed it."
+            }
+            Tool::OpenQueryTab => {
+                "Opens a new query tab in the DBDelve window, optionally holding `sql` and bound to a database and schema, and brings it to the front. The SQL is not run: the user reads it and runs it. Use it to hand the user a statement execute_sql refuses, or a script. Never changes an open tab. Waits for the user's approval unless they allowed it."
+            }
+            Tool::OpenTable => {
+                "Shows a table to the user in the DBDelve window: its rows (`view` data, the default), its structure, or its schema's ER diagram centred on it (`view` diagram, where `table` may be left out for the whole schema). Waits for the user's approval unless they allowed it."
+            }
+        }
+    }
+
+    /// The tool's arguments: each name, whether it is required, its type and
+    /// what it means to this tool. `connection` comes first wherever a tool
+    /// takes it.
+    fn arguments(self) -> &'static [(&'static str, bool, Kind, &'static str)] {
+        const CONNECTION: (&str, bool, Kind, &str) = (
+            "connection",
+            true,
+            Kind::String,
+            "The connection's name, exactly as list_connections gives it.",
+        );
+        const SCHEMA: (&str, bool, Kind, &str) = (
+            "schema",
+            true,
+            Kind::String,
+            "The schema's name, exactly as list_schemas gives it. On MySQL and MariaDB a schema is a database.",
+        );
+        match self {
+            Tool::ListConnections => &[],
+            Tool::ListDatabases | Tool::ListSchemas | Tool::ListTabs => &[CONNECTION],
+            Tool::ListTables => &[CONNECTION, SCHEMA],
+            Tool::SearchSchema => &[
+                CONNECTION,
+                (
+                    "query",
+                    true,
+                    Kind::String,
+                    "Part of the name to look for, or a `schema.name` pair.",
+                ),
+            ],
+            Tool::DescribeTable => &[
+                CONNECTION,
+                SCHEMA,
+                (
+                    "table",
+                    false,
+                    Kind::String,
+                    "The table or view's name without its schema, exactly as list_tables gives it. Give this or `tables`.",
+                ),
+                (
+                    "tables",
+                    false,
+                    Kind::Names,
+                    "Several tables or views in the schema, to describe in one call; at most 10.",
+                ),
+                (
+                    "ddl",
+                    false,
+                    Kind::Boolean,
+                    "Also return the CREATE statement. Default false.",
+                ),
+            ],
+            Tool::DescribeRoutine => &[
+                CONNECTION,
+                SCHEMA,
+                (
+                    "routine",
+                    true,
+                    Kind::String,
+                    "The function or procedure's name, without arguments.",
+                ),
+            ],
+            Tool::ExecuteSql => &[
+                CONNECTION,
+                (
+                    "sql",
+                    true,
+                    Kind::String,
+                    "Exactly one statement, run as written.",
+                ),
+                (
+                    "reason",
+                    false,
+                    Kind::String,
+                    "One sentence on what the statement does and why. The user reads it beside a statement held for approval, marked as the agent's own words.",
+                ),
+            ],
+            Tool::ExplainQuery => &[
+                CONNECTION,
+                (
+                    "sql",
+                    true,
+                    Kind::String,
+                    "The statement to plan, without EXPLAIN.",
+                ),
+                (
+                    "analyze",
+                    false,
+                    Kind::Boolean,
+                    "Run the statement to measure the plan; reads only. Default false.",
+                ),
+            ],
+            Tool::ReadQueryTab => &[
+                CONNECTION,
+                (
+                    "tab_id",
+                    true,
+                    Kind::String,
+                    "A query tab's `tab_id` from list_tabs.",
+                ),
+            ],
+            Tool::OpenQueryTab => &[
+                CONNECTION,
+                (
+                    "sql",
+                    false,
+                    Kind::String,
+                    "The text to put in the new tab. It is not run.",
+                ),
+                (
+                    "database",
+                    false,
+                    Kind::String,
+                    "The database to bind the tab to. Default: the connection's current one.",
+                ),
+                (
+                    "schema",
+                    false,
+                    Kind::String,
+                    "The schema to bind the tab to.",
+                ),
+            ],
+            Tool::OpenTable => &[
+                CONNECTION,
+                SCHEMA,
+                (
+                    "table",
+                    false,
+                    Kind::String,
+                    "The table or view's name without its schema. Required unless `view` is diagram.",
+                ),
+                (
+                    "view",
+                    false,
+                    Kind::View,
+                    "What to show: data (the default), structure, or diagram.",
+                ),
+                (
+                    "database",
+                    false,
+                    Kind::String,
+                    "The database the table is in. Default: the connection's current one.",
+                ),
+            ],
+        }
+    }
+
+    /// Whether the tool takes `name`, and as what type.
+    fn takes(self, name: &str) -> Option<Kind> {
+        self.arguments()
+            .iter()
+            .find(|(argument, ..)| *argument == name)
+            .map(|(_, _, kind, _)| *kind)
+    }
+
+    /// The JSON Schema of the arguments the tool takes. None takes more than
+    /// it names, so an argument it does not know is refused up front rather
+    /// than ignored.
+    pub(crate) fn input_schema(self) -> Map<String, Value> {
+        let mut properties = Map::new();
+        let mut required = Vec::new();
+        for (name, needed, kind, description) in self.arguments() {
+            let property = match kind {
+                Kind::String => json!({ "type": "string", "description": description }),
+                Kind::Boolean => json!({ "type": "boolean", "description": description }),
+                Kind::View => json!({
+                    "type": "string",
+                    "enum": ["data", "structure", "diagram"],
+                    "description": description,
+                }),
+                Kind::Names => json!({
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": MOST_NAMES,
+                    "description": description,
+                }),
+            };
+            properties.insert((*name).to_string(), property);
+            if *needed {
+                required.push(*name);
+            }
+        }
+        let mut schema = Map::new();
+        schema.insert("type".to_string(), json!("object"));
+        schema.insert("properties".to_string(), Value::Object(properties));
+        if !required.is_empty() {
+            schema.insert("required".to_string(), json!(required));
+        }
+        schema.insert("additionalProperties".to_string(), json!(false));
+        schema
+    }
+
+    /// The arguments of a call, checked against [`Tool::input_schema`]: every
+    /// required one present, none it does not name, each of its type. The
+    /// error is a sentence for the agent.
+    pub(crate) fn check(self, arguments: &Map<String, Value>) -> Result<(), String> {
+        for (name, value) in arguments {
+            let Some(kind) = self.takes(name) else {
+                return Err(format!("`{}` takes no argument `{name}`.", self.name()));
+            };
+            let fits = match kind {
+                Kind::String => value.is_string(),
+                Kind::Boolean => value.is_boolean(),
+                Kind::View => value
+                    .as_str()
+                    .is_some_and(|view| matches!(view, "data" | "structure" | "diagram")),
+                Kind::Names => value.as_array().is_some_and(|names| {
+                    (1..=MOST_NAMES).contains(&names.len()) && names.iter().all(Value::is_string)
+                }),
+            };
+            if !fits {
+                let wanted = match kind {
+                    Kind::String => "a string",
+                    Kind::Boolean => "a boolean",
+                    Kind::View => "one of data, structure or diagram",
+                    Kind::Names => "a list of 1 to 10 names",
+                };
+                return Err(format!("`{}`'s `{name}` must be {wanted}.", self.name()));
+            }
+        }
+        for (name, needed, ..) in self.arguments() {
+            if *needed && !arguments.contains_key(*name) {
+                return Err(format!("`{}` needs `{name}`.", self.name()));
+            }
+        }
+        if self == Tool::DescribeTable
+            && arguments.contains_key("table") == arguments.contains_key("tables")
+        {
+            return Err("`describe_table` needs `table` or `tables`, not both.".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().expect("an object").clone()
+    }
+
+    #[test]
+    fn a_tool_is_spelled_the_same_in_its_name_and_on_the_wire() {
+        for tool in Tool::ALL {
+            assert_eq!(serde_json::to_value(tool).unwrap(), json!(tool.name()));
+            assert_eq!(Tool::from_name(tool.name()), Some(tool));
+        }
+        assert_eq!(Tool::from_name("List_Connections"), None);
+        assert_eq!(Tool::from_name("show_ddl"), None);
+    }
+
+    #[test]
+    fn execute_sql_says_a_change_waits_for_the_user_and_what_to_do_instead() {
+        let text = Tool::ExecuteSql.description();
+        for word in ["approve", "DBDelve window", "open_query_tab", "LIMIT"] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+    }
+
+    #[test]
+    fn every_argument_is_described_and_none_is_taken_unnamed() {
+        for tool in Tool::ALL {
+            let schema = tool.input_schema();
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            for (name, property) in schema["properties"].as_object().unwrap() {
+                let described = property["description"].as_str().unwrap_or_default();
+                assert!(!described.is_empty(), "{}.{name}", tool.name());
+            }
+            if tool != Tool::ListConnections {
+                assert_eq!(schema["required"][0], "connection", "{}", tool.name());
+            }
+        }
+        assert_eq!(
+            Tool::DescribeTable.input_schema()["required"],
+            json!(["connection", "schema"])
+        );
+        assert_eq!(
+            Tool::OpenTable.input_schema()["properties"]["view"]["enum"],
+            json!(["data", "structure", "diagram"])
+        );
+    }
+
+    #[test]
+    fn a_call_is_checked_against_the_schema_it_was_shown() {
+        let describe = Tool::DescribeTable;
+        assert!(
+            describe
+                .check(&object(
+                    json!({"connection": "c", "schema": "s", "table": "t"})
+                ))
+                .is_ok()
+        );
+        assert!(
+            describe
+                .check(&object(
+                    json!({"connection": "c", "schema": "s", "table": "t", "ddl": true})
+                ))
+                .is_ok()
+        );
+        for (arguments, says) in [
+            (
+                json!({"connection": "c", "schema": "s"}),
+                "needs `table` or `tables`",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "tables": ["u"]}),
+                "not both",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "tables": []}),
+                "list of 1 to 10",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "client": "x"}),
+                "no argument `client`",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "tables": ["a", 1]}),
+                "list of 1 to 10",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "limit": 1}),
+                "no argument `limit`",
+            ),
+            (
+                json!({"connection": "c", "schema": "s", "table": "t", "ddl": "yes"}),
+                "must be a boolean",
+            ),
+            (
+                json!({"connection": 1, "schema": "s", "table": "t"}),
+                "must be a string",
+            ),
+        ] {
+            let error = describe.check(&object(arguments)).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+        assert!(
+            Tool::OpenTable
+                .check(&object(
+                    json!({"connection": "c", "schema": "s", "view": "rows"})
+                ))
+                .unwrap_err()
+                .contains("one of data, structure or diagram")
+        );
+        assert!(Tool::ListConnections.check(&Map::new()).is_ok());
+    }
+}

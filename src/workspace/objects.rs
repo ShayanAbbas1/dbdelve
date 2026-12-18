@@ -227,7 +227,7 @@ impl Workspace {
                     structure: StructureState::Loading,
                     results: result_grid::new_grid(window, cx),
                     query: QueryState::Idle,
-                    json_results: None,
+                    result_views: Default::default(),
                     sort: Vec::new(),
                     sorting,
                     edit_mode,
@@ -769,6 +769,27 @@ impl Workspace {
         }
     }
 
+    /// The argument types of the routine `target` names, `None` where it names
+    /// no routine.
+    pub(crate) fn routine_arguments(
+        &self,
+        profile: &str,
+        database: Option<&str>,
+        target: ExplorerTarget,
+    ) -> Option<String> {
+        let ExplorerTarget::Routine {
+            schema_index,
+            routine_index,
+        } = target
+        else {
+            return None;
+        };
+        let profile = self.profiles.iter().find(|found| found.id == profile)?;
+        let schema = catalog_in(profile, database)?.schemas.get(schema_index)?;
+        let routine = schema.routines.get(routine_index)?;
+        Some(routine.identity_arguments.clone())
+    }
+
     /// What `action` does to `node`, from a menu or the palette alike. The
     /// node's connection comes to the front first, so the gate, the mode and
     /// the engine anything it sends meets are that connection's. Nothing here
@@ -785,6 +806,9 @@ impl Workspace {
             NodeAction::CopyName(name) => {
                 views::copy_to_clipboard(ClipboardItem::new_string(name), cx)
             }
+            // The connection stays where it is: bringing it to the front can
+            // connect it and run its tab, and a copy sends nothing.
+            NodeAction::CopyDdl => self.copy_routine(node, cx),
             NodeAction::ShowDdl => {
                 if !self.make_front(&node.profile, cx) {
                     return;
@@ -1301,6 +1325,58 @@ impl Workspace {
                 .ok();
         })
         .detach();
+    }
+
+    /// Copy the definition of the routine `node` names. The catalog already
+    /// holds it, so nothing is read. Found by what it is and not by where
+    /// `leaf` points: a catalog read since the menu opened can have moved it.
+    fn copy_routine(&mut self, node: &SelectedNode, cx: &mut Context<Self>) {
+        let Some(ObjectKind::Routine(kind)) = node.leaf.map(|leaf| leaf.kind) else {
+            return;
+        };
+        let definition = self
+            .profiles
+            .iter()
+            .find(|found| found.id == node.profile)
+            .and_then(|profile| catalog_in(profile, node.database.as_deref()))
+            .and_then(|catalog| {
+                catalog
+                    .schemas
+                    .iter()
+                    .find(|schema| Some(&schema.name) == node.schema.as_ref())
+            })
+            .and_then(|schema| {
+                schema.routines.iter().find(|routine| {
+                    routine.kind == kind
+                        && routine.name == node.name
+                        && Some(&routine.identity_arguments) == node.arguments.as_ref()
+                })
+            })
+            .map(|routine| routine.definition.clone());
+        match definition {
+            Some(definition) => self.copy_routine_definition(&node.name, definition, cx),
+            None => {
+                self.clear_notice();
+                self.note(format!("{} is no longer in the catalog.", node.name), cx);
+            }
+        }
+    }
+
+    /// Put a routine's definition on the clipboard, or say the server gave
+    /// none, as it does for an encrypted one or a user who may not read it.
+    pub(crate) fn copy_routine_definition(
+        &mut self,
+        name: &str,
+        definition: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_notice();
+        if definition.is_empty() {
+            self.note(format!("The server returned no definition for {name}."), cx);
+            return;
+        }
+        views::copy_to_clipboard(ClipboardItem::new_string(definition), cx);
+        self.confirm("Copied the definition.".into(), cx);
     }
 
     /// Open the `Show DDL` dialog over `schema.relation` of `database` (`None`
@@ -2809,7 +2885,7 @@ impl Workspace {
             Tab::Query(id) => {
                 if let Some(query_tab) = profile.session.query_tab_mut(id) {
                     query_tab.query = restored_state(&snapshot);
-                    if let Some((plan, showing)) = Explained::restored(&snapshot) {
+                    if let Some((plan, showing)) = Explained::restored(&snapshot, engine) {
                         query_tab.plan = Some(plan);
                         query_tab.showing_plan = showing;
                         if showing {

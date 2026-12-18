@@ -7,7 +7,9 @@ use super::sidebar::front_row_id;
 use super::*;
 use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
 use crate::explorer::Shortcut;
-use crate::session::{AfterEdits, PendingDiscard};
+use crate::map::{self, Crs, Layer};
+use crate::map_view::{MapView, Mount};
+use crate::session::{AfterEdits, PendingDiscard, ResultView};
 use crate::sidebar::{ViewMode, connection_row};
 use crate::tab_drag::{self, Drag, Slot};
 
@@ -221,39 +223,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn show_json_results(
-        &mut self,
-        show: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
-        let session = &mut profile.session;
-        let Some(results) = session.active_results().cloned() else {
-            return;
-        };
-        if show && !session.can_show_json_results(cx) {
-            return;
-        }
-        let Some(json) = session.json_results_mut(session.active) else {
-            return;
-        };
-        if show {
-            let pane = json.get_or_insert_with(|| views::JsonResults::new(window, cx));
-            pane.visible = true;
-            pane.editor.focus_handle(cx).focus(window, cx);
-        } else {
-            if let Some(pane) = json {
-                pane.visible = false;
-            }
-            results.focus_handle(cx).focus(window, cx);
-        }
-        session.editor_needs_focus = false;
-        cx.notify();
-    }
-
     /// Table ↔ JSON on the result in front, from the keyboard. Said rather
     /// than ignored when JSON cannot show, as the disabled switch's tooltip says.
     pub(crate) fn toggle_json_results(
@@ -262,41 +231,110 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let json = self
-            .profile()
-            .is_some_and(|profile| !profile.session.shows_json_results(cx));
-        self.set_json_results(json, window, cx);
+        self.toggle_result_view(ResultView::Json, window, cx);
     }
 
-    /// The palette's row names the view it shows, so a chord that flipped it
-    /// while the palette was up does not turn the row into its opposite.
-    pub(crate) fn set_json_results(
+    /// Table ↔ Map, as Table ↔ JSON.
+    pub(crate) fn toggle_map_results(
         &mut self,
-        show: bool,
+        _: &crate::actions::ToggleMapResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_result_view(ResultView::Map, window, cx);
+    }
+
+    fn toggle_result_view(
+        &mut self,
+        view: ResultView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self
+            .profile()
+            .map_or(ResultView::Table, |profile| profile.session.shown_view(cx));
+        let next = if shown == view {
+            ResultView::Table
+        } else {
+            view
+        };
+        self.set_result_view(next, window, cx);
+    }
+
+    /// Show the result in front as `view`, from the switch, a chord or the
+    /// palette, or say why not. The palette's row names the view it shows,
+    /// so a chord that flipped it while the palette was up does not turn the
+    /// row into its opposite.
+    pub(crate) fn set_result_view(
+        &mut self,
+        view: ResultView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.profile().map(|profile| &profile.session) else {
             return;
         };
-        if !session.offers_json_results(cx) {
+        if !session.offers_result_views(cx) {
+            let phrase = view.phrase();
             // Tree mode is a view of the same rows, not a result without
             // JSON: the switch is there the moment Flat shows again.
             self.note(
                 match session.shows_key_tree(session.active) {
-                    true => "Switch to Flat to show the result as JSON.",
-                    false => "There is no result to show as JSON.",
-                }
-                .into(),
+                    true => format!("Switch to Flat to show the result {phrase}."),
+                    false => format!("There is no result to show {phrase}."),
+                },
                 cx,
             );
             return;
         }
-        if show && let Some(why) = session.json_blocked(cx) {
-            self.note(why.into(), cx);
+        if !session.offers(view, cx) {
+            self.note(
+                "The result has no geometry or geography column to map.".into(),
+                cx,
+            );
             return;
         }
-        self.show_json_results(show, window, cx);
+        // The map and JSON show the rows as fetched, so what the row panel's
+        // Edit holds is staged first, which blocks them below as any staged
+        // edit does, and the Edit is left: off the table it has no row to edit.
+        let refused = view != ResultView::Table && self.stage_row_inputs(cx).1;
+        let Some(session) = self.profile_mut().map(|profile| &mut profile.session) else {
+            return;
+        };
+        if let Some(why) = session
+            .view_blocked(view, cx)
+            .or_else(|| refused.then(|| view.after_editing()))
+        {
+            self.note(why, cx);
+            return;
+        }
+        let Some(results) = session.active_results().cloned() else {
+            return;
+        };
+        let view_focus = session.view_focus.clone();
+        let Some(result_views) = session.result_views_mut(session.active) else {
+            return;
+        };
+        result_views.shown = view;
+        // The keyboard goes to what shows the result: the grid, the JSON
+        // editor, or for the map, which takes no keys, the switch over it.
+        match view {
+            ResultView::Table => results.focus_handle(cx).focus(window, cx),
+            ResultView::Json => result_views
+                .json
+                .get_or_insert_with(|| views::JsonResults::new(window, cx))
+                .editor
+                .focus_handle(cx)
+                .focus(window, cx),
+            ResultView::Map => view_focus.focus(window, cx),
+        }
+        session.editor_needs_focus = false;
+        if view != ResultView::Table
+            && let Some((_, editing, _)) = self.active_row_panel()
+        {
+            *editing = false;
+        }
+        cx.notify();
     }
 
     pub(crate) fn toggle_row_panel(
@@ -327,6 +365,15 @@ impl Workspace {
         if !editing && !self.require(Mode::ReadWrite, cx) {
             return;
         }
+        // The table can be in front for want of the view the tab chose, which
+        // would take its place the moment a run brings it back: editing
+        // chooses the table.
+        if !editing
+            && let Some(session) = self.profile_mut().map(|profile| &mut profile.session)
+            && let Some(views) = session.result_views_mut(session.active)
+        {
+            views.shown = ResultView::Table;
+        }
         if let Some((folded, editing, _)) = self.active_row_panel() {
             *editing = !*editing;
             if *editing {
@@ -348,7 +395,7 @@ impl Workspace {
     ) {
         if self
             .profile()
-            .is_some_and(|profile| profile.session.shows_json_results(cx))
+            .is_some_and(|profile| !profile.session.shows_table(cx))
         {
             self.note("Switch to Table to edit a row.".into(), cx);
             return;
@@ -395,6 +442,68 @@ impl Workspace {
                 _ => None,
             },
         }
+    }
+
+    /// Draw a map for every spatial field of the selected row, before the
+    /// frame so render only reads them. Drawn again when the grid, the row or
+    /// the cells in place change.
+    pub(crate) fn sync_row_panel_maps(&mut self, cx: &mut Context<Self>) {
+        let shown = self.active_row_panel().is_some_and(|(folded, ..)| !*folded);
+        let target = shown
+            .then(|| {
+                let results = self.profile()?.session.active_results()?.clone();
+                let row = results.read(cx).delegate().selected_row()?;
+                Some((results, row))
+            })
+            .flatten();
+        let Some((results, row)) = target else {
+            self.row_panel.maps = None;
+            return;
+        };
+        if self
+            .row_panel
+            .maps
+            .as_ref()
+            .is_some_and(|maps| maps.of(&results, row, cx))
+        {
+            return;
+        }
+        // ponytail: parsed on the frame thread, about 75 ms for a value of a
+        // million vertices, once per row and revision rather than per frame.
+        // Parsing in `spawn_blocking` and installing the views when it lands
+        // is the upgrade, once a placeholder keeps the panel from jumping.
+        let (revision, shapes) = {
+            let grid = results.read(cx).delegate();
+            let shapes: Vec<_> = grid
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(col, column)| {
+                    let data_type = column
+                        .data_type
+                        .as_deref()
+                        .filter(|data_type| db::is_spatial_type(data_type))?;
+                    let geometry = map::parse(grid.cell(row, col)?)?;
+                    let crs = Crs::detect(data_type, &geometry);
+                    let layer = Layer::new(crs, [(row, geometry.shapes)]);
+                    (!layer.features.is_empty()).then_some(layer)
+                })
+                .collect();
+            (grid.fetched_revision(), shapes)
+        };
+        let views = shapes
+            .into_iter()
+            .map(|layer| {
+                let layer = layer?;
+                Some(cx.new(|cx| MapView::new(layer, Some(row), Mount::Field, cx)))
+            })
+            .collect();
+        self.row_panel.maps = Some(views::RowMaps {
+            grid: results,
+            row,
+            revision,
+            views,
+        });
     }
 
     /// Give Edit mode an input for every editable field of the selected row,
@@ -901,14 +1010,17 @@ impl Workspace {
         let system = theme::Appearance::of_system(window.appearance());
         let (slot, shows) = self.settings.pick_target(side, system);
         let unchanged = slot.is_none_or(|slot| self.settings.theme_for(slot) == theme.name)
-            && (!shows || theme::theme(cx).name == theme.name);
+            && (!shows || !self.matches_system_colors() && theme::theme(cx).name == theme.name);
         if unchanged {
+            self.retry_theme_choice(cx);
             return;
         }
         if let Some(slot) = slot {
             self.settings.set_theme_for(slot, theme.name);
         }
         if shows {
+            self.system_color_base = None;
+            self.refresh_system_color_watch(window, cx);
             self.switch_theme(theme, window, cx);
         }
         // The titlebar deliberately no longer names the theme -- permanent
@@ -918,8 +1030,22 @@ impl Workspace {
             let label = side.map_or("Theme", theme::Appearance::theme_label);
             self.note(format!("{label}: {}", theme.name), cx);
         }
-        self.remember_profiles(cx);
+        self.remember_theme_choice(cx);
         cx.refresh_windows();
+    }
+
+    /// A choice the write failed for stays pending, so confirming it again or
+    /// quitting writes it.
+    fn remember_theme_choice(&mut self, cx: &mut Context<Self>) {
+        if !self.remember_profiles(cx) {
+            self.profiles_unsaved = true;
+        }
+    }
+
+    fn retry_theme_choice(&mut self, cx: &mut Context<Self>) {
+        if self.profiles_unsaved {
+            self.remember_theme_choice(cx);
+        }
     }
 
     fn switch_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
@@ -928,6 +1054,84 @@ impl Workspace {
         let percent = opacity_percent(theme.opacity).to_string();
         self.opacity_input
             .update(cx, |input, cx| input.set_value(percent, window, cx));
+    }
+
+    pub(crate) fn matches_system_colors(&self) -> bool {
+        self.system_color_base.is_some()
+    }
+
+    pub(crate) fn system_colors_preview(&self, base: Theme) -> Theme {
+        let base = self.system_color_base.unwrap_or(base);
+        self.system_accent
+            .map_or(base, |accent| theme::system::apply(accent, base))
+    }
+
+    pub(crate) fn match_system_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.matches_system_colors() {
+            self.retry_theme_choice(cx);
+            return;
+        }
+        let base = *theme::theme(cx);
+        self.system_color_base = Some(base);
+        self.install_refreshed_theme(self.system_colors_preview(base), window, cx);
+        self.refresh_system_color_watch(window, cx);
+        self.remember_theme_choice(cx);
+        cx.notify();
+    }
+
+    /// The accent is followed while it is worn or a theme list can preview
+    /// it, and forgotten with the watch, so it never comes back stale.
+    pub(crate) fn refresh_system_color_watch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picking = self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| matches!(palette.read(cx).mode(), PaletteMode::Theme(_)));
+        if !self.matches_system_colors() && !picking {
+            self.system_color_watch = None;
+            self.system_accent = None;
+        } else if self.system_color_watch.is_none() && !cx.background_executor().is_test() {
+            self.system_color_watch = Some(cx.spawn_in(window, async move |workspace, cx| {
+                let executor = cx.background_executor().clone();
+                theme::system::watch(&executor, |accent| {
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.wear_system_accent(accent, window, cx);
+                        })
+                        .is_ok()
+                })
+                .await;
+                // A desktop that could not be watched is tried again the next
+                // time a list opens.
+                workspace
+                    .update(cx, |workspace, _| workspace.system_color_watch = None)
+                    .ok();
+            }));
+        }
+    }
+
+    /// `None` when the desktop has no accent, which puts the chosen theme back.
+    pub(crate) fn wear_system_accent(
+        &mut self,
+        accent: Option<theme::color::Srgb>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if accent == self.system_accent {
+            return;
+        }
+        self.system_accent = accent;
+        let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
+        let fresh = if self.matches_system_colors() {
+            self.system_colors_preview(shown)
+                .with_opacity(shown.opacity)
+        } else {
+            shown
+        };
+        self.install_refreshed_theme(fresh, window, cx);
     }
 
     /// Turned on, the theme on screen becomes the one for its own side, so
@@ -954,19 +1158,18 @@ impl Workspace {
     /// theme list it is what the list hands back to, and the preview stays.
     pub(crate) fn follow_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let system = theme::Appearance::of_system(window.appearance());
-        let Some(theme) = self.settings.system_theme(system) else {
+        let Some(mut theme) = self.settings.system_theme(system) else {
             return;
         };
         let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
         if theme.name == shown.name {
             return;
         }
-        if let Some(before) = &mut self.theme_before_preview {
-            *before = theme;
-            if let Some(palette) = self.palette.clone() {
-                palette.update(cx, |palette, cx| palette.set_unpreviewed(theme, window, cx));
-            }
-        } else {
+        if self.matches_system_colors() {
+            self.system_color_base = Some(theme);
+            theme = self.system_colors_preview(theme);
+        }
+        if !self.update_theme_previews(theme, window, cx) {
             // A percent half-typed into Settings for the theme going away is
             // dropped: committing it could save the `5` of a `50` onto that
             // theme, and leaving it would let the next blur save it onto this.
@@ -982,13 +1185,41 @@ impl Workspace {
     /// be the theme that changed.
     pub(crate) fn reinstall_user_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
-        let fresh = theme::user::current(shown).with_opacity(shown.opacity);
-        if let Some(before) = &mut self.theme_before_preview {
-            *before = fresh;
-            if let Some(palette) = self.palette.clone() {
-                palette.update(cx, |palette, cx| palette.set_unpreviewed(fresh, window, cx));
-            }
-        } else if fresh != shown {
+        let fresh = if let Some(base) = self.system_color_base {
+            self.system_color_base = Some(theme::user::current(base));
+            self.system_colors_preview(base)
+        } else {
+            theme::user::current(shown)
+        };
+        self.install_refreshed_theme(fresh.with_opacity(shown.opacity), window, cx);
+    }
+
+    fn update_theme_previews(
+        &mut self,
+        fresh: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.theme_before_preview.is_none() {
+            return false;
+        }
+        let system_preview = self.system_colors_preview(fresh);
+        self.theme_before_preview = Some(fresh);
+        if let Some(palette) = self.palette.clone() {
+            palette.update(cx, |palette, cx| {
+                palette.set_theme_previews(fresh, system_preview, window, cx);
+            });
+        }
+        true
+    }
+
+    fn install_refreshed_theme(
+        &mut self,
+        fresh: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.update_theme_previews(fresh, window, cx) && fresh != *theme::theme(cx) {
             // Installed rather than switched to, as a re-import is: switching
             // would drop an opacity percent half-typed into Settings.
             install_theme(fresh, window, cx);
@@ -1104,6 +1335,9 @@ impl Workspace {
         if self.close_palette(window, cx) {
             return;
         }
+        if self.close_agent_popover(cx) {
+            return;
+        }
         if self.reference_popup.take().is_some() {
             cx.notify();
             return;
@@ -1134,6 +1368,16 @@ impl Workspace {
             self.cancel_quit(cx);
             return;
         }
+        // The agent's dialogs are drawn over the connection form, so each is
+        // answered before the form, or the project naming drawn in it, is
+        // closed: in the order they are stacked, the top one first.
+        if self.form.is_some()
+            && (self.cancel_agent_writes_auto(cx)
+                || self.close_agent_audit(cx)
+                || self.deny_front_approval(cx))
+        {
+            return;
+        }
         // Backs out of naming a new project to the list, as its × does,
         // rather than out of everything typed into the form.
         if let Some(form) = &mut self.form
@@ -1160,7 +1404,9 @@ impl Workspace {
         // settings panel beside it -- so `escape` backs out of them in that
         // order, one at a time. The palette stays first so that picking a
         // font from inside settings closes the font list and leaves the panel
-        // it was opened from standing.
+        // it was opened from standing. An agent's approval is drawn behind every
+        // dialog, so it backs out last, and only denies; the activity dialog is
+        // drawn over it, so it goes first of the two.
         if self.cancel_stale_edit(cx) {
             return;
         }
@@ -1210,6 +1456,12 @@ impl Workspace {
         if self.cancel_discard_close(cx) {
             return;
         }
+        if self.cancel_agent_visibility(cx) {
+            return;
+        }
+        if self.cancel_agent_writes_auto(cx) {
+            return;
+        }
         if self.cancel_delete_query(cx) {
             return;
         }
@@ -1233,6 +1485,12 @@ impl Workspace {
             return;
         }
         if self.close_filter_picker(cx) {
+            return;
+        }
+        if self.close_agent_audit(cx) {
+            return;
+        }
+        if self.deny_front_approval(cx) {
             return;
         }
         // Only from inside the panel: it sits beside the workspace rather than
@@ -1320,6 +1578,7 @@ impl Workspace {
         let in_rows = session
             .active_results()
             .is_some_and(|grid| grid.focus_handle(cx).contains_focused(window, cx))
+            || session.view_focus.contains_focused(window, cx)
             || session.active_object().is_some_and(|tab| match &tab.body {
                 ObjectBody::Relation {
                     key_tree,
@@ -1341,9 +1600,10 @@ impl Workspace {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
-            Focus::KeyTree(handle) | Focus::Diagram(handle) | Focus::Users(handle) => {
-                handle.focus(window, cx)
-            }
+            Focus::KeyTree(handle)
+            | Focus::Diagram(handle)
+            | Focus::Users(handle)
+            | Focus::Map(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) | Focus::Json(editor) => {
                 editor.focus_handle(cx).focus(window, cx)
             }
@@ -1362,7 +1622,7 @@ impl Workspace {
             Some(Focus::Grid(grid)) => grid.update(cx, |table, cx| {
                 result_grid::take_keyboard(table, window, cx)
             }),
-            Some(Focus::KeyTree(handle)) => handle.focus(window, cx),
+            Some(Focus::KeyTree(handle) | Focus::Map(handle)) => handle.focus(window, cx),
             _ => {
                 self.refocus_front();
                 return;
@@ -1379,8 +1639,8 @@ impl Workspace {
     pub(super) fn front_grid(&self, cx: &App) -> Option<Focus> {
         let groups_keys = self.engine().groups_keys_as_tree();
         let session = &self.profile()?.session;
-        if let Some(json) = session.shown_json_results(cx) {
-            return Some(Focus::Json(json.editor.clone()));
+        if let Some(focus) = session.view_focus_target(cx) {
+            return Some(focus);
         }
         let has_rows = |grid: &Entity<gpui_component::table::TableState<ResultGrid>>| {
             !grid.read(cx).delegate().result().rows.is_empty()

@@ -39,7 +39,7 @@ impl Workspace {
         }
         if self
             .profile()
-            .is_some_and(|profile| profile.session.shows_json_results(cx))
+            .is_some_and(|profile| !profile.session.shows_table(cx))
         {
             self.note("Switch to Table to add a row.".into(), cx);
             return;
@@ -59,6 +59,8 @@ impl Workspace {
             return;
         }
         self.clear_notice();
+        // The form is drawn in the results pane, so a form opened or focused
+        // below brings a hidden pane back; a refusal leaves it as it was.
         let engine = self.engine();
         let Some(profile) = self.profile() else {
             return;
@@ -1539,7 +1541,7 @@ impl Workspace {
     ) {
         if self
             .profile()
-            .is_some_and(|profile| profile.session.shows_json_results(cx))
+            .is_some_and(|profile| !profile.session.shows_table(cx))
         {
             return;
         }

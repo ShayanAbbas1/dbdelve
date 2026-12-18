@@ -133,6 +133,15 @@ InterSystems IRIS, Microsoft Access and more. See
 
   <img src="assets/screenshots/shortcuts.png" width="360" alt="The Shortcuts page in Settings: every action with its key binding and an Edit button">
 
+- **Give a coding agent your schema, not your password.** Claude Code, Codex,
+  Cursor or any other MCP client can list and describe tables, and run queries,
+  on the connections you share with it. Reads run on a separate connection,
+  held read-only by the database where it offers that. By default a write
+  waits until you approve it in DBDelve, and you choose what agents may do in
+  Settings. A `DELETE` or `DROP` is refused; the agent can open it in a query
+  tab for you to run. The calls DBDelve takes go in an activity log, and one
+  switch cuts agents off. macOS and Linux; see
+  [Connecting an agent](docs/install.md#connecting-an-agent).
 - **Your SSH, not a reimplementation.** Tunnels run through your own `ssh`, so
   your config, agent and hardware keys just work.
   For Postgres, a Host that is a directory (`/var/run/postgresql`) reaches that
@@ -147,6 +156,10 @@ InterSystems IRIS, Microsoft Access and more. See
   the proxy resolves the database's name, so a host only its network knows
   works. See [Proxies](docs/proxy.md) for which connections take one and its
   limits.
+- **Log in to MongoDB with AWS IAM.** Pick AWS IAM as a MongoDB connection's
+  authentication and, optionally, an AWS profile and region for that
+  connection: SSO, assumed roles and `credential_process` profiles all work,
+  and no credentials are stored. See [MongoDB with AWS IAM](docs/mongodb-aws.md).
 - **Sign in with a short-lived token.** On Postgres, MySQL, MariaDB, SQL
   Server, Redis and ClickHouse, a profile's Password command prints the
   password at every login, so cloud IAM auth keeps working after the token
