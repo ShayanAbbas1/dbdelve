@@ -193,6 +193,12 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   worn or a theme list is open. Linux subscribes to the portal and asks again
   when the portal stops or starts. Windows and macOS poll once a second
   (`THEME_RECHECK`), as the user themes' reload does.
+- **TOML palettes** take their name from the file in the themes directory.
+  Keep that path when reading a symlink so replacing its target preserves
+  the user's choice. Link only a file the user chose. Never look for a
+  desktop's private files. The palette follows the same reload and preview
+  rules as JSON themes. Unlinking removes only the directory entry so the
+  program that supplies the palette keeps its file.
 - **User themes reload**: `Workspace::reload_themes` polls
   `store::theme_directory` every second (`theme::user::reload`): a read and a
   hash per file, and a parse only for a file whose bytes moved; metadata is

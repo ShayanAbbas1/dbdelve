@@ -1227,6 +1227,119 @@ impl Workspace {
         }
     }
 
+    pub(super) fn add_theme(
+        &mut self,
+        how: theme::user::Add,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = if matches!(how, theme::user::Add::Import) {
+            "Import"
+        } else {
+            "Link"
+        };
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(action.into()),
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = match picked.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    spawn_blocking(cx.background_executor(), move || {
+                        theme::user::add(&path, how)
+                    })
+                    .await
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                _ => return,
+            };
+            _ = workspace.update_in(cx, |workspace, window, cx| match result {
+                Ok(theme) => {
+                    let side = workspace
+                        .settings
+                        .match_system_appearance
+                        .then_some(theme.appearance);
+                    workspace.set_theme(side, theme, window, cx);
+                }
+                Err(message) => workspace.note(message, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn remove_theme(
+        &mut self,
+        file: theme::user::ThemeFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::PromptButton;
+        let filename = file.path.file_name().unwrap_or_default().to_string_lossy();
+        let (action, message) = if file.linked() {
+            (
+                "Unlink",
+                format!("Unlink {filename}? The original file will stay in place."),
+            )
+        } else {
+            (
+                "Remove",
+                format!("Permanently delete {filename} from the themes folder?"),
+            )
+        };
+        self.ask(
+            &message,
+            &[PromptButton::ok(action), PromptButton::cancel("Cancel")],
+            window,
+            cx,
+            move |_, answer, window, cx| {
+                if answer != 0 {
+                    return;
+                }
+                let name = file.name;
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let removed =
+                        spawn_blocking(cx.background_executor(), move || file.remove()).await;
+                    _ = workspace.update_in(cx, |workspace, window, cx| match removed {
+                        Ok(()) => workspace.forget_theme(name, window, cx),
+                        Err(message) => workspace.note(message, cx),
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    fn forget_theme(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if Theme::all()
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        for side in [theme::Appearance::Light, theme::Appearance::Dark] {
+            if self.settings.theme_for(side).eq_ignore_ascii_case(name) {
+                self.settings
+                    .set_theme_for(side, theme::starting_theme(side).name);
+            }
+        }
+        let shown = *theme::theme(cx);
+        if shown.name.eq_ignore_ascii_case(name) {
+            let mut base = theme::starting_theme(shown.appearance);
+            if self.matches_system_colors() {
+                self.system_color_base = Some(base);
+                base = self.system_colors_preview(base);
+            }
+            self.switch_theme(base, window, cx);
+            cx.refresh_windows();
+        }
+        self.remember_theme_choice(cx);
+    }
+
     /// The theme is written into dbdelve's own directory first, so picking it
     /// is the same pick a theme already listed would be.
     pub(crate) fn import_theme(

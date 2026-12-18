@@ -664,7 +664,11 @@ impl Workspace {
         let mode = palette.read(cx).mode();
         let picks_setting = matches!(
             mode,
-            PaletteMode::Theme(_) | PaletteMode::ImportTheme(..) | PaletteMode::Font(_)
+            PaletteMode::Theme(_)
+                | PaletteMode::ImportTheme(..)
+                | PaletteMode::ManageThemes
+                | PaletteMode::LinkPalette
+                | PaletteMode::Font(_)
         );
         self.end_theme_preview(window, cx);
         let to_settings = std::mem::take(&mut self.palette_from_settings)
@@ -1066,6 +1070,14 @@ impl Workspace {
             Command::BrowseThemes(source, side) => {
                 self.open_palette(PaletteMode::ImportTheme(source, side), window, cx)
             }
+            Command::ManageThemes => self.open_palette(PaletteMode::ManageThemes, window, cx),
+            Command::LinkPalette => self.open_palette(PaletteMode::LinkPalette, window, cx),
+            Command::OpenThemesFolder => match theme::user::directory() {
+                Ok(path) => cx.open_with_system(&path),
+                Err(message) => self.note(message, cx),
+            },
+            Command::AddTheme(how) => self.add_theme(how, window, cx),
+            Command::RemoveTheme(file) => self.remove_theme(file, window, cx),
             Command::ImportTheme(source, index, side) => {
                 self.import_theme(source, index, side, window, cx)
             }

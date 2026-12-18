@@ -162,6 +162,8 @@ pub enum Mode {
     /// Every theme one app has on this machine, or one side's, previewed as
     /// the theme list previews, and imported when confirmed.
     ImportTheme(user::Source, Option<Appearance>),
+    ManageThemes,
+    LinkPalette,
     /// The databases on the active profile's server, as last fetched.
     Database,
     /// The schemas in the active profile's catalog, for what the pick is for.
@@ -245,6 +247,8 @@ impl Mode {
             Mode::Theme(Some(Appearance::Light)) => "Pick a light theme…",
             Mode::Theme(Some(Appearance::Dark)) => "Pick a dark theme…",
             Mode::ImportTheme(..) => "Import a theme…",
+            Mode::ManageThemes => "Manage custom themes…",
+            Mode::LinkPalette => "Choose how to use the palette…",
             Mode::Database => "Switch database…",
             Mode::Schema(SchemaPick::Activate) => "Switch schema…",
             Mode::Schema(SchemaPick::Export) => "Export a schema…",
@@ -280,6 +284,8 @@ impl Mode {
             Mode::Theme(None) => "Themes",
             Mode::Theme(Some(side)) => side.theme_label(),
             Mode::ImportTheme(..) => "Import theme",
+            Mode::ManageThemes => "Manage custom themes",
+            Mode::LinkPalette => "Link palette file",
             Mode::Database => "Databases",
             Mode::Schema(_) => "Schemas",
             Mode::Columns => "Columns",
@@ -483,6 +489,11 @@ pub enum Command {
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
     ImportTheme(user::Source, usize, Option<Appearance>),
+    ManageThemes,
+    LinkPalette,
+    AddTheme(user::Add),
+    OpenThemesFolder,
+    RemoveTheme(user::ThemeFile),
     /// Fetch the server's databases and put the palette back up over them.
     SelectDatabase,
     /// Open the filter picker over the front connection's databases.
@@ -1327,6 +1338,21 @@ impl Palette {
                 workspace.matches_system_colors(),
             ),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
+            (Mode::ManageThemes, _) => custom_theme_items(),
+            (Mode::LinkPalette, _) => vec![
+                Item::new(
+                    "Full palette",
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Full),
+                )
+                .hint("Use the palette colours"),
+                Item::new(
+                    "Glass accent",
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Glass),
+                )
+                .hint("Keep glass surfaces"),
+            ],
             (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
             (Mode::ProjectActions(at), _) => workspace
                 .projects
@@ -2652,6 +2678,8 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
         Mode::Theme(_)
         | Mode::ImportTheme(..)
         | Mode::Engine
+        | Mode::ManageThemes
+        | Mode::LinkPalette
         | Mode::K8s(_)
         | Mode::Font(_)
         | Mode::ImportProject => Some(mode),
@@ -3453,6 +3481,43 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
     std::iter::once(automatic)
         .chain(themes)
         .chain(imports)
+        .chain([
+            Item::new("Manage custom themes…", icon::FOLDER, Command::ManageThemes)
+                .group(Group::Named("Import")),
+        ])
+        .collect()
+}
+
+fn custom_theme_items() -> Vec<Item> {
+    let actions = [
+        Item::new(
+            "Import theme file…",
+            icon::PLUS,
+            Command::AddTheme(user::Add::Import),
+        )
+        .hint("Copy JSON or TOML"),
+        Item::new("Link palette file…", icon::LINK, Command::LinkPalette)
+            .hint("Follow a TOML file"),
+        Item::new(
+            "Open themes folder",
+            icon::FOLDER,
+            Command::OpenThemesFolder,
+        ),
+    ];
+    let files = user::files().into_iter().map(|file| {
+        let (icon, hint) = if file.linked() {
+            (icon::LINK, "Linked · Unlink…")
+        } else {
+            (icon::DELETE, "Local · Remove…")
+        };
+        Item::new(file.name, icon, Command::RemoveTheme(file))
+            .hint(hint)
+            .group(Group::Named("Your themes"))
+    });
+    actions
+        .into_iter()
+        .map(|item| item.group(Group::Named("Manage")))
+        .chain(files)
         .collect()
 }
 
@@ -5709,6 +5774,7 @@ mod tests {
                     assert_eq!(candidate.appearance, Appearance::Light);
                 }
                 Command::BrowseThemes(_, side) => assert_eq!(*side, light),
+                Command::ManageThemes => {}
                 _ => panic!("{} is neither a theme nor an import", item.label),
             }
         }
