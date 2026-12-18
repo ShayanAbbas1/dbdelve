@@ -13037,6 +13037,211 @@ fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppCo
     });
 }
 
+/// Whether a dropdown's menu is up.
+fn menu_is_up(cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, _| {
+        window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("PopupMenu"))
+    })
+}
+
+/// The CSV Options dialog from the palette, driven by the keyboard alone:
+/// Tab reaches each control, a dropdown opens on `space` and picks on `enter`,
+/// `enter` in the NULL field applies, and `escape` cancels.
+#[gpui::test]
+fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
+    cx: &mut TestAppContext,
+) {
+    use crate::export::{Delimited, ExportFormat};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, null);",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(ExportFormat::Csv, cx)
+        });
+        settle(cx);
+        let draft = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .csv_options
+                    .as_ref()
+                    .map(|dialog| dialog.draft(cx))
+            })
+        };
+        let in_force = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.settings.csv_export.clone())
+        };
+        let label = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                super::exports::export_label(
+                    workspace.export_format(),
+                    &workspace.settings.csv_export,
+                )
+            })
+        };
+        assert_eq!(label(cx), "CSV");
+        let open = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input("Export: CSV Options");
+            press(cx, "enter");
+            assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+            assert!(dialog_has_keyboard(&workspace, cx));
+        };
+        // A dropdown's `downs`th entry, counting the first as one.
+        let pick = |downs: usize, cx: &mut VisualTestContext| {
+            press(cx, "space");
+            assert!(menu_is_up(cx), "space opened no list");
+            cx.simulate_keystrokes(&"down ".repeat(downs));
+            press(cx, "enter");
+            assert!(!menu_is_up(cx));
+        };
+
+        open(cx);
+        assert_eq!(draft(cx), Some(Ok(Delimited::default())));
+        // Comma, Semicolon, Tab, Pipe, then Custom.
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(2, cx);
+        assert_eq!(draft(cx).unwrap().unwrap().delimiter, ';');
+        // Empty field, then Custom text, whose field comes next.
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(2, cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        cx.simulate_input("NULL");
+        settle(cx);
+        assert_eq!(draft(cx).unwrap().unwrap().null, "NULL");
+        press(cx, "enter");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.csv_options.is_none()));
+        let applied = Delimited {
+            delimiter: ';',
+            null: "NULL".into(),
+            ..Delimited::default()
+        };
+        assert_eq!(in_force(cx), applied);
+        // What the selector's button reads, `Export as: …`; the label is read
+        // off the workspace because the test platform draws no text to read.
+        assert!(cx.debug_bounds("export-format").is_some());
+        assert_eq!(label(cx), "CSV ; •");
+
+        // A change escaped is a change dropped.
+        open(cx);
+        assert_eq!(draft(cx), Some(Ok(applied.clone())));
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(4, cx);
+        assert_eq!(draft(cx).unwrap().unwrap().delimiter, '|');
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.csv_options.is_none()));
+        assert_eq!(in_force(cx), applied);
+        assert_eq!(label(cx), "CSV ; •");
+
+        quit(workspace, cx);
+    });
+}
+
+/// The CSV Options shape files only: `cmd+c` in CSV writes the bytes it wrote
+/// under the defaults, whatever options are in force, while Export to file
+/// writes with them.
+#[gpui::test]
+fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
+    use crate::export::{Delimited, ExportFormat, LineEnd, Quoting};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text, note text);
+             insert into people values (1, 'ana', 'a,b'), (2, null, 'NULL'), (3, 'cy', '');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(ExportFormat::Csv, cx)
+        });
+        settle(cx);
+        let set_options = |options: Delimited, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.settings.csv_export = options;
+                cx.notify();
+            });
+            settle(cx);
+        };
+        // Every row, picked at the gutter, then copied with `cmd+c`.
+        let copy = |cx: &mut VisualTestContext| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            let first = cx.debug_bounds("row-number-0").unwrap().center();
+            cx.simulate_click(first, gpui::Modifiers::default());
+            let last = cx.debug_bounds("row-number-2").unwrap().center();
+            cx.simulate_click(last, gpui::Modifiers::shift());
+            settle(cx);
+            cx.simulate_keystrokes("secondary-c");
+            settle(cx);
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+
+        let default = copy(cx);
+        assert_eq!(
+            default, "id,name,note\n1,ana,\"a,b\"\n2,,NULL\n3,cy,\"\"\n",
+            "the selection is all three rows, in CSV"
+        );
+        set_options(
+            Delimited {
+                delimiter: ';',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            },
+            cx,
+        );
+        assert_eq!(copy(cx), default);
+
+        // The same options shape the file the Export menu writes.
+        let path = store::dbdelve_directory().unwrap().join("people.csv");
+        let bounds = cx
+            .debug_bounds("export-results")
+            .expect("Export button is drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        // "Copy to clipboard", then "Export to file".
+        cx.simulate_keystrokes("down down");
+        press(cx, "enter");
+        let chosen = path.clone();
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        for _ in 0..500 {
+            settle(cx);
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the file is written"),
+            "\"1\";\"ana\";\"a,b\"\r\n\"2\";NULL;\"NULL\"\r\n\"3\";\"cy\";\"\"\r\n"
+        );
+
+        quit(workspace, cx);
+    });
+}
+
 /// A relation tab of `birds` with the selector on INSERTs and two rows
 /// picked at the gutter, ready for a copy that waits on the table.
 fn birds_tab_with_two_rows_picked(

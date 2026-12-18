@@ -133,6 +133,7 @@ impl Throwaway {
             self.engine,
             &path,
             &ExportProgress::default(),
+            &Delimited::default(),
         )?;
         Ok((written, std::fs::read_to_string(&path).unwrap()))
     }
@@ -142,8 +143,15 @@ impl Throwaway {
         let path = self.directory.join("shown.sql");
         let target =
             knowing_the_table(&self.connection, target, ExportFormat::Inserts, self.engine);
-        write_shown(result, ExportFormat::Inserts, &target, self.engine, &path)
-            .expect("the export finishes");
+        write_shown(
+            result,
+            ExportFormat::Inserts,
+            &target,
+            self.engine,
+            &path,
+            &Delimited::default(),
+        )
+        .expect("the export finishes");
         std::fs::read_to_string(&path).unwrap()
     }
 
@@ -1907,6 +1915,7 @@ fn live_a_cancel_stops_an_export_waiting_on_a_schema_lock() {
         Engine::SqlServer,
         &table.directory.join("rows.sql"),
         &progress,
+        &Delimited::default(),
     );
     let took = started.elapsed();
     released.join().unwrap();

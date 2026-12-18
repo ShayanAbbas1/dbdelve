@@ -1,0 +1,805 @@
+//! The CSV Options dialog: how every CSV and TSV file is written from now on,
+//! with the front result's first rows shown as the file would begin.
+
+use gpui::SharedString;
+use gpui_component::checkbox::Checkbox;
+
+use super::*;
+use crate::workspace::import_dialog::delimiter_name;
+
+/// The delimiters offered by name; anything else is typed into Custom.
+const PRESETS: [char; 4] = [',', ';', '\t', '|'];
+
+// ponytail: five rows, cloned when the dialog opens, so every keystroke
+// re-renders them through the writer on the frame thread for nothing
+// measurable. A preview that scrolled the whole result would have to stream
+// it off the frame thread instead.
+const SAMPLE_ROWS: usize = 5;
+
+const CUSTOM_DELIMITER_WIDTH: f32 = 44.0;
+
+pub(crate) const NO_ROWS: &str = "No rows to preview";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DelimiterPick {
+    Preset(char),
+    Custom,
+}
+
+pub(crate) struct CsvOptionsDialog {
+    pub(crate) delimiter: DelimiterPick,
+    /// The Custom delimiter, as typed.
+    pub(crate) delimiter_input: Entity<InputState>,
+    /// Whether a NULL is written as the text typed rather than as nothing.
+    pub(crate) null_custom: bool,
+    pub(crate) null_input: Entity<InputState>,
+    pub(crate) header: bool,
+    pub(crate) quote: Quoting,
+    pub(crate) line_end: LineEnd,
+    /// The front result's columns and first rows, taken as the dialog opened.
+    sample: QueryResult,
+    /// The sample as the options last written valid render it, shown while
+    /// the ones typed since are not.
+    last_preview: Option<String>,
+}
+
+/// What the preview box shows.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Preview {
+    /// The sample as the file would begin, a line per record; `None` when
+    /// there is nothing to show.
+    pub(crate) text: Option<String>,
+    /// Whether it is the last valid rendering, kept while the options typed
+    /// since are not valid.
+    pub(crate) stale: bool,
+}
+
+impl CsvOptionsDialog {
+    pub(crate) fn new(
+        options: &Delimited,
+        sample: QueryResult,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let mut dialog = Self {
+            delimiter: DelimiterPick::Preset(','),
+            delimiter_input: cx.new(|cx| InputState::new(window, cx)),
+            null_custom: false,
+            null_input: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. NULL or \\N")),
+            header: true,
+            quote: Quoting::default(),
+            line_end: LineEnd::default(),
+            sample,
+            last_preview: None,
+        };
+        dialog.show(options, window, cx);
+        dialog.keep_preview(cx);
+        dialog
+    }
+
+    /// Set every control to `options`.
+    fn show(&mut self, options: &Delimited, window: &mut Window, cx: &mut App) {
+        self.delimiter = match PRESETS.contains(&options.delimiter) {
+            true => DelimiterPick::Preset(options.delimiter),
+            false => DelimiterPick::Custom,
+        };
+        let custom = match self.delimiter {
+            DelimiterPick::Custom => options.delimiter.to_string(),
+            DelimiterPick::Preset(_) => String::new(),
+        };
+        self.delimiter_input
+            .update(cx, |input, cx| input.set_value(custom, window, cx));
+        self.null_custom = !options.null.is_empty();
+        let null = options.null.clone();
+        self.null_input
+            .update(cx, |input, cx| input.set_value(null, window, cx));
+        self.header = options.header;
+        self.quote = options.quote;
+        self.line_end = options.line_end;
+    }
+
+    /// The options as the controls hold them, or why Apply is disabled.
+    pub(crate) fn draft(&self, cx: &App) -> Result<Delimited, &'static str> {
+        let delimiter = match self.delimiter {
+            DelimiterPick::Preset(delimiter) => delimiter,
+            DelimiterPick::Custom => {
+                let typed = self.delimiter_input.read(cx).value();
+                let mut chars = typed.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(delimiter), None) => delimiter,
+                    _ => return Err("Type exactly one character."),
+                }
+            }
+        };
+        let null = match self.null_custom {
+            true => self.null_input.read(cx).value().to_string(),
+            false => String::new(),
+        };
+        let draft = Delimited {
+            delimiter,
+            header: self.header,
+            null,
+            quote: self.quote,
+            line_end: self.line_end,
+        };
+        draft.check()?;
+        Ok(draft)
+    }
+
+    /// Remember the preview of the options as they stand, if they are valid.
+    fn keep_preview(&mut self, cx: &App) {
+        if let Ok(draft) = self.draft(cx) {
+            self.last_preview = rendered(&self.sample, &draft);
+        }
+    }
+
+    pub(crate) fn preview(&self, cx: &App) -> Preview {
+        match self.draft(cx) {
+            Ok(draft) => Preview {
+                text: rendered(&self.sample, &draft),
+                stale: false,
+            },
+            Err(_) => Preview {
+                text: self.last_preview.clone(),
+                stale: true,
+            },
+        }
+    }
+}
+
+/// The first [`SAMPLE_ROWS`] rows of `result`, with its columns.
+fn sample_of(result: &QueryResult) -> QueryResult {
+    QueryResult {
+        columns: result.columns.clone(),
+        rows: result.rows.iter().take(SAMPLE_ROWS).cloned().collect(),
+        cell_types: result
+            .cell_types
+            .iter()
+            .take(SAMPLE_ROWS)
+            .cloned()
+            .collect(),
+        ..QueryResult::default()
+    }
+}
+
+/// `sample` as a file written with `options` begins, through the file's own
+/// writer, a line per record with its tabs and line breaks drawn: `→` for a
+/// tab, `↵` for LF, `␍` for CR, so CRLF ends a line in `␍↵`. Each record is
+/// written on its own, so a line break inside a quoted value is drawn inside
+/// its record's line rather than starting another; a delimited writer carries
+/// nothing from one row to the next, so the records are the file's bytes.
+/// `None` when no line would be written.
+fn rendered(sample: &QueryResult, options: &Delimited) -> Option<String> {
+    if sample.columns.is_empty() {
+        return None;
+    }
+    let record = |rows: &[Row], cell_types: &[Vec<&str>], header: bool| {
+        // A delimited file is spelled the same whatever the engine.
+        let mut writer = ExportFormat::Csv
+            .writer(
+                Vec::new(),
+                Engine::default(),
+                &InsertTarget::default(),
+                &sample.columns,
+                header,
+            )
+            .ok()?
+            .delimited(Delimited {
+                header,
+                ..options.clone()
+            });
+        writer.rows(rows, cell_types).ok()?;
+        let bytes = writer.finish().ok()?;
+        Some(
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .map(|c| match c {
+                    '\t' => '→',
+                    '\r' => '␍',
+                    '\n' => '↵',
+                    other => other,
+                })
+                .collect::<String>(),
+        )
+    };
+    let header = options.header.then(|| record(&[], &[], true)).flatten();
+    let rows = sample.rows.iter().enumerate().filter_map(|(index, row)| {
+        let cell_types = sample.cell_types.get(index..=index).unwrap_or_default();
+        record(std::slice::from_ref(row), cell_types, false)
+    });
+    let lines: Vec<String> = header.into_iter().chain(rows).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn delimiter_label(pick: &DelimiterPick) -> SharedString {
+    match pick {
+        DelimiterPick::Preset(delimiter) => {
+            let name = delimiter_name(*delimiter);
+            let mut chars = name.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()).into(),
+                None => name.into(),
+            }
+        }
+        DelimiterPick::Custom => "Custom…".into(),
+    }
+}
+
+impl Workspace {
+    /// The dialog over the options in force, previewing the result in front.
+    pub(crate) fn open_csv_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sample = self
+            .profile()
+            .and_then(|profile| profile.session.active_results())
+            .map(|results| sample_of(results.read(cx).delegate().result()))
+            .unwrap_or_default();
+        let dialog = CsvOptionsDialog::new(&self.settings.csv_export, sample, window, cx);
+        // Enter in either field is Apply, as a form's default button is: the
+        // dialog's ring passes over a form with fields of its own.
+        for input in [&dialog.delimiter_input, &dialog.null_input] {
+            cx.subscribe(input, |workspace, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => workspace.edit_csv_options(|_, _| {}, cx),
+                InputEvent::PressEnter { .. } => workspace.apply_csv_options(cx),
+                InputEvent::Focus | InputEvent::Blur => {}
+            })
+            .detach();
+        }
+        self.csv_options = Some(dialog);
+        cx.notify();
+    }
+
+    fn edit_csv_options(
+        &mut self,
+        edit: impl FnOnce(&mut CsvOptionsDialog, &mut App),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = &mut self.csv_options {
+            edit(dialog, cx);
+            dialog.keep_preview(cx);
+            cx.notify();
+        }
+    }
+
+    /// Store the options and close, when they are valid. Nothing is exported:
+    /// the next Export to file writes with them.
+    pub(crate) fn apply_csv_options(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(draft)) = self.csv_options.as_ref().map(|dialog| dialog.draft(cx)) else {
+            return;
+        };
+        self.csv_options = None;
+        self.settings.csv_export = draft;
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    /// Close without storing, keeping the options in force.
+    pub(crate) fn close_csv_options(&mut self, cx: &mut Context<Self>) -> bool {
+        let closed = self.csv_options.take().is_some();
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
+    pub(crate) fn render_csv_options(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let open = self.csv_options.as_ref()?;
+        let draft = open.draft(cx);
+        let preview = open.preview(cx);
+        let code = fonts(cx).editor.clone();
+        let muted = |text: &'static str| {
+            div()
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_muted)
+                .child(text)
+        };
+
+        let custom_delimiter = open.delimiter == DelimiterPick::Custom;
+        let delimiter = div()
+            .flex()
+            .gap(px(layout::SPACE_XS))
+            .child(div().flex_1().min_w_0().child(Self::dropdown(
+                "csv-options-delimiter",
+                open.delimiter,
+                vec![
+                    PRESETS.map(DelimiterPick::Preset).to_vec(),
+                    vec![DelimiterPick::Custom],
+                ],
+                delimiter_label,
+                |_| None,
+                |workspace, pick, _, cx| {
+                    workspace.edit_csv_options(|dialog, _| dialog.delimiter = pick, cx);
+                },
+                cx,
+            )))
+            .children(custom_delimiter.then(|| {
+                div()
+                    .w(px(CUSTOM_DELIMITER_WIDTH))
+                    .child(Input::new(&open.delimiter_input).w_full())
+            }));
+        let null = div()
+            .flex()
+            .gap(px(layout::SPACE_XS))
+            .child(div().flex_1().min_w_0().child(Self::dropdown(
+                "csv-options-null",
+                open.null_custom,
+                vec![vec![false, true]],
+                |custom| match custom {
+                    false => "Empty field".into(),
+                    true => "Custom text".into(),
+                },
+                |_| None,
+                |workspace, custom, _, cx| {
+                    workspace.edit_csv_options(|dialog, _| dialog.null_custom = custom, cx);
+                },
+                cx,
+            )))
+            .children(open.null_custom.then(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&open.null_input).w_full())
+            }));
+        let quote = Self::dropdown(
+            "csv-options-quote",
+            open.quote,
+            vec![vec![Quoting::AsNeeded, Quoting::All]],
+            |quote| match quote {
+                Quoting::AsNeeded => "As needed".into(),
+                Quoting::All => "All fields".into(),
+            },
+            |_| None,
+            |workspace, quote, _, cx| {
+                workspace.edit_csv_options(|dialog, _| dialog.quote = quote, cx);
+            },
+            cx,
+        );
+        let line_end = Self::dropdown(
+            "csv-options-line-end",
+            open.line_end,
+            vec![vec![LineEnd::Lf, LineEnd::CrLf]],
+            |line_end| match line_end {
+                LineEnd::Lf => "LF (macOS, Linux)".into(),
+                LineEnd::CrLf => "CRLF (Windows)".into(),
+            },
+            |_| None,
+            |workspace, line_end, _, cx| {
+                workspace.edit_csv_options(|dialog, _| dialog.line_end = line_end, cx);
+            },
+            cx,
+        );
+        let header = Checkbox::new("csv-options-header")
+            .text_size(px(layout::chrome(layout::TEXT_SM)))
+            .font_weight(FontWeight::MEDIUM)
+            .label("Include column names")
+            .checked(open.header)
+            .on_click(cx.listener(|workspace, on: &bool, _, cx| {
+                let on = *on;
+                workspace.edit_csv_options(|dialog, _| dialog.header = on, cx);
+            }));
+        let pair = |left: AnyElement, right: AnyElement| {
+            div()
+                .flex()
+                .gap(px(layout::SPACE_MD))
+                .child(div().flex_1().min_w_0().child(left))
+                .child(div().flex_1().min_w_0().child(right))
+        };
+        let lines: Vec<String> = match &preview.text {
+            Some(text) => text.lines().map(str::to_string).collect(),
+            None => vec![NO_ROWS.to_string()],
+        };
+        let valid = draft.is_ok();
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    dialog(t)
+                        .debug_selector(|| "csv-options-dialog".into())
+                        // Three buttons and a preview line do not fit the
+                        // standard card.
+                        .w(px(layout::EXPORT_CHOICE_DIALOG_WIDTH))
+                        .child(section_label(t, "CSV Options"))
+                        .child(pair(
+                            self.labelled_field("Delimiter", delimiter, cx)
+                                .into_any_element(),
+                            self.labelled_field("NULL values", null, cx)
+                                .into_any_element(),
+                        ))
+                        .child(pair(
+                            self.labelled_field("Quoting", quote, cx).into_any_element(),
+                            self.labelled_field("Line endings", line_end, cx)
+                                .into_any_element(),
+                        ))
+                        .child(header)
+                        .children(draft.err().map(|reason| muted(reason).text_color(t.danger)))
+                        .child(
+                            self.labelled_field(
+                                match preview.stale {
+                                    true => "Preview (out of date)",
+                                    false => "Preview",
+                                },
+                                div()
+                                    .id("csv-options-preview")
+                                    .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
+                                    .overflow_scroll()
+                                    .p(px(layout::SPACE_SM))
+                                    .rounded(px(layout::RADIUS_CONTROL))
+                                    .bg(t.surface)
+                                    .font_family(code)
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .text_color(match preview.stale || preview.text.is_none() {
+                                        true => t.text_muted,
+                                        false => t.text,
+                                    })
+                                    .children(
+                                        lines
+                                            .into_iter()
+                                            .map(|line| div().whitespace_nowrap().child(line)),
+                                    ),
+                                cx,
+                            ),
+                        )
+                        .child(muted(
+                            "Applies to CSV and TSV files. TSV always uses a tab. Copying to \
+                             the clipboard is not affected.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    button(
+                                        "csv-options-reset",
+                                        "Reset to defaults",
+                                        Tone::Quiet,
+                                        Control::Standard,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| {
+                                            // Shown, not stored: Apply stores.
+                                            workspace.edit_csv_options(
+                                                |dialog, cx| {
+                                                    dialog.show(&Delimited::default(), window, cx)
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(layout::SPACE_SM))
+                                        .child(
+                                            button(
+                                                "csv-options-cancel",
+                                                "Cancel",
+                                                Tone::Quiet,
+                                                Control::Standard,
+                                                t,
+                                            )
+                                            .on_click(
+                                                cx.listener(|workspace, _, _, cx| {
+                                                    workspace.close_csv_options(cx);
+                                                }),
+                                            ),
+                                        )
+                                        // Quiet while disabled, as Export is
+                                        // in the schema export.
+                                        .child(
+                                            button(
+                                                "csv-options-apply",
+                                                "Apply",
+                                                if valid { Tone::Primary } else { Tone::Quiet },
+                                                Control::Standard,
+                                                t,
+                                            )
+                                            .disabled(!valid)
+                                            .on_click(
+                                                cx.listener(|workspace, _, _, cx| {
+                                                    workspace.apply_csv_options(cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+
+    use super::*;
+    use crate::{keybindings, store, theme};
+
+    fn result(rows: &[&[Option<&str>]]) -> QueryResult {
+        QueryResult {
+            columns: ["id", "note"]
+                .map(|name| Column {
+                    name: name.into(),
+                    data_type: None,
+                })
+                .to_vec(),
+            rows: rows
+                .iter()
+                .map(|cells| Row::new(cells.iter().copied()).unwrap())
+                .collect(),
+            ..QueryResult::default()
+        }
+    }
+
+    #[test]
+    fn the_preview_draws_tabs_and_line_ends_a_line_per_record() {
+        let sample = result(&[&[Some("1"), Some("two\nlines")], &[Some("2"), None]]);
+        assert_eq!(
+            rendered(&sample, &Delimited::default()).as_deref(),
+            Some("id,note↵\n1,\"two↵lines\"↵\n2,↵")
+        );
+        let tabbed = Delimited {
+            delimiter: '\t',
+            null: "NULL".into(),
+            line_end: LineEnd::CrLf,
+            ..Delimited::default()
+        };
+        assert_eq!(
+            rendered(&sample, &tabbed).as_deref(),
+            Some("id→note␍↵\n1→\"two↵lines\"␍↵\n2→NULL␍↵")
+        );
+    }
+
+    #[test]
+    fn with_no_rows_the_preview_is_the_header_and_with_no_columns_nothing() {
+        assert_eq!(
+            rendered(&QueryResult::default(), &Delimited::default()),
+            None
+        );
+        let empty = result(&[]);
+        assert_eq!(
+            rendered(&empty, &Delimited::default()).as_deref(),
+            Some("id,note↵")
+        );
+        let headless = Delimited {
+            header: false,
+            ..Delimited::default()
+        };
+        assert_eq!(rendered(&empty, &headless), None);
+    }
+
+    #[test]
+    fn the_preview_samples_only_the_first_five_rows() {
+        let rows: Vec<[Option<&str>; 2]> = (0..7).map(|_| [Some("1"), Some("x")]).collect();
+        let rows: Vec<&[Option<&str>]> = rows.iter().map(|row| &row[..]).collect();
+        let sample = sample_of(&result(&rows));
+        let text = rendered(&sample, &Delimited::default()).unwrap();
+        // The header and five records.
+        assert_eq!(text.lines().count(), 1 + SAMPLE_ROWS);
+    }
+
+    fn set(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
+        let text = text.to_string();
+        input.update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    #[gpui::test]
+    fn a_draft_is_refused_with_the_reason_until_it_is_valid(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut dialog =
+                CsvOptionsDialog::new(&Delimited::default(), QueryResult::default(), window, cx);
+            assert_eq!(dialog.draft(cx), Ok(Delimited::default()));
+
+            dialog.delimiter = DelimiterPick::Custom;
+            assert_eq!(dialog.draft(cx), Err("Type exactly one character."));
+            set(&dialog.delimiter_input, "ab", window, cx);
+            assert_eq!(dialog.draft(cx), Err("Type exactly one character."));
+            set(&dialog.delimiter_input, "\"", window, cx);
+            assert_eq!(
+                dialog.draft(cx),
+                Err("The delimiter cannot be a double quote.")
+            );
+            set(&dialog.delimiter_input, "^", window, cx);
+            assert_eq!(dialog.draft(cx).map(|draft| draft.delimiter), Ok('^'));
+
+            dialog.null_custom = true;
+            set(&dialog.null_input, "a^b", window, cx);
+            assert_eq!(
+                dialog.draft(cx),
+                Err("The NULL text cannot contain the delimiter.")
+            );
+            set(&dialog.null_input, "NULL", window, cx);
+            assert_eq!(
+                dialog.draft(cx),
+                Ok(Delimited {
+                    delimiter: '^',
+                    null: "NULL".into(),
+                    ..Delimited::default()
+                })
+            );
+            // Back to an empty field, whatever the text still holds.
+            dialog.null_custom = false;
+            assert_eq!(dialog.draft(cx).map(|draft| draft.null), Ok(String::new()));
+        });
+    }
+
+    #[gpui::test]
+    fn the_dialog_opens_on_the_options_in_force_and_resets_to_the_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        cx.add_empty_window().update(|window, cx| {
+            let options = Delimited {
+                delimiter: '^',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            };
+            let mut dialog = CsvOptionsDialog::new(&options, QueryResult::default(), window, cx);
+            assert_eq!(dialog.delimiter, DelimiterPick::Custom);
+            assert_eq!(dialog.draft(cx), Ok(options));
+            dialog.show(&Delimited::default(), window, cx);
+            assert_eq!(dialog.delimiter, DelimiterPick::Preset(','));
+            assert_eq!(dialog.draft(cx), Ok(Delimited::default()));
+        });
+    }
+
+    #[gpui::test]
+    fn an_invalid_draft_keeps_the_last_valid_preview_marked_stale(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let sample = result(&[&[Some("1"), None]]);
+            let mut dialog = CsvOptionsDialog::new(&Delimited::default(), sample, window, cx);
+            dialog.delimiter = DelimiterPick::Preset(';');
+            dialog.keep_preview(cx);
+            let valid = Preview {
+                text: Some("id;note↵\n1;↵".into()),
+                stale: false,
+            };
+            assert_eq!(dialog.preview(cx), valid);
+
+            dialog.delimiter = DelimiterPick::Custom;
+            dialog.keep_preview(cx);
+            assert_eq!(
+                dialog.preview(cx),
+                Preview {
+                    stale: true,
+                    ..valid
+                }
+            );
+
+            set(&dialog.delimiter_input, "|", window, cx);
+            dialog.keep_preview(cx);
+            assert_eq!(
+                dialog.preview(cx),
+                Preview {
+                    text: Some("id|note↵\n1|↵".into()),
+                    stale: false,
+                }
+            );
+        });
+    }
+
+    /// The window as `main` opens it, on a profiles.toml with no connection.
+    fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("profiles.toml"),
+            "[settings]\ncheck_for_updates = false\n",
+        )
+        .unwrap();
+        cx.update(|cx| {
+            cx.text_system()
+                .add_fonts(
+                    guic_gpui_assets::BUNDLED_FONTS
+                        .iter()
+                        .map(|font| Cow::Borrowed(*font))
+                        .collect(),
+                )
+                .unwrap();
+            gpui_component::init(cx);
+            cx.set_global(Fonts::default());
+            let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
+            theme.apply_to_components(cx);
+            cx.set_global(theme);
+            cx.bind_keys(keybindings::build_bindings(&Default::default()));
+        });
+        let mut workspace = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| Workspace::new(Vec::new(), Vec::new(), window, cx));
+            workspace = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        (workspace.unwrap(), cx)
+    }
+
+    fn quit(workspace: Entity<Workspace>, cx: &mut VisualTestContext) {
+        drop(workspace);
+        cx.cx.update(|cx| cx.shutdown());
+        cx.cx.run_until_parked();
+    }
+
+    fn saved() -> String {
+        std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml")).unwrap()
+    }
+
+    #[gpui::test]
+    fn apply_stores_the_options_and_cancel_keeps_the_ones_in_force(cx: &mut TestAppContext) {
+        store::tests::with_home(|| {
+            let (workspace, cx) = launch(cx);
+            let open = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.open_csv_options(window, cx);
+                });
+                cx.run_until_parked();
+            };
+
+            open(&workspace, cx);
+            workspace.update(cx, |workspace, cx| {
+                assert!(workspace.render_csv_options(cx).is_some());
+                workspace.edit_csv_options(
+                    |dialog, _| dialog.delimiter = DelimiterPick::Preset(';'),
+                    cx,
+                );
+                workspace.apply_csv_options(cx);
+                assert!(workspace.csv_options.is_none());
+                assert_eq!(
+                    workspace.settings.csv_export,
+                    Delimited {
+                        delimiter: ';',
+                        ..Delimited::default()
+                    }
+                );
+            });
+            assert!(saved().contains("[settings.csv_export]"), "{}", saved());
+
+            // Invalid, Apply does nothing; Cancel then keeps what was applied.
+            open(&workspace, cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .edit_csv_options(|dialog, _| dialog.delimiter = DelimiterPick::Custom, cx);
+                workspace.apply_csv_options(cx);
+                assert!(workspace.csv_options.is_some());
+                workspace.edit_csv_options(|dialog, _| dialog.quote = Quoting::All, cx);
+                assert!(workspace.close_csv_options(cx));
+                assert!(workspace.csv_options.is_none());
+                assert_eq!(workspace.settings.csv_export.delimiter, ';');
+                assert_eq!(workspace.settings.csv_export.quote, Quoting::AsNeeded);
+            });
+
+            // Enter applies and Escape cancels from the keyboard the dialog
+            // takes as it goes up.
+            open(&workspace, cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.edit_csv_options(|dialog, _| dialog.quote = Quoting::All, cx);
+            });
+            cx.simulate_keystrokes("escape");
+            workspace.read_with(cx, |workspace, _| {
+                assert!(workspace.csv_options.is_none());
+                assert_eq!(workspace.settings.csv_export.quote, Quoting::AsNeeded);
+            });
+            open(&workspace, cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.edit_csv_options(|dialog, _| dialog.quote = Quoting::All, cx);
+            });
+            cx.simulate_keystrokes("enter");
+            workspace.read_with(cx, |workspace, _| {
+                assert!(workspace.csv_options.is_none());
+                assert_eq!(workspace.settings.csv_export.quote, Quoting::All);
+            });
+            quit(workspace, cx);
+        });
+    }
+}

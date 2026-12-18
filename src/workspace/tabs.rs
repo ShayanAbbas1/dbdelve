@@ -1200,6 +1200,10 @@ impl Workspace {
         if self.cancel_overwrite(cx) {
             return;
         }
+        // Drawn over the schema export.
+        if self.close_csv_options(cx) {
+            return;
+        }
         if self.cancel_schema_export(cx) {
             return;
         }

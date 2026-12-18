@@ -23,7 +23,7 @@ use gpui_component::{
 use super::editing::Short;
 use super::*;
 use crate::db::{Column, Feed, Fetch, QueryResult, Row, Syntax};
-use crate::export::{ExportFormat, InsertTarget, Writer};
+use crate::export::{Delimited, ExportFormat, InsertTarget, Writer};
 use crate::session::{
     AfterPath, BoundSession, ExportProgress, Exporting, ExtensionWarning, PendingExport, Refetch,
     Routed,
@@ -307,7 +307,10 @@ impl Workspace {
         let routed = profile.connection_for(profile.session.active);
         let rows = result.rows.len();
         let format = format.effective(engine, &target);
-        let then = move |_: &mut Workspace, path: PathBuf, cx: &mut Context<Workspace>| {
+        let then = move |workspace: &mut Workspace, path: PathBuf, cx: &mut Context<Workspace>| {
+            // Taken as the panel answers, when the export starts: options
+            // applied while it writes are the next export's.
+            let csv = workspace.settings.csv_export.clone();
             cx.spawn(async move |workspace, cx| {
                 // The panel is modeless, and a DuckDB connection follows a
                 // database switch in place: what it says now of a table of
@@ -340,7 +343,7 @@ impl Workspace {
                         Some(connection) => knowing_the_table(connection, &target, format, engine),
                         None => target,
                     };
-                    let written = write_shown(&result, format, &target, engine, &path);
+                    let written = write_shown(&result, format, &target, engine, &path, &csv);
                     log_export(format, written.as_ref().map(|()| rows));
                     (path, format, written)
                 })
@@ -649,6 +652,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Taken now, on this thread: options applied while the rows stream
+        // are the next export's.
+        let csv = self.settings.csv_export.clone();
         self.run_export(
             id,
             generation,
@@ -658,7 +664,7 @@ impl Workspace {
             true,
             move |connection, read_only, path, progress| {
                 export_every_row(
-                    connection, &refetch, &target, format, read_only, engine, path, progress,
+                    connection, &refetch, &target, format, read_only, engine, path, progress, &csv,
                 )
             },
             cx,
@@ -1169,11 +1175,12 @@ fn write_shown(
     target: &InsertTarget,
     engine: Engine,
     path: &Path,
+    csv: &Delimited,
 ) -> Result<(), Ended> {
     write_replacing(path, |out| {
         let failed = could_not_write(path);
-        let mut writer =
-            file_writer(out, format, engine, target, &result.columns, path).map_err(&failed)?;
+        let mut writer = file_writer(out, format, engine, target, &result.columns, path, csv)
+            .map_err(&failed)?;
         writer
             .rows(&result.rows, &result.cell_types)
             .map_err(&failed)?;
@@ -1181,7 +1188,8 @@ fn write_shown(
     })
 }
 
-/// The writer of a file at `path`, which spools a padded table beside it.
+/// The writer of a file at `path`, which spools a padded table beside it and
+/// writes a CSV or TSV with the user's options, which no copy takes.
 fn file_writer<W: io::Write>(
     out: W,
     format: ExportFormat,
@@ -1189,6 +1197,7 @@ fn file_writer<W: io::Write>(
     target: &InsertTarget,
     columns: &[Column],
     path: &Path,
+    csv: &Delimited,
 ) -> io::Result<Writer<W>> {
     let directory = path
         .parent()
@@ -1197,7 +1206,8 @@ fn file_writer<W: io::Write>(
     Ok(format
         .writer(out, engine, target, columns, true)?
         .spooling_in(directory)
-        .refusing_nul())
+        .refusing_nul()
+        .delimited(csv.for_format(format)))
 }
 
 /// `target`, for a file of `INSERT`s into a real table, told what the server
@@ -1259,6 +1269,7 @@ fn export_every_row(
     engine: Engine,
     path: &Path,
     progress: &ExportProgress,
+    csv: &Delimited,
 ) -> Result<usize, Ended> {
     let (asking, asked) = (connection.clone(), target.clone());
     let known = unless_cancelled(progress, move || {
@@ -1271,6 +1282,7 @@ fn export_every_row(
             engine,
             target,
             path,
+            csv,
             out: Some(out),
             writer: None,
             progress,
@@ -1410,6 +1422,7 @@ struct Sink<'a> {
     engine: Engine,
     target: &'a InsertTarget,
     path: &'a Path,
+    csv: &'a Delimited,
     out: Option<&'a mut BufWriter<File>>,
     writer: Option<Writer<&'a mut BufWriter<File>>>,
     progress: &'a ExportProgress,
@@ -1445,6 +1458,7 @@ impl Sink<'_> {
                 self.target,
                 columns,
                 self.path,
+                self.csv,
             );
             self.writer = Some(writer.map_err(&failed)?);
         }
@@ -1514,9 +1528,11 @@ fn rendered(engine: Engine, columns: &[Column], rows: Vec<Row>) -> Vec<Row> {
     chunk.rows
 }
 
+mod csv_options;
 mod schema;
 mod schema_dialog;
 
+pub(crate) use csv_options::CsvOptionsDialog;
 #[cfg(test)]
 pub(crate) use schema_dialog::Loading;
 pub(crate) use schema_dialog::SchemaExportDialog;
@@ -1540,6 +1556,7 @@ fn export_moved_refusal(listed: Option<&str>, active: Option<String>) -> Option<
 mod tests {
     use super::*;
     use crate::db::ConnectionConfig;
+    use crate::export::{LineEnd, Quoting};
 
     #[test]
     fn an_export_of_the_structure_alone_counts_no_rows() {
@@ -1568,11 +1585,58 @@ mod tests {
     }
 
     #[test]
-    fn the_export_menu_holds_only_the_two_actions_of_the_selector() {
+    fn the_export_menu_holds_the_two_actions_of_the_selector_and_the_csv_options() {
         assert_eq!(
-            [ExportMenu::COPY, ExportMenu::FILE],
-            ["Copy to clipboard", "Export to file"]
+            [ExportMenu::COPY, ExportMenu::FILE, ExportMenu::CSV_OPTIONS],
+            ["Copy to clipboard", "Export to file", "CSV Options\u{2026}"]
         );
+    }
+
+    #[test]
+    fn the_selector_names_the_csv_delimiter_and_marks_any_other_change() {
+        let csv = |delimiter, header| Delimited {
+            delimiter,
+            header,
+            ..Delimited::default()
+        };
+        let crlf = Delimited {
+            line_end: LineEnd::CrLf,
+            ..Delimited::default()
+        };
+        let null = Delimited {
+            null: "NULL".into(),
+            ..Delimited::default()
+        };
+        let quoted = Delimited {
+            quote: Quoting::All,
+            ..Delimited::default()
+        };
+        let cases = [
+            (ExportFormat::Csv, csv(',', true), "CSV"),
+            (ExportFormat::Csv, csv(';', true), "CSV ;"),
+            (ExportFormat::Csv, csv('|', true), "CSV |"),
+            (ExportFormat::Csv, csv('\t', true), "CSV Tab"),
+            (ExportFormat::Csv, csv(' ', true), "CSV Space"),
+            (ExportFormat::Csv, csv('§', true), "CSV §"),
+            (ExportFormat::Csv, csv(',', false), "CSV •"),
+            (ExportFormat::Csv, crlf.clone(), "CSV •"),
+            (ExportFormat::Csv, null.clone(), "CSV •"),
+            (ExportFormat::Csv, quoted.clone(), "CSV •"),
+            (ExportFormat::Csv, csv(';', false), "CSV ; •"),
+            (ExportFormat::Tsv, csv(',', true), "TSV"),
+            (ExportFormat::Tsv, csv(';', true), "TSV"),
+            (ExportFormat::Tsv, csv(',', false), "TSV •"),
+            (ExportFormat::Tsv, crlf, "TSV •"),
+            (ExportFormat::Tsv, null, "TSV •"),
+            (ExportFormat::Tsv, quoted, "TSV •"),
+            (ExportFormat::Json, csv(';', false), "JSON"),
+            (ExportFormat::Inserts, csv(';', false), "INSERTs"),
+            (ExportFormat::Json, Delimited::default(), "JSON"),
+            (ExportFormat::Inserts, Delimited::default(), "INSERTs"),
+        ];
+        for (format, options, label) in cases {
+            assert_eq!(export_label(format, &options), label, "{options:?}");
+        }
     }
 
     #[test]
@@ -1690,6 +1754,7 @@ mod tests {
                 &InsertTarget::default(),
                 Engine::Sqlite,
                 &path,
+                &Delimited::default(),
             )
             .unwrap_err();
             assert!(error.notice(&path).contains("Choose JSON or INSERTs"));
@@ -1760,6 +1825,7 @@ mod tests {
                     engine: Engine::MongoDb,
                     target: &InsertTarget::default(),
                     path: &path,
+                    csv: &Delimited::default(),
                     out: Some(out),
                     writer: None,
                     progress,
@@ -1808,6 +1874,7 @@ mod tests {
             Engine::Sqlite,
             &path,
             &progress,
+            &Delimited::default(),
         );
         assert_eq!(written, Ok(rows));
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1827,9 +1894,111 @@ mod tests {
             Engine::Sqlite,
             &path,
             &progress,
+            &Delimited::default(),
         );
         assert_eq!(written, Err(Ended::Cancelled));
         assert!(!path.exists());
+        assert_eq!(staged(&directory), Vec::<PathBuf>::new());
+        _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Options set apart from every default the delimited writer has.
+    fn semicolon_crlf_null() -> Delimited {
+        Delimited {
+            delimiter: ';',
+            null: "NULL".into(),
+            line_end: LineEnd::CrLf,
+            ..Delimited::default()
+        }
+    }
+
+    /// The export holds the options it was handed: one applied after it
+    /// started is the next export's.
+    #[test]
+    fn shown_rows_are_written_with_the_options_taken_when_the_export_started() {
+        let directory = scratch("shown-options");
+        let result = QueryResult {
+            columns: ["id", "note"]
+                .map(|name| Column {
+                    name: name.into(),
+                    data_type: None,
+                })
+                .to_vec(),
+            rows: crate::db::rows(vec![
+                vec![Some("1".into()), None],
+                vec![Some("2".into()), Some("a;b".into())],
+            ]),
+            ..QueryResult::default()
+        };
+        let mut applied = semicolon_crlf_null();
+        let started = applied.clone();
+        applied.delimiter = '|';
+        applied.null.clear();
+        applied.line_end = LineEnd::Lf;
+        applied.quote = Quoting::All;
+        assert_ne!(applied, started);
+
+        let write = |format: ExportFormat| {
+            let path = directory.join(format!("out.{}", format.extension()));
+            write_shown(
+                &result,
+                format,
+                &InsertTarget::default(),
+                Engine::Sqlite,
+                &path,
+                &started,
+            )
+            .unwrap();
+            String::from_utf8(std::fs::read(&path).unwrap()).unwrap()
+        };
+        assert_eq!(
+            write(ExportFormat::Csv),
+            "id;note\r\n1;NULL\r\n2;\"a;b\"\r\n"
+        );
+        // TSV keeps its tab and takes every other option.
+        assert_eq!(
+            write(ExportFormat::Tsv),
+            "id\tnote\r\n1\tNULL\r\n2\ta;b\r\n"
+        );
+        assert_eq!(staged(&directory), Vec::<PathBuf>::new());
+        _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn every_row_is_written_with_the_options_taken_when_the_export_started() {
+        let directory = scratch("every-options");
+        let database = directory.join("rows.db");
+        std::fs::write(&database, b"").unwrap();
+        let connection = Connection::open(ConnectionConfig::Sqlite {
+            path: database.display().to_string(),
+            statement_timeout: 0,
+        })
+        .unwrap();
+        let refetch = query("SELECT 1 AS id, NULL AS note UNION ALL SELECT 2, 'a;b'");
+        let mut applied = semicolon_crlf_null();
+        let started = applied.clone();
+        applied.delimiter = '|';
+        applied.null.clear();
+        applied.line_end = LineEnd::Lf;
+        assert_ne!(applied, started);
+
+        let path = directory.join("rows.csv");
+        let written = export_every_row(
+            &connection,
+            &refetch,
+            &InsertTarget::default(),
+            ExportFormat::Csv,
+            true,
+            Engine::Sqlite,
+            &path,
+            &ExportProgress::default(),
+            &started,
+        );
+        assert_eq!(written, Ok(2));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"id;note\r\n1;NULL\r\n2;\"a;b\"\r\n"
+        );
         assert_eq!(staged(&directory), Vec::<PathBuf>::new());
         _ = std::fs::remove_dir_all(&directory);
     }
@@ -1921,6 +2090,7 @@ mod tests {
                 engine,
                 &file,
                 &ExportProgress::default(),
+                &Delimited::default(),
             );
             assert_eq!(written, Ok(2), "{engine:?}");
 
@@ -1968,6 +2138,7 @@ mod tests {
             Engine::Sqlite,
             &path,
             &ExportProgress::default(),
+            &Delimited::default(),
         );
         assert_eq!(written, Ok(2));
 
@@ -1991,6 +2162,7 @@ pub(super) struct ExportMenu {
 impl ExportMenu {
     pub(super) const COPY: &'static str = "Copy to clipboard";
     pub(super) const FILE: &'static str = "Export to file";
+    pub(super) const CSV_OPTIONS: &'static str = "CSV Options…";
 
     pub(super) fn build(
         &self,
@@ -1999,19 +2171,61 @@ impl ExportMenu {
         _: &mut gpui::Context<PopupMenu>,
     ) -> PopupMenu {
         let (copy, file) = (self.workspace.clone(), self.workspace.clone());
-        menu.item(PopupMenuItem::new(Self::COPY).on_click(move |_, _, cx| {
-            _ = copy.update(cx, |workspace, cx| {
-                let format = workspace.effective_export_format(cx);
-                workspace.copy_results_as(format, cx);
-            });
-        }))
-        .item(PopupMenuItem::new(Self::FILE).on_click(move |_, _, cx| {
-            _ = file.update(cx, |workspace, cx| {
-                let format = workspace.effective_export_format(cx);
-                workspace.export_results(format, cx);
-            });
-        }))
+        let menu = menu
+            .item(PopupMenuItem::new(Self::COPY).on_click(move |_, _, cx| {
+                _ = copy.update(cx, |workspace, cx| {
+                    let format = workspace.effective_export_format(cx);
+                    workspace.copy_results_as(format, cx);
+                });
+            }))
+            .item(PopupMenuItem::new(Self::FILE).on_click(move |_, _, cx| {
+                _ = file.update(cx, |workspace, cx| {
+                    let format = workspace.effective_export_format(cx);
+                    workspace.export_results(format, cx);
+                });
+            }));
+        csv_options_item(menu, self.workspace.clone())
     }
+}
+
+/// The CSV Options entry both export menus end on, below a separator: the
+/// options shape the file either menu writes.
+fn csv_options_item(menu: PopupMenu, workspace: WeakEntity<Workspace>) -> PopupMenu {
+    menu.separator()
+        .item(
+            PopupMenuItem::new(ExportMenu::CSV_OPTIONS).on_click(move |_, window, cx| {
+                _ = workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx));
+            }),
+        )
+}
+
+/// The "Export as" selector's name for `format`, marked while the options in
+/// force change how it is written, so a remembered change is never invisible:
+/// a CSV's delimiter by itself, any other change by ` •`. TSV keeps its tab
+/// whatever the CSV delimiter is, so only the other changes mark it.
+pub(super) fn export_label(format: ExportFormat, csv: &Delimited) -> String {
+    let mut label = format.label().to_string();
+    match format {
+        ExportFormat::Csv => match csv.delimiter {
+            ',' => {}
+            '\t' => label.push_str(" Tab"),
+            ' ' => label.push_str(" Space"),
+            delimiter => {
+                label.push(' ');
+                label.push(delimiter);
+            }
+        },
+        ExportFormat::Tsv => {}
+        _ => return label,
+    }
+    let rest = Delimited {
+        delimiter: Delimited::default().delimiter,
+        ..csv.clone()
+    };
+    if !rest.is_default() {
+        label.push_str(" •");
+    }
+    label
 }
 
 /// The "Export as" selector: every format, the ones the result does not offer
@@ -2025,7 +2239,7 @@ pub(super) struct ExportFormatMenu {
 
 impl ExportFormatMenu {
     pub(super) fn build(&self, menu: PopupMenu) -> PopupMenu {
-        self.offered.iter().fold(menu, |menu, &(format, offered)| {
+        let menu = self.offered.iter().fold(menu, |menu, &(format, offered)| {
             let workspace = self.workspace.clone();
             let label = match format == self.shown {
                 true => format!("{} \u{2713}", format.label()),
@@ -2040,6 +2254,7 @@ impl ExportFormatMenu {
                         });
                     }),
             )
-        })
+        });
+        csv_options_item(menu, self.workspace.clone())
     }
 }
