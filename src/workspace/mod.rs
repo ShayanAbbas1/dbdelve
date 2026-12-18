@@ -3532,15 +3532,12 @@ pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> De
     let line_end = [LineEnd::Lf, LineEnd::CrLf]
         .into_iter()
         .find(|line_end| stored.line_end.as_deref() == Some(line_end.slug()));
-    // One this build cannot use costs that option alone, and the set left
-    // may well pass the check below, so this is the only word of it.
-    if (stored.delimiter.is_some() && delimiter.is_none())
+    // One this build cannot read or use costs that option alone.
+    let dropped = stored.unread
+        || (stored.delimiter.is_some() && delimiter.is_none())
         || (stored.null.is_some() && null.is_none())
         || (stored.quote.is_some() && quote.is_none())
-        || (stored.line_end.is_some() && line_end.is_none())
-    {
-        tracing::warn!("a csv export option in profiles.toml was invalid; using its default");
-    }
+        || (stored.line_end.is_some() && line_end.is_none());
     let restored = Delimited {
         delimiter: delimiter.unwrap_or(default.delimiter),
         header: stored.header.unwrap_or(default.header),
@@ -3548,9 +3545,13 @@ pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> De
         quote: quote.unwrap_or(default.quote),
         line_end: line_end.unwrap_or(default.line_end),
     };
+    // One line per load, whichever way the options were lost.
     if restored.check().is_err() {
         tracing::warn!("csv export options in profiles.toml were invalid; using defaults");
         return default;
+    }
+    if dropped {
+        tracing::warn!("a csv export option in profiles.toml was invalid; using its default");
     }
     restored
 }
@@ -3568,6 +3569,7 @@ pub(crate) fn stored_csv_export(options: &Delimited) -> Option<store::StoredCsvE
         null: (options.null != default.null).then(|| options.null.clone()),
         quote: (options.quote != default.quote).then(|| options.quote.slug().into()),
         line_end: (options.line_end != default.line_end).then(|| options.line_end.slug().into()),
+        unread: false,
     })
 }
 
@@ -3997,6 +3999,24 @@ mod csv_export_tests {
     }
 
     #[test]
+    fn a_value_of_the_wrong_type_costs_only_its_own_option() {
+        let stored = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            line_end: Some("crlf".into()),
+            unread: true,
+            ..store::StoredCsvExport::default()
+        };
+        assert_eq!(
+            restored_csv_export(Some(&stored)),
+            Delimited {
+                delimiter: ';',
+                line_end: LineEnd::CrLf,
+                ..Delimited::default()
+            }
+        );
+    }
+
+    #[test]
     fn a_field_that_does_not_read_falls_back_to_its_own_default() {
         let good = store::StoredCsvExport {
             delimiter: Some(";".into()),
@@ -4004,6 +4024,7 @@ mod csv_export_tests {
             null: Some("NULL".into()),
             quote: Some("all".into()),
             line_end: Some("crlf".into()),
+            unread: false,
         };
         let expected = restored_csv_export(Some(&good));
         assert_eq!(
