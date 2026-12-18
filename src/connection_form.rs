@@ -16,9 +16,10 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use crate::{
     Workspace,
     db::{
-        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, K8sResourceKind, K8sTunnel,
-        MongoConfig, PasswordCommand, Plugin, PostgresConfig, Properties, ServerConfig,
-        SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target, check_time_zone, k8s, odbc_string,
+        CloudSqlIp, CloudSqlTunnel, ConnectionConfig, Driver, Engine, ExternalConfig, Fields,
+        K8sResourceKind, K8sTunnel, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
+        Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target,
+        check_time_zone, cloudsql, k8s, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -125,6 +126,20 @@ pub(crate) struct ConnectionForm {
     pub(crate) k8s_contexts: Option<K8sCache<K8sToolsKey, k8s::KubeConfigSummary>>,
     pub(crate) k8s_namespaces: Option<K8sCache<K8sNamespaceKey, Vec<String>>>,
     pub(crate) k8s_resources: Option<K8sCache<K8sResourceKey, Vec<k8s::K8sResource>>>,
+    /// Only feeds the instance list; not saved.
+    pub(crate) cloud_sql_project: Entity<InputState>,
+    pub(crate) cloud_sql_instance: Entity<InputState>,
+    pub(crate) cloud_sql_ip: CloudSqlIp,
+    /// An IP type saved by a newer build, kept as written until one is picked
+    /// here, so editing anything else does not turn it into Public.
+    pub(crate) cloud_sql_unknown_ip: Option<String>,
+    pub(crate) cloud_sql_proxy: Entity<InputState>,
+    pub(crate) cloud_sql_gcloud: Entity<InputState>,
+    pub(crate) cloud_sql_credentials: Entity<InputState>,
+    pub(crate) cloud_sql_impersonate: Entity<InputState>,
+    pub(crate) cloud_sql_advanced: bool,
+    /// Keyed by the gcloud path and the project they were listed for.
+    pub(crate) cloud_sql_instances: Option<K8sCache<(String, String), Vec<cloudsql::SqlInstance>>>,
     /// What an account has that a server does not. `host`, `database` and
     /// `user` are shared with the server fields: they mean the same thing, and
     /// sharing them is what keeps a value typed under one engine there under the
@@ -160,6 +175,8 @@ pub(crate) struct ConnectionForm {
     /// back with it, and whether the user chose the mode themselves, which the
     /// picker then leaves alone.
     pub(crate) sslmode_before_aws: Option<SslMode>,
+    /// The Encryption picking Cloud SQL moved off, to put back when the
+    /// connection stops going through it.
     pub(crate) sslmode_picked: bool,
     /// The session time zone, where `Target::takes_time_zone`. Blank is none.
     /// Kept, not read, under any other target, as another engine's fields are.
@@ -240,16 +257,18 @@ pub(crate) enum Transport {
     Ssm,
     Proxy,
     Kubernetes,
+    CloudSql,
 }
 
 impl Transport {
     /// In the selector's order, which its segments' ids are numbered by.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Direct,
         Self::Ssh,
         Self::Ssm,
         Self::Proxy,
         Self::Kubernetes,
+        Self::CloudSql,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -259,6 +278,7 @@ impl Transport {
             Self::Ssm => "AWS SSM",
             Self::Proxy => "Proxy",
             Self::Kubernetes => "Kubernetes",
+            Self::CloudSql => "Cloud SQL",
         }
     }
 
@@ -268,6 +288,7 @@ impl Transport {
             Self::Ssm => target.takes_ssm_tunnel(),
             Self::Proxy => target.takes_proxy(),
             Self::Kubernetes => target.takes_k8s_tunnel(),
+            Self::CloudSql => target.takes_cloud_sql(),
         }
     }
 
@@ -280,6 +301,8 @@ impl Transport {
             Self::Proxy
         } else if config.kubernetes().is_some() {
             Self::Kubernetes
+        } else if config.cloud_sql().is_some() {
+            Self::CloudSql
         } else {
             Self::Direct
         }
@@ -594,6 +617,26 @@ impl ConnectionForm {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         );
+        let cloud_sql = config
+            .and_then(ConnectionConfig::cloud_sql)
+            .cloned()
+            .unwrap_or_default();
+        let path_text = |path: &Option<std::path::PathBuf>| {
+            path.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        };
+        let cloud_sql_project = input("For the instance list", String::new());
+        let cloud_sql_instance = input("project:region:instance", cloud_sql.instance.clone());
+        let cloud_sql_ip = cloud_sql.ip_kind().unwrap_or_default();
+        let cloud_sql_unknown_ip = cloud_sql.ip_kind().is_err().then(|| cloud_sql.ip.clone());
+        let cloud_sql_proxy = input("From PATH", path_text(&cloud_sql.proxy));
+        let cloud_sql_gcloud = input("From PATH", path_text(&cloud_sql.gcloud));
+        let cloud_sql_credentials = input(
+            "Application Default Credentials",
+            path_text(&cloud_sql.credentials_file),
+        );
+        let cloud_sql_impersonate = input("Optional", cloud_sql.impersonate.clone());
         let ssh_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
@@ -726,6 +769,10 @@ impl ConnectionForm {
             &k8s_port,
             &k8s_kubeconfig,
             &k8s_kubectl,
+            &cloud_sql_instance,
+            &cloud_sql_proxy,
+            &cloud_sql_credentials,
+            &cloud_sql_impersonate,
             &account_name,
             &private_key,
             &warehouse,
@@ -830,6 +877,16 @@ impl ConnectionForm {
             k8s_contexts: None,
             k8s_namespaces: None,
             k8s_resources: None,
+            cloud_sql_project,
+            cloud_sql_instance,
+            cloud_sql_ip,
+            cloud_sql_unknown_ip,
+            cloud_sql_proxy,
+            cloud_sql_gcloud,
+            cloud_sql_credentials,
+            cloud_sql_impersonate,
+            cloud_sql_advanced: false,
+            cloud_sql_instances: None,
             account: account_name,
             private_key,
             warehouse,
@@ -844,6 +901,9 @@ impl ConnectionForm {
             aws_profiles_loading: false,
             options_before_aws: None,
             sslmode_before_aws: None,
+            // A Cloud SQL profile saved at Disable gets the default back if it
+            // leaves Cloud SQL: Disable is only safe behind the proxy, and the
+            // profile does not say whether it was picked.
             // A profile saved as an AWS IAM login was saved with its mode.
             sslmode_picked: mongo.is_some_and(MongoConfig::signs_with_aws),
             time_zone,
@@ -1285,6 +1345,39 @@ impl ConnectionForm {
             .unwrap_or_default()
     }
 
+    fn cloud_sql_tunnel(&self, cx: &App) -> Result<Option<CloudSqlTunnel>, String> {
+        if self.active_transport() != Transport::CloudSql {
+            return Ok(None);
+        }
+        let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
+        let optional = |field: &Entity<InputState>| {
+            let value = read(field);
+            (!value.is_empty()).then_some(value.into())
+        };
+        let config = CloudSqlTunnel {
+            instance: read(&self.cloud_sql_instance),
+            ip: match (&self.cloud_sql_unknown_ip, self.cloud_sql_ip) {
+                (Some(unknown), _) => unknown.clone(),
+                (None, CloudSqlIp::Public) => String::new(),
+                (None, ip) => ip.slug().to_string(),
+            },
+            proxy: optional(&self.cloud_sql_proxy),
+            gcloud: optional(&self.cloud_sql_gcloud),
+            credentials_file: optional(&self.cloud_sql_credentials),
+            impersonate: read(&self.cloud_sql_impersonate),
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
+
+    /// The gcloud path and project an instance list would be fetched for.
+    pub(crate) fn cloud_sql_list_key(&self, cx: &App) -> (String, String) {
+        (
+            self.cloud_sql_gcloud.read(cx).value().trim().to_string(),
+            self.cloud_sql_project.read(cx).value().trim().to_string(),
+        )
+    }
+
     fn k8s_tunnel(&self, cx: &App) -> Result<Option<K8sTunnel>, String> {
         if self.active_transport() != Transport::Kubernetes {
             return Ok(None);
@@ -1472,17 +1565,19 @@ impl ConnectionForm {
             Transport::Ssh => Some(read(&self.ssh_host)),
             Transport::Proxy => Some(read(&self.proxy_host)),
             Transport::Kubernetes => Some(read(&self.k8s_context)),
-            Transport::Direct | Transport::Ssm => None,
+            Transport::Direct | Transport::Ssm | Transport::CloudSql => None,
         };
-        let k8s_place = (transport == Transport::Kubernetes).then(|| {
-            k8s::format_endpoint(
+        let k8s_place = match transport {
+            Transport::Kubernetes => Some(k8s::format_endpoint(
                 self.effective_k8s_namespace(cx)
                     .as_deref()
                     .unwrap_or_default(),
                 &read(&self.k8s_resource),
                 &read(&self.k8s_port),
-            )
-        });
+            )),
+            Transport::CloudSql => Some(read(&self.cloud_sql_instance)),
+            _ => None,
+        };
         let service = self.typed_service(cx);
         summary(
             self.target(),
@@ -1628,6 +1723,7 @@ impl ConnectionForm {
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
             kubernetes,
+            cloud_sql: self.cloud_sql_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
             time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
@@ -2964,6 +3060,7 @@ mod tests {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,

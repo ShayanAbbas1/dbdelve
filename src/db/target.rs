@@ -167,6 +167,26 @@ impl Target {
         self.takes_ssm_tunnel()
     }
 
+    /// The engines Cloud SQL runs, through DBDelve's own drivers: a plugin's
+    /// address is inside its connection string, which the proxy has no use for.
+    pub fn takes_cloud_sql(self) -> bool {
+        self.driver == Driver::BuiltIn
+            && matches!(
+                self.engine,
+                Engine::Postgres | Engine::MySql | Engine::SqlServer
+            )
+    }
+
+    /// The `databaseVersion` prefix of the instances this target connects to.
+    pub fn cloud_sql_family(self) -> Option<&'static str> {
+        match self.engine {
+            Engine::Postgres => Some("POSTGRES"),
+            Engine::MySql => Some("MYSQL"),
+            Engine::SqlServer => Some("SQLSERVER"),
+            _ => None,
+        }
+    }
+
     /// Whether a profile can carry a startup script: DBDelve's own driver
     /// replays it on every session it opens for the user, and a plugin's
     /// process is its own.

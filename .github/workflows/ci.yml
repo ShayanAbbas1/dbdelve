@@ -119,7 +119,7 @@ jobs:
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y build-essential pkg-config cmake \
             libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libdbus-1-dev sqlite3 unixodbc-dev odbc-postgresql \
+            libwayland-dev libdbus-1-dev sqlite3 unixodbc-dev odbc-postgresql socat \
             mesa-vulkan-drivers libvulkan1 libegl1 libgles2 libgl1-mesa-dri
       # Before rust-cache, which saves only the binaries that appear after it
       # runs: the prebuilt download is quicker than carrying it in the cache.

@@ -275,6 +275,8 @@ pub struct StoredProfile {
     pub proxy: Option<crate::db::proxy::Proxy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<crate::db::K8sTunnel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_sql: Option<crate::db::CloudSqlTunnel>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -315,6 +317,7 @@ pub enum StoredEngine {
     Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
     Kubernetes { kubernetes: GuardedEngine },
+    CloudSql { cloud_sql: GuardedEngine },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -333,7 +336,10 @@ impl std::ops::Deref for StoredEngine {
             | Self::Proxy { proxy: guarded }
             | Self::Kubernetes {
                 kubernetes: guarded,
-            } => guarded.engine.as_deref().unwrap_or("postgres"),
+            }
+            | Self::CloudSql { cloud_sql: guarded } => {
+                guarded.engine.as_deref().unwrap_or("postgres")
+            }
         }
     }
 }
@@ -353,11 +359,19 @@ impl From<&str> for StoredEngine {
 impl StoredEngine {
     /// `engine` behind the guard a profile with these transports is written
     /// with, or `None` for one that needs none.
-    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool, kubernetes: bool) -> Option<Self> {
+    fn guarded(
+        engine: Option<&str>,
+        ssm: bool,
+        proxy: bool,
+        kubernetes: bool,
+        cloud_sql: bool,
+    ) -> Option<Self> {
         let guarded = GuardedEngine {
             engine: engine.map(str::to_owned),
         };
-        if kubernetes {
+        if cloud_sql {
+            Some(Self::CloudSql { cloud_sql: guarded })
+        } else if kubernetes {
             Some(Self::Kubernetes {
                 kubernetes: guarded,
             })
@@ -378,6 +392,7 @@ impl StoredProfile {
             self.ssm.is_some(),
             self.proxy.is_some(),
             self.kubernetes.is_some(),
+            self.cloud_sql.is_some(),
         )
         .or_else(|| self.engine.clone())
     }
@@ -404,12 +419,16 @@ impl<'de> Deserialize<'de> for StoredProfile {
             Some(StoredEngine::Kubernetes { .. }) if profile.kubernetes.is_none() => Err(
                 serde::de::Error::custom("Kubernetes engine requires a Kubernetes tunnel"),
             ),
+            Some(StoredEngine::CloudSql { .. }) if profile.cloud_sql.is_none() => Err(
+                serde::de::Error::custom("Cloud SQL engine requires a Cloud SQL tunnel"),
+            ),
             Some(
                 StoredEngine::Ssm { ssm: guarded }
                 | StoredEngine::Proxy { proxy: guarded }
                 | StoredEngine::Kubernetes {
                     kubernetes: guarded,
-                },
+                }
+                | StoredEngine::CloudSql { cloud_sql: guarded },
             ) => {
                 profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
                 Ok(profile)
@@ -1099,6 +1118,7 @@ impl Serialize for UnavailableProfile {
                 self.table.contains_key("ssm"),
                 self.table.contains_key("proxy"),
                 self.table.contains_key("kubernetes"),
+                self.table.contains_key("cloud_sql"),
             )
         {
             let mut table = self.table.clone();
@@ -4411,6 +4431,7 @@ user = "shayan"
                 ssm: None,
                 proxy: None,
                 kubernetes: None,
+                cloud_sql: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
                 recent_added: Vec::new(),
@@ -4490,6 +4511,7 @@ user = "shayan"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4657,6 +4679,7 @@ open_objects = []
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5610,6 +5633,66 @@ folder = "Hot"
     }
 
     #[test]
+    fn cloud_sql_profiles_are_unreadable_by_readers_without_cloud_sql() {
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum KubernetesAwareEngine {
+            Plain(String),
+            Ssm { ssm: KubernetesAwareGuard },
+            Proxy { proxy: KubernetesAwareGuard },
+            Kubernetes { kubernetes: KubernetesAwareGuard },
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct KubernetesAwareGuard {
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct KubernetesAwareProfile {
+            #[serde(default)]
+            engine: Option<KubernetesAwareEngine>,
+        }
+
+        let cloud_sql = crate::db::CloudSqlTunnel {
+            ip: "private".into(),
+            credentials_file: Some("/keys/sa.json".into()),
+            ..crate::db::cloudsql::test_tunnel()
+        };
+        for engine in [None, Some("postgres"), Some("mysql"), Some("sqlserver")] {
+            let mut profile = a_stored_profile();
+            profile.engine = engine.map(Into::into);
+            profile.cloud_sql = Some(cloud_sql.clone());
+            let text = toml::to_string(&profile).unwrap();
+            assert!(
+                toml::from_str::<KubernetesAwareProfile>(&text).is_err(),
+                "{text}"
+            );
+            assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
+        }
+
+        let missing_table = stub("csql", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { cloud_sql = { engine = 'postgres' } }",
+        );
+        assert!(decode_profiles(&missing_table, &[]).is_err());
+    }
+
+    #[test]
+    fn a_cloud_sql_ip_type_from_a_newer_build_still_loads_the_file() {
+        let text = stub("csql", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { cloud_sql = { engine = 'postgres' } }\n\n[profiles.cloud_sql]\ninstance = 'p:r:i'\nip = 'auto'",
+        );
+        let decoded = decode_profiles(&text, &[]).unwrap();
+        let profile = &decoded.profiles[0];
+        assert_eq!(profile.cloud_sql.as_ref().unwrap().ip, "auto");
+        assert!(profile.cloud_sql.as_ref().unwrap().validate().is_err());
+    }
+
+    #[test]
     fn kubernetes_profiles_are_unreadable_by_readers_without_kubernetes() {
         #[derive(Debug, Deserialize)]
         #[serde(untagged, deny_unknown_fields)]
@@ -5898,6 +5981,7 @@ folder = "Hot"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6004,6 +6088,7 @@ folder = "Hot"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6096,6 +6181,7 @@ folder = "Hot"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6234,6 +6320,7 @@ open_objects = []
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6412,6 +6499,7 @@ open_objects = []
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -6471,6 +6559,7 @@ open_objects = []
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -7454,6 +7543,7 @@ active = true
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -8118,6 +8208,7 @@ name = \"accounts\"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -8266,6 +8357,7 @@ name = \"accounts\"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
