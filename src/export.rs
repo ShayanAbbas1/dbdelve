@@ -425,6 +425,9 @@ impl Delimited {
         match self.delimiter {
             '"' => return Err("The delimiter cannot be a double quote."),
             '\r' | '\n' | '\0' => return Err("The delimiter cannot be a line break or NUL."),
+            // Import Rows drops one opening a file as a byte-order mark, and
+            // a delimiter opens one whose first field is an empty NULL.
+            '\u{feff}' => return Err("The delimiter cannot be a byte-order mark."),
             _ => {}
         }
         // A tab is refused whatever the delimiter: TSV writes these same
@@ -438,6 +441,10 @@ impl Delimited {
         // Import Rows matches its NULL word trimmed.
         if self.null.trim() != self.null {
             return Err("The NULL text cannot start or end with a space.");
+        }
+        // Written bare, it can open the file, where the mark is dropped.
+        if self.null.starts_with('\u{feff}') {
+            return Err("The NULL text cannot start with a byte-order mark.");
         }
         Ok(())
     }
@@ -2660,7 +2667,11 @@ mod tests {
                 "{delimiter:?}"
             );
         }
-        for delimiter in [',', ';', '\t', '|', '^', 'a', ' ', '§'] {
+        assert_eq!(
+            with('\u{feff}'),
+            Err("The delimiter cannot be a byte-order mark.")
+        );
+        for delimiter in [',', ';', '\t', '|', '^', 'a', ' ', '§', '\u{200b}'] {
             assert_eq!(with(delimiter), Ok(()), "{delimiter:?}");
         }
     }
@@ -2698,7 +2709,23 @@ mod tests {
                 "{null:?}"
             );
         }
-        for null in ["", "NULL", "\\N", "(null)", "n/a", "NO VALUE", "日本"] {
+        for null in ["\u{feff}", "\u{feff}NULL"] {
+            assert_eq!(
+                with(',', null),
+                Err("The NULL text cannot start with a byte-order mark."),
+                "{null:?}"
+            );
+        }
+        for null in [
+            "",
+            "NULL",
+            "\\N",
+            "(null)",
+            "n/a",
+            "NO VALUE",
+            "日本",
+            "N\u{feff}",
+        ] {
             assert_eq!(with(',', null), Ok(()), "{null:?}");
         }
         // A delimiter a word holds is fine where the word is not written.
