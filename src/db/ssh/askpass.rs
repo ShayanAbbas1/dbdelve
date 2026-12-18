@@ -85,7 +85,11 @@ impl Askpass {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if let Ok(Some(kind)) = answer(&stream, &token, &secrets) {
+                            let given = answered
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .password;
+                            if let Ok(Some(kind)) = answer(&stream, &token, &secrets, given) {
                                 let mut answered =
                                     answered.lock().unwrap_or_else(|poison| poison.into_inner());
                                 match kind {
@@ -142,8 +146,17 @@ enum Kind {
 }
 
 /// Which secret `stream` was given, having shown the token, a newline and a
-/// prompt that secret answers. Anything else is closed on without a word.
-fn answer(mut stream: &TcpStream, token: &str, secrets: &Secrets) -> io::Result<Option<Kind>> {
+/// prompt that secret answers. Anything else is closed on without a word, and
+/// so is a second password prompt once `password_given`: ssh counts password
+/// and keyboard-interactive attempts apart, and a host offering both would
+/// otherwise get a refused password twice. A passphrase is given as often as
+/// asked, since only this machine checks it.
+fn answer(
+    mut stream: &TcpStream,
+    token: &str,
+    secrets: &Secrets,
+    password_given: bool,
+) -> io::Result<Option<Kind>> {
     let deadline = Instant::now() + ANSWERED_WITHIN;
     let left = || {
         Some(deadline.saturating_duration_since(Instant::now()))
@@ -174,7 +187,9 @@ fn answer(mut stream: &TcpStream, token: &str, secrets: &Secrets) -> io::Result<
     let Some(prompt) = rest.strip_prefix(b"\n") else {
         return Ok(None);
     };
-    let Some((kind, secret)) = reply(&String::from_utf8_lossy(prompt), secrets) else {
+    let Some((kind, secret)) = reply(&String::from_utf8_lossy(prompt), secrets)
+        .filter(|(kind, _)| !(*kind == Kind::Password && password_given))
+    else {
         return Ok(None);
     };
     stream.set_write_timeout(Some(left()?))?;
@@ -207,14 +222,22 @@ fn reply<'a>(prompt: &str, secrets: &'a Secrets) -> Option<(Kind, &'a str)> {
     given(Kind::Password, &secrets.password)
 }
 
-/// A keyboard-interactive prompt that reads as a password's, as PAM's
-/// `Password: ` does, and not a one-time code's: the password is no answer to
-/// that, and every wrong answer counts against the login.
+/// A keyboard-interactive prompt that reads as the login's own password, as
+/// PAM's `Password: ` does: `password:` after nothing but words that leave it
+/// the login's. A one-time password, a new one or a code is no question the
+/// password answers, and every wrong answer counts against the login, so a
+/// word not listed is a refusal.
 fn asks_for_a_password(prompt: &str) -> bool {
-    prompt
-        .trim_end()
-        .to_ascii_lowercase()
-        .ends_with("password:")
+    let prompt = prompt.trim_end().to_ascii_lowercase();
+    let Some(before) = prompt.strip_suffix("password:") else {
+        return false;
+    };
+    before.split_whitespace().all(|word| {
+        matches!(
+            word,
+            "enter" | "your" | "the" | "user" | "login" | "account" | "unix" | "ldap" | "domain"
+        )
+    })
 }
 
 /// Every byte compared whatever the first difference, so how long a wrong
@@ -395,33 +418,34 @@ mod tests {
         assert_eq!(askpass.answered(), Answered::default());
     }
 
-    #[test]
-    fn the_password_answers_only_the_ssh_logins_own_password_prompts() {
-        let askpass = Askpass::serve(Secrets {
+    fn both_secrets() -> Secrets {
+        Secrets {
             passphrase: "correct horse".to_owned(),
             password: "hunter2".to_owned(),
             login: "dev@bastion".to_owned(),
-        })
-        .unwrap();
-        let address = askpass.address.to_string();
-        let asked = |prompt: &str| ask(&address, &askpass.token, prompt);
+        }
+    }
 
-        assert_eq!(asked(PROMPT).as_deref(), Some("correct horse"));
+    #[test]
+    fn the_password_answers_only_the_ssh_logins_own_password_prompts() {
+        let secrets = both_secrets();
+        assert_eq!(
+            reply(PROMPT, &secrets),
+            Some((Kind::Passphrase, "correct horse"))
+        );
         for prompt in [
             "dev@bastion's password: ",
             "(dev@bastion) Password: ",
+            "(dev@bastion) password:",
             "(dev@bastion) LDAP password: ",
+            "(dev@bastion) Enter your password: ",
         ] {
-            assert_eq!(asked(prompt).as_deref(), Some("hunter2"), "{prompt}");
+            assert_eq!(
+                reply(prompt, &secrets),
+                Some((Kind::Password, "hunter2")),
+                "{prompt}"
+            );
         }
-        assert_eq!(
-            askpass.answered(),
-            Answered {
-                passphrase: true,
-                password: true
-            }
-        );
-
         for prompt in [
             // A `ProxyJump` hop's own login.
             "ops@jump's password: ",
@@ -431,15 +455,42 @@ mod tests {
             "(ops@jump) dev@bastion's password: ",
             "(ops@jump) (dev@bastion) Password: ",
             "(dev@bastion) Verification code: ",
+            "(dev@bastion) One-time password: ",
+            "(dev@bastion) OTP password: ",
+            "(dev@bastion) New password: ",
+            "(dev@bastion) Retype new password: ",
             "root@bastion's password: ",
             "dev@bastion.example.com's password: ",
             "Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
             "",
         ] {
-            assert_eq!(asked(prompt), None, "{prompt}");
+            assert_eq!(reply(prompt, &secrets), None, "{prompt}");
         }
+    }
+
+    #[test]
+    fn the_password_is_given_once_and_the_passphrase_as_often_as_asked() {
+        let askpass = Askpass::serve(both_secrets()).unwrap();
+        let address = askpass.address.to_string();
+        let asked = |prompt: &str| ask(&address, &askpass.token, prompt);
+
         let long = format!("(dev@bastion) {}Password: ", " ".repeat(PROMPT_LIMIT));
         assert_eq!(asked(&long), None, "a prompt past the limit");
+        assert_eq!(asked(PROMPT).as_deref(), Some("correct horse"));
+        assert_eq!(
+            asked("dev@bastion's password: ").as_deref(),
+            Some("hunter2")
+        );
+        // The same host asking again by keyboard-interactive gets nothing.
+        assert_eq!(asked("(dev@bastion) Password: "), None);
+        assert_eq!(asked(PROMPT).as_deref(), Some("correct horse"));
+        assert_eq!(
+            askpass.answered(),
+            Answered {
+                passphrase: true,
+                password: true
+            }
+        );
     }
 
     #[test]

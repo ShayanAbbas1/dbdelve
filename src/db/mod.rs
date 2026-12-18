@@ -1577,6 +1577,13 @@ impl std::fmt::Debug for SshTunnel {
 }
 
 impl SshTunnel {
+    /// Whether `other` logs in to the same SSH host as the same user: the
+    /// login a saved SSH password belongs to, which an edit to any of these
+    /// leaves it no longer for.
+    pub fn same_login(&self, other: &SshTunnel) -> bool {
+        (&self.host, self.port, &self.user) == (&other.host, other.port, &other.user)
+    }
+
     /// Absolute or under `~/`, which ssh expands itself: a relative path
     /// resolves against wherever the app was launched from, `/` for one
     /// opened from Finder.

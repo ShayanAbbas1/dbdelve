@@ -2291,11 +2291,14 @@ pub(crate) fn ssh_password_to_persist(config: &ConnectionConfig) -> Option<&str>
         .filter(|password| !password.is_empty())
 }
 
-/// Whether an edit from `old` to `new` leaves a saved SSH password no tunnel
-/// to log in to. Only a tunnel can have had one saved, so every other edit
-/// stays clear of the Keychain, as [`drops_saved_proxy_password`] does.
+/// Whether an edit from `old` to `new` leaves a saved SSH password no login to
+/// belong to: the tunnel gone, or its SSH host, port or user changed, so the
+/// password is never carried to a host it was not typed for. Only a tunnel
+/// can have had one saved, so every other edit stays clear of the Keychain,
+/// as [`drops_saved_proxy_password`] does.
 pub(crate) fn drops_saved_ssh_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
-    old.ssh().is_some() && new.ssh().is_none()
+    old.ssh()
+        .is_some_and(|old| new.ssh().is_none_or(|new| !old.same_login(new)))
 }
 
 /// The proxy password that earns a Keychain entry, if any: one typed, since
@@ -3087,6 +3090,22 @@ mod tests {
         assert_eq!(ssh_password_to_persist(&direct), None);
 
         assert!(drops_saved_ssh_password(&tunnelled(""), &direct));
+        let elsewhere = |field: fn(&mut SshTunnel)| {
+            let mut config = tunnelled("");
+            field(config.ssh_mut().unwrap());
+            config
+        };
+        for moved in [
+            elsewhere(|ssh| ssh.host = "other".into()),
+            elsewhere(|ssh| ssh.port = Some(2222)),
+            elsewhere(|ssh| ssh.user = "root".into()),
+        ] {
+            assert!(drops_saved_ssh_password(&tunnelled(""), &moved));
+        }
+        assert!(!drops_saved_ssh_password(
+            &tunnelled(""),
+            &elsewhere(|ssh| ssh.identity_file = Some("~/.ssh/k".into()))
+        ));
         // Blank on the form keeps the saved one.
         assert!(!drops_saved_ssh_password(
             &tunnelled("hunter2"),
