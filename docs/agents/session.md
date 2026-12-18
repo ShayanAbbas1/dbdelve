@@ -665,6 +665,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   Results visibility is per tab and not persisted. The first streamed result
   reveals a hidden pane; hiding it again lasts through later batches while
   fetching continues. Completion reveals readable results again.
+- **A query tab frames what Run would send** (`session::run_span`, kept up
+  by `frame_run_span`): with no selection, the statement under the cursor,
+  read by the same `Buffer::statement_at` Run reads, so the frame never names
+  another statement; a `UNION`'s inner `SELECT` frames the whole `UNION`. A
+  selection clears it, since the selection is what runs and shows itself. It
+  observes the editor, which has no cursor event, and parses again only when
+  the text changed.
 - **A selection holding more than one statement runs each of them in turn, one
   chip per result set, unless every one is a plain read, when they run at
   once.** `sql::queued_statements` splits it and `Queue` on

@@ -20,9 +20,12 @@ use std::{
     },
 };
 
-use gpui::{App, AppContext, Context, Entity, SharedString, Window};
+use gpui::{App, AppContext, Context, Entity, Hsla, SharedString, Window};
 use gpui_component::{
-    input::{CompletionProvider, EditorState, InputEvent, InputState},
+    input::{
+        CompletionProvider, EditorState, InputEvent, InputState, RangeDecoration,
+        RangeDecorationStyle, Rope,
+    },
     resizable::ResizableState,
     table::TableState,
     tree::{TreeEvent, TreeState},
@@ -50,7 +53,7 @@ use crate::{
     sql::{self, Destructive, Mode, SortKey, Verdict},
     sql_file, store,
     structure_grid::StructureGrid,
-    theme::ConnectionColor,
+    theme::{ConnectionColor, theme},
     ui::row_readout,
     workspace::SchemaExportDialog,
 };
@@ -3645,6 +3648,57 @@ impl FileBinding {
     }
 }
 
+/// What Run would send with the cursor and selection where they are, framed
+/// so the user sees it before pressing Run: the statement under the cursor,
+/// read by the same [`sql::Buffer::statement_at`] Run reads, so the frame can
+/// never name a statement other than the one that runs. A `UNION`'s inner
+/// `SELECT` frames the whole `UNION`, because that is what Run sends. `None`
+/// with a selection: Run sends the selection then, which already shows itself.
+pub(crate) fn run_span(buffer: &sql::Buffer, selection: Range<usize>) -> Option<Range<usize>> {
+    if !selection.is_empty() {
+        return None;
+    }
+    buffer.statement_at(selection.start)
+}
+
+/// Keep `editor`'s frame on [`run_span`] as the cursor moves and the text
+/// changes. Observed rather than subscribed: the editor has no event for a
+/// cursor move, only its notify. The buffer is parsed again only when the
+/// text differs from the one parsed last, so moving the cursor costs a rope
+/// comparison and no parse.
+fn frame_run_span(editor: &Entity<EditorState>, engine: Engine, cx: &mut Context<Workspace>) {
+    let mark = editor.update(cx, |editor, cx| {
+        editor.create_range_decorations_collection(Vec::new(), cx)
+    });
+    let mut parsed: Option<(Rope, sql::Buffer)> = None;
+    let mut framed: Option<(Range<usize>, Hsla)> = None;
+    cx.observe(editor, move |_, editor, cx| {
+        let (text, selection) = {
+            let editor = editor.read(cx);
+            (editor.text().clone(), editor.selected_range())
+        };
+        if parsed.as_ref().is_none_or(|(seen, _)| *seen != text) {
+            let buffer = sql::Buffer::for_engine(engine, &text.to_string());
+            parsed = Some((text, buffer));
+        }
+        let color = Hsla::from(theme(cx).accent).opacity(0.7);
+        let span = parsed
+            .as_ref()
+            .and_then(|(_, buffer)| run_span(buffer, selection))
+            .map(|range| (range, color));
+        if span != framed {
+            let decorations = span.iter().map(|(range, color)| {
+                RangeDecoration::new(range.clone())
+                    .with_style(RangeDecorationStyle::Frame)
+                    .with_color(*color)
+            });
+            mark.set(decorations.collect(), cx);
+            framed = span;
+        }
+    })
+    .detach();
+}
+
 /// Whether a tab holding `text` has changes its file does not. Compared
 /// against the saved text rather than set by an edit, so an undo back to it
 /// clears the mark.
@@ -4533,6 +4587,7 @@ impl QueryTab {
             }
         })
         .detach();
+        frame_run_span(&editor, engine, cx);
         Self {
             id,
             editor,
@@ -5719,6 +5774,18 @@ fn schema_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_run_frame_is_the_whole_statement_run_sends() {
+        let sql = "SELECT a FROM t\nUNION\nSELECT a FROM u;\nSELECT 2";
+        let buffer = sql::Buffer::for_engine(Engine::Postgres, sql);
+        let inner = sql.find("FROM u").unwrap();
+        // The inner SELECT is not a statement of its own: Run sends the UNION.
+        let framed = run_span(&buffer, inner..inner).unwrap();
+        assert_eq!(&sql[framed], "SELECT a FROM t\nUNION\nSELECT a FROM u");
+        // A selection is what runs then, and shows itself.
+        assert_eq!(run_span(&buffer, 0..6), None);
+    }
 
     #[test]
     fn a_postgres_failure_ahead_of_the_end_keeps_the_transaction_open() {
