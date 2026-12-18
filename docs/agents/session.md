@@ -1704,8 +1704,8 @@ one waiting on a column ignores whatever is typed into it.
   is centred on the primary display.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
-  SSH key's passphrase and a proxy's password, each as an item per profile in
-  a service of its own.
+  SSH key's passphrase, an SSH password and a proxy's password, each as an
+  item per profile in a service of its own.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and

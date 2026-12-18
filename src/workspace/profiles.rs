@@ -646,6 +646,7 @@ impl Workspace {
         );
         let password = password_to_persist(&config, origin).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).map(str::to_string);
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
@@ -707,6 +708,7 @@ impl Workspace {
         let saves = [
             password.map(|password| store::set_password(&id, &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            ssh_password.map(|password| store::set_ssh_password(&id, &password)),
             proxy_password.map(|password| store::set_proxy_password(&id, &password)),
         ];
         self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
@@ -749,6 +751,9 @@ impl Workspace {
                         .flatten(),
                     tunnelled
                         .then(|| store::ssh_passphrase(&id).ok().flatten())
+                        .flatten(),
+                    tunnelled
+                        .then(|| store::ssh_password(&id).ok().flatten())
                         .flatten(),
                     proxied
                         .then(|| store::proxy_password(&id).ok().flatten())
@@ -1392,6 +1397,14 @@ impl Workspace {
             }
         };
         let editing = form.editing.clone();
+        // A saved SSH password belongs to the login it was typed for: one the
+        // form has moved elsewhere is never handed it, even by a Test.
+        let saved_ssh_password_applies = editing
+            .as_ref()
+            .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
+            .and_then(|profile| profile.config.ssh())
+            .zip(config.ssh())
+            .is_some_and(|(saved, ssh)| saved.same_login(ssh));
         let (mode, confirmed) = editing
             .as_ref()
             .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
@@ -1423,10 +1436,18 @@ impl Workspace {
                 }
                 if let Some(id) = &editing
                     && let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
-                    && let Some(passphrase) = store::ssh_passphrase(id)?
                 {
-                    ssh.passphrase = passphrase;
+                    if ssh.passphrase.is_empty()
+                        && let Some(passphrase) = store::ssh_passphrase(id)?
+                    {
+                        ssh.passphrase = passphrase;
+                    }
+                    if ssh.password.is_empty()
+                        && saved_ssh_password_applies
+                        && let Some(password) = store::ssh_password(id)?
+                    {
+                        ssh.password = password;
+                    }
                 }
                 if let Some(id) = &editing
                     && let Some(proxy) = config.proxy_mut()
@@ -1498,10 +1519,14 @@ impl Workspace {
 
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).map(str::to_string);
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
         let target_changed = profile.config.needs_reconnect(&config);
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
+        // One typed with the edit is saved over it instead.
+        let orphaned_ssh_password =
+            ssh_password.is_none() && drops_saved_ssh_password(&profile.config, &config);
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);
@@ -1566,6 +1591,7 @@ impl Workspace {
         let mut saves: Vec<_> = [
             password.map(|password| store::set_password(id, &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            ssh_password.map(|password| store::set_ssh_password(id, &password)),
             proxy_password.map(|password| store::set_proxy_password(id, &password)),
         ]
         .into_iter()
@@ -1573,13 +1599,23 @@ impl Workspace {
         .collect();
         // After the write: a delete cannot be undone, and a profiles.toml that
         // failed to save, or was skipped as unreadable, still names the proxy
-        // user the password was for.
+        // user or the tunnel the password was for.
         if self.remember_profiles(cx)
             && !self.store_unreadable
-            && orphaned_proxy_password
             && !held_by_unavailable(id, &self.unavailable)
         {
-            saves.push(store::delete_proxy_password(id));
+            if orphaned_proxy_password {
+                saves.push(store::delete_proxy_password(id));
+            }
+            // The item is keyed by profile id alone, which a hand-edited file
+            // can give another profile that still tunnels.
+            let shared =
+                self.profiles.iter().enumerate().any(|(at, other)| {
+                    at != index && other.id == id && other.config.ssh().is_some()
+                });
+            if orphaned_ssh_password && !shared {
+                saves.push(store::delete_ssh_password(id));
+            }
         }
         self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
@@ -2794,14 +2830,20 @@ impl Workspace {
                         Err(message) => return Err(failed("keychain", message)),
                     }
                 }
-                // Only a profile with a tunnel reaches for it, and blank is
+                // Only a profile with a tunnel reaches for them, and blank is
                 // none, as it is for the password.
-                if let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
-                {
-                    match store::ssh_passphrase(&id) {
-                        Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
-                        Err(message) => return Err(failed("keychain", message)),
+                if let Some(ssh) = config.ssh_mut() {
+                    if ssh.passphrase.is_empty() {
+                        match store::ssh_passphrase(&id) {
+                            Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
+                    }
+                    if ssh.password.is_empty() {
+                        match store::ssh_password(&id) {
+                            Ok(password) => ssh.password = password.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
                     }
                 }
                 if let Some(proxy) = config.proxy_mut()
