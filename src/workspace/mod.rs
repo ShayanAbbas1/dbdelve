@@ -3513,38 +3513,40 @@ pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> De
             }
             .check()
             .is_ok()
-        })
-        .unwrap_or(default.delimiter);
+        });
     // Checked against a tab, which the NULL text may never hold anyway, so
     // only its own rules decide here and the delimiter's are left to the
     // whole set below.
-    let null = stored
-        .null
-        .clone()
-        .filter(|null| {
-            Delimited {
-                delimiter: '\t',
-                null: null.clone(),
-                ..Delimited::default()
-            }
-            .check()
-            .is_ok()
-        })
-        .unwrap_or_default();
+    let null = stored.null.clone().filter(|null| {
+        Delimited {
+            delimiter: '\t',
+            null: null.clone(),
+            ..Delimited::default()
+        }
+        .check()
+        .is_ok()
+    });
     let quote = [Quoting::AsNeeded, Quoting::All]
         .into_iter()
-        .find(|quote| stored.quote.as_deref() == Some(quote.slug()))
-        .unwrap_or(default.quote);
+        .find(|quote| stored.quote.as_deref() == Some(quote.slug()));
     let line_end = [LineEnd::Lf, LineEnd::CrLf]
         .into_iter()
-        .find(|line_end| stored.line_end.as_deref() == Some(line_end.slug()))
-        .unwrap_or(default.line_end);
+        .find(|line_end| stored.line_end.as_deref() == Some(line_end.slug()));
+    // One this build cannot use costs that option alone, and the set left
+    // may well pass the check below, so this is the only word of it.
+    if (stored.delimiter.is_some() && delimiter.is_none())
+        || (stored.null.is_some() && null.is_none())
+        || (stored.quote.is_some() && quote.is_none())
+        || (stored.line_end.is_some() && line_end.is_none())
+    {
+        tracing::warn!("a csv export option in profiles.toml was invalid; using its default");
+    }
     let restored = Delimited {
-        delimiter,
+        delimiter: delimiter.unwrap_or(default.delimiter),
         header: stored.header.unwrap_or(default.header),
-        null,
-        quote,
-        line_end,
+        null: null.unwrap_or_default(),
+        quote: quote.unwrap_or(default.quote),
+        line_end: line_end.unwrap_or(default.line_end),
     };
     if restored.check().is_err() {
         tracing::warn!("csv export options in profiles.toml were invalid; using defaults");
