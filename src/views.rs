@@ -85,6 +85,7 @@ use crate::{
         group_thousands, icon_button, icon_label_button, key_hint, keycap_text, kind_color,
         object_icon, reconnect_button, row_icon, section_label,
     },
+    vim,
     workspace::error_in_buffer,
 };
 
@@ -213,6 +214,7 @@ pub fn render_main_content(
     strip: &TabStrip,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     keybindings: &HashMap<String, String>,
+    vim_mode: bool,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -243,6 +245,7 @@ pub fn render_main_content(
             row_panel,
             plan_copied,
             custom_limit,
+            vim_mode,
             bottom_corners,
             window,
             cx,
@@ -302,6 +305,7 @@ fn render_editor_surface(
     split: gpui::ElementId,
     editor: &Entity<EditorState>,
     font_size: f32,
+    block_cursor: bool,
     query: &QueryState,
     banner: Option<AnyElement>,
     toolbar: AnyElement,
@@ -317,6 +321,8 @@ fn render_editor_surface(
         .capture_action(copy_editor_selection::<input::Copy>(editor))
         .capture_action(copy_editor_selection::<input::Cut>(editor))
         .key_context("Editor")
+        .on_action(cx.listener(vim::escape))
+        .capture_key_down(cx.listener(vim::key_down))
         .flex_1()
         .min_h_0()
         .bg(t.panel_glass())
@@ -348,7 +354,14 @@ fn render_editor_surface(
                         .menu("Format Query", Box::new(FormatQuery))
                         .menu("Toggle Line Comment", Box::new(ToggleComment))
                 }),
-        );
+        )
+        .when(block_cursor, |buffer| {
+            buffer.child(vim::block_cursor(
+                editor,
+                font_size,
+                t.cursor.alpha(0.4).into(),
+            ))
+        });
     let top = div()
         .size_full()
         .flex()
@@ -398,6 +411,7 @@ fn render_query_surface(
     row_panel: &RowPanel,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    vim_mode: bool,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -475,11 +489,12 @@ fn render_query_surface(
         )),
         &tab.editor,
         editor_font_size,
+        vim_mode && tab.vim != vim::Mode::Insert,
         &tab.query,
         tab.file
             .as_ref()
             .and_then(|file| render_file_banner(tab.id, file, cx)),
-        render_query_toolbar(&profile.session, profile.config.target(), custom_limit, cx),
+        render_query_toolbar(&profile.session, profile.config.target(), custom_limit, vim_mode, cx),
         bottom,
         cx,
     )
@@ -4644,6 +4659,7 @@ fn render_query_toolbar(
     session: &Session,
     target: Target,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    vim_mode: bool,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let engine = target.engine;
@@ -4705,6 +4721,18 @@ fn render_query_toolbar(
     let save_workspace = workspace.clone();
     let run_workspace = workspace.clone();
 
+    let vim_label = session.active_query_tab().filter(|_| vim_mode).map(|tab| {
+        div()
+            .flex_shrink_0()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(match tab.vim {
+                vim::Mode::Normal => t.accent,
+                vim::Mode::Visual => t.syntax_keyword,
+                vim::Mode::Insert => t.text_faint,
+            })
+            .child(tab.vim.label())
+    });
+
     control_row()
         .gap(px(layout::SPACE_SM))
         // Between the buffer and this bar; the split's handle is under it.
@@ -4712,6 +4740,7 @@ fn render_query_toolbar(
         .border_color(t.border)
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .children(results_toggle)
+        .children(vim_label)
         .children(plan_toggle)
         .child(div().flex_1())
         .children(new_row)

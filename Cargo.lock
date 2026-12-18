@@ -2584,6 +2584,7 @@ dependencies = [
  "ssm-tunnel",
  "tar",
  "tempfile",
+ "strum 0.28.0",
  "tiberius",
  "time",
  "tokio",
