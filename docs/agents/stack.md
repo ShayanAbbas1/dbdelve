@@ -15,6 +15,17 @@ writes the object tab's preview, count and filter and holds the read gate;
 `src/db/mongo.rs` is the driver, its catalog, its sampled structure and its
 rendering of BSON.
 
+**MongoDB's `aws-auth` is the one thing that brings aws-lc-rs in.** The
+feature turns on aws-config's `default-https-client`, rustls on aws-lc-rs,
+for the SDK's own calls to STS and SSO, and offers no ring spelling of it. So
+rustls has two providers compiled in and no longer picks one for a caller that
+names none: `ClientConfig::builder()` panics. The MySQL and Redis drivers are
+such callers, which is why each `open` calls `tls::install_provider` (ring)
+first; everything else here names ring itself. aws-lc-sys is a C build.
+aws-config's `credentials-process` and `sso` are on because profiles of those
+two kinds are otherwise refused by name; `aws-credential-types`, `aws-runtime`
+and `aws-types` are the same copies, named for the types `src/db/aws.rs` uses.
+
 **The three tree-sitter pins are correctness, not formatting.** The grammar
 decides where every statement boundary falls, which statements `sql.rs` will
 splice an `ORDER BY` into (and `mql.rs` a `.sort()`), and what the gates
@@ -117,6 +128,15 @@ runtime the blocking client already owns, on the same thread as the connect it
 is part of. The same holds for tiberius's tokio-rustls 0.24, inside the runtime
 `mssql.rs` owns. Nothing tokio-shaped reaches GPUI's executor. Adding a tokio
 future anywhere DBDelve spawns one still panics.
+
+`rmcp` (`=3.7.0`; `server` and `transport-io` only, no `macros`, `cfg(unix)`) is
+the MCP server of the `dbdelve mcp` shim process and of nothing else. That
+process owns a current-thread tokio runtime of its own and is the one place
+that names `rmcp` or tokio's sockets, in `src/agent/shim.rs`. The window never
+sees MCP framing: it speaks the newline-delimited frames of
+`src/agent/wire.rs` over std sockets, one connection per call. What would
+overturn `rmcp`: losing a long-held `tools/call`, losing the per-request
+cancel, or pulling in `aws-lc-rs`.
 
 
 **`deny.toml` is checked by `.github/workflows/deny.yml`** on any change to the

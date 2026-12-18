@@ -183,6 +183,16 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   only offered themes of its own appearance and the theme picked is the theme
   shown. A change that lands while a theme list is previewing goes into
   `theme_before_preview` and the palette's fallback, never over the preview.
+- **Match system colors**: the desktop's accent over the chosen theme
+  (`theme::system::apply`), every other colour the theme's own. The accent
+  moves in lightness until it reads on every plane and under the theme's
+  `on_accent`, or matches the luminance, and so the contrast, of the theme's
+  own accent; the selection is held to the contrast the theme's own reaches.
+  `system_color_base` is the theme underneath, the name that is saved, and what
+  a lost accent puts back. `theme::system::watch` runs only while the accent is
+  worn or a theme list is open. Linux subscribes to the portal and asks again
+  when the portal stops or starts. Windows and macOS poll once a second
+  (`THEME_RECHECK`), as the user themes' reload does.
 - **User themes reload**: `Workspace::reload_themes` polls
   `store::theme_directory` every second (`theme::user::reload`): a read and a
   hash per file, and a parse only for a file whose bytes moved; metadata is
@@ -255,6 +265,87 @@ the model for any other that must.
   persists the arrangement. Put new geometry in `diagram/` with a test, and keep
   the view to drawing it.
 
+## The map
+
+A geometry or geography value in the row panel draws on a map above its text
+(`map_view.rs`, one `MapView` per spatial field of the selected row, held in
+`RowPanel::maps`). `db::is_spatial_type` says which columns, so the panel never
+names an engine. Postgres renders PostGIS to WKT at its boundary; the map reads
+the grid's whole cell (`cell()`), never the clipped `Field::value`.
+
+The result pane's Map view (`workspace/result_map.rs`) is the same `MapView`
+over every fetched row of one spatial column, in the grid's place beside the
+row panel. The switch offers Map only while the result has a spatial column;
+with several, the switch row picks one by place and name: the place tells
+apart two of one name (`select a.geom, b.geom`), the name finds it after a run
+moves it.
+
+- **One layer, one view.** A value in the row panel is a one-row `map::Layer`
+  whose row is the selected one, so both maps share the paint, the tiles, the
+  consent strip and the attribution. A layer is projected once; each feature
+  keeps its row.
+- **The selection is the grid's.** A click on a shape selects its row through
+  `set_selected_row`, as a click on the row would; the selected row draws in
+  the accent and on top, every other quieter, and a selected point a size up
+  and filled, so it is found in a dense cloud. `map::hit` picks in paint order:
+  points over lines over polygons, later rows over earlier, the selected row
+  over its kind.
+- **One crs a layer.** Degrees when every value drawn reads as degrees on its
+  own, else a plane (`map::column_layer`). SRIDs are not reconciled: on a
+  `geography` column 4326 and 4269 both read as degrees and draw together on
+  the street map.
+- **Parsed off the frame thread** (`spawn_blocking`), once per grid, column and
+  fetched revision; a newer result drops the parse it outdated. Thinned
+  vertices are kept per feature at the scale in front, so a pan reuses them and
+  a zoom thins afresh. A line or polygon too small to thin into a ring draws,
+  and is picked, as a point at its middle (`Shape::drawn`). A new layer over
+  the same ground in the same crs, as a sort in memory gives, keeps the pan
+  and zoom; any other is fitted afresh.
+- **Strokes share paths, fills do not.** A pass's strokes go into as few paths
+  as lyon's `u16` vertex index allows, which took a quarter off a frame of
+  3,000 polygons; one fill path of many rings measured five times slower than a
+  path apiece, so fills stay one per polygon. Only the selected row gets a
+  halo. Measured on 3,000 nine-vertex polygons all in view, a whole-window
+  frame costs about 12 ms with the crate optimized, 10,000 points about 2 ms.
+- **Rows as fetched.** Like JSON, Map does not open over a staged edit, an
+  open input or a row being sent, and a new run returns the pane to Table.
+  The row panel's Edit is the table's: opening JSON or Map stages what it
+  holds and leaves it, the panel offers no pencil over the map, and turning
+  Edit on chooses Table, so the map never trades places with the grid on its
+  own (`Workspace::set_result_view`).
+
+- **What lives where.** `map.rs` is pure: WKT parsing (the `wkt` crate), the shape
+  model, Web Mercator, fitting a viewport, which tiles and graticule lines lie
+  under it. `map/tiles.rs` is the one app-wide tile cache. `map_view.rs` owns the
+  pointer and the paint, on the pattern of "Painting by hand". Put new geometry
+  in `map.rs` with a test.
+- **Degrees or plane.** Geography is degrees. Geometry is degrees in SRID
+  4326 and a plane in any other; the Postgres render leads the WKT with
+  `SRID=n;`, as `ST_AsEWKT` does, for every SRID but 4326 and none. With no
+  SRID it is degrees while every coordinate fits +-180/+-90, else a plane.
+  Only degrees get tiles; a plane gets a plain grid.
+- **Tiles are opt-in.** `MapTiles` is `Unasked` by default, and nothing leaves the
+  machine until it is `Allowed`. The map asks once in a strip (Allow / No thanks)
+  and Settings flips it. The cache (`Tiles::consent`) is the one owner of the
+  answer: both set it there, and its `Answered` event is how the workspace
+  saves it. A load restores it without the event.
+- **The tile server's usage policy is the shape of `map/tiles.rs`.** Two requests
+  at a time, a User-Agent naming the app and its repository, only tiles the pane
+  is showing (a pan drops what it left behind, and a fetch starts only from a
+  map's `request` after the cache last notified, so a map hidden while still
+  held has nothing more fetched for it), nothing prefetched, a week on
+  disk under `store::tile_directory`, and no retry loop: a failed tile leaves
+  the graticule and is asked for again after five minutes. "© OpenStreetMap
+  contributors" shows whenever the street map is on. No tile coordinates in the
+  log.
+- **Dark themes** draw tiles in greyscale under a veil of the panel's tone.
+- **The wheel zooms only with the secondary key**, as the diagram's does; a
+  plain wheel keeps scrolling the row panel. Drag pans, pinch zooms, a
+  double-click refits.
+- **Nothing animates, takes focus or binds a key.** In the Map view the switch
+  row holds the keyboard, as it does for Table, so the window's chords
+  (`secondary-shift-m` back to Table among them) keep working.
+
 ## Animation hazards
 
 The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". The rest:
@@ -286,6 +377,8 @@ curves, and hover states are instant. These things move:
   an unmeasured ceiling, not a solved problem. One case is not transient: a
   preview tab in `QueryState::Idle` shows the same spinner, so a preview that
   never runs spins forever.
+- **The map** (`map_view.rs`) animates nothing: a frame is drawn when a gesture or
+  an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
@@ -306,9 +399,23 @@ curves, and hover states are instant. These things move:
   same contours, which fade in only when the welcome surface was not already
   showing them (`ConnectionForm::backdrop_shown`). It stops asking for frames
   at `form_entrance_ms`, and `reduce_motion` skips it. Its tunnel rows (SSH,
-  AWS SSM, Proxy) settle in once over 220ms when a transport is picked
+  AWS SSM, Proxy, Kubernetes) settle in once over 220ms when a transport is picked
   (`revealed`, keyed by transport and row, so switching transports replays
   the entrance). Neither repeats.
+
+- **The approval surface moves nothing.** An agent's approval dialog has no
+  animation, no smooth scroll and no countdown: the statement is read where it
+  stands, and a timer that counted down on screen would be a clock to beat.
+  The statement block's scrollbar is always drawn, never faded in, and on a
+  window too short for the whole card the block gives up its height first so
+  Deny and Approve stay on screen.
+  Approve's arm is a one-shot timer (`ARM_DELAY`), not an animation, and ends
+  in one redraw, which takes Approve's label from the faint ink to the quiet
+  one: the library's disabled style dims only a fill, and a ghost has none. The dialog asks the OS for attention once per call, when it is
+  first drawn (`Window::request_attention`): a single dock bounce or taskbar
+  flash that never takes focus from another application and never raises the
+  window, and nothing at all on Wayland, where the mark's waiting count is the
+  signal.
 
 Anything else that moves needs raising first, and a second repeating animation
 means building the shared throttled clock and moving both onto it.

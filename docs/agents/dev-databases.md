@@ -183,3 +183,16 @@ sign-extends them. That is also why
 `isql` shows stale values in NULL cells. Linux uses `libdb2.so`; the
 bridge handles either `SQLLEN` width. CI runs the `db2` job with `continue-on-error` until it has
 proven stable.
+
+**MongoDB's AWS IAM login has no container and no live test**: it needs a
+deployment that trusts an AWS account. The unit tests in `src/db/aws.rs` cover
+profile listing, per-profile resolution and the cache against config written
+in the test, with no network. To check it end to end, by hand: in Atlas, add a
+database user with the AWS IAM method for a role's ARN; give an AWS profile
+that role (`role_arn` and `source_profile`, SSO, or a `credential_process`);
+run `DBDELVE_VARIANT=dev cargo run`, create a MongoDB connection with SRV host
+on, Authentication set to AWS IAM, that profile and a region, and press Test.
+Then check that it also connects with both fields blank under
+`AWS_PROFILE=<profile> AWS_REGION=<region>`, that a second connection on
+another profile connects alongside it, and that a profile name that does not
+exist fails by name rather than connecting as someone else.

@@ -269,6 +269,81 @@ in a `dbdelve-nightly` folder next to DBDelve's `dbdelve` one. DBDelve Nightly
 can import DBDelve's connections, saved passwords, queries and settings. It
 copies them and never writes to DBDelve's data.
 
+## Connecting an agent
+
+On macOS and Linux, an agent such as Claude Code, Codex or Antigravity reaches a
+running DBDelve through `dbdelve mcp`, a small process the agent starts and
+DBDelve answers over a socket only your user can open. It is registered once,
+with one line:
+
+1. In DBDelve, open Settings, **AI Features**, and turn on **AI Features** and
+   **MCP server**.
+2. Under **Connections agents can reach**, turn on each connection an agent
+   may use, and confirm. No connection is visible until you do.
+3. Under **What agents may do**, set each kind of call to **Auto**, **Ask** or
+   **Deny**. Ask holds the call until you approve it in DBDelve.
+4. Under **Connect an agent**, pick your agent and copy its line.
+5. Paste the line into a terminal.
+6. In the agent, check that `list_connections` names the connections you
+   made visible before asking it to query them.
+
+The command palette has the same steps: `Turn agent access on`, `Make <name>
+visible to agents…` and `Copy Claude Code registration`.
+
+The line is for the DBDelve that copied it. For the macOS app it is
+
+```sh
+claude mcp add --scope user dbdelve -- '/Applications/DBDelve.app/Contents/MacOS/DBDelve' mcp
+```
+
+For a Linux package it is the same line with the installed `dbdelve` path in
+place of the app's, `~/.local/bin/dbdelve` expanded for the tarball's
+`install.sh`. For an AppImage the path is the `.AppImage` file itself, wherever
+you keep it. The dev build registers as `dbdelve-dev` and carries
+`-e DBDELVE_VARIANT=dev`, so it can sit beside the release one:
+
+```sh
+claude mcp add --scope user dbdelve-dev -e DBDELVE_VARIANT=dev -- '/path/to/DBDelve Dev.app/Contents/MacOS/DBDelve Dev' mcp
+```
+
+The path has to be absolute and the scope `user`, so that every project sees
+the server. DBDelve never runs `claude` and never edits its configuration; it
+only puts the line on the clipboard.
+
+Claude Code sees only the connections you show to agents, and on each it has
+these tools:
+
+| Tool | What it answers |
+| --- | --- |
+| `list_connections` | The connections shown to agents: name, engine, access level, current database, and whether it's in front |
+| `list_databases` | The databases on a connection's server |
+| `list_schemas` | A connection's schemas |
+| `list_tables` | A schema's tables and views, with row estimates and sizes, and its functions and procedures |
+| `search_schema` | Schemas, tables, views and routines whose names match a query |
+| `describe_table` | One or several tables' columns and comments, keys, indexes, the foreign keys pointing at them, and on request their `CREATE` statements |
+| `describe_routine` | A function's or procedure's definition |
+| `execute_sql` | One statement: a read runs at once; a write the connection's access level allows waits for your approval in DBDelve, with the agent's reason beside it; anything refused (such as `DROP`, `TRUNCATE` or `DELETE`) never runs, approval or not |
+| `explain_query` | The plan of one statement |
+| `list_tabs` | The tabs you have open on a connection, without their text |
+| `read_query_tab` | The SQL in one of your query tabs, once you allow it |
+| `open_query_tab` | A new query tab holding SQL for you to read and run |
+| `open_table` | A table's rows, its structure, or its schema's diagram, in a new tab |
+
+Reads run on a read-only connection of the agent's own, never on yours. A
+statement that changes data, and that the gate admits, waits in DBDelve until
+you approve or deny it; one the gate refuses is answered as refused and is
+never shown for approval. The approval names the agent, the connection and
+its database, and for an `UPDATE` how many rows it matches now.
+
+To see what agents have done, click the MCP mark in the titlebar and choose
+**Activity log**. To stop every agent at once, choose **Disconnect agents**
+there.
+
+With agent access off, or DBDelve closed, every tool answers that DBDelve is
+not running or its agent access is off.
+
+The agent integration is not available on Windows.
+
 ## Updating
 
 On macOS, Linux and Windows, **Update and restart** in the titlebar's update

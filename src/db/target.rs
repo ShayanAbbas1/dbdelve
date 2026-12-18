@@ -122,6 +122,12 @@ impl Target {
         self.driver == Driver::BuiltIn && self.engine == Engine::Postgres
     }
 
+    /// Whether a login can be signed with AWS credentials in place of a user
+    /// and password, which the form offers as a kind of authentication.
+    pub fn takes_aws_iam(self) -> bool {
+        self.driver == Driver::BuiltIn && self.engine == Engine::MongoDb
+    }
+
     /// Whether a profile can have a command print its password at each login.
     /// Every server login DBDelve performs itself, except MongoDB's: its driver
     /// redials with the credentials it parsed at connect, so a token would go
@@ -155,6 +161,10 @@ impl Target {
     /// tunnel drops, which a MongoDB connection does after its runtime.
     pub fn takes_ssm_tunnel(self) -> bool {
         self.takes_proxy() && self.engine != Engine::MongoDb
+    }
+
+    pub fn takes_k8s_tunnel(self) -> bool {
+        self.takes_ssm_tunnel()
     }
 
     /// Whether a profile can carry a startup script: DBDelve's own driver
@@ -594,6 +604,11 @@ mod tests {
         };
         assert!(plugged.takes_proxy());
         assert!(!Target::built_in(Engine::MongoDb).takes_ssm_tunnel());
+        assert!(plugged.takes_k8s_tunnel());
+        assert!(!Target::built_in(Engine::MongoDb).takes_k8s_tunnel());
+        assert!(Target::built_in(Engine::Postgres).takes_k8s_tunnel());
+        assert!(!Target::built_in(Engine::Snowflake).takes_k8s_tunnel());
+        assert!(!Target::built_in(Engine::Sqlite).takes_k8s_tunnel());
     }
 
     #[test]

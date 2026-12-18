@@ -23,6 +23,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::TryStreamExt;
@@ -32,9 +33,11 @@ use mongodb::bson::{
 };
 use mongodb::error::{Error, ErrorKind};
 use mongodb::event::{EventHandler, sdam::SdamEvent};
-use mongodb::options::{ClientOptions, ConnectionString, HostInfo, ServerAddress, Tls, TlsOptions};
+use mongodb::options::{
+    ClientOptions, ConnectionString, Credential, HostInfo, ServerAddress, Tls, TlsOptions,
+};
 use mongodb::{Client, ClientSession, Database};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use time::OffsetDateTime;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
@@ -46,7 +49,7 @@ use super::{
     ApplyOutcome, ApplyStage, CancelToken, Catalog, Cell, Column, ColumnDefinition, DbError, Drift,
     EditTarget, Fetch, FetchedCell, Index, IndexKind, MISSING, NamedDefinition, Properties,
     QueryResult, Relation, RelationKind, Row, Schema, ServerConfig, Sizes, SslMode, Statistics,
-    StepKind, Stopped, Structure, VerifiedStep, plain_error,
+    StepKind, Stopped, Structure, VerifiedStep, aws, plain_error,
 };
 use crate::mql::{self, Arg, Call, CursorMethod, DbMethod, Method, Show, Target, Value};
 
@@ -111,9 +114,34 @@ pub struct MongoConfig {
     /// defined in one database can still log in once moved to another. `None`
     /// until the first switch.
     pub login_database: Option<String>,
+    /// The AWS profile whose credentials sign a `MONGODB-AWS` login, and the
+    /// region they are resolved in. Blank is the AWS SDK's default chain, and
+    /// the region it finds. Neither is a connection-string option, and
+    /// neither reaches the driver's URI. Unread under any other mechanism.
+    pub aws_profile: String,
+    pub aws_region: String,
 }
 
 impl MongoConfig {
+    /// Whether the login is signed with credentials the AWS SDK resolves.
+    pub fn signs_with_aws(&self) -> bool {
+        uses_aws_iam(&self.options)
+    }
+
+    /// Why a user or password beside the mechanism is refused: the driver
+    /// would sign with them as an AWS access key and its secret, and DBDelve
+    /// keeps neither. A saved password is not one: it is never read here.
+    pub fn aws_keys(&self) -> Option<String> {
+        let server = &self.server;
+        let keyed = !server.user.is_empty() || !server.password.is_empty();
+        (self.signs_with_aws() && keyed).then(|| {
+            "User and Password would be an AWS access key and its secret, and DBDelve does \
+             not log in with keys kept in a connection. Clear them and name an AWS profile \
+             that holds the keys instead."
+                .to_string()
+        })
+    }
+
     pub fn endpoint(&self) -> String {
         match self.srv {
             true => self.server.host.clone(),
@@ -175,6 +203,10 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
         }
     }
     let options = passed.join("&");
+    // Before the driver reads them: what it cannot parse it quotes back.
+    if let Some(secret) = aws_secret_in(&options) {
+        return Err(secret);
+    }
 
     let parsed = ConnectionString::parse(match options.is_empty() {
         true => address.clone(),
@@ -202,12 +234,27 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
         Some(false) => SslMode::Disable,
         // A seed list's TLS is off unless asked for, and dbdelve's default
         // tries it anyway; an SRV name's is on, so its URL means verified.
-        None if !srv && !tls_keys => SslMode::default(),
+        // Not for an AWS IAM login, which hands the server a session token:
+        // its URL means verified whatever the scheme.
+        None if !srv && !tls_keys && !uses_aws_iam(&options) => SslMode::default(),
         Some(true) | None if unchecked => SslMode::Require,
         Some(true) | None if any_name => SslMode::VerifyCa,
         Some(true) | None => SslMode::VerifyFull,
     };
     let credential = parsed.credential.unwrap_or_default();
+    // The form sends no user under AWS IAM, so keys pasted here would be
+    // dropped and the login made as whoever the default chain finds.
+    // Read off the URL as written: the driver drops a password that has no
+    // user before it, and with it the sign that keys were meant.
+    let authority = address.split_once("://").map_or("", |(_, rest)| rest);
+    let authority = authority.split(['/', '?']).next().unwrap_or_default();
+    if uses_aws_iam(&options) && authority.contains('@') {
+        return Err(
+            "Connection URL carries AWS access keys, which DBDelve does not store. Remove them \
+             from the URL and name an AWS profile that holds them instead."
+                .into(),
+        );
+    }
 
     Ok(MongoConfig {
         server: ServerConfig {
@@ -225,14 +272,18 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
             properties: Properties::default(),
+            read_only: false,
         },
         srv,
         options,
         login_database: None,
+        aws_profile: String::new(),
+        aws_region: String::new(),
     })
 }
 
@@ -295,8 +346,15 @@ fn connection_string(config: &MongoConfig) -> Result<String, DbError> {
         false => "mongodb",
     };
     let options = config.options.trim().trim_start_matches('?');
+    // Said rather than left to the driver's default, which an SRV name's TXT
+    // record overrides with the source its password logins use.
+    let sourced = option_pairs(options).any(|(_, key, _)| key.eq_ignore_ascii_case("authSource"));
+    let source = match uses_aws_iam(options) && !sourced {
+        true => "&authSource=%24external",
+        false => "",
+    };
     Ok(format!(
-        "{scheme}://{credentials}{hosts}/{}?{options}",
+        "{scheme}://{credentials}{hosts}/{}?{options}{source}",
         encoded(config.login_database.as_deref().unwrap_or(&server.database))
     ))
 }
@@ -306,7 +364,9 @@ fn connection_string(config: &MongoConfig) -> Result<String, DbError> {
 /// timeout or an app name reaches the same data, and is left out so that
 /// changing one keeps what was staged against it.
 pub(super) fn target_options(options: &str) -> String {
-    const TARGET: [&str; 5] = [
+    const TARGET: [&str; 6] = [
+        // Who reads is part of what is read: X.509 and AWS IAM share a source.
+        "authmechanism",
         "authsource",
         "directconnection",
         "loadbalanced",
@@ -327,6 +387,90 @@ pub(super) fn target_options(options: &str) -> String {
         .collect();
     kept.sort();
     kept.join("&")
+}
+
+/// Said by the form before it saves, and by the connect for a profile no form
+/// wrote.
+pub const AWS_NEEDS_TLS: &str = "Encryption is off, and an AWS IAM login sends AWS credentials to \
+                                 the server: it is made only over TLS. Pick another Encryption \
+                                 setting.";
+
+/// What the Authentication picker writes into `options` for AWS IAM.
+const AWS_IAM_OPTIONS: &str = "authMechanism=MONGODB-AWS&authSource=%24external";
+
+fn option_pairs(options: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    options
+        .trim()
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            // A space beside a key must not hide it from what looks for it.
+            (pair, key.trim(), value)
+        })
+}
+
+/// Whether `options` asks for the login signed with AWS credentials. The
+/// options are the one place the mechanism is written: the form's picker reads
+/// it from them and writes it into them, so the two cannot disagree.
+pub fn uses_aws_iam(options: &str) -> bool {
+    option_pairs(options)
+        .any(|(_, key, value)| key.eq_ignore_ascii_case("authMechanism") && decodes_to(value, AWS))
+}
+
+/// The mechanism's name, as the driver reads it: exactly, once decoded.
+const AWS: &str = "MONGODB-AWS";
+
+/// The driver percent-decodes an option's value before it reads it, leaving
+/// what does not decode as written, so a value is compared the same way.
+fn option_value(value: &str) -> std::borrow::Cow<'_, str> {
+    percent_decode_str(value).decode_utf8_lossy()
+}
+
+fn decodes_to(value: &str, wanted: &str) -> bool {
+    option_value(value) == wanted
+}
+
+/// Why `options` cannot be kept, when it carries an AWS session token: the
+/// options are written to the profile file as typed, and a token is a secret.
+pub fn aws_secret_in(options: &str) -> Option<String> {
+    option_pairs(options)
+        .any(|(_, key, value)| {
+            key.eq_ignore_ascii_case("authMechanismProperties")
+                && option_value(value)
+                    .to_ascii_uppercase()
+                    .contains("AWS_SESSION_TOKEN")
+        })
+        .then(|| {
+            "Options carries an AWS session token, which DBDelve does not store. Remove it and \
+             name an AWS profile that holds the credentials instead."
+                .to_string()
+        })
+}
+
+/// `options` with AWS IAM turned on or off and every other option as typed.
+/// On replaces whatever mechanism and source were there, so neither key is
+/// ever written twice; off takes out only what on wrote.
+pub fn with_aws_iam(options: &str, on: bool) -> String {
+    // Nothing of AWS IAM's to take out: `$external` is X.509's source too.
+    if !on && !uses_aws_iam(options) {
+        return options.to_string();
+    }
+    let external = |value| decodes_to(value, "$external");
+    option_pairs(options)
+        .filter(|(_, key, value)| {
+            let mechanism = key.eq_ignore_ascii_case("authMechanism");
+            let source = key.eq_ignore_ascii_case("authSource");
+            match on {
+                true => !(mechanism || source),
+                false => !(mechanism && decodes_to(value, AWS) || source && external(value)),
+            }
+        })
+        .map(|(pair, ..)| pair)
+        .chain(on.then_some(AWS_IAM_OPTIONS))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// A key in `options` that the profile's own fields decide, named in the
@@ -358,6 +502,19 @@ fn owned_option(options: &str, through: Option<&str>) -> Option<String> {
         })
 }
 
+/// Have the driver sign `credential`'s logins with what `provider` resolves,
+/// once it is seen to resolve: without this the driver falls back to its own
+/// default chain, which is another identity.
+async fn signed_by(
+    credential: &mut Credential,
+    provider: &Arc<aws::Provider>,
+) -> Result<(), String> {
+    provider.check().await?;
+    let shared: Arc<dyn ProvideCredentials> = provider.clone();
+    credential.aws_credential_provider = Some(SharedCredentialsProvider::new(shared));
+    Ok(())
+}
+
 /// dbdelve's five rungs as the driver's TLS settings.
 ///
 /// The driver's rustls offers no way to skip the hostname check alone, so
@@ -383,6 +540,12 @@ fn tls(server: &ServerConfig) -> Tls {
                 .build(),
         ),
     }
+}
+
+/// Whether `prefer` may answer `error` by dialling again without TLS. Never
+/// for a login signed with AWS credentials: it carries a session token.
+fn retries_in_plaintext(server: &ServerConfig, signs_with_aws: bool, error: &Error) -> bool {
+    server.sslmode == SslMode::Prefer && !signs_with_aws && tls_not_offered(error)
 }
 
 /// Whether a failed TLS handshake means the server speaks no TLS at all, which
@@ -434,6 +597,25 @@ struct Driver {
     client: Option<Client>,
     runtime: Runtime,
     _tunnel: Option<Arc<Tunnel>>,
+    /// The AWS identity the client logs in with, under `MONGODB-AWS`.
+    aws: Option<Arc<aws::Provider>>,
+}
+
+impl Driver {
+    /// `error` as the user reads it. A login on a socket the pool opened
+    /// later, whose credentials would not refresh, is told by the driver only
+    /// as having failed; the provider knows why.
+    fn said(&self, error: &Error) -> DbError {
+        aws_failure(self.aws.as_ref(), error)
+            .map_or_else(|| statement_error(&error.kind), plain_error)
+    }
+}
+
+/// Why the credentials did not resolve, when `error` is a login they failed.
+fn aws_failure(aws: Option<&Arc<aws::Provider>>, error: &Error) -> Option<String> {
+    matches!(&*error.kind, ErrorKind::Authentication { .. })
+        .then(|| aws?.failure())
+        .flatten()
 }
 
 impl Drop for Driver {
@@ -482,7 +664,18 @@ impl Connection {
         if config.server.ssm.is_some() {
             return Err(plain_error("SSM is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
         }
+        if config.server.kubernetes.is_some() {
+            return Err(plain_error("Kubernetes port forwarding is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
+        }
         let server = &config.server;
+        if let Some(secret) = aws_secret_in(&config.options).or_else(|| config.aws_keys()) {
+            return Err(plain_error(secret));
+        }
+        // The login carries an AWS session token and a signed request, so it
+        // is made over TLS or not at all: stricter than asked, never weaker.
+        if config.signs_with_aws() && server.sslmode == SslMode::Disable {
+            return Err(plain_error(AWS_NEEDS_TLS.into()));
+        }
         if let Some(error) = owned_option(
             &config.options,
             server.has_tunnel().then(|| server.transport()),
@@ -501,13 +694,34 @@ impl Connection {
             .build()
             .map_err(|error| plain_error(format!("Could not start the connection: {error}")))?;
 
+        let signs_with_aws = config.signs_with_aws();
+
         tunnelled(server, DEFAULT_PORT, |tunnel| {
             let dial = tunnel.as_deref().map(Tunnel::dial).transpose()?;
-            let client = guarded(|| {
+            let (client, aws) = guarded(|| {
                 runtime.block_on(async {
                     let mut options = ClientOptions::parse(connection_string)
                         .await
                         .map_err(|error| plain_error(error.kind.to_string()))?;
+                    let aws = match (signs_with_aws, &mut options.credential) {
+                        (true, Some(credential)) => {
+                            let provider = Arc::new(
+                                aws::Provider::new(&config.aws_profile, &config.aws_region).await,
+                            );
+                            signed_by(credential, &provider)
+                                .await
+                                .map_err(plain_error)?;
+                            Some(provider)
+                        }
+                        _ => None,
+                    };
+                    // A login whose credentials stopped resolving after the
+                    // check, which the provider can explain and the driver
+                    // cannot.
+                    let refused = |error: &Error, tls| match aws_failure(aws.as_ref(), error) {
+                        Some(failure) => plain_error(failure),
+                        None => connect_error(error, config, tls),
+                    };
                     let bound = Duration::from_secs(CONNECT_TIMEOUT_SECONDS);
                     options.app_name.get_or_insert_with(|| "DBDelve".into());
                     options.server_selection_timeout.get_or_insert(bound);
@@ -520,21 +734,21 @@ impl Connection {
                         options.direct_connection = Some(true);
                     }
                     let tls = tls(server);
-                    match attempt(options.clone(), tls.clone()).await {
+                    let client = match attempt(options.clone(), tls.clone()).await {
                         // `prefer` is the one rung where plaintext is
                         // reachable, and only from a server that offers no
                         // TLS: a TLS hello sent to one is closed unanswered.
-                        Err(error)
-                            if server.sslmode == SslMode::Prefer && tls_not_offered(&error) =>
-                        {
+                        // Not for an AWS login, as above: it fails here.
+                        Err(error) if retries_in_plaintext(server, signs_with_aws, &error) => {
                             attempt(options, Tls::Disabled)
                                 .await
-                                .map_err(|error| connect_error(&error, config, false))
+                                .map_err(|error| refused(&error, false))
                         }
-                        other => other.map_err(|error| {
-                            connect_error(&error, config, matches!(tls, Tls::Enabled(_)))
-                        }),
-                    }
+                        other => {
+                            other.map_err(|error| refused(&error, matches!(tls, Tls::Enabled(_))))
+                        }
+                    }?;
+                    Ok::<_, DbError>((client, aws))
                 })
             })??;
             Ok(Self {
@@ -542,6 +756,7 @@ impl Connection {
                     client: Some(client),
                     runtime,
                     _tunnel: tunnel,
+                    aws,
                 }),
                 database: server.database.clone(),
                 timeout: server.statement_timeout,
@@ -578,13 +793,9 @@ impl Connection {
                         operation.into_future(),
                     )
                     .await
-                    .map_err(|_| {
-                        plain_error(format!(
-                            "Stopped after the statement timeout of {seconds} seconds."
-                        ))
-                    })?,
+                    .map_err(|_| plain_error(super::stopped_waiting(seconds)))?,
                 };
-                outcome.map_err(|error| plain_error(error.kind.to_string()))
+                outcome.map_err(|error| self.driver.said(&error))
             })
         })?
     }
@@ -759,6 +970,14 @@ impl Connection {
     /// way there has nothing to kill yet. The client's pool is untouched, so
     /// the session carries on.
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
+        // A catalog read goes out with no session of its own to end, so
+        // nothing here stops it; it ends at the statement timeout.
+        if cancel.has_untracked() {
+            let _ = cancel.0.lock().map(|mut running| running.asked = true);
+            return Err(plain_error(
+                "A catalog read is not one the server can be asked to stop.".into(),
+            ));
+        }
         let handles = cancel
             .0
             .lock()
@@ -1389,6 +1608,18 @@ impl Connection {
     /// bookkeeping (`system.views`, a time-series collection's
     /// `system.buckets.…`), which an ordinary user cannot read.
     pub fn catalog(&self) -> Result<Catalog, DbError> {
+        self.catalog_with(None)
+    }
+
+    pub fn catalog_cancellable(&self, cancel: &CancelToken) -> Result<Catalog, DbError> {
+        self.catalog_with(Some(cancel))
+    }
+
+    fn catalog_with(&self, cancel: Option<&CancelToken>) -> Result<Catalog, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
+        let _untracked = cancel.map(CancelToken::untracked);
         if self.database.is_empty() {
             return Ok(Catalog::default());
         }
@@ -1419,45 +1650,66 @@ impl Connection {
     /// count them, and its document count, from `$collStats`. A view has
     /// neither, and a time-series collection no count.
     ///
+    /// The statement timeout bounds every `$collStats` together, not each
+    /// one: they are one call, so a database of many collections cannot keep
+    /// reading long after whoever asked has stopped waiting.
+    ///
     /// ponytail: one `$collStats` per collection, one after another. Fine for
     /// hundreds; run them concurrently if a database of thousands is slow.
     pub fn sizes(&self) -> Result<Sizes, DbError> {
+        self.sizes_with(None)
+    }
+
+    pub fn sizes_cancellable(&self, cancel: &CancelToken) -> Result<Sizes, DbError> {
+        self.sizes_with(Some(cancel))
+    }
+
+    fn sizes_with(&self, cancel: Option<&CancelToken>) -> Result<Sizes, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         if self.database.is_empty() {
             return Ok(Sizes::new());
         }
         let database = self.database();
-        let mut sizes = std::collections::HashMap::new();
-        for listed in self.collections()? {
-            let Some(relation) =
-                relation(&listed).filter(|relation| relation.kind == RelationKind::Table)
-            else {
-                continue;
-            };
-            let collection = database.collection::<Document>(&relation.name);
-            let reports: Vec<Document> = self.call(async {
+        let tables: Vec<String> = self
+            .collections()?
+            .iter()
+            .filter_map(relation)
+            .filter(|relation| relation.kind == RelationKind::Table)
+            .map(|relation| relation.name)
+            .collect();
+        let sizes = self.call(async {
+            let mut sizes = std::collections::HashMap::new();
+            for name in tables {
+                if cancel.is_some_and(CancelToken::is_asked) {
+                    return Err(mongodb::error::Error::custom(super::CANCELLED_UNSENT));
+                }
+                let collection = database.collection::<Document>(&name);
                 let stats = async {
                     collection
                         .aggregate([doc! { "$collStats": { "storageStats": {} } }])
                         .await?
-                        .try_collect()
+                        .try_collect::<Vec<Document>>()
                         .await
                 };
-                match stats.await {
+                let reports = match stats.await {
                     // Dropped since it was listed: it has no size to show, and
                     // the rest still do.
                     Err(error)
                         if matches!(&*error.kind, ErrorKind::Command(failed) if failed.code == NAMESPACE_NOT_FOUND) =>
                     {
-                        Ok(Vec::new())
+                        Vec::new()
                     }
-                    other => other,
+                    other => other?,
+                };
+                let statistics = statistics(&reports);
+                if statistics != Statistics::default() {
+                    sizes.insert(name, statistics);
                 }
-            })?;
-            let statistics = statistics(&reports);
-            if statistics != Statistics::default() {
-                sizes.insert(relation.name, statistics);
             }
-        }
+            Ok(sizes)
+        })?;
         Ok(Sizes::from([(self.database.clone(), sizes)]))
     }
 
@@ -1466,8 +1718,33 @@ impl Connection {
     /// keeps unique, so it is the primary key `Structure::row_key` reads; a
     /// view's `_id` is whatever its pipeline made it, and keys nothing.
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_with(schema, relation, Some(cancel))
+    }
+
+    fn structure_with(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Structure, DbError> {
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
+        let _untracked = cancel.map(CancelToken::untracked);
         let database = self.client().database(schema);
         let listed = self.listed(&database, schema, relation)?;
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         let collection = database.collection::<Document>(relation);
         let sample: Vec<Document> = self.call(async {
             collection
@@ -1481,6 +1758,9 @@ impl Connection {
             ..Structure::default()
         };
 
+        if cancel.is_some_and(CancelToken::is_asked) {
+            return Err(plain_error(super::CANCELLED_UNSENT.into()));
+        }
         if listed.get_str("type") != Ok("view") {
             structure.indexes = self
                 .indexes(&database, relation)?
@@ -1946,8 +2226,43 @@ fn connect_error(error: &Error, config: &MongoConfig, tls: bool) -> DbError {
         ErrorKind::ServerSelection { .. } => {
             format!("No server at {endpoint} answered within {CONNECT_TIMEOUT_SECONDS} seconds.")
         }
+        // The driver's own words first: it refuses some settings itself.
+        // The credentials resolved before the login was tried, so a refusal
+        // by the server is of the identity they belong to.
+        kind @ ErrorKind::Authentication { .. } if uses_aws_iam(&config.options) => format!(
+            "{kind} The AWS credentials were found, so if the server refused the login, check \
+             that the deployment has a database user for that IAM role or user."
+        ),
         kind => kind.to_string(),
     })
+}
+
+/// What a statement's failure says. The driver's text for a failed server
+/// selection lists every member of the topology it looked at, and for a
+/// `mongodb+srv` or replica-set profile those are discovered hosts that no
+/// profile field holds, so those kinds are said without it. The server's own
+/// words for anything it answered stay.
+fn statement_error(kind: &ErrorKind) -> DbError {
+    match kind {
+        // The connection broke with no answer from the server, so the
+        // statement may have run.
+        ErrorKind::Io(io) => super::lost_reply(&format!(
+            "The connection to the server failed: {}.",
+            io.kind()
+        )),
+        // The driver's message names the server whose pool was cleared, which
+        // may be a member the profile never named. Said as the `Io` it follows.
+        ErrorKind::ConnectionPoolCleared { .. } => super::lost_reply(
+            "The connection to the server failed and its connections were closed.",
+        ),
+        kind => plain_error(match kind {
+            ErrorKind::ServerSelection { .. } => {
+                "No server was available to run the statement.".into()
+            }
+            ErrorKind::DnsResolve { .. } => "A server's address could not be resolved.".into(),
+            kind => kind.to_string(),
+        }),
+    }
 }
 
 /// A panic inside the driver would take the background thread with it, and
@@ -2044,7 +2359,7 @@ impl<'a> Run<'a> {
                     outcome = operation(session).into_future() => {
                         Some(outcome.map_err(|error| {
                             ANSWERED.set(refusal(&error));
-                            plain_error(error.kind.to_string())
+                            connection.driver.said(&error)
                         }))
                     }
                     Ok(()) = stopped => Some(Err(plain_error("Cancelled.".into()))),
@@ -2056,9 +2371,7 @@ impl<'a> Run<'a> {
             // What the server's own bound did not stop, or a command that
             // carries none, is stopped the way Cancel stops it.
             let _ = connection.kill(handle);
-            Err(plain_error(format!(
-                "Stopped after the statement timeout of {timeout} seconds."
-            )))
+            Err(plain_error(super::stopped_waiting(timeout)))
         })
     }
 }
@@ -3315,6 +3628,177 @@ mod tests {
     }
 
     #[test]
+    fn a_url_asking_for_aws_iam_is_read_as_one_and_keeps_its_other_options() {
+        for scheme in ["mongodb", "mongodb+srv"] {
+            let config = url(&format!(
+                "{scheme}://cluster.example.net/?authSource=%24external\
+                 &authMechanism=MONGODB-AWS&retryWrites=true"
+            ));
+            assert!(uses_aws_iam(&config.options), "{scheme}");
+            assert_eq!(config.srv, scheme == "mongodb+srv");
+            assert_eq!(config.server.sslmode, SslMode::VerifyFull, "{scheme}");
+            assert_eq!(
+                config.options,
+                "authSource=%24external&authMechanism=MONGODB-AWS&retryWrites=true"
+            );
+            assert_eq!(
+                (config.server.user.as_str(), ""),
+                ("", &*config.server.password)
+            );
+            // Neither is a connection-string option, so no URL sets either.
+            assert_eq!(
+                (config.aws_profile.as_str(), config.aws_region.as_str()),
+                ("", "")
+            );
+        }
+        assert!(!uses_aws_iam(
+            &url("mongodb://ada:pw@h/app?authSource=admin").options
+        ));
+        assert!(!uses_aws_iam("authMechanism=SCRAM-SHA-256"));
+        // The driver decodes the value, so the picker reads it decoded too.
+        assert!(uses_aws_iam("authMechanism=MONGODB%2DAWS"));
+        assert_eq!(
+            with_aws_iam("authMechanism=MONGODB%2DAWS&w=1", false),
+            "w=1"
+        );
+    }
+
+    #[test]
+    fn aws_secrets_in_a_url_or_the_options_are_refused_not_stored() {
+        for login in ["AKIA:secret", ":secret"] {
+            let keys = config_from_url(&format!("mongodb://{login}@h/?authMechanism=MONGODB-AWS"));
+            assert!(
+                keys.is_err_and(|said| said.contains("AWS access keys")),
+                "{login}"
+            );
+        }
+        for properties in [
+            "authMechanismProperties=AWS_SESSION_TOKEN:abc",
+            "AUTHMECHANISMPROPERTIES=aws%5Fsession%5Ftoken%3Aabc",
+            // A stray `%` the driver passes over, and so must this.
+            "authMechanismProperties=AWS%5FSESSION%5FTOKEN:abc%",
+            " authMechanismProperties =AWS_SESSION_TOKEN:abc",
+            // One the driver cannot parse, and would quote back.
+            "authMechanismProperties=AWS_SESSION_TOKEN=abc",
+        ] {
+            assert!(aws_secret_in(properties).is_some(), "{properties}");
+            let url = format!("mongodb://h/?authMechanism=MONGODB-AWS&{properties}");
+            // Refused either way: the last one for its encoding, before this.
+            let said = config_from_url(&url).unwrap_err();
+            assert!(!said.contains("abc"), "{said}");
+        }
+        assert_eq!(
+            aws_secret_in("authMechanismProperties=SERVICE_NAME:x"),
+            None
+        );
+
+        // Nor is the login made in the clear, refused before anything dials.
+        let clear = MongoConfig {
+            server: ServerConfig {
+                host: "h".into(),
+                sslmode: SslMode::Disable,
+                ..ServerConfig::default()
+            },
+            options: AWS_IAM_OPTIONS.into(),
+            ..MongoConfig::default()
+        };
+        let refused = Connection::open(&clear).err().unwrap();
+        assert!(
+            refused.message.contains("only over TLS"),
+            "{}",
+            refused.message
+        );
+
+        // A hand-written profile's, which no URL or form can give it.
+        let mut keyed = MongoConfig {
+            options: AWS_IAM_OPTIONS.into(),
+            ..MongoConfig::default()
+        };
+        assert_eq!(keyed.aws_keys(), None);
+        keyed.server.password = "secret".into();
+        assert!(keyed.aws_keys().is_some());
+        keyed.options.clear();
+        assert_eq!(keyed.aws_keys(), None);
+    }
+
+    #[test]
+    fn switching_aws_iam_writes_each_key_once_and_keeps_the_rest() {
+        let on = with_aws_iam(
+            "replicaSet=rs0&authSource=admin&authMechanism=PLAIN&w=1",
+            true,
+        );
+        assert_eq!(on, format!("replicaSet=rs0&w=1&{AWS_IAM_OPTIONS}"));
+        // Picking it again, or over a pasted URL that already asked for it.
+        assert_eq!(with_aws_iam(&on, true), on);
+        assert_eq!(with_aws_iam("", true), AWS_IAM_OPTIONS);
+
+        assert_eq!(with_aws_iam(&on, false), "replicaSet=rs0&w=1");
+        assert_eq!(
+            with_aws_iam("authSource=$external&AUTHMECHANISM=MONGODB-AWS", false),
+            ""
+        );
+        // Off takes out only what on wrote: another mechanism is the user's.
+        for x509 in [
+            "authMechanism=MONGODB-X509&authSource=admin",
+            "authMechanism=MONGODB-X509&authSource=%24external",
+        ] {
+            assert_eq!(with_aws_iam(x509, false), x509);
+        }
+    }
+
+    #[test]
+    fn the_aws_profile_and_region_never_reach_the_drivers_uri() {
+        let config = MongoConfig {
+            server: ServerConfig {
+                host: "cluster.example.net".into(),
+                // A password saved before the profile moved to AWS IAM, read
+                // back from the keychain at connect: with no user it is not
+                // sent, so it cannot be taken for an AWS secret key.
+                password: "stale".into(),
+                ..ServerConfig::default()
+            },
+            srv: true,
+            options: AWS_IAM_OPTIONS.into(),
+            aws_profile: "company-sso/DeveloperAccess".into(),
+            aws_region: "eu-west-3".into(),
+            ..MongoConfig::default()
+        };
+        assert_eq!(
+            connection_string(&config).unwrap(),
+            format!("mongodb+srv://cluster.example.net/?{AWS_IAM_OPTIONS}")
+        );
+        let parsed = ConnectionString::parse(connection_string(&config).unwrap()).unwrap();
+        let credential = parsed.credential.unwrap();
+        assert_eq!(credential.source.as_deref(), Some("$external"));
+
+        // A pasted URL may name the mechanism and no source.
+        let bare = MongoConfig {
+            options: "authMechanism=MONGODB-AWS".into(),
+            ..config.clone()
+        };
+        assert_eq!(
+            connection_string(&bare).unwrap(),
+            "mongodb+srv://cluster.example.net/?authMechanism=MONGODB-AWS&authSource=%24external"
+        );
+        assert_eq!((credential.username, credential.password), (None, None));
+    }
+
+    #[tokio::test]
+    async fn the_driver_signs_with_the_connections_own_aws_profile() {
+        let mut credential = Credential::default();
+        let provider = Arc::new(aws::Provider::for_test("ada").await);
+        signed_by(&mut credential, &provider).await.unwrap();
+        let signs = credential.aws_credential_provider.unwrap();
+        let resolved = signs.provide_credentials().await.unwrap();
+        assert_eq!(resolved.access_key_id(), "AKIAADA");
+
+        let mut credential = Credential::default();
+        let nobody = Arc::new(aws::Provider::for_test("nobody").await);
+        assert!(signed_by(&mut credential, &nobody).await.is_err());
+        assert!(credential.aws_credential_provider.is_none());
+    }
+
+    #[test]
     fn the_connection_string_escapes_the_fields_the_driver_reads_back() {
         let config = MongoConfig {
             server: ServerConfig {
@@ -3327,7 +3811,7 @@ mod tests {
             },
             srv: false,
             options: "?authSource=admin&replicaSet=rs0".into(),
-            login_database: None,
+            ..MongoConfig::default()
         };
         let written = connection_string(&config).unwrap();
         let read = ConnectionString::parse(&written).unwrap();
@@ -3466,10 +3950,36 @@ mod tests {
     fn only_a_handshake_the_server_closed_is_retried_in_plaintext() {
         let io = |kind| Error::from(std::io::Error::from(kind));
         assert!(tls_not_offered(&io(std::io::ErrorKind::UnexpectedEof)));
+        let closed = io(std::io::ErrorKind::UnexpectedEof);
+        let prefer = ServerConfig::default();
+        assert_eq!(prefer.sslmode, SslMode::Prefer);
+        assert!(retries_in_plaintext(&prefer, false, &closed));
+        assert!(!retries_in_plaintext(&prefer, true, &closed));
         assert!(tls_not_offered(&io(std::io::ErrorKind::ConnectionReset)));
         // Refused or unanswered fails the same way in plaintext.
         assert!(!tls_not_offered(&io(std::io::ErrorKind::ConnectionRefused)));
         assert!(!tls_not_offered(&io(std::io::ErrorKind::TimedOut)));
+    }
+
+    #[test]
+    fn a_statement_failing_on_the_socket_does_not_say_where_it_was_going() {
+        let reset = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset by 10.0.0.5:27017 (replica-2.internal)",
+        );
+        let said = statement_error(&Error::from(reset).kind);
+        assert!(
+            said.message
+                .ends_with(": The connection to the server failed: connection reset."),
+            "{}",
+            said.message
+        );
+        // A broken socket leaves the outcome unknown.
+        assert!(said.lost_reply());
+        // What a server answered is its own to say, and is its answer.
+        let custom = Error::custom("a message the server wrote").kind;
+        assert!(!statement_error(&custom).message.is_empty());
+        assert!(!statement_error(&custom).lost_reply());
     }
 
     #[test]
@@ -3580,6 +4090,13 @@ mod tests {
             unreachable_through_a_tunnel(&mongo("h1:1,h2:2", None)).map(|error| error.message),
             None
         );
+
+        let mut k8s = mongo("localhost", None);
+        k8s.server.kubernetes = Some(crate::db::k8s::test_tunnel());
+        let Err(error) = Connection::open(&k8s) else {
+            panic!("kubernetes on MongoDB connected");
+        };
+        assert!(error.message.contains("Kubernetes"), "{}", error.message);
     }
 
     #[test]

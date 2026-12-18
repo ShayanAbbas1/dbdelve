@@ -2252,6 +2252,27 @@ impl ResultGrid {
         self.result.missing(row_ix, col_ix)
     }
 
+    /// The columns a map can draw, by index in the result.
+    pub(crate) fn spatial_columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(col, column)| {
+                column
+                    .data_type
+                    .as_deref()
+                    .is_some_and(db::is_spatial_type)
+                    .then_some(col)
+            })
+    }
+
+    /// The fetched rows as the server sent them, shared rather than copied,
+    /// for work done off the frame thread.
+    pub(crate) fn shared_result(&self) -> Arc<QueryResult> {
+        Arc::clone(&self.result)
+    }
+
     pub(crate) fn has_json_rows(&self) -> bool {
         self.result.has_grid()
     }
