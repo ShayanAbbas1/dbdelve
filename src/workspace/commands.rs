@@ -912,6 +912,8 @@ impl Workspace {
             }
             Command::CloseObject(id) => self.ask_before_close(Tab::Object(id), window, cx),
             Command::CloseAllTabs => self.close_all_tabs(&CloseAllTabs, window, cx),
+            Command::NameTab(id) => self.open_palette(PaletteMode::NameTab(id), window, cx),
+            Command::RenameTab(id, title) => self.rename_tab(id, title, cx),
             Command::SetNull => self.set_null(&SetNull, window, cx),
             Command::SetEmpty => self.set_empty(&SetEmpty, window, cx),
             Command::SetDefault => self.set_default(&SetDefault, window, cx),

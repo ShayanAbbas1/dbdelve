@@ -4733,6 +4733,7 @@ fn first_buffer(name: Option<String>) -> Vec<store::StoredQueryTab> {
         saved_hash: None,
         kept_mine: false,
         asking: false,
+        title: None,
     }]
 }
 
@@ -5507,6 +5508,7 @@ remote_port = 5432
             saved_hash: None,
             kept_mine: false,
             asking: false,
+            title: None,
         };
         // A connection just made.
         assert_eq!(first_buffer(None), std::slice::from_ref(&blank));
@@ -5535,6 +5537,7 @@ remote_port = 5432
             saved_hash: None,
             kept_mine: false,
             asking: false,
+            title: None,
         }];
         assert_eq!(stored_buffers(open.clone(), Some(3), None), open);
     }

@@ -48472,3 +48472,69 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+#[gpui::test]
+fn a_double_click_names_an_untitled_tab_and_the_name_outlives_the_tabs_before_it(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        new_query_tab(&workspace, cx);
+        let named = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        });
+        let Tab::Query(id) = named else {
+            panic!("a new query opens a query tab")
+        };
+        let at = chip_part(cx, "", "e2e", named)
+            .expect("the new tab's chip is drawn")
+            .center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            modifiers: gpui::Modifiers::default(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            modifiers: gpui::Modifiers::default(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+        });
+        settle(cx);
+        let mode = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .palette
+                .as_ref()
+                .map(|palette| palette.read(cx).mode())
+        });
+        assert!(
+            mode == Some(PaletteMode::NameTab(id)),
+            "the palette takes its name"
+        );
+
+        cx.simulate_input("Monthly close");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.palette.is_none());
+            let session = &workspace.profile().unwrap().session;
+            assert_eq!(
+                session.query_tab(id).unwrap().title.as_deref(),
+                Some("Monthly close")
+            );
+        });
+        assert!(
+            editor_has_keyboard(&workspace, cx),
+            "the palette hands the keyboard back to the tab it named"
+        );
+
+        quit(workspace, cx);
+        let directory = store::dbdelve_directory().unwrap();
+        let written = std::fs::read_to_string(directory.join("profiles.toml")).unwrap();
+        assert!(written.contains("title = \"Monthly close\""), "{written}");
+    });
+}

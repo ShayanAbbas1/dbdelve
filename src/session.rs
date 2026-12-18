@@ -3830,6 +3830,9 @@ pub(crate) struct QueryTab {
     /// session back here, and never moves the profile's own database or
     /// schema.
     pub(crate) binding: Option<Binding>,
+    /// The name the user gave this untitled tab, shown in place of its
+    /// "New Query N", which moves as tabs before it close.
+    pub(crate) title: Option<String>,
 }
 
 /// A plan, and what it is a plan of.
@@ -4490,6 +4493,7 @@ impl QueryTab {
         );
         tab.scratch_unread = scratch_unread;
         tab.queued_results = stored.queued_results;
+        tab.title = stored.title.clone().filter(|_| tab.file.is_none());
         // Kept as written, and handed to the driver as data on the first
         // run: a database the server no longer has fails that run with the
         // open's own words, and the tab stays bound to it.
@@ -4564,6 +4568,7 @@ impl QueryTab {
             row_panel_filter: Default::default(),
             row_panel_split: cx.new(|_| ResizableState::default()),
             binding: None,
+            title: None,
         }
     }
 
@@ -4619,6 +4624,7 @@ impl QueryTab {
                 .file
                 .as_ref()
                 .is_some_and(|file| file.conflict == Some(Conflict::Asking)),
+            title: self.title.clone().filter(|_| self.file.is_none()),
         }
     }
 }
@@ -7220,6 +7226,7 @@ mod tests {
             saved_hash: None,
             kept_mine: false,
             asking: false,
+            title: None,
         };
         let adopted = adopted(
             vec![
@@ -7264,6 +7271,7 @@ mod tests {
                 saved_hash: None,
                 kept_mine: false,
                 asking: false,
+                title: None,
             };
 
             let adopted = adopted(vec![stored(Some("daily"), None)], &queries);
@@ -7289,6 +7297,7 @@ mod tests {
                 saved_hash: None,
                 kept_mine: false,
                 asking: false,
+                title: None,
             };
             let StoredText {
                 file, text, notice, ..
@@ -7336,6 +7345,7 @@ mod tests {
                 saved_hash: None,
                 kept_mine: false,
                 asking: false,
+                title: None,
             };
             let scratch = store::query_directory("dev")
                 .unwrap()
@@ -7388,6 +7398,7 @@ mod tests {
                 saved_hash: None,
                 kept_mine: false,
                 asking: false,
+                title: None,
             };
 
             let [stored] = adopted(vec![stored], &sql_file::canonical(&queries))
@@ -7703,6 +7714,7 @@ mod tests {
                     saved_hash: None,
                     kept_mine: false,
                     asking: false,
+                    title: None,
                 })
                 .collect::<Vec<_>>()
         };
