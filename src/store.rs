@@ -486,13 +486,14 @@ where
 /// [`readable_or_none`] for `[settings.csv_export]` as a whole, which says in
 /// the log that it was dropped. Called only for a key that is there, so none
 /// is always a value this build cannot read, and `workspace` then has nothing
-/// to say about it. The value is never logged.
-fn csv_option_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+/// to say about it. Only a table reads: serde's derive would take an array's
+/// elements as the fields in order. The value is never logged.
+fn csv_export_or_none<'de, D>(deserializer: D) -> Result<Option<StoredCsvExport>, D::Error>
 where
     D: Deserializer<'de>,
-    T: Deserialize<'de>,
 {
-    let value = readable_or_none(deserializer)?;
+    let value = readable_or_none::<_, toml::Table>(deserializer)?
+        .and_then(|table| toml::Value::Table(table).try_into().ok());
     if value.is_none() {
         tracing::warn!("csv export options in profiles.toml could not be read; using defaults");
     }
@@ -979,7 +980,7 @@ pub struct StoredSettings {
     /// this build cannot read costs the CSV Options, not the file.
     #[serde(
         default,
-        deserialize_with = "csv_option_or_none",
+        deserialize_with = "csv_export_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub csv_export: Option<StoredCsvExport>,
@@ -4726,10 +4727,12 @@ user = "shayan"
                 ..StoredCsvExport::default()
             })
         );
-        // Not a table at all.
-        let settings = read("csv_export = 5\n");
-        assert_eq!(settings.theme.as_deref(), Some("Dark"));
-        assert_eq!(settings.csv_export, None);
+        // Not a table at all, and an array is not read by position.
+        for value in ["5", "[\";\", false]"] {
+            let settings = read(&format!("csv_export = {value}\n"));
+            assert_eq!(settings.theme.as_deref(), Some("Dark"), "{value}");
+            assert_eq!(settings.csv_export, None, "{value}");
+        }
     }
 
     #[test]
