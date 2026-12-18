@@ -18,6 +18,7 @@ legacy Postgres(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -64,6 +65,7 @@ pg Postgres(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: Some(
                 "billing",
             ),
@@ -95,6 +97,7 @@ alias Postgres(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -127,6 +130,7 @@ mysql MySql(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -155,6 +159,7 @@ maria MariaDb(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -220,6 +225,7 @@ mssql SqlServer(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: Some(
             "dbo",
         ),
@@ -249,6 +255,7 @@ mongo MongoDb(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
@@ -285,6 +292,7 @@ redis Redis(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -324,6 +332,7 @@ clk ClickHouse(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
@@ -360,6 +369,7 @@ proxied MySql(
             },
         ),
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {

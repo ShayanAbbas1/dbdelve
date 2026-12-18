@@ -152,6 +152,10 @@ InterSystems IRIS, Microsoft Access and more. See
   form to use your installed AWS CLI and Session Manager plugin, with profile
   and region settings and automatic local port selection. See
   [SSM tunnels](docs/ssm-tunnels.md) for setup and TLS restrictions.
+- **Reach Google Cloud SQL.** Choose Cloud SQL in a PostgreSQL, MySQL or SQL
+  Server connection: DBDelve runs your Cloud SQL Auth Proxy on a free local
+  port, and Explore… lists a project's instances with `gcloud`. See
+  [Google Cloud SQL](docs/cloud-sql.md).
 - **Go through a SOCKS5 or HTTP proxy.** Choose Proxy in the connection form;
   the proxy resolves the database's name, so a host only its network knows
   works. See [Proxies](docs/proxy.md) for which connections take one and its
