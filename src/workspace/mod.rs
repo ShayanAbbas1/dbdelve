@@ -2431,13 +2431,14 @@ impl Render for Workspace {
                 .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
                 .children(self.dialog_layer(
                     [
-                        // App-wide options, set with no connection open too.
-                        ("csv-options", self.render_csv_options(cx)),
                         // Home lists the connections, so an agent's call on a
                         // visible one and the visibility dialog its row opens
                         // both arrive here as well as in front of a profile.
                         ("agent-approval", self.render_agent_approval(cx)),
                         ("agent-audit", self.render_agent_audit(cx)),
+                        // App-wide options, set with no connection open too;
+                        // stacked as in front of a profile.
+                        ("csv-options", self.render_csv_options(cx)),
                         ("agent-visibility", self.render_agent_visibility(cx)),
                         ("agent-writes-auto", self.render_agent_writes_auto(cx)),
                         ("about", self.render_about(cx)),
