@@ -738,29 +738,7 @@ impl Workspace {
                 .collect::<Vec<_>>(),
         );
 
-        let tunnelled = profile.config.ssh().is_some();
-        let proxied = profile.config.proxy().is_some();
-        // A login the AWS SDK signs reads no password, so none is copied.
-        let passworded = !profile.config.signs_with_aws();
-        let secrets_task = {
-            let id = id.clone();
-            spawn_blocking(cx.background_executor(), move || {
-                [
-                    passworded
-                        .then(|| store::password(&id).ok().flatten())
-                        .flatten(),
-                    tunnelled
-                        .then(|| store::ssh_passphrase(&id).ok().flatten())
-                        .flatten(),
-                    tunnelled
-                        .then(|| store::ssh_password(&id).ok().flatten())
-                        .flatten(),
-                    proxied
-                        .then(|| store::proxy_password(&id).ok().flatten())
-                        .flatten(),
-                ]
-            })
-        };
+        let secrets_task = saved_secrets(profile, cx);
         cx.spawn_in(window, async move |workspace, cx| {
             let secrets = secrets_task.await;
             _ = workspace.update_in(cx, |workspace, window, cx| {
@@ -2491,8 +2469,26 @@ impl Workspace {
         };
         let mut form = ConnectionForm::editing(profile, window, cx);
         form.project = self.group_of(&profile.id).map(str::to_string);
+        let id = profile.id.clone();
+        let secrets_task = saved_secrets(profile, cx);
         self.form = Some(form);
         cx.notify();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let secrets = secrets_task.await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                // Closed, or another form opened, while the Keychain answered.
+                let Some(form) = workspace
+                    .form
+                    .as_mut()
+                    .filter(|form| form.editing.as_deref() == Some(id.as_str()))
+                else {
+                    return;
+                };
+                form.show_saved(secrets, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn import_from(
@@ -4818,6 +4814,34 @@ pub(crate) fn pasted_url(before: &str, after: &str) -> bool {
         _ => false,
     };
     inserted > 1 && fills
+}
+
+/// What the Keychain holds for `profile`, read in the background, in
+/// [`ConnectionForm::duplicating`]'s order: the password, the key passphrase,
+/// the SSH password and the proxy password. Only the ones the profile has a
+/// field for are read, and one that fails to read is none: the user just
+/// retypes it.
+fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<String>; 4]> {
+    let id = profile.id.clone();
+    let config = &profile.config;
+    // A login the AWS SDK signs reads no password, nor does one a command
+    // gives it.
+    let password = config.password().is_some()
+        && config.password_command().is_none()
+        && !config.signs_with_aws();
+    let tunnelled = config.ssh().is_some();
+    let proxied = config.proxy().is_some();
+    spawn_blocking(cx.background_executor(), move || {
+        let read = |wanted: bool, read: fn(&str) -> Result<Option<String>, String>| {
+            wanted.then(|| read(&id).ok().flatten()).flatten()
+        };
+        [
+            read(password, store::password),
+            read(tunnelled, store::ssh_passphrase),
+            read(tunnelled, store::ssh_password),
+            read(proxied, store::proxy_password),
+        ]
+    })
 }
 
 #[cfg(test)]
