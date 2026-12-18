@@ -12817,6 +12817,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                         identity_file: None,
                         run_as: None,
                         passphrase: String::new(),
+                        password: String::new(),
                     })
                 ),
             ]
@@ -12997,7 +12998,7 @@ fn duplicating_an_odbc_profile_keeps_its_password(cx: &mut TestAppContext) {
                 let form = ConnectionForm::duplicating(
                     profile,
                     "DSN copy".into(),
-                    [Some("hunter2".into()), None, None],
+                    [Some("hunter2".into()), None, None, None],
                     window,
                     cx,
                 );
@@ -13052,7 +13053,7 @@ fn the_forms_save_and_test_refuse_run_as_without_a_socket_directory(cx: &mut Tes
                     let form = ConnectionForm::duplicating(
                         profile,
                         "Copy".into(),
-                        [None, None, None],
+                        [None, None, None, None],
                         window,
                         cx,
                     );
@@ -26312,7 +26313,7 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
             let form = ConnectionForm::duplicating(
                 profile,
                 "Copy".into(),
-                [None, None, Some("copied".into())],
+                [None, None, None, Some("copied".into())],
                 window,
                 cx,
             );

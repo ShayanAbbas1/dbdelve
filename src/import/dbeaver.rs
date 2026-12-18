@@ -416,6 +416,7 @@ fn ssh(handler: &Value, login: Option<&Value>, notes: &mut Vec<String>) -> Optio
         identity_file,
         run_as: None,
         passphrase: String::new(),
+        password: String::new(),
     })
 }
 
@@ -997,6 +998,7 @@ mod tests {
                     identity_file: Some("~/.ssh/id_ed25519".into()),
                     run_as: None,
                     passphrase: String::new(),
+                    password: String::new(),
                 }),
                 vec![]
             )
@@ -1011,6 +1013,7 @@ mod tests {
                     identity_file: None,
                     run_as: None,
                     passphrase: String::new(),
+                    password: String::new(),
                 }),
                 vec![]
             )

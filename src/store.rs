@@ -264,7 +264,8 @@ pub struct StoredProfile {
     /// The SSH tunnel this profile dials through, or absent for a direct
     /// connection -- which is every profile written before tunnels existed. A
     /// table, so it has to come after every scalar above. Nothing secret is in
-    /// it: the key's passphrase is skipped here and kept in the Keychain.
+    /// it: the key's passphrase and the SSH password are skipped here and kept
+    /// in the Keychain.
     #[serde(default)]
     pub ssh: Option<SshTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1866,6 +1867,21 @@ pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
+/// The password a profile's SSH tunnel logs in with, read as [`password`] is.
+pub fn ssh_password(profile_id: &str) -> Result<Option<String>, String> {
+    secret(Secret::SshPassword, profile_id)
+}
+
+pub fn set_ssh_password(profile_id: &str, password: &str) -> Pending<()> {
+    set_secret(Secret::SshPassword, profile_id, password)
+}
+
+/// A profile that no longer has an SSH tunnel keeps no SSH password, for the
+/// reason [`delete_proxy_password`] gives. Queued as [`set_password`] is.
+pub fn delete_ssh_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::SshPassword, profile_id)
+}
+
 /// The password a profile's proxy is logged in to with, read as [`password`]
 /// is.
 pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
@@ -1880,21 +1896,20 @@ pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending<()> {
 /// macOS vault one left behind holds the vault at a version older builds
 /// cannot read. Queued as [`set_password`] is.
 pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::ProxyPassword, profile_id)
+}
+
+fn delete_secret(kind: Secret, profile_id: &str) -> Pending<()> {
     let profile_id = profile_id.to_string();
     queued(move || {
         let variant = variant_name()?;
-        let failed = |error: String| format!("Could not delete the proxy password: {error}");
+        let failed = |error: String| format!("Could not delete the {}: {error}", kind.what());
         if secrets::ONE_ITEM {
             return secrets::VAULTS
-                .delete(
-                    &SystemKeychain,
-                    &variant,
-                    Secret::ProxyPassword,
-                    &profile_id,
-                )
+                .delete(&SystemKeychain, &variant, kind, &profile_id)
                 .map_err(failed);
         }
-        match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
+        match keychain_entry(kind, &variant, &profile_id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(failed(error.to_string())),
         }
@@ -1951,6 +1966,11 @@ fn passphrase_service(variant: &str) -> String {
 /// Apart from the others for the reason [`passphrase_service`] is.
 fn proxy_password_service(variant: &str) -> String {
     format!("{variant}/proxy-password")
+}
+
+/// Apart from the others for the reason [`passphrase_service`] is.
+fn ssh_password_service(variant: &str) -> String {
+    format!("{variant}/ssh-password")
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
@@ -5800,6 +5820,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             open_objects: vec![StoredObject {
                 schema: "public".into(),
@@ -5949,6 +5970,7 @@ folder = "Hot"
                 identity_file: Some("/home/dbdelve/.ssh/id_ed25519".into()),
                 run_as: Some("postgres".into()),
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -5981,6 +6003,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -6001,11 +6024,12 @@ folder = "Hot"
     }
 
     #[test]
-    fn a_key_passphrase_is_never_written() {
+    fn a_key_passphrase_and_an_ssh_password_are_never_written() {
         let tunnel = SshTunnel {
             host: "dbdelve-bastion".into(),
             identity_file: Some("/home/dbdelve/.ssh/id_ed25519".into()),
             passphrase: "correct horse".into(),
+            password: "hunter2".into(),
             ..SshTunnel::default()
         };
         let file = ProfileFile {
@@ -6023,12 +6047,15 @@ folder = "Hot"
         let text = toml::to_string_pretty(&file).expect("profiles must encode");
         assert!(!text.contains("correct horse"), "{text}");
         assert!(!text.contains("passphrase"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("password"), "{text}");
 
         let decoded: ProfileFile = toml::from_str(&text).expect("profiles must decode");
         assert_eq!(
             decoded.profiles[0].ssh,
             Some(SshTunnel {
                 passphrase: String::new(),
+                password: String::new(),
                 ..tunnel
             })
         );
@@ -6100,6 +6127,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -7053,18 +7081,27 @@ open_objects = []
             "dbdelve",
             "dbdelve-dev",
             "dbdelve-x.ssh-passphrase",
+            "dbdelve-x.ssh-password",
             "dbdelve-x.proxy-password",
         ] {
-            for service in [passphrase_service(variant), proxy_password_service(variant)] {
+            for service in [
+                passphrase_service(variant),
+                ssh_password_service(variant),
+                proxy_password_service(variant),
+            ] {
                 assert_ne!(service, variant);
                 let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
                 assert!(unsafe_component(suffix).is_some(), "{service}");
             }
         }
-        assert_ne!(
+        let services = [
             passphrase_service("dbdelve"),
-            proxy_password_service("dbdelve")
-        );
+            ssh_password_service("dbdelve"),
+            proxy_password_service("dbdelve"),
+        ];
+        for (at, service) in services.iter().enumerate() {
+            assert!(!services[at + 1..].contains(service), "{service}");
+        }
     }
 
     #[test]
