@@ -446,9 +446,10 @@ where
     })
 }
 
-/// [`readable_or_none`] for `[settings.csv_export]`, which says in the log
-/// that an option was dropped. Called only for a key that is there, so none
-/// is always a value this build cannot read. The value is never logged.
+/// [`readable_or_none`] for `[settings.csv_export]` as a whole, which says in
+/// the log that it was dropped. Called only for a key that is there, so none
+/// is always a value this build cannot read, and `workspace` then has nothing
+/// to say about it. The value is never logged.
 fn csv_option_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -456,7 +457,7 @@ where
 {
     let value = readable_or_none(deserializer)?;
     if value.is_none() {
-        tracing::warn!("a csv export option in profiles.toml could not be read; using its default");
+        tracing::warn!("csv export options in profiles.toml could not be read; using defaults");
     }
     Ok(value)
 }
@@ -925,43 +926,73 @@ pub struct StoredSettings {
 }
 
 /// `[settings.csv_export]`: strings and bools only. A value of the wrong type
-/// reads as absent here, and one of the right type that is no option is
-/// dropped field by field in `workspace`, so either costs that option alone.
+/// reads as absent and sets `unread`, and one of the right type that is no
+/// option is dropped field by field in `workspace`, so either costs that
+/// option alone, and `workspace` says once that one was dropped.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ReadCsvExport")]
 pub struct StoredCsvExport {
     /// Exactly one character. TOML has no character type.
-    #[serde(
-        default,
-        deserialize_with = "csv_option_or_none",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delimiter: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "csv_option_or_none",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<bool>,
-    #[serde(
-        default,
-        deserialize_with = "csv_option_or_none",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub null: Option<String>,
     /// `as-needed` or `all`.
-    #[serde(
-        default,
-        deserialize_with = "csv_option_or_none",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
     /// `lf` or `crlf`.
-    #[serde(
-        default,
-        deserialize_with = "csv_option_or_none",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line_end: Option<String>,
+    /// Whether the table held a value of the wrong type. Never written.
+    #[serde(skip)]
+    pub unread: bool,
+}
+
+/// [`StoredCsvExport`] as the file holds it, each value read or not.
+#[derive(Deserialize)]
+struct ReadCsvExport {
+    #[serde(default)]
+    delimiter: Option<Readable<String>>,
+    #[serde(default)]
+    header: Option<Readable<bool>>,
+    #[serde(default)]
+    null: Option<Readable<String>>,
+    #[serde(default)]
+    quote: Option<Readable<String>>,
+    #[serde(default)]
+    line_end: Option<Readable<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Readable<T> {
+    Read(T),
+    Unread(IgnoredAny),
+}
+
+impl From<ReadCsvExport> for StoredCsvExport {
+    fn from(read: ReadCsvExport) -> Self {
+        fn take<T>(value: Option<Readable<T>>, unread: &mut bool) -> Option<T> {
+            match value? {
+                Readable::Read(value) => Some(value),
+                Readable::Unread(_) => {
+                    *unread = true;
+                    None
+                }
+            }
+        }
+        let mut unread = false;
+        Self {
+            delimiter: take(read.delimiter, &mut unread),
+            header: take(read.header, &mut unread),
+            null: take(read.null, &mut unread),
+            quote: take(read.quote, &mut unread),
+            line_end: take(read.line_end, &mut unread),
+            unread,
+        }
+    }
 }
 
 impl StoredSettings {
@@ -4066,6 +4097,7 @@ user = "shayan"
             settings.csv_export,
             Some(StoredCsvExport {
                 quote: Some("all".into()),
+                unread: true,
                 ..StoredCsvExport::default()
             })
         );
@@ -4074,6 +4106,7 @@ user = "shayan"
             settings.csv_export,
             Some(StoredCsvExport {
                 header: Some(false),
+                unread: true,
                 ..StoredCsvExport::default()
             })
         );
@@ -5772,6 +5805,7 @@ open_objects = []
                     null: Some("\\N".into()),
                     quote: Some("all".into()),
                     line_end: Some("crlf".into()),
+                    unread: false,
                 }),
             }),
             projects: vec![
