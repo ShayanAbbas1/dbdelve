@@ -7624,14 +7624,6 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
                 tab.query = restored_state(&grid.stored());
                 tab.results
                     .update(cx, |table, _| *table.delegate_mut() = grid);
-                assert!(
-                    workspace
-                        .profile()
-                        .unwrap()
-                        .session
-                        .can_show_json_results(cx),
-                    "the restored query offers JSON (ambiguous={ambiguous})"
-                );
                 // The fixture bypasses the result-arrival path which
                 // normally invalidates the editor and results view.
                 window.refresh();
@@ -7639,6 +7631,10 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
             });
             settle(cx);
             click_selector(cx, "json-results");
+            assert!(
+                cx.debug_bounds("json-result-pane").is_some(),
+                "the restored query opens JSON (ambiguous={ambiguous})"
+            );
             assert_eq!(cx.debug_bounds("json-copy-warning").is_some(), ambiguous);
             click_selector(cx, "table-results");
         }
