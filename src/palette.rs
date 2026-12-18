@@ -4611,7 +4611,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 .map(|action| {
                     let icon = match action {
                         NodeAction::NewQueryHere => icon::PLUS,
-                        NodeAction::CopyName(_) => icon::COPY,
+                        NodeAction::CopyName(_) | NodeAction::CopyDdl => icon::COPY,
                         NodeAction::ShowDdl => icon::STRUCTURE,
                         NodeAction::ShowGrants => icon::SHIELD,
                         NodeAction::Refresh => icon::REFRESH,
