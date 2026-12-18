@@ -899,27 +899,53 @@ pub struct StoredSettings {
     pub theme_opacity: Option<HashMap<String, f32>>,
     /// The CSV Options a file export is written with. Absent while every
     /// option is its default, and then only the options that differ: an
-    /// older build ignores the table, and a default set writes nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// older build ignores the table, and a default set writes nothing. One
+    /// this build cannot read costs the CSV Options, not the file.
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub csv_export: Option<StoredCsvExport>,
 }
 
-/// `[settings.csv_export]`: strings and bools only, read field by field in
-/// `workspace`, so one value this build cannot read costs that option alone.
+/// `[settings.csv_export]`: strings and bools only. A value of the wrong type
+/// reads as absent here, and one of the right type that is no option is
+/// dropped field by field in `workspace`, so either costs that option alone.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredCsvExport {
     /// Exactly one character. TOML has no character type.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub delimiter: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub header: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub null: Option<String>,
     /// `as-needed` or `all`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub quote: Option<String>,
     /// `lf` or `crlf`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub line_end: Option<String>,
 }
 
@@ -4006,6 +4032,40 @@ user = "shayan"
                 ..StoredCsvExport::default()
             })
         );
+    }
+
+    #[test]
+    fn csv_options_of_the_wrong_type_cost_only_themselves() {
+        let read = |table: &str| {
+            decode_profiles(&format!("[settings]\ntheme = \"Dark\"\n{table}"), &[])
+                .expect("a bad csv_export must not fail the file")
+                .settings
+                .expect("settings were written")
+        };
+        let settings = read(
+            "[settings.csv_export]\ndelimiter = 1\nheader = \"yes\"\nnull = [1]\n\
+             quote = \"all\"\nline_end = false\n",
+        );
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                quote: Some("all".into()),
+                ..StoredCsvExport::default()
+            })
+        );
+        let settings = read("[settings.csv_export]\nheader = false\nquote = 3\n");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                header: Some(false),
+                ..StoredCsvExport::default()
+            })
+        );
+        // Not a table at all.
+        let settings = read("csv_export = 5\n");
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(settings.csv_export, None);
     }
 
     #[test]
