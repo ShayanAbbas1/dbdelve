@@ -2477,6 +2477,10 @@ impl Render for Workspace {
             .session
             .active_results()
             .map(|results| results.read(cx).delegate().columns().len());
+        let selection_aggregates = profile
+            .session
+            .active_results()
+            .and_then(|results| results.read(cx).delegate().selection_aggregates());
         let snapshot_age = profile
             .session
             .active_results()
@@ -2907,6 +2911,18 @@ impl Render for Workspace {
                         .flex()
                         .items_center()
                         .gap(px(layout::SPACE_SM))
+                        // The one readout here that clips, so a narrow bar
+                        // keeps the result's own whole.
+                        .children(selection_aggregates.map(|aggregates| {
+                            div()
+                                .debug_selector(|| "selection-aggregates".into())
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_color(t.text_faint)
+                                .child(aggregates)
+                        }))
                         .children(query_status.map(|query_status| {
                             div()
                                 .text_color(match stale_buffer {

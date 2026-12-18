@@ -609,7 +609,15 @@ pub struct ResultGrid {
     /// `context_menu` is handed the delegate alone -- the table is mid-update
     /// there, so its handle cannot be read back out of the entity.
     focus: Option<FocusHandle>,
+    /// The last [`Self::selection_aggregates`] and the cells it read, so a
+    /// picked column the length of the result is read once per selection
+    /// rather than on every render of the status line.
+    aggregates: std::cell::RefCell<Option<(AggregatedCells, String)>>,
 }
+
+/// Which rows a selection's aggregates were read from (`rows_id` and
+/// `replaced`), and its rows and columns.
+type AggregatedCells = (u64, u64, Vec<usize>, Vec<usize>);
 
 /// What a pending edit will write. Both keywords are their own states,
 /// because they are writes dbdelve cannot spell as a value: `'NULL'` and
@@ -728,6 +736,72 @@ fn numeric_columns(engine: db::Engine, columns: &[db::Column]) -> Vec<bool> {
         .collect()
 }
 
+/// `Count` of the non-NULL cells, then `Sum`, `Avg`, `Min` and `Max` over
+/// those that are numbers (typed so, and reading as one) where any is. Each
+/// cell is its text, `None` for a NULL, and whether its type is a number.
+///
+/// Min and Max are the cells' own text. The sum is written to as many places
+/// as the widest value has, and the average to four more.
+///
+/// ponytail: summed in `f64`, so integers past 2^53 and sums of more than
+/// about fifteen significant digits come out rounded. A decimal type is the
+/// upgrade path if a selection ever needs to add up exactly.
+fn aggregate_readout<'a>(cells: impl IntoIterator<Item = (Option<&'a str>, bool)>) -> String {
+    let mut count = 0usize;
+    let mut numbers = 0usize;
+    let mut sum = 0f64;
+    let mut min: Option<(f64, &str)> = None;
+    let mut max: Option<(f64, &str)> = None;
+    // `None` once a value is spelled other than as plain digits, which then
+    // has no number of places to keep.
+    let mut places = Some(0);
+    for (text, numeric) in cells {
+        let Some(text) = text else {
+            continue;
+        };
+        count += 1;
+        let text = text.trim();
+        let Some(value) = numeric.then(|| text.parse::<f64>().ok()).flatten() else {
+            continue;
+        };
+        numbers += 1;
+        sum += value;
+        if min.is_none_or(|(low, _)| value < low) {
+            min = Some((value, text));
+        }
+        if max.is_none_or(|(high, _)| value > high) {
+            max = Some((value, text));
+        }
+        places = places.zip(decimal_places(text)).map(|(a, b)| a.max(b));
+    }
+    let (Some((_, min)), Some((_, max))) = (min, max) else {
+        return format!("Count {count}");
+    };
+    let avg = sum / numbers as f64;
+    let (sum, avg) = match places {
+        Some(places) => {
+            let digits = places + 4;
+            let avg = format!("{avg:.digits$}");
+            let avg = avg.trim_end_matches('0').trim_end_matches('.');
+            (format!("{sum:.places$}"), avg.to_string())
+        }
+        None => (sum.to_string(), avg.to_string()),
+    };
+    format!("Count {count} · Sum {sum} · Avg {avg} · Min {min} · Max {max}")
+}
+
+/// How many digits follow the point in a plain decimal, `None` for anything
+/// else (an exponent, NaN, infinity).
+fn decimal_places(text: &str) -> Option<usize> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    whole
+        .bytes()
+        .chain(fraction.bytes())
+        .all(|byte| byte.is_ascii_digit())
+        .then_some(fraction.len())
+}
+
 fn next_rows_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -830,6 +904,7 @@ impl ResultGrid {
             takes_imports: false,
             row_deletes: RowDeletes::Not,
             focus: None,
+            aggregates: std::cell::RefCell::new(None),
         };
         grid.refit();
         grid
@@ -2386,20 +2461,58 @@ impl ResultGrid {
     /// memory.
     fn sort_value(&self, row: usize, col: usize) -> Option<SortValue<'_>> {
         let text = self.cell(row, col)?;
+        if self.typed_numeric(row, col)
+            && let Ok(number) = text.trim().parse()
+        {
+            return Some(SortValue::Number(number));
+        }
+        Some(SortValue::Text(text))
+    }
+
+    /// Whether a cell is read as a number where its text reads as one: by its
+    /// own type, else its column's, and wherever nothing typed it.
+    fn typed_numeric(&self, row: usize, col: usize) -> bool {
         let tag = self
             .result
             .cell_types
             .get(row)
             .and_then(|types| types.get(col));
-        let numeric = match (tag, self.column_type(col)) {
+        match (tag, self.column_type(col)) {
             (Some(tag), _) => self.engine.is_numeric_type(tag),
             (None, Some(_)) => self.is_numeric_column(col),
             (None, None) => true,
-        };
-        if numeric && let Ok(number) = text.trim().parse() {
-            return Some(SortValue::Number(number));
         }
-        Some(SortValue::Text(text))
+    }
+
+    /// The status line's readout of a selection of more than one cell, as
+    /// [`aggregate_readout`] writes it: the cells a copy would take, or every
+    /// shown column of the rows selected. Read off the rows as fetched;
+    /// nothing runs.
+    pub fn selection_aggregates(&self) -> Option<String> {
+        if self.emptied {
+            return None;
+        }
+        let (rows, cols) = self.covered().or_else(|| {
+            self.copies_rows()
+                .then(|| (self.selected_row_indices(), self.view.clone()))
+        })?;
+        if rows.len().saturating_mul(cols.len()) < 2 {
+            return None;
+        }
+        let key = (self.rows_id, self.replaced, rows, cols);
+        let mut cached = self.aggregates.borrow_mut();
+        if let Some((read, readout)) = cached.as_ref()
+            && *read == key
+        {
+            return Some(readout.clone());
+        }
+        let readout = aggregate_readout(key.2.iter().flat_map(|&row| {
+            key.3
+                .iter()
+                .map(move |&col| (self.cell(row, col), self.typed_numeric(row, col)))
+        }));
+        *cached = Some((key, readout.clone()));
+        Some(readout)
     }
 
     /// Where the server put the row this grid now holds at `row`.
@@ -10100,6 +10213,31 @@ mod tests {
         grid.click_row(0, false, false);
         grid.click_row(2, true, false);
         assert_eq!(copied_text(&grid).as_deref(), Some("a\nNULL\nNULL"));
+    }
+
+    #[test]
+    fn a_selection_counts_its_values_and_adds_up_its_numbers() {
+        assert_eq!(
+            aggregate_readout([
+                (Some("0.10"), true),
+                (Some("0.2"), true),
+                (None, true),
+                (Some("3"), true),
+                (Some("n/a"), true),
+                (Some("7"), false),
+            ]),
+            "Count 5 · Sum 3.30 · Avg 1.1 · Min 0.10 · Max 3"
+        );
+        assert_eq!(
+            aggregate_readout([(Some("a"), false), (None, true)]),
+            "Count 1"
+        );
+
+        let mut grid = people_grid();
+        grid.click_cell(1, 1, false, false);
+        assert_eq!(grid.selection_aggregates(), None);
+        grid.click_cell(3, 3, false, true);
+        assert_eq!(grid.selection_aggregates().as_deref(), Some("Count 4"));
     }
 
     /// Two cells in different rows and columns copy two rows of two fields:
