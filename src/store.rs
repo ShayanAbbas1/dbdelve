@@ -446,6 +446,21 @@ where
     })
 }
 
+/// [`readable_or_none`] for `[settings.csv_export]`, which says in the log
+/// that an option was dropped. Called only for a key that is there, so none
+/// is always a value this build cannot read. The value is never logged.
+fn csv_option_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let value = readable_or_none(deserializer)?;
+    if value.is_none() {
+        tracing::warn!("a csv export option in profiles.toml could not be read; using its default");
+    }
+    Ok(value)
+}
+
 /// One entry in a folder or the pins: a saved query by `query`, a folder by
 /// `folder` (a pin only), or else a database object. Every field optional
 /// rather than an enum, so an entry a newer build wrote costs that entry, not
@@ -903,7 +918,7 @@ pub struct StoredSettings {
     /// this build cannot read costs the CSV Options, not the file.
     #[serde(
         default,
-        deserialize_with = "readable_or_none",
+        deserialize_with = "csv_option_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub csv_export: Option<StoredCsvExport>,
@@ -917,33 +932,33 @@ pub struct StoredCsvExport {
     /// Exactly one character. TOML has no character type.
     #[serde(
         default,
-        deserialize_with = "readable_or_none",
+        deserialize_with = "csv_option_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub delimiter: Option<String>,
     #[serde(
         default,
-        deserialize_with = "readable_or_none",
+        deserialize_with = "csv_option_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub header: Option<bool>,
     #[serde(
         default,
-        deserialize_with = "readable_or_none",
+        deserialize_with = "csv_option_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub null: Option<String>,
     /// `as-needed` or `all`.
     #[serde(
         default,
-        deserialize_with = "readable_or_none",
+        deserialize_with = "csv_option_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub quote: Option<String>,
     /// `lf` or `crlf`.
     #[serde(
         default,
-        deserialize_with = "readable_or_none",
+        deserialize_with = "csv_option_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub line_end: Option<String>,
