@@ -16547,6 +16547,43 @@ fn escape_closes_the_csv_options_and_keeps_the_missing_file_question_under_them(
 }
 
 #[gpui::test]
+fn escape_answers_the_agent_confirmations_over_the_csv_options_first(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let gone = store::home().unwrap().join("gone.sql");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.pending_forget = Some(gone.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.agent_visibility_prompt = Some(workspace.profile().unwrap().id.clone());
+            workspace.agent_writes_auto_prompt = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-visibility"));
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("forget-file"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert!(!workspace.agent_writes_auto_prompt);
+            assert_eq!(workspace.agent_visibility_prompt, None);
+        });
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
     cx: &mut TestAppContext,
 ) {
