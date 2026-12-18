@@ -1532,8 +1532,9 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
 }
 
 /// A local port forward opened over the system `ssh` binary before the engine
-/// dials in. The one secret is the key's passphrase, which the Keychain holds,
-/// never `profiles.toml`; the private key stays on disk or with ssh-agent.
+/// dials in. Its secrets are the key's passphrase and the SSH password, which
+/// the Keychain holds, never `profiles.toml`; the private key stays on disk or
+/// with ssh-agent.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnel {
     /// A hostname, or an alias `~/.ssh/config` resolves.
@@ -1544,8 +1545,7 @@ pub struct SshTunnel {
     /// Blank defers to `~/.ssh/config`, or the local user.
     #[serde(default)]
     pub user: String,
-    /// None defers to `~/.ssh/config`, or ssh-agent. No password field: a
-    /// host is reached by key, never by password.
+    /// None defers to `~/.ssh/config`, or ssh-agent.
     #[serde(default)]
     pub identity_file: Option<String>,
     /// The OS user `sudo` opens a Unix socket as on the SSH host, for peer
@@ -1556,9 +1556,14 @@ pub struct SshTunnel {
     /// password is. Blank is none, and ssh runs exactly as it does without one.
     #[serde(skip)]
     pub passphrase: String,
+    /// What the SSH host's own password prompt is answered with, filled in
+    /// from the Keychain at connect as the passphrase is. Blank is none, and
+    /// the host is reached by key alone.
+    #[serde(skip)]
+    pub password: String,
 }
 
-/// By hand, so the passphrase reaches no log line or panic message.
+/// By hand, so neither secret reaches a log line or panic message.
 impl std::fmt::Debug for SshTunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SshTunnel")
@@ -2291,8 +2296,8 @@ impl ConnectionConfig {
     /// what the Keychain holds, so blank there means "leave it alone" -- taken
     /// literally it would drop and reopen the connection every time a colour
     /// was saved. A password that was typed does count, since applying it is
-    /// the only reason to type one. The same goes for the key passphrase and
-    /// the proxy's password.
+    /// the only reason to type one. The same goes for the key passphrase, the
+    /// SSH password and the proxy's password.
     pub fn needs_reconnect(&self, edited: &Self) -> bool {
         let mut current = self.clone();
         if let Some(password) = current.password_mut()
@@ -2301,9 +2306,14 @@ impl ConnectionConfig {
             password.clear();
         }
         if let Some(ssh) = current.ssh_mut()
-            && edited.ssh().is_some_and(|ssh| ssh.passphrase.is_empty())
+            && let Some(edited) = edited.ssh()
         {
-            ssh.passphrase.clear();
+            if edited.passphrase.is_empty() {
+                ssh.passphrase.clear();
+            }
+            if edited.password.is_empty() {
+                ssh.password.clear();
+            }
         }
         if let Some(proxy) = current.proxy_mut()
             && let Some(edited) = edited.proxy()
@@ -8382,10 +8392,11 @@ mod tests {
     }
 
     #[test]
-    fn a_key_passphrase_is_left_out_of_debug_output() {
+    fn a_key_passphrase_and_an_ssh_password_are_left_out_of_debug_output() {
         let tunnel = SshTunnel {
             host: "bastion".into(),
             passphrase: "correct horse".into(),
+            password: "hunter2".into(),
             ..SshTunnel::default()
         };
         let config = ConnectionConfig::MySql(ServerConfig {
@@ -8396,27 +8407,30 @@ mod tests {
         for printed in [format!("{config:?}"), format!("{config:#?}")] {
             assert!(printed.contains("bastion"), "{printed}");
             assert!(!printed.contains("correct horse"), "{printed}");
+            assert!(!printed.contains("hunter2"), "{printed}");
         }
     }
 
     #[test]
-    fn an_edit_reconnects_for_a_typed_key_passphrase_but_not_a_blank_one() {
-        let tunnelled = |passphrase: &str| {
+    fn an_edit_reconnects_for_a_typed_ssh_secret_but_not_a_blank_one() {
+        let tunnelled = |passphrase: &str, password: &str| {
             ConnectionConfig::MySql(ServerConfig {
                 host: "db.internal".into(),
                 ssm: None,
                 ssh: Some(SshTunnel {
                     host: "bastion".into(),
                     passphrase: passphrase.into(),
+                    password: password.into(),
                     ..SshTunnel::default()
                 }),
                 ..ServerConfig::default()
             })
         };
-        let stored = tunnelled("secret");
+        let stored = tunnelled("secret", "hunter2");
 
-        assert!(!stored.needs_reconnect(&tunnelled("")));
-        assert!(stored.needs_reconnect(&tunnelled("typed")));
+        assert!(!stored.needs_reconnect(&tunnelled("", "")));
+        assert!(stored.needs_reconnect(&tunnelled("typed", "")));
+        assert!(stored.needs_reconnect(&tunnelled("", "typed")));
     }
 
     #[test]

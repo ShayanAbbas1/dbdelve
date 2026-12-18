@@ -27,6 +27,7 @@ Then, on the profile, turn on **Connect through an SSH tunnel** and fill in:
 | SSH host | The alias (`prod-bastion` above) or a hostname. |
 | SSH port | Optional; blank defers to the config, or 22. |
 | SSH username | Optional; blank defers to the config, or the local user. |
+| SSH password | Optional; for an SSH host that logs you in with a password. Kept in the system keychain, never in the profile file. Blank means none, and the host is reached by key alone. |
 | Identity file | Optional; blank defers to the config, or ssh-agent. Absolute, or under `~/`, which `ssh` itself expands — a relative path is refused. |
 | Key passphrase | Optional; for a key file protected by a passphrase. Kept in the system keychain, never in the profile file. Blank means none. |
 
@@ -64,6 +65,12 @@ SSH configuration.
   key file with a passphrase given as **Key passphrase**. DBDelve hands the
   passphrase to `ssh` only when it asks for that key's passphrase, never as a
   password to a server.
+- Password auth: a host that asks for a password, given as **SSH password**.
+  `ssh` still tries your keys first; the password is only handed over when
+  the SSH host itself asks for it by its own login (`user@host's password:`
+  or a keyboard-interactive `Password:`), never to a `ProxyJump` hop and
+  never as the answer to a one-time code. A host that wants a one-time code
+  as well isn't supported.
 - Everything `~/.ssh/config` can say about the host: aliases, `ProxyJump`,
   `User`, `IdentityFile`, `Port`, `IdentitiesOnly`, and the rest.
 - TLS still verifies the database's real hostname, not the tunnel's local
@@ -80,11 +87,11 @@ ssh-agent` before `ssh-add`ing a key, or use an unencrypted key file instead.
 
 ## Limits
 
-- **No password auth.** The tunnel never prompts: a host that only offers
-  password or keyboard-interactive auth fails. A key's passphrase works only
-  through the Key passphrase field, which needs OpenSSH 8.5 or later: an
-  older `ssh` is refused, saying which it is. Load the key into ssh-agent
-  instead there.
+- **The tunnel never prompts.** A password works only through the SSH
+  password field and a key's passphrase only through the Key passphrase
+  field, and both need OpenSSH 8.5 or later: an older `ssh` is refused,
+  saying which it is. Load the key into ssh-agent instead there. A
+  `ProxyJump` hop has to let you in by key; it is never given either.
 - **MySQL's `verify-full` is refused through a tunnel.** The driver checks
   the certificate against the address it actually dials, and through a
   tunnel that's the local forward, not the server — so `verify-full` there
@@ -101,9 +108,11 @@ These are `ssh`'s own messages, shown as they are:
 
 - **`Permission denied (publickey)`** — the SSH host didn't accept any key
   offered, or `ssh` couldn't use the one it did. Check the identity file path,
-  and that the right key is loaded (`ssh-add -l`); there's no password
-  fallback to try instead. If the key has a passphrase, enter it as Key
-  passphrase.
+  and that the right key is loaded (`ssh-add -l`). If the key has a
+  passphrase, enter it as Key passphrase. A host that lists only `publickey`
+  there won't take a password either.
+- **`Permission denied (password)`** or **`(keyboard-interactive)`** with an
+  SSH password set — the password was wrong, or the SSH username is.
 - **`Host key verification failed`** — for example, a new host with
   `StrictHostKeyChecking=yes`, or a changed host key. Verify the server's
   fingerprint before adding or updating its entry in `known_hosts`.

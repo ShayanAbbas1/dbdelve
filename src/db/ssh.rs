@@ -18,8 +18,8 @@ use super::{DbError, SshTunnel, plain_error};
 
 mod askpass;
 
-use askpass::Askpass;
 pub use askpass::askpass;
+use askpass::{Answered, Askpass, Secrets};
 
 /// Long enough for a hardware key waiting on a touch.
 const READY_WITHIN: Duration = Duration::from_secs(30);
@@ -177,11 +177,8 @@ impl Tunnel {
                         attempt += 1;
                         continue;
                     }
-                    let hint = passphrase_hint(
-                        ssh,
-                        &tunnel.said(),
-                        askpass.as_ref().map(Askpass::answered),
-                    );
+                    let hint =
+                        login_hint(ssh, &tunnel.said(), askpass.as_ref().map(Askpass::answered));
                     return Err((
                         "ssh exited",
                         hinted(failure(&ssh.host, status, &said), hint),
@@ -391,8 +388,7 @@ impl SocketBridge {
                 } else {
                     format!("SSH bridge through {host} failed: {}", said.shown())
                 });
-                let hint =
-                    passphrase_hint(&self.ssh, &said, askpass.as_ref().map(Askpass::answered));
+                let hint = login_hint(&self.ssh, &said, askpass.as_ref().map(Askpass::answered));
                 return Err(("ssh exited", hinted(failed, hint)));
             }
             Ready::TimedOut => {
@@ -667,18 +663,25 @@ fn session_args(
         return Err(plain_error(error));
     }
 
-    // BatchMode blocks the askpass a passphrase is answered through, so with
-    // one only the prompts that could take a server's password are turned off.
-    // Said outright, since a config's `BatchMode yes` would block it too and
-    // the command line's value wins.
-    let interaction = if ssh.passphrase.is_empty() {
-        ["BatchMode=yes"].as_slice()
-    } else {
-        &[
+    // BatchMode blocks the askpass a secret is answered through, so with one
+    // it is lifted, and the prompts that could take a server's password are
+    // on only when there is a password to give. Said outright, since a
+    // config's `BatchMode yes` would block it too and the command line's value
+    // wins. One password prompt: the answer never changes, and every wrong
+    // one counts against the login.
+    let interaction: &[&str] = match (ssh.passphrase.is_empty(), ssh.password.is_empty()) {
+        (true, true) => &["BatchMode=yes"],
+        (false, true) => &[
             "BatchMode=no",
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
-        ]
+        ],
+        (_, false) => &[
+            "BatchMode=no",
+            "PasswordAuthentication=yes",
+            "KbdInteractiveAuthentication=yes",
+            "NumberOfPasswordPrompts=1",
+        ],
     };
     let mut args: Vec<String> = [
         "-T",
@@ -733,13 +736,8 @@ fn session_args(
     Ok(args)
 }
 
-fn configured(mut args: Vec<String>) -> Vec<String> {
-    // Tests never read the real ~/.ssh.
-    if cfg!(test)
-        && let Ok(config) = std::env::var("dbdelve_SSH_CONFIG")
-    {
-        args.splice(0..0, ["-F".to_owned(), config]);
-    }
+fn configured(args: Vec<String>) -> Vec<String> {
+    let mut args = under_test_config(args);
     if host_key_checking_is_ask(&args) {
         args.splice(
             0..0,
@@ -752,9 +750,29 @@ fn configured(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
+/// Tests never read the real ~/.ssh.
+fn under_test_config(mut args: Vec<String>) -> Vec<String> {
+    if cfg!(test)
+        && let Ok(config) = std::env::var("dbdelve_SSH_CONFIG")
+    {
+        args.splice(0..0, ["-F".to_owned(), config]);
+    }
+    args
+}
+
 /// `ssh -G` cannot distinguish a default `ask` from an explicit one, so both
 /// receive `accept-new`. If configuration evaluation fails, add no override.
 fn host_key_checking_is_ask(args: &[String]) -> bool {
+    resolved(args).is_some_and(|config| {
+        config
+            .lines()
+            .any(|line| line == "stricthostkeychecking ask")
+    })
+}
+
+/// What `ssh -G` makes of `args`: every option as ssh would use it, after
+/// `~/.ssh/config`. None when ssh could not say.
+fn resolved(args: &[String]) -> Option<String> {
     crate::db::spawn(
         ssh_command()
             .arg("-G")
@@ -764,12 +782,22 @@ fn host_key_checking_is_ask(args: &[String]) -> bool {
             .stderr(Stdio::null()),
     )
     .and_then(Child::wait_with_output)
-    .is_ok_and(|output| {
-        output.status.success()
-            && String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line == "stricthostkeychecking ask")
-    })
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// `user@host` as ssh's password prompts name the login a session makes:
+/// the user and host ssh resolves through `~/.ssh/config`, and `HostKeyAlias`
+/// in the host's place where one is set, as ssh puts it there.
+fn login_of(resolved: &str) -> Option<String> {
+    let value = |key: &str| {
+        resolved
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+    };
+    let host = value("hostkeyalias").or_else(|| value("hostname"))?;
+    Some(format!("{}@{host}", value("user")?))
 }
 
 enum Ready {
@@ -842,40 +870,62 @@ fn drained(draining: JoinHandle<()>, said: &Mutex<Said>) {
 
 /// The first OpenSSH to begin a server's keyboard-interactive prompt with
 /// `(user@host)`, without which a `ProxyJump` hop's server could ask for the
-/// passphrase in ssh's own words. `SSH_ASKPASS_REQUIRE` came a release
-/// earlier, in 8.4.
+/// passphrase, or the SSH login's password, in ssh's own words.
+/// `SSH_ASKPASS_REQUIRE` came a release earlier, in 8.4.
 const ASKPASS_FROM: (u32, u32) = (8, 5);
 
-/// What answers ssh's passphrase prompt while a session opens, when there is
-/// a passphrase to give, and only from an ssh that keeps it from a server.
+/// What answers ssh's passphrase and password prompts while a session opens,
+/// when there is a secret to give, and only from an ssh that keeps each from
+/// a server it is not for.
 fn askpass_for(ssh: &SshTunnel) -> Result<Option<Askpass>, DbError> {
-    if ssh.passphrase.is_empty() {
+    if ssh.passphrase.is_empty() && ssh.password.is_empty() {
         return Ok(None);
     }
+    let what = if ssh.password.is_empty() {
+        "A key passphrase"
+    } else {
+        "An SSH password"
+    };
     let version = ssh_version()?;
     if openssh_version(version).is_none_or(|parsed| parsed < ASKPASS_FROM) {
         let (major, minor) = ASKPASS_FROM;
         return Err(plain_error(if version.is_empty() {
             format!(
-                "A key passphrase needs OpenSSH {major}.{minor} or later; this ssh did not say its version."
+                "{what} needs OpenSSH {major}.{minor} or later; this ssh did not say its version."
             )
         } else {
-            format!(
-                "A key passphrase needs OpenSSH {major}.{minor} or later; this ssh is {version}."
-            )
+            format!("{what} needs OpenSSH {major}.{minor} or later; this ssh is {version}.")
         }));
     }
-    Askpass::serve(&ssh.passphrase).map(Some).map_err(|error| {
-        plain_error(format!(
-            "Could not answer ssh's prompt for the key passphrase: {error}"
-        ))
+    // Asked of ssh rather than read off the form, since an alias, a config's
+    // `User` and `HostKeyAlias` all change what its prompt says.
+    let login = if ssh.password.is_empty() {
+        String::new()
+    } else {
+        resolved(&under_test_config(session_args(ssh, [])?))
+            .as_deref()
+            .and_then(login_of)
+            .ok_or_else(|| {
+                plain_error(format!(
+                    "Could not read from ssh's configuration which login on {} the SSH password is for.",
+                    ssh.host
+                ))
+            })?
+    };
+    Askpass::serve(Secrets {
+        passphrase: ssh.passphrase.clone(),
+        password: ssh.password.clone(),
+        login,
     })
+    .map(Some)
+    .map_err(|error| plain_error(format!("Could not answer ssh's prompts: {error}")))
 }
 
-/// What to try after a refused login that a passphrase could explain: none
-/// given for a key that needs one, or the wrong one given. `answered` is
-/// whether ssh was handed the passphrase, where there was one to hand.
-fn passphrase_hint(ssh: &SshTunnel, said: &Said, answered: Option<bool>) -> Option<&'static str> {
+/// What to try after a refused login that a secret could explain: no
+/// passphrase given for a key that needs one, or a passphrase or password
+/// given that was wrong or never asked for. `answered` is which ssh was
+/// handed, where there was one to hand.
+fn login_hint(ssh: &SshTunnel, said: &Said, answered: Option<Answered>) -> Option<&'static str> {
     if !said
         .lines
         .iter()
@@ -884,7 +934,18 @@ fn passphrase_hint(ssh: &SshTunnel, said: &Said, answered: Option<bool>) -> Opti
         return None;
     }
     if let Some(answered) = answered {
-        return answered.then_some("The Key passphrase may be wrong.");
+        if answered.password {
+            return Some("The SSH password may be wrong.");
+        }
+        if answered.passphrase {
+            return Some("The Key passphrase may be wrong.");
+        }
+        // Refused before ssh asked for either: the passphrase was not why,
+        // and a password ssh would have asked for is one the host refused
+        // to be logged in to with.
+        return (!ssh.password.is_empty()).then_some(
+            "The SSH host never asked for the SSH password; it may not accept password logins.",
+        );
     }
     let identity = ssh
         .identity_file
@@ -1375,6 +1436,7 @@ mod tests {
             identity_file: Some("~/.ssh/100%.key".to_owned()),
             run_as: None,
             passphrase: String::new(),
+            password: String::new(),
         };
         let mut expected = OPTIONS.to_vec();
         expected.extend(FORWARD);
@@ -1423,6 +1485,7 @@ mod tests {
             identity_file: Some("~/.ssh/id_ed25519".to_owned()),
             run_as: Some("postgres".to_owned()),
             passphrase: String::new(),
+            password: String::new(),
         };
         let mut expected = OPTIONS.to_vec();
         expected.extend([
@@ -1522,6 +1585,52 @@ mod tests {
     }
 
     #[test]
+    fn a_password_lifts_batch_mode_and_lets_the_host_ask_for_it_once() {
+        for passphrase in ["", "correct horse"] {
+            let ssh = SshTunnel {
+                passphrase: passphrase.to_owned(),
+                password: "hunter2".to_owned(),
+                ..tunnel("bastion")
+            };
+            let mut expected = vec![
+                "-T",
+                "-v",
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "PasswordAuthentication=yes",
+                "-o",
+                "KbdInteractiveAuthentication=yes",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+            ];
+            expected.extend(&OPTIONS[4..]);
+            expected.extend(FORWARD);
+            expected.extend(["127.0.0.1:40000:db:5432", "--", "bastion"]);
+            let args = ssh_args(&ssh, 40000, "db", 5432).unwrap();
+            assert_eq!(args, expected, "{passphrase:?}");
+            assert!(!args.iter().any(|arg| arg.contains("hunter2")));
+        }
+    }
+
+    #[test]
+    fn the_login_a_password_is_for_is_what_ssh_resolves() {
+        let resolved = "user deploy@corp\nhostname bastion.example.com\nport 22\n\
+                        userknownhostsfile ~/.ssh/known_hosts\nhostkeyalgorithms ssh-ed25519\n";
+        assert_eq!(
+            login_of(resolved).as_deref(),
+            Some("deploy@corp@bastion.example.com")
+        );
+        let aliased = format!("{resolved}hostkeyalias prod-bastion\n");
+        assert_eq!(
+            login_of(&aliased).as_deref(),
+            Some("deploy@corp@prod-bastion")
+        );
+        assert_eq!(login_of("hostname bastion\n"), None);
+        assert_eq!(login_of(""), None);
+    }
+
+    #[test]
     fn the_openssh_version_is_read_from_what_ssh_v_says() {
         for (said, version) in [
             ("OpenSSH_10.3p1, LibreSSL 3.3.6", Some((10, 3))),
@@ -1563,22 +1672,23 @@ mod tests {
         let bare = tunnel("bastion");
 
         assert_eq!(
-            passphrase_hint(&with_key, &refused(false), None),
+            login_hint(&with_key, &refused(false), None),
             Some(NONE_GIVEN)
         );
         // A key from ~/.ssh/config the SSH host took, but ssh could not sign with.
+        assert_eq!(login_hint(&bare, &refused(true), None), Some(NONE_GIVEN));
+        assert_eq!(login_hint(&bare, &refused(false), None), None);
+        let passphrase = Answered {
+            passphrase: true,
+            password: false,
+        };
         assert_eq!(
-            passphrase_hint(&bare, &refused(true), None),
-            Some(NONE_GIVEN)
-        );
-        assert_eq!(passphrase_hint(&bare, &refused(false), None), None);
-        assert_eq!(
-            passphrase_hint(&with_key, &refused(true), Some(true)),
+            login_hint(&with_key, &refused(true), Some(passphrase)),
             Some("The Key passphrase may be wrong.")
         );
         // Refused before ssh ever asked: the passphrase was not why.
         assert_eq!(
-            passphrase_hint(&with_key, &refused(true), Some(false)),
+            login_hint(&with_key, &refused(true), Some(Answered::default())),
             None
         );
 
@@ -1586,7 +1696,33 @@ mod tests {
             lines: ["ssh: connect to host bastion port 22: Connection refused".to_owned()].into(),
             ..Said::default()
         };
-        assert_eq!(passphrase_hint(&with_key, &unreachable, None), None);
+        assert_eq!(login_hint(&with_key, &unreachable, None), None);
+    }
+
+    #[test]
+    fn a_refused_login_says_whether_the_password_was_asked_for() {
+        let refused = Said {
+            lines: ["dev@bastion: Permission denied (publickey,password).".to_owned()].into(),
+            ..Said::default()
+        };
+        let with_password = SshTunnel {
+            password: "hunter2".to_owned(),
+            ..tunnel("bastion")
+        };
+        let both = Answered {
+            passphrase: true,
+            password: true,
+        };
+        assert_eq!(
+            login_hint(&with_password, &refused, Some(both)),
+            Some("The SSH password may be wrong.")
+        );
+        assert_eq!(
+            login_hint(&with_password, &refused, Some(Answered::default())),
+            Some(
+                "The SSH host never asked for the SSH password; it may not accept password logins."
+            )
+        );
     }
 
     #[test]
