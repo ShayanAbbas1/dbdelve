@@ -101,17 +101,18 @@ pub(crate) struct ConnectionForm {
     pub(crate) ssh_host: Entity<InputState>,
     pub(crate) ssh_port: Entity<InputState>,
     pub(crate) ssh_user: Entity<InputState>,
+    /// Kept in the Keychain, as the key passphrase is.
+    pub(crate) ssh_password: Entity<InputState>,
     pub(crate) ssh_identity_file: Entity<InputState>,
-    /// A secret, kept in the Keychain like the password and, like it, never
-    /// read back onto the screen of an edited profile.
+    /// A secret, kept in the Keychain like the password and, like it, shown
+    /// on an edited profile only once the Keychain answers ([`Self::show_saved`]).
     pub(crate) ssh_passphrase: Entity<InputState>,
     pub(crate) ssh_run_as: Entity<InputState>,
     pub(crate) proxy_kind: ProxyKind,
     pub(crate) proxy_host: Entity<InputState>,
     pub(crate) proxy_port: Entity<InputState>,
     pub(crate) proxy_user: Entity<InputState>,
-    /// Kept in the Keychain and never read back onto an edited profile's
-    /// screen, as the key passphrase is.
+    /// Kept in the Keychain, as the key passphrase is.
     pub(crate) proxy_password: Entity<InputState>,
     pub(crate) k8s_context: Entity<InputState>,
     pub(crate) k8s_namespace: Entity<InputState>,
@@ -198,6 +199,8 @@ pub(crate) struct ConnectionForm {
     pub(crate) notice: Option<(Status, String)>,
     /// The id of the profile being edited, or `None` for a new connection.
     pub(crate) editing: Option<String>,
+    /// What the Keychain holds for the profile being edited, once read.
+    pub(crate) saved: SavedSecrets,
     /// The project the connection is saved into, or `None` for No project.
     pub(crate) project: Option<String>,
     /// Whether the project control is the name field for a new project, made
@@ -600,6 +603,12 @@ impl ConnectionForm {
                 .default_value(value(ssh.map(|ssh| ssh.passphrase.as_str())))
                 .masked(true)
         });
+        let ssh_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .default_value(value(ssh.map(|ssh| ssh.password.as_str())))
+                .masked(true)
+        });
         let proxy_password = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
@@ -713,6 +722,7 @@ impl ConnectionForm {
             &ssh_host,
             &ssh_port,
             &ssh_user,
+            &ssh_password,
             &ssh_identity_file,
             &ssh_passphrase,
             &ssh_run_as,
@@ -810,6 +820,7 @@ impl ConnectionForm {
             ssh_host,
             ssh_port,
             ssh_user,
+            ssh_password,
             ssh_identity_file,
             ssh_passphrase,
             ssh_run_as,
@@ -857,6 +868,7 @@ impl ConnectionForm {
             test: None,
             notice: None,
             editing: None,
+            saved: SavedSecrets::default(),
             project: None,
             naming_project: false,
             project_name,
@@ -881,8 +893,9 @@ impl ConnectionForm {
     /// The same form, pointed at a profile that already exists.
     ///
     /// Its name is the profile's own rather than the database name a fresh form
-    /// falls back to, and the password starts blank: what the Keychain holds is
-    /// never read back onto the screen, so leaving it alone keeps it.
+    /// falls back to, and the secrets start blank, which leaving alone keeps:
+    /// what the Keychain holds is read in the background and shown, masked,
+    /// by [`Self::show_saved`] once it answers.
     pub(crate) fn editing(
         profile: &Profile,
         window: &mut Window,
@@ -925,7 +938,7 @@ impl ConnectionForm {
             name.set_value(profile.name.clone(), window, cx);
         });
         form.auto_name = default_profile_name(&profile.config);
-        for secret in [&form.password, &form.ssh_passphrase, &form.proxy_password] {
+        for secret in form.secret_fields() {
             secret.update(cx, |secret, cx| {
                 secret.set_value("", window, cx);
             });
@@ -933,14 +946,49 @@ impl ConnectionForm {
         form
     }
 
+    /// The secret fields, in [`Self::duplicating`]'s order.
+    fn secret_fields(&self) -> [&Entity<InputState>; 4] {
+        [
+            &self.password,
+            &self.ssh_passphrase,
+            &self.ssh_password,
+            &self.proxy_password,
+        ]
+    }
+
+    /// Shows what the Keychain holds for the profile being edited, in
+    /// [`Self::duplicating`]'s order, in each field still blank: one typed into
+    /// while the Keychain answered keeps what was typed.
+    pub(crate) fn show_saved(
+        &mut self,
+        saved: [Option<String>; 4],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (input, secret) in self.secret_fields().into_iter().zip(&saved) {
+            if let Some(secret) = secret
+                && input.read(cx).unmask_value().is_empty()
+            {
+                input.update(cx, |input, cx| input.set_value(secret.clone(), window, cx));
+            }
+        }
+        let [password, passphrase, ssh_password, proxy_password] = saved;
+        self.saved = SavedSecrets {
+            password,
+            passphrase,
+            ssh_password,
+            proxy_password,
+        };
+    }
+
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
     /// creates a new profile. Unlike `editing`, the password, the key
-    /// passphrase and the proxy password are prefilled, because a duplicate
-    /// has no Keychain entry of its own to fall back to.
+    /// passphrase, the SSH password and the proxy password are prefilled,
+    /// because a duplicate has no Keychain entry of its own to fall back to.
     pub(crate) fn duplicating(
         profile: &Profile,
         name: String,
-        [password, passphrase, proxy_password]: [Option<String>; 3],
+        [password, passphrase, ssh_password, proxy_password]: [Option<String>; 4],
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
@@ -950,10 +998,13 @@ impl ConnectionForm {
         {
             *slot = password;
         }
-        if let Some(passphrase) = passphrase
-            && let Some(ssh) = config.ssh_mut()
-        {
-            ssh.passphrase = passphrase;
+        if let Some(ssh) = config.ssh_mut() {
+            if let Some(passphrase) = passphrase {
+                ssh.passphrase = passphrase;
+            }
+            if let Some(password) = ssh_password {
+                ssh.password = password;
+            }
         }
         if let Some(password) = proxy_password
             && let Some(proxy) = config.proxy_mut()
@@ -1124,7 +1175,7 @@ impl ConnectionForm {
             speaks: self.engine,
             connection: read(&self.connection),
             user: read(&self.user),
-            password: self.password.read(cx).unmask_value().to_string(),
+            password: unless_saved(&self.password, &self.saved.password, cx),
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
@@ -1167,9 +1218,10 @@ impl ConnectionForm {
                 read(&self.ssh_run_as),
             ],
         )?;
-        // Untrimmed, as the password is: a space can be part of either.
+        // Untrimmed, as the password is: a space can be part of any of them.
         Ok(tunnel.map(|ssh| SshTunnel {
-            passphrase: self.ssh_passphrase.read(cx).unmask_value().to_string(),
+            passphrase: unless_saved(&self.ssh_passphrase, &self.saved.passphrase, cx),
+            password: unless_saved(&self.ssh_password, &self.saved.ssh_password, cx),
             ..ssh
         }))
     }
@@ -1185,7 +1237,7 @@ impl ConnectionForm {
                 read(&self.proxy_user),
             ],
             // Untrimmed, as the password is.
-            self.proxy_password.read(cx).unmask_value().to_string(),
+            unless_saved(&self.proxy_password, &self.saved.proxy_password, cx),
         )
     }
 
@@ -1404,6 +1456,7 @@ impl ConnectionForm {
             (&self.client_key, client.into()),
             (&self.password, password.into()),
             (&self.ssh_passphrase, passphrase.into()),
+            (&self.ssh_password, passphrase.into()),
             (&self.proxy_password, passphrase.into()),
             (&self.name, SharedString::from(blank.name)),
             (&self.host, blank.host.into()),
@@ -1609,7 +1662,7 @@ impl ConnectionForm {
         };
 
         let (password, password_command) = login(
-            self.password.read(cx).unmask_value().to_string(),
+            unless_saved(&self.password, &self.saved.password, cx),
             self.typed_password_command(cx),
             self.password_expires.read(cx).value().trim(),
         )?;
@@ -1991,6 +2044,7 @@ fn ssh_tunnel(
         identity_file,
         run_as: Some(run_as).filter(|user| takes_run_as && !user.is_empty()),
         passphrase: String::new(),
+        password: String::new(),
     }))
 }
 
@@ -2251,6 +2305,28 @@ pub(crate) enum Origin {
     Form,
 }
 
+/// The Keychain's secrets for the profile an edit form is over, as read when
+/// it opened, each `None` where it holds none or could not be read.
+#[derive(Default)]
+pub(crate) struct SavedSecrets {
+    password: Option<String>,
+    passphrase: Option<String>,
+    ssh_password: Option<String>,
+    proxy_password: Option<String>,
+}
+
+/// What a secret field says, untrimmed, or blank while it still shows the
+/// secret the Keychain holds: an edit reads blank as "unchanged", so saving
+/// one neither writes the secret again nor reconnects for it.
+fn unless_saved(input: &Entity<InputState>, saved: &Option<String>, cx: &App) -> String {
+    let typed = input.read(cx).unmask_value().to_string();
+    if saved.as_deref() == Some(typed.as_str()) {
+        String::new()
+    } else {
+        typed
+    }
+}
+
 /// The key passphrase that earns a Keychain entry, if any: one typed, since
 /// blank is none.
 pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
@@ -2258,6 +2334,25 @@ pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
         .ssh()
         .map(|ssh| ssh.passphrase.as_str())
         .filter(|passphrase| !passphrase.is_empty())
+}
+
+/// The SSH password that earns a Keychain entry, if any: one typed, since
+/// blank is none.
+pub(crate) fn ssh_password_to_persist(config: &ConnectionConfig) -> Option<&str> {
+    config
+        .ssh()
+        .map(|ssh| ssh.password.as_str())
+        .filter(|password| !password.is_empty())
+}
+
+/// Whether an edit from `old` to `new` leaves a saved SSH password no login to
+/// belong to: the tunnel gone, or its SSH host, port or user changed, so the
+/// password is never carried to a host it was not typed for. Only a tunnel
+/// can have had one saved, so every other edit stays clear of the Keychain,
+/// as [`drops_saved_proxy_password`] does.
+pub(crate) fn drops_saved_ssh_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.ssh()
+        .is_some_and(|old| new.ssh().is_none_or(|new| !old.same_login(new)))
 }
 
 /// The proxy password that earns a Keychain entry, if any: one typed, since
@@ -2587,6 +2682,7 @@ mod tests {
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }))
         );
         assert_eq!(
@@ -2628,6 +2724,7 @@ mod tests {
             identity_file: Some("~/.ssh/id_ed25519".into()),
             run_as: Some("postgres".into()),
             passphrase: String::new(),
+            password: String::new(),
         };
         assert_eq!(
             ssh_tunnel(true, true, ssh_fields(Some(&saved))),
@@ -3023,6 +3120,52 @@ mod tests {
             passphrase_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
             None
         );
+    }
+
+    #[test]
+    fn a_typed_ssh_password_goes_to_the_keychain_and_dropping_the_tunnel_drops_it() {
+        let tunnelled = |password: &str| {
+            ConnectionConfig::MySql(ServerConfig {
+                ssm: None,
+                ssh: Some(SshTunnel {
+                    host: "bastion".into(),
+                    password: password.into(),
+                    ..SshTunnel::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let direct = ConnectionConfig::MySql(ServerConfig::default());
+        assert_eq!(
+            ssh_password_to_persist(&tunnelled("hunter2")),
+            Some("hunter2")
+        );
+        assert_eq!(ssh_password_to_persist(&tunnelled("")), None);
+        assert_eq!(ssh_password_to_persist(&direct), None);
+
+        assert!(drops_saved_ssh_password(&tunnelled(""), &direct));
+        let elsewhere = |field: fn(&mut SshTunnel)| {
+            let mut config = tunnelled("");
+            field(config.ssh_mut().unwrap());
+            config
+        };
+        for moved in [
+            elsewhere(|ssh| ssh.host = "other".into()),
+            elsewhere(|ssh| ssh.port = Some(2222)),
+            elsewhere(|ssh| ssh.user = "root".into()),
+        ] {
+            assert!(drops_saved_ssh_password(&tunnelled(""), &moved));
+        }
+        assert!(!drops_saved_ssh_password(
+            &tunnelled(""),
+            &elsewhere(|ssh| ssh.identity_file = Some("~/.ssh/k".into()))
+        ));
+        // Blank on the form keeps the saved one.
+        assert!(!drops_saved_ssh_password(
+            &tunnelled("hunter2"),
+            &tunnelled("")
+        ));
+        assert!(!drops_saved_ssh_password(&direct, &tunnelled("hunter2")));
     }
 
     #[test]

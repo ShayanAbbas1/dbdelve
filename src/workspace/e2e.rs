@@ -12806,6 +12806,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                         identity_file: None,
                         run_as: None,
                         passphrase: String::new(),
+                        password: String::new(),
                     })
                 ),
             ]
@@ -12986,7 +12987,7 @@ fn duplicating_an_odbc_profile_keeps_its_password(cx: &mut TestAppContext) {
                 let form = ConnectionForm::duplicating(
                     profile,
                     "DSN copy".into(),
-                    [Some("hunter2".into()), None, None],
+                    [Some("hunter2".into()), None, None, None],
                     window,
                     cx,
                 );
@@ -13041,7 +13042,7 @@ fn the_forms_save_and_test_refuse_run_as_without_a_socket_directory(cx: &mut Tes
                     let form = ConnectionForm::duplicating(
                         profile,
                         "Copy".into(),
-                        [None, None, None],
+                        [None, None, None, None],
                         window,
                         cx,
                     );
@@ -25656,6 +25657,74 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
     });
 }
 
+/// An edit shows the secrets the Keychain holds once it answers, leaving a
+/// field typed into meanwhile as typed; one still showing its saved value
+/// reads back blank, unchanged, so saving the edit reconnects for nothing.
+#[gpui::test]
+fn an_edit_shows_the_saved_secrets_and_reads_an_untouched_one_as_unchanged(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "private.example.test".into(),
+                user: "reader".into(),
+                ssh: Some(crate::db::SshTunnel {
+                    host: "bastion".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Tunnelled".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.ssh_passphrase
+                .update(cx, |input, cx| input.set_value("typed", window, cx));
+            form.show_saved(
+                [
+                    Some("pw".into()),
+                    Some("saved passphrase".into()),
+                    Some("hunter2".into()),
+                    None,
+                ],
+                window,
+                cx,
+            );
+            assert_eq!(form.password.read(cx).unmask_value(), "pw");
+            assert_eq!(form.ssh_password.read(cx).unmask_value(), "hunter2");
+            assert_eq!(form.ssh_passphrase.read(cx).unmask_value(), "typed");
+
+            let (_, edited) = form.config(cx).unwrap();
+            assert_eq!(edited.password(), Some(""));
+            let ssh = edited.ssh().unwrap();
+            assert_eq!(
+                (ssh.password.as_str(), ssh.passphrase.as_str()),
+                ("", "typed")
+            );
+
+            form.ssh_password
+                .update(cx, |input, cx| input.set_value("changed", window, cx));
+            assert_eq!(
+                form.config(cx).unwrap().1.ssh().unwrap().password,
+                "changed"
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -25707,7 +25776,7 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
             let form = ConnectionForm::duplicating(
                 profile,
                 "Copy".into(),
-                [None, None, Some("copied".into())],
+                [None, None, None, Some("copied".into())],
                 window,
                 cx,
             );

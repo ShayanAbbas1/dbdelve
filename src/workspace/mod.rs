@@ -71,8 +71,8 @@ pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 use crate::actions::{DisconnectAgents, ShowAgentActivity};
 use crate::channel::Channel;
 use crate::connection_form::{
-    Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
-    proxy_password_to_persist,
+    Origin, drops_saved_proxy_password, drops_saved_ssh_password, passphrase_to_persist,
+    password_to_persist, proxy_password_to_persist, ssh_password_to_persist,
 };
 use crate::session::{ResultView, catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};

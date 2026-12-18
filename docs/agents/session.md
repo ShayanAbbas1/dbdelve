@@ -1704,8 +1704,16 @@ one waiting on a column ignores whatever is typed into it.
   is centred on the primary display.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
-  SSH key's passphrase and a proxy's password, each as an item per profile in
-  a service of its own.
+  SSH key's passphrase, an SSH password and a proxy's password, each as an
+  item per profile in a service of its own.
+- **An edit form shows the saved secrets, masked**, once a background read of
+  the Keychain answers (`saved_secrets`, `ConnectionForm::show_saved`): the
+  form opens at once with them blank, and a field typed into meanwhile keeps
+  what was typed. A field still showing its saved value reads back blank
+  (`unless_saved`), which an edit has always taken as "unchanged", so saving
+  a colour neither writes the secret again nor reconnects for it (blank is
+  still not "forget"). A read that fails leaves its field blank, which keeps
+  the saved secret: the edit can never lose one for want of a read.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
