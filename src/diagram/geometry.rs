@@ -954,11 +954,12 @@ impl Layout {
         (self.groups.iter()).position(|group| group.cards.binary_search(&card).is_ok())
     }
 
-    /// Fits the frame `card` is in around its cards again, after the card
-    /// moved or changed size.
-    pub fn refit_group(&mut self, card: u32) {
+    /// A drag can grow a frame on every mouse move. Only shrinking it
+    /// needs to visit the other cards, so that waits for release.
+    pub fn grow_group(&mut self, card: u32) {
         if let Some(group) = self.group_of(card) {
-            self.groups[group].rect = self.frame_around(&self.groups[group].cards);
+            let moved = self.frame_around(&[card]);
+            self.groups[group].rect = self.groups[group].rect.union(&moved);
         }
     }
 

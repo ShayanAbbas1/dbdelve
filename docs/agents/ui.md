@@ -228,8 +228,11 @@ the model for any other that must.
   `visible(world, zoom)` and paints only that, and a mouse move looks in one or
   two cells rather than scanning. Dragging or resizing refiles the one card.
   Schema frames (`Layout::groups`, a graph of several schemas only) are few
-  and never hit-tested, so they are not filed: `Scene::reshape` refits the
-  moved card's frame, and the paint skips frames off screen. Schema frames
+  and never hit-tested, so they are not filed. During a drag or resize,
+  `Scene::reshape` grows the frame around just the changed card and its edges.
+  Refit the frame on release and each frame once after restoring placements
+  so a mouse move never scans every table in a schema. The paint skips
+  frames off screen. Schema frames
   and table headers share an accent in multi-schema diagrams, including the
   tables in Across schemas. The mixed frame and external stubs keep their
   neutral tones. SVG and PNG use the same swatches.

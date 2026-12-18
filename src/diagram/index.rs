@@ -246,12 +246,16 @@ impl Scene {
         })
     }
 
+    pub fn refit_group(&mut self, group: usize) {
+        self.layout.groups[group].rect = self.layout.frame_around(&self.layout.groups[group].cards);
+    }
+
     /// Changes one card and what follows it: its edges' envelopes, and its
     /// frame, which is not filed as nothing under the pointer is a frame.
     fn reshape(&mut self, card: u32, change: impl FnOnce(&mut Layout)) -> &[u32] {
         if !self.filed {
             change(&mut self.layout);
-            self.layout.refit_group(card);
+            self.layout.grow_group(card);
             return &self.layout.cards[card as usize].edges;
         }
         self.unfile(Entry::Card(card));
@@ -260,7 +264,7 @@ impl Scene {
             self.unfile(Entry::Edge(edge));
         }
         change(&mut self.layout);
-        self.layout.refit_group(card);
+        self.layout.grow_group(card);
         self.file(Entry::Card(card));
         for edge in edges {
             self.envelopes[edge as usize] = self.layout.edge_envelopes(edge);
@@ -560,6 +564,21 @@ mod tests {
         let nearer_a = Point::new(a.x + (b.x - a.x) * 0.3, a.y + (b.y - a.y) * 0.3);
         let reach = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
         assert_eq!(scene.edge_at(nearer_a, reach, 1.0), Some(0));
+    }
+
+    #[test]
+    fn a_drag_only_grows_the_frame_until_release() {
+        let mut scene = Scene::new(schema(&three_schemas(), false));
+        let origin = scene.layout().cards[0].origin;
+        let group = scene.layout().group_of(0).unwrap();
+        let packed = scene.layout().groups[group].rect;
+        scene.move_card(0, Point::new(packed.x - 600.0, origin.y));
+        let extended = scene.layout().groups[group].rect;
+        assert!(extended.x < packed.x);
+        scene.move_card(0, origin);
+        assert_eq!(scene.layout().groups[group].rect.x, extended.x);
+        scene.refit_group(group);
+        assert_eq!(scene.layout().groups[group].rect, packed);
     }
 
     /// Moving, sizing or putting back a card takes its frame along, filed or

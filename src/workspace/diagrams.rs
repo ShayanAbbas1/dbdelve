@@ -187,14 +187,14 @@ impl Workspace {
             })
     }
 
-    /// The database a diagram's schemas are in: the one its tab names, else
-    /// the connection's own. None where neither is known.
+    /// A database titles the drawing only when it contains the schemas.
+    /// A catalog that lists databases as schemas has no such heading.
     fn diagram_database(&self, view: &Entity<DiagramView>) -> Option<String> {
         let profile = self.profile()?;
         let tab = (profile.session.objects.iter()).find(
             |tab| matches!(&tab.body, ObjectBody::Diagram { view: shown, .. } if shown == view),
         )?;
-        tab.database.clone().or_else(|| profile.active_database())
+        arrangement_database(profile, tab.database.as_deref()).flatten()
     }
 
     /// The diagram tab in front, written as its Export menu would.

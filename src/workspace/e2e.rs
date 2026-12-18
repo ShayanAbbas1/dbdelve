@@ -15886,6 +15886,36 @@ fn exported_file(path: &std::path::Path, cx: &mut VisualTestContext) -> Vec<u8> 
 }
 
 #[gpui::test]
+fn a_diagram_spanning_databases_keeps_its_schema_names_on_export(cx: &mut TestAppContext) {
+    use crate::diagram::{index::Scene, layout, tests::three_schemas};
+    use crate::diagram_view::{Load, Ready};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, DIAGRAM_SCHEMA);
+        let view = show_diagram(&workspace, cx);
+        // A current database need not contain the schemas in the catalog.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().databases.current = Some("unrelated".into());
+        });
+        view.update(cx, |view, cx| {
+            let graph = three_schemas();
+            let scene = Scene::new(layout::schema(&graph, false));
+            view.set_load(Load::Ready(Box::new(Ready::new(graph, scene))), cx);
+        });
+        settle(cx);
+        super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
+        pick_diagram_export(2, cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(
+            super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone),
+            ["a-b-c.svg"]
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_diagram_export_menu_writes_the_drawing_to_the_file_picked(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, DIAGRAM_SCHEMA);

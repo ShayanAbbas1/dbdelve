@@ -232,6 +232,9 @@ impl Ready {
                 self.scene.place(card, placement);
             }
         }
+        for group in 0..self.scene.layout().groups.len() {
+            self.scene.refit_group(group);
+        }
     }
 
     /// The width and height a card was given, none where it has the
@@ -1361,12 +1364,14 @@ impl DiagramView {
             Some(Gesture::Card {
                 card, moved: false, ..
             }) => self.set_focus(Some(card), cx),
-            Some(Gesture::Card { moved: true, .. }) => self.arranged_now(cx),
-            Some(Gesture::Resize { resized, .. }) => {
+            Some(Gesture::Card {
+                card, moved: true, ..
+            }) => self.arranged_now(card, cx),
+            Some(Gesture::Resize { card, resized, .. }) => {
                 // The cursor it held goes back.
                 cx.notify();
                 if resized {
-                    self.arranged_now(cx);
+                    self.arranged_now(card, cx);
                 }
             }
             None => {}
@@ -1375,8 +1380,14 @@ impl DiagramView {
 
     /// Says the schema view's cards were moved or sized; a neighbourhood's
     /// are not kept.
-    fn arranged_now(&self, cx: &mut Context<Self>) {
-        if self.ready().is_some_and(|ready| ready.view == View::Schema) {
+    fn arranged_now(&mut self, card: u32, cx: &mut Context<Self>) {
+        if let Load::Ready(ready) = &mut self.load
+            && ready.view == View::Schema
+        {
+            if let Some(group) = ready.scene.layout().group_of(card) {
+                ready.scene.refit_group(group);
+                cx.notify();
+            }
             cx.emit(DiagramEvent::Arranged);
         }
     }
@@ -1401,7 +1412,7 @@ impl DiagramView {
         }
         let edges = ready.resize(card, width, height);
         self.paths.retain(|(edge, _), _| !edges.contains(edge));
-        self.arranged_now(cx);
+        self.arranged_now(card, cx);
         cx.notify();
     }
 
