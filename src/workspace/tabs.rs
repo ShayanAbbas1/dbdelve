@@ -1692,6 +1692,22 @@ impl Workspace {
         self.ask_before_close(tab, window, cx);
     }
 
+    /// Name an untitled query tab in the connection in front, or with `None`
+    /// call it by its place in the strip again. A file tab is called by its
+    /// file, which Save As renames.
+    pub(crate) fn rename_tab(&mut self, id: u64, title: Option<String>, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .profile_mut()
+            .and_then(|profile| profile.session.query_tab_mut(id))
+            .filter(|tab| tab.file.is_none())
+        else {
+            return;
+        };
+        tab.title = title;
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
     /// Close every tab in the strip. The ones holding unapplied cell edits are
     /// left for a single question once the rest have gone, and file tabs with
     /// unsaved changes for one Save question after it.

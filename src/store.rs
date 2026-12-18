@@ -551,6 +551,10 @@ pub struct StoredQueryTab {
     /// would match at the next relaunch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asking: bool,
+    /// The name given to an untitled tab, or absent for one still called by
+    /// its place in the strip. A file tab is called by its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// An opened table, view or routine, stored by name rather than by content: the
@@ -7480,6 +7484,7 @@ active = true
                     saved_hash: None,
                     kept_mine: false,
                     asking: false,
+                    title: Some("Monthly close".into()),
                 },
                 StoredQueryTab {
                     id: 4,
@@ -7492,6 +7497,7 @@ active = true
                     saved_hash: None,
                     kept_mine: false,
                     asking: false,
+                    title: None,
                 },
             ],
             open_objects: vec![StoredObject {
