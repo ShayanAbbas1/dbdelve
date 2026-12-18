@@ -27,7 +27,7 @@ Then, on the profile, turn on **Connect through an SSH tunnel** and fill in:
 | SSH host | The alias (`prod-bastion` above) or a hostname. |
 | SSH port | Optional; blank defers to the config, or 22. |
 | SSH username | Optional; blank defers to the config, or the local user. |
-| SSH password | Optional; for an SSH host that logs you in with a password. Kept in the system keychain, never in the profile file. On a new connection, blank means none, and the host is reached by key alone. When editing, leaving it blank (or clearing it) keeps the saved password; changing SSH host, SSH port or SSH username, or turning the tunnel off, forgets it, so type it again for the new host. |
+| SSH password | Optional; for an SSH host that logs you in with a password. Kept in the system keychain, never in the profile file. On a new connection, blank means none, and the host is reached by key alone. When editing, the saved password is shown, masked, once the keychain answers; clearing the field keeps it rather than removing it; changing SSH host, SSH port or SSH username, or turning the tunnel off, forgets it, so type it again for the new host. |
 | Identity file | Optional; blank defers to the config, or ssh-agent. Absolute, or under `~/`, which `ssh` itself expands — a relative path is refused. |
 | Key passphrase | Optional; for a key file protected by a passphrase. Kept in the system keychain, never in the profile file. Blank means none. |
 

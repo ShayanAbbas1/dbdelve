@@ -2470,6 +2470,10 @@ impl Workspace {
         let mut form = ConnectionForm::editing(profile, window, cx);
         form.project = self.group_of(&profile.id).map(str::to_string);
         let id = profile.id.clone();
+        // The form this read is for, told apart from a later one opened on the
+        // same profile: a stale answer would otherwise fill that form, and be
+        // taken as its baseline, before its own read lands.
+        let opened = form.opened;
         let secrets_task = saved_secrets(profile, cx);
         self.form = Some(form);
         cx.notify();
@@ -2477,11 +2481,9 @@ impl Workspace {
             let secrets = secrets_task.await;
             _ = workspace.update_in(cx, |workspace, window, cx| {
                 // Closed, or another form opened, while the Keychain answered.
-                let Some(form) = workspace
-                    .form
-                    .as_mut()
-                    .filter(|form| form.editing.as_deref() == Some(id.as_str()))
-                else {
+                let Some(form) = workspace.form.as_mut().filter(|form| {
+                    form.opened == opened && form.editing.as_deref() == Some(id.as_str())
+                }) else {
                     return;
                 };
                 form.show_saved(secrets, window, cx);
