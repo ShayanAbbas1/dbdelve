@@ -889,6 +889,14 @@ mod tests {
         });
     }
 
+    /// A `PG*` connection from the environment, as CI's live-test job sets,
+    /// opens in front of the welcome surface these tests drive.
+    fn environment_connection() -> bool {
+        ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+    }
+
     /// The window as `main` opens it, on a profiles.toml with no connection.
     fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
         let directory = store::dbdelve_directory().unwrap();
@@ -935,6 +943,9 @@ mod tests {
 
     #[gpui::test]
     fn apply_stores_the_options_and_cancel_keeps_the_ones_in_force(cx: &mut TestAppContext) {
+        if environment_connection() {
+            return;
+        }
         store::tests::with_home(|| {
             let (workspace, cx) = launch(cx);
             let open = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
@@ -1005,6 +1016,9 @@ mod tests {
     /// puts nothing in force over it and says why, with the dialog left open.
     #[gpui::test]
     fn apply_over_an_unreadable_file_keeps_the_dialog_and_the_options(cx: &mut TestAppContext) {
+        if environment_connection() {
+            return;
+        }
         store::tests::with_home(|| {
             let (workspace, cx) = launch(cx);
             let before = saved();

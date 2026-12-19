@@ -16882,6 +16882,14 @@ fn apply_keeps_what_another_window_applied_while_the_dialog_was_open(cx: &mut Te
 /// `escape` closes it and leaves the name being typed; the next one drops it.
 #[gpui::test]
 fn escape_closes_the_csv_options_before_the_project_name_under_them(cx: &mut TestAppContext) {
+    // A `PG*` connection from the environment opens in place of the welcome
+    // surface, as CI's live-test job sets.
+    if ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return;
+    }
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         run_command(&workspace, cx, Command::NewProject);
