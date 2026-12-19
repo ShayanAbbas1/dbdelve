@@ -521,10 +521,12 @@ enum Shape {
         options: Delimited,
         names: Vec<String>,
         header_written: bool,
-        /// A headerless file whose first byte is still to come. Import Rows
-        /// strips a leading U+FEFF as a byte-order mark, so a first value that
-        /// starts with one is quoted to keep it. Only a file asks: a copy's
-        /// text is never read back from a file.
+        /// A file whose first field is still to come, written with options
+        /// 0.8.2 did not have. Import Rows strips a leading U+FEFF as a
+        /// byte-order mark, so a first field that starts with one, a column
+        /// name or with no header a value, is quoted to keep it. Only a file
+        /// asks, and never one written as 0.8.2 wrote it: those bytes are
+        /// kept, and a copy's text is never read back from a file.
         bare_start: bool,
     },
     /// Each column's key, already spelled as a JSON string, and the spacing
@@ -864,7 +866,7 @@ impl<W: Write> Writer<W> {
             ..
         } = &mut self.shape
         {
-            *bare_start = !options.header;
+            *bare_start = options != *own;
             *own = options;
         }
         self
@@ -897,7 +899,7 @@ impl<W: Write> Writer<W> {
                 bare_start,
             } => {
                 if !*header_written {
-                    write_header(out, options, names)?;
+                    write_header(out, options, names, bare_start)?;
                     *header_written = true;
                 }
                 for row in rows {
@@ -1146,8 +1148,8 @@ impl<W: Write> Writer<W> {
                 options,
                 names,
                 header_written: false,
-                ..
-            } => write_header(&mut self.out, options, names)?,
+                bare_start,
+            } => write_header(&mut self.out, options, names, bare_start)?,
             _ => {}
         }
         self.out.flush()?;
@@ -1159,16 +1161,26 @@ fn write_char(out: &mut impl Write, value: char) -> io::Result<()> {
     out.write_all(value.encode_utf8(&mut [0; 4]).as_bytes())
 }
 
-/// The column names as the first line, where the options ask for them.
-fn write_header(out: &mut impl Write, options: &Delimited, names: &[String]) -> io::Result<()> {
+/// The column names as the first line, where the options ask for them. They
+/// are then where the file starts, and `bare_start` is spent on the first.
+fn write_header(
+    out: &mut impl Write,
+    options: &Delimited,
+    names: &[String],
+    bare_start: &mut bool,
+) -> io::Result<()> {
     if !options.header {
         return Ok(());
     }
+    let first = std::mem::take(bare_start);
     for (index, name) in names.iter().enumerate() {
         if index > 0 {
             write_char(out, options.delimiter)?;
         }
-        write_field(out, options, name)?;
+        match first && index == 0 && name.starts_with('\u{feff}') {
+            true => write_quoted(out, name)?,
+            false => write_field(out, options, name)?,
+        }
     }
     out.write_all(options.line_end.bytes())
 }
@@ -3127,6 +3139,38 @@ mod tests {
             render_rows(Format::Csv, &columns, &rows(cells), &[]),
             "a,b\n\u{feff}x,\u{feff}y\n\u{feff}z,\n"
         );
+    }
+
+    /// With a header the file starts with the first column's name. Written
+    /// with options 0.8.2 did not have, one that starts with U+FEFF is quoted
+    /// and reads back whole; written as 0.8.2 wrote it, the bytes are 0.8.2's.
+    #[test]
+    fn a_first_column_name_that_starts_with_a_byte_order_mark_is_kept() {
+        use crate::import_rows::read;
+        let name = "\u{feff}a,b";
+        let columns = vec![column(name), column("\u{feff}c")];
+        let cells = vec![vec![Some("\u{feff}x".to_string()), None]];
+        let semicolons = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        let text = delimited_bytes(Format::Csv, &semicolons, &columns, &rows(cells.clone()));
+        assert_eq!(text, "\"\u{feff}a,b\";\u{feff}c\n\u{feff}x;\n");
+        let table = read(text.as_bytes(), &import_options(&semicolons)).unwrap();
+        assert_eq!(table.columns, [name, "\u{feff}c"]);
+        // No rows: the header is still where the file starts.
+        let text = delimited_bytes(Format::Csv, &semicolons, &columns, &[]);
+        assert_eq!(text, "\"\u{feff}a,b\";\u{feff}c\n");
+
+        // The defaults: the comma quotes the first name as it did in 0.8.2,
+        // and a name with nothing else to quote it for is bare, as it was.
+        let defaults = Delimited::default();
+        let text = delimited_bytes(Format::Csv, &defaults, &columns, &rows(cells.clone()));
+        assert_eq!(text, "\"\u{feff}a,b\",\u{feff}c\n\u{feff}x,\n");
+        let bare = vec![column("\u{feff}c"), column("d")];
+        let text = delimited_bytes(Format::Csv, &defaults, &bare, &rows(cells.clone()));
+        assert_eq!(text, "\u{feff}c,d\n\u{feff}x,\n");
+        assert_eq!(text, file_bytes(Format::Csv, &bare, &rows(cells)));
     }
 
     /// The clipboard never takes the options: its CSV and TSV, and every
