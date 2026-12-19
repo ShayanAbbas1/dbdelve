@@ -40,8 +40,9 @@ use crate::{
     Workspace,
     actions::LimitTarget,
     actions::{
-        PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious,
-        PalettePreviousScope, PaletteRowActions, PaletteScopeLeft, PaletteScopeRight,
+        PaletteBack, PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope,
+        PalettePrevious, PalettePreviousScope, PaletteRowActions, PaletteScopeLeft,
+        PaletteScopeRight,
     },
     channel::Channel,
     db::{ConnectionConfig, ExplainMode, RelationKind, RoutineKind, Syntax},
@@ -1243,6 +1244,7 @@ pub enum PaletteEvent {
         command: Command,
         scope: Scope,
     },
+    Back,
     Dismiss,
 }
 
@@ -1255,7 +1257,15 @@ struct Naming {
     refusal: Option<String>,
 }
 
+struct ScopeVisit {
+    scope: Scope,
+    text: SharedString,
+    selected: Option<(Scope, String)>,
+}
+
 pub struct Palette {
+    pub(crate) parent: Option<Entity<Palette>>,
+    visits: Vec<ScopeVisit>,
     mode: Mode,
     items: Vec<Item>,
     rows: Vec<Row>,
@@ -1384,6 +1394,8 @@ impl Palette {
         });
         let input_events = cx.subscribe_in(&input, window, Self::on_input_event);
         let mut palette = Self {
+            parent: None,
+            visits: Vec::new(),
             mode,
             items,
             rows: Vec::new(),
@@ -1448,15 +1460,63 @@ impl Palette {
 
     /// Narrow to another scope, keeping what has been typed.
     pub fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, Mode::Search(_)) || self.mode == Mode::Search(scope) {
+        let Mode::Search(current) = self.mode else {
+            return;
+        };
+        if current == scope {
             return;
         }
+        self.remember_scope(current, cx);
+        self.show_scope(scope, window, cx);
+    }
+
+    fn remember_scope(&mut self, current: Scope, cx: &App) {
+        // Holding an arrow at the edge of the field repeats scope changes.
+        if self.visits.len() == 32 {
+            self.visits.remove(0);
+        }
+        self.visits.push(ScopeVisit {
+            scope: current,
+            text: self.input.read(cx).value(),
+            selected: self.selection_key(),
+        });
+    }
+
+    pub(crate) fn opened_from(&mut self, parent: Entity<Palette>, cx: &mut Context<Self>) {
+        // Commands like Query History open another search. Keep its history
+        // without retaining a second copy of every catalog and query row.
+        if let (Mode::Search(_), Mode::Search(scope)) = (self.mode, parent.read(cx).mode) {
+            self.visits = parent.update(cx, |previous, cx| {
+                previous.remember_scope(scope, cx);
+                std::mem::take(&mut previous.visits)
+            });
+        } else {
+            self.parent = Some(parent);
+        }
+    }
+
+    fn show_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = Mode::Search(scope);
         self.input.update(cx, |input, cx| {
             input.set_placeholder(scope.placeholder(), window, cx)
         });
         self.rearrange();
         cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(visit) = self.visits.pop() {
+            if self.input.read(cx).value() != visit.text {
+                // set_value suppresses the Change event that normally rebuilds the query.
+                self.query = Query::new(&visit.text);
+                self.input
+                    .update(cx, |input, cx| input.set_value(visit.text, window, cx));
+            }
+            self.show_scope(visit.scope, window, cx);
+            self.restore_selection(visit.selected);
+        } else if self.parent.is_some() {
+            cx.emit(PaletteEvent::Back);
+        }
     }
 
     pub fn k8s_changed(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
@@ -1563,13 +1623,7 @@ impl Palette {
         if !matches!(self.mode, Mode::Search(_)) {
             return;
         }
-        let selected = self
-            .selected
-            .and_then(|row| match self.rows.get(row) {
-                Some(&Row::Item(index)) => Some(&self.items[index]),
-                _ => None,
-            })
-            .map(|item| (item.scope, item.label.clone()));
+        let selected = self.selection_key();
         self.items.retain(|item| item.scope != Scope::Objects);
         // Where `search_items` puts them: after the queries.
         let at = self
@@ -1580,6 +1634,16 @@ impl Palette {
         self.items.splice(at..at, object_items(profile));
         self.catalog_loading = matches!(profile.catalog, CatalogState::Loading);
         self.rearrange();
+        self.restore_selection(selected);
+        cx.notify();
+    }
+
+    fn selection_key(&self) -> Option<(Scope, String)> {
+        let item = &self.items[self.selected_item()?];
+        Some((item.scope, item.label.clone()))
+    }
+
+    fn restore_selection(&mut self, selected: Option<(Scope, String)>) {
         if let Some((scope, label)) = selected
             && let Some(row) = self.rows.iter().position(|row| {
                 matches!(row, Row::Item(index)
@@ -1589,7 +1653,6 @@ impl Palette {
             self.selected = Some(row);
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
-        cx.notify();
     }
 
     fn on_input_event(
@@ -1793,7 +1856,7 @@ impl Palette {
 
     /// The live preview. Nothing here is saved, and nothing here undoes it:
     /// `Workspace::end_theme_preview` does that on the way out.
-    fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(unpreviewed) = self.unpreviewed else {
             return;
         };
@@ -2290,7 +2353,15 @@ impl Palette {
                             .child(footer_hint(&[history_sort], "Sort", t))
                     }),
             )
-            .child(footer_hint(&[close], "Close", t))
+            .child(footer_hint(
+                &[close],
+                if self.parent.is_some() {
+                    "Back"
+                } else {
+                    "Close"
+                },
+                t,
+            ))
     }
 }
 
@@ -2387,6 +2458,13 @@ impl Render for Palette {
                     .rounded(px(layout::RADIUS_CARD))
                     .map(|card| raised_card(card, t))
                     .overflow_hidden()
+                    .on_action(cx.listener(|palette, _: &PaletteBack, window, cx| {
+                        if palette.input.read(cx).value().is_empty() {
+                            palette.back(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
                     .on_action(cx.listener(|palette, _: &PaletteNext, window, cx| {
                         palette.move_selection(1, window, cx)
                     }))
@@ -2428,9 +2506,27 @@ impl Render for Palette {
                     }))
                     .child(
                         search_field(
-                            icon(icon::SEARCH)
-                                .size(px(layout::chrome(layout::ICON_SIZE)))
-                                .text_color(t.text_muted),
+                            if self.parent.is_some() || !self.visits.is_empty() {
+                                icon_button(
+                                    "palette-back",
+                                    icon::CHEVRON_LEFT,
+                                    Tone::Quiet,
+                                    Control::Compact,
+                                    t,
+                                )
+                                .debug_selector(|| "palette-back".into())
+                                .accessibility_label("Back")
+                                .tooltip_with_action("Back", &PaletteBack, None)
+                                .on_click(
+                                    cx.listener(|palette, _, window, cx| palette.back(window, cx)),
+                                )
+                                .into_any_element()
+                            } else {
+                                icon(icon::SEARCH)
+                                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                                    .text_color(t.text_muted)
+                                    .into_any_element()
+                            },
                             &self.input,
                             t,
                         )
