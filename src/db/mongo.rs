@@ -273,6 +273,7 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,

@@ -219,6 +219,7 @@ fn connection_config_from(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         ssh: None,
         schema: None,
         time_zone: None,

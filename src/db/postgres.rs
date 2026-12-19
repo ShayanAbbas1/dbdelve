@@ -693,6 +693,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -982,6 +983,13 @@ pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
         return Some(
             "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
              proxy."
+                .into(),
+        );
+    }
+    if server.cloud_sql.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through the \
+             Cloud SQL proxy."
                 .into(),
         );
     }
@@ -3629,6 +3637,7 @@ mod tests {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -3679,6 +3688,7 @@ mod tests {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -5338,6 +5348,7 @@ mod tests {
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     ssh: None,
                     schema: None,
                     time_zone: None,
@@ -7237,6 +7248,88 @@ mod tests {
             .expect_err("the statement should be cancelled");
         assert!(error.message.contains("cancel"), "{}", error.message);
         assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    /// A stand-in for `cloud-sql-proxy`: the real one's log lines, then a
+    /// relay from the port DBDelve chose to the compose database. It writes
+    /// that port beside itself, so the test can check the relay is gone.
+    #[cfg(unix)]
+    fn stand_in_cloud_sql_proxy(
+        dir: &std::path::Path,
+        target: &ServerConfig,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("cloud-sql-proxy");
+        let port_file = dir.join("port");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+for arg; do case "$arg" in --port=*) port="${{arg#--port=}}";; esac; done
+for arg; do instance="$arg"; done
+echo "$port" > '{port_file}'
+socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "TCP:{host}:{db_port}" &
+relay=$!
+trap 'kill $relay' EXIT TERM
+until (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do sleep 0.05; done
+echo "2026/12/18 20:06:21 [$instance] Listening on 127.0.0.1:$port"
+echo "2026/12/18 20:06:21 Connection test started"
+echo "2026/12/18 20:06:21 Connection test passed"
+wait $relay
+"#,
+                port_file = port_file.display(),
+                host = target.host,
+                db_port = target.port.unwrap_or(DEFAULT_PORT),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Postgres configured through PG* and socat on PATH"]
+    fn live_cloud_sql_reaches_the_server_through_the_proxy_and_ends_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = live_config();
+        let server = ServerConfig {
+            // What Host says is the login and TLS name; the proxy is the way there.
+            host: "localhost".into(),
+            port: Some(5432),
+            cloud_sql: Some(crate::db::CloudSqlTunnel {
+                proxy: Some(stand_in_cloud_sql_proxy(dir.path(), &target)),
+                ..crate::db::cloudsql::test_tunnel()
+            }),
+            ..target.clone()
+        };
+        // The port the server sees, read directly: a container's mapped port
+        // is not the one the server listens on.
+        let port_query = "SELECT inet_server_port()::text";
+        let direct = Connection::open(&target)
+            .expect("the direct connection should open")
+            .query(port_query, Fetch::default())
+            .expect("the direct query should run");
+        let connection = Connection::open(&server).expect("connection should open");
+        let result = connection
+            .query(port_query, Fetch::default())
+            .expect("the query should run through the proxy");
+        assert_eq!(result.rows, direct.rows);
+
+        let port: u16 = std::fs::read_to_string(dir.path().join("port"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(connection);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the proxy outlived its connection"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The compose database as a proxy beyond this machine reaches it, by its

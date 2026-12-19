@@ -168,6 +168,7 @@ impl Connection {
             config.ssm.as_ref(),
             config.proxy.as_ref(),
             config.kubernetes.as_ref(),
+            None,
         )? {
             Some(transport) => Some((
                 transport,

@@ -1160,6 +1160,7 @@ impl Profile {
             ssm: self.config.ssm().cloned(),
             proxy: self.config.proxy().cloned(),
             kubernetes: self.config.kubernetes().cloned(),
+            cloud_sql: self.config.cloud_sql().cloned(),
             open_rows: self.open_rows.iter().take(OPEN_ROWS_CAP).cloned().collect(),
             selected_rows: self
                 .selected_rows

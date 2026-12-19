@@ -25725,6 +25725,103 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn cloud_sql_form_keeps_encryption_and_a_picked_instance_sets_its_ip(cx: &mut TestAppContext) {
+    use crate::connection_form::{K8sCache, K8sDiscovery};
+    use crate::db::{CloudSqlIp, SslMode, cloudsql::SqlInstance};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let scroll = |cx: &mut VisualTestContext, anchor: &'static str, dy: f32| {
+            let bounds = cx.debug_bounds(anchor).expect("anchor drawn");
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+        };
+
+        select(cx, "tunnel-kind-5");
+        let sslmode = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.form.as_ref().unwrap().sslmode)
+        };
+        assert_eq!(sslmode(cx), SslMode::Prefer);
+        assert!(cx.debug_bounds("cloud-sql-explore").is_some());
+        assert!(cx.debug_bounds("host").is_some());
+        let instance = workspace.update(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().cloud_sql_instance.clone()
+        });
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+
+        let listed = |name: &str, version: &str, ips: Vec<CloudSqlIp>| SqlInstance {
+            connection_name: name.into(),
+            version: version.into(),
+            region: "europe-west6".into(),
+            state: "RUNNABLE".into(),
+            ips,
+        };
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            let key = form.cloud_sql_list_key(cx);
+            form.cloud_sql_instances = Some(K8sCache {
+                pending: None,
+                key,
+                state: K8sDiscovery::Loaded(vec![
+                    listed("p:europe-west6:my", "MYSQL_8_0", vec![CloudSqlIp::Public]),
+                    listed(
+                        "p:europe-west6:pg",
+                        "POSTGRES_16",
+                        vec![CloudSqlIp::Private],
+                    ),
+                ]),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_some());
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-1").is_some());
+
+        // A list fetched for another project is not shown for this one.
+        let project = workspace.update(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().cloud_sql_project.clone()
+        });
+        cx.update(|window, cx| project.update(cx, |i, cx| i.set_value("other", window, cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_none());
+        cx.update(|window, cx| project.update(cx, |i, cx| i.set_value("", window, cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_some());
+
+        scroll(cx, "tunnel-kind-5", -320.0);
+        // The tile's engine sorts first: chip 0 is the Postgres instance.
+        select(cx, "cloud-sql-instance-chip-0");
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            assert_eq!(
+                form.cloud_sql_instance.read(cx).value().as_ref(),
+                "p:europe-west6:pg"
+            );
+            assert_eq!(form.cloud_sql_ip, CloudSqlIp::Private);
+        });
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn kubernetes_form_keeps_login_separate_from_forward_and_reopens(cx: &mut TestAppContext) {
     use crate::connection_form::{K8sCache, K8sDiscovery};
 
