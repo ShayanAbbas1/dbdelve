@@ -1257,10 +1257,29 @@ struct Naming {
     refusal: Option<String>,
 }
 
+#[derive(PartialEq)]
+enum SelectionKey {
+    Profile(usize),
+    Project(usize),
+    Object(ExplorerTarget),
+    Action(Scope, std::mem::Discriminant<Command>),
+}
+
+impl Item {
+    fn selection_key(&self) -> SelectionKey {
+        match self.command {
+            Command::SwitchProfile(index) => SelectionKey::Profile(index),
+            Command::ToggleProject(index) => SelectionKey::Project(index),
+            Command::OpenObject(target) => SelectionKey::Object(target),
+            _ => SelectionKey::Action(self.scope, std::mem::discriminant(&self.command)),
+        }
+    }
+}
+
 struct ScopeVisit {
     scope: Scope,
     text: SharedString,
-    selected: Option<(Scope, String)>,
+    selected: Option<(SelectionKey, String)>,
 }
 
 pub struct Palette {
@@ -1638,16 +1657,16 @@ impl Palette {
         cx.notify();
     }
 
-    fn selection_key(&self) -> Option<(Scope, String)> {
+    fn selection_key(&self) -> Option<(SelectionKey, String)> {
         let item = &self.items[self.selected_item()?];
-        Some((item.scope, item.label.clone()))
+        Some((item.selection_key(), item.label.clone()))
     }
 
-    fn restore_selection(&mut self, selected: Option<(Scope, String)>) {
-        if let Some((scope, label)) = selected
+    fn restore_selection(&mut self, selected: Option<(SelectionKey, String)>) {
+        if let Some((key, label)) = selected
             && let Some(row) = self.rows.iter().position(|row| {
                 matches!(row, Row::Item(index)
-                    if self.items[*index].scope == scope && self.items[*index].label == label)
+                    if self.items[*index].selection_key() == key && self.items[*index].label == label)
             })
         {
             self.selected = Some(row);
@@ -1856,7 +1875,7 @@ impl Palette {
 
     /// The live preview. Nothing here is saved, and nothing here undoes it:
     /// `Workspace::end_theme_preview` does that on the way out.
-    pub(crate) fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(unpreviewed) = self.unpreviewed else {
             return;
         };

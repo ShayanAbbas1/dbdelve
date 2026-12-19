@@ -192,7 +192,7 @@ registry! {
     // saved against it keeps working.
     ("fuzzy_open", "Go to Object", None, ["secondary-p"], FuzzyOpen),
     ("go_to_column", "Go to Column", None, ["secondary-shift-o"], GoToColumn),
-    ("command_palette", "Command Palette", None, ["secondary-shift-p"], CommandPalette),
+    ("command_palette", "Search Commands", None, ["secondary-shift-p"], CommandPalette),
     ("switch_connection", "Switch Connection", None, [], SwitchConnection),
     ("disconnect", "Disconnect", None, [], Disconnect),
     ("search_everything", "Search Everything", None, [], SearchEverything),

@@ -649,8 +649,16 @@ impl Workspace {
             parent.read(cx).mode(),
             PaletteMode::Theme(_) | PaletteMode::ImportTheme(..)
         ) {
-            self.theme_before_preview = Some(*theme(cx));
-            parent.update(cx, |palette, cx| palette.preview(window, cx));
+            let base = *theme(cx);
+            self.theme_before_preview = Some(base);
+            let system = self.system_colors_preview(base);
+            parent.update(cx, |palette, cx| {
+                palette.set_theme_previews(base, system, window, cx)
+            });
+        } else if matches!(parent.read(cx).mode(), PaletteMode::Search(_))
+            && let Some(profile) = self.profile()
+        {
+            parent.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
         }
         self.palette = Some(parent);
         self.refresh_system_color_watch(window, cx);

@@ -6249,6 +6249,56 @@ fn palette_mode(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Op
 }
 
 #[gpui::test]
+fn palette_back_distinguishes_a_connection_from_its_project(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        workspace.update(cx, |w, _| {
+            w.profiles.iter_mut().find(|p| p.id == "b").unwrap().name = "Zoo".into();
+        });
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("zoo");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["Zoo", "Zoo"]);
+        cx.simulate_keystrokes("down tab");
+        settle(cx);
+        click_selector(cx, "palette-back");
+        assert_palette_matches(&workspace, cx, &["Zoo", "Zoo"]);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_refreshes_a_search_after_the_catalog_arrives(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text)");
+        run_in_front(&workspace, cx, "select * from birds");
+        let catalog = workspace.update(cx, |w, _| {
+            std::mem::replace(&mut w.profile_mut().unwrap().catalog, CatalogState::Loading)
+        });
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new project");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        workspace.update(cx, |w, cx| {
+            w.profile_mut().unwrap().catalog = catalog;
+            w.catalog_landed("e2e", cx);
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_keystrokes("secondary-a backspace tab tab tab");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["main.birds"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn palette_back_restores_the_scope_search_and_selected_row(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
