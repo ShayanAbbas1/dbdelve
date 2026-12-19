@@ -595,6 +595,10 @@ impl Workspace {
         }
         let searching = matches!(palette.read(cx).mode(), PaletteMode::Search(_));
         let (command, scope) = match event {
+            PaletteEvent::Back => {
+                self.back_from_picker(window, cx);
+                return;
+            }
             PaletteEvent::Dismiss => {
                 self.close_palette(window, cx);
                 return;
@@ -625,9 +629,33 @@ impl Workspace {
         self.palette_from_settings = from_settings;
         self.run_command(command, window, cx);
         // Kept only for a list the command put up in the palette's place.
-        if self.palette.is_none() {
+        if let Some(child) = &self.palette {
+            child.update(cx, |child, cx| child.opened_from(palette.clone(), cx));
+        } else {
             self.palette_from_settings = false;
         }
+    }
+
+    pub(super) fn back_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(parent) = self
+            .palette
+            .as_ref()
+            .and_then(|child| child.read(cx).parent.clone())
+        else {
+            return false;
+        };
+        self.end_theme_preview(window, cx);
+        if matches!(
+            parent.read(cx).mode(),
+            PaletteMode::Theme(_) | PaletteMode::ImportTheme(..)
+        ) {
+            self.theme_before_preview = Some(*theme(cx));
+            parent.update(cx, |palette, cx| palette.preview(window, cx));
+        }
+        self.palette = Some(parent);
+        self.refresh_system_color_watch(window, cx);
+        cx.notify();
+        true
     }
 
     /// Take the palette down and hand the keyboard back.
