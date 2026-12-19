@@ -1062,8 +1062,13 @@ impl Workspace {
             Command::BrowseThemes(source, side) => {
                 self.open_palette(PaletteMode::ImportTheme(source, side), window, cx)
             }
-            Command::NameTheme(name) => self.open_palette(PaletteMode::NameTheme(name), window, cx),
-            Command::RenameTheme(old, name) => self.rename_theme(old, name, window, cx),
+            Command::NameTheme(file) => {
+                self.open_palette(PaletteMode::NameTheme(file.name), window, cx);
+                if let Some(palette) = &self.palette {
+                    palette.update(cx, |palette, _| palette.rename_file = Some(file));
+                }
+            }
+            Command::RenameTheme(file, name) => self.rename_theme(file, name, window, cx),
             Command::LinkPalette => self.open_palette(PaletteMode::LinkPalette, window, cx),
             Command::OpenThemesFolder => match theme::user::directory() {
                 Ok(path) => cx.open_with_system(&path),

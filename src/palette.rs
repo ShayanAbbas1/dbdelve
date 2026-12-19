@@ -475,8 +475,8 @@ pub enum Command {
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
     ImportTheme(user::Source, usize, Option<Appearance>),
-    NameTheme(&'static str),
-    RenameTheme(&'static str, String),
+    NameTheme(user::ThemeFile),
+    RenameTheme(user::ThemeFile, String),
     LinkPalette,
     AddTheme(user::Add),
     OpenThemesFolder,
@@ -1275,6 +1275,7 @@ pub struct Palette {
     /// on from last time would hide runs from someone who forgot setting it.
     history: HistoryView,
     naming: Option<Naming>,
+    pub(crate) rename_file: Option<user::ThemeFile>,
     row_menu: Option<(usize, Entity<PopupMenu>, Subscription)>,
     /// The mode the palette opened in, for [`stroke`].
     opened: Mode,
@@ -1425,6 +1426,7 @@ impl Palette {
             .map(|id| chord_for(id, &workspace.settings.custom_keybindings)),
             history: HistoryView::default(),
             naming,
+            rename_file: None,
             row_menu: None,
             opened: mode,
             workspace: handle,
@@ -1452,7 +1454,10 @@ impl Palette {
     fn name_row(&mut self, typed: &str) {
         if let Some(naming) = &mut self.naming {
             let (items, refusal) = match self.mode {
-                Mode::NameTheme(old) => theme_name_items(old, typed.trim(), naming),
+                Mode::NameTheme(_) => match &self.rename_file {
+                    Some(file) => theme_name_items(file, typed.trim(), naming),
+                    None => (Vec::new(), None),
+                },
                 _ => naming_items(typed, naming),
             };
             self.items = items;
@@ -3615,7 +3620,11 @@ fn theme_action_items(name: &'static str) -> Vec<Item> {
     };
     let mut items = Vec::new();
     if file.can_rename() {
-        items.push(Item::new("Rename…", icon::RENAME, Command::NameTheme(name)));
+        items.push(Item::new(
+            "Rename…",
+            icon::RENAME,
+            Command::NameTheme(file.clone()),
+        ));
     }
     let (label, icon) = if file.linked() {
         ("Unlink…", icon::LINK)
@@ -3626,10 +3635,15 @@ fn theme_action_items(name: &'static str) -> Vec<Item> {
     items
 }
 
-fn theme_name_items(old: &'static str, name: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
+fn theme_name_items(
+    file: &user::ThemeFile,
+    name: &str,
+    naming: &Naming,
+) -> (Vec<Item>, Option<String>) {
     if name.is_empty() {
         return (Vec::new(), None);
     }
+    let old = file.name;
     if name == old {
         return (Vec::new(), Some(format!("Type a new name for {old}.")));
     }
@@ -3647,7 +3661,7 @@ fn theme_name_items(old: &'static str, name: &str, naming: &Naming) -> (Vec<Item
         vec![Item::new(
             format!("Rename {old} to {name}"),
             icon::RENAME,
-            Command::RenameTheme(old, name.to_string()),
+            Command::RenameTheme(file.clone(), name.to_string()),
         )],
         None,
     )

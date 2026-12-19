@@ -632,6 +632,42 @@ fn poll_themes(cx: &mut VisualTestContext) -> theme::Theme {
 }
 
 #[gpui::test]
+fn theme_rename_rejects_a_replacement_with_the_same_name(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        write_user_theme("mine.json", "Lagoon", "dark", "#102030");
+        let mut picks =
+            ThemePicks::launch("theme = \"Lagoon\"\nmatch_system_appearance = false\n", cx);
+        picks.highlight("Lagoon");
+        picks.press("shift-enter");
+        picks.press("down enter");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Pond");
+        settle(picks.cx);
+        write_user_theme("mine.json", "Lagoon", "dark", "#405060");
+        theme::user::reload();
+        picks.press("enter");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Lagoon"));
+        let replacement = theme::user::files()
+            .into_iter()
+            .find(|file| file.name == "Lagoon")
+            .unwrap();
+        picks.highlight("Dracula");
+        picks
+            .workspace
+            .update_in(picks.cx, |workspace, window, cx| {
+                workspace.rename_theme(replacement, "Pond".into(), window, cx);
+            });
+        settle(picks.cx);
+        assert_eq!(picks.shown().name, "Dracula");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Pond"));
+        picks.press("escape");
+        assert_eq!(picks.shown().name, "Pond");
+        assert_eq!(picks.shown().surface.hex(), "#405060");
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
 fn renaming_a_json_theme_keeps_its_settings(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         write_user_theme("mine.json", "Rewritten", "dark", "#102030");

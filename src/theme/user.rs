@@ -152,6 +152,45 @@ pub(crate) fn reload() {
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A stalled producer must not hold the scan lock, the shared blocking pool
+/// or another palette's refresh. At most one read per link can be outstanding.
+pub(crate) fn poll() {
+    static READING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    reload();
+    let Ok(directory) = store::theme_directory() else {
+        return;
+    };
+    let Ok(paths) = theme_files(&directory) else {
+        return;
+    };
+    for path in paths {
+        if path.extension().is_none_or(|ext| ext != "toml") {
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(&path) else {
+            continue;
+        };
+        let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+        if reading.contains(&path) {
+            continue;
+        }
+        reading.push(path.clone());
+        let link = path.clone();
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _ = files::refresh_link(&link, &target);
+                READING
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|p| *p != link);
+            })
+            .is_err()
+        {
+            reading.pop();
+        }
+    }
+}
+
 /// Which [`reload`] the listed themes are from.
 pub(crate) fn revision() -> u64 {
     REVISION.load(Ordering::Relaxed)
@@ -178,7 +217,14 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
             .iter()
             .position(|file| file.path == path)
             .map(|index| read.swap_remove(index));
-        let bytes = match std::fs::read(&path) {
+        // Only the app's last valid copy is read at startup or under READ.
+        let linked = path.extension().is_some_and(|e| e == "toml") && path.is_symlink();
+        let source = if linked {
+            files::cache(&path)
+        } else {
+            path.clone()
+        };
+        let bytes = match std::fs::read(source) {
             Ok(bytes) => bytes,
             Err(error) => {
                 // Not at warn: a file that stays unreadable is retried, and
@@ -327,6 +373,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_invalid_link_can_be_unlinked_but_not_renamed() {
+        store::tests::with_home(|| {
+            let directory = directory().unwrap();
+            let source = directory.parent().unwrap().join("Lake.toml");
+            store::write_file(
+                &source,
+                "background = '#101010'\nforeground = '#eee'\naccent = '#3bc754'",
+            )
+            .unwrap();
+            reload();
+            let theme = add(&source, Add::Full).unwrap();
+            let file = files()
+                .into_iter()
+                .find(|file| file.name == theme.name)
+                .unwrap();
+            store::write_file(&source, "accent = ").unwrap();
+            assert!(file.rename("Pond").is_err());
+            assert!(file.path.is_symlink());
+            assert!(!directory.join("Pond.toml").exists());
+            std::fs::remove_file(&source).unwrap();
+            assert!(file.rename("Pond").is_err());
+            file.remove().unwrap();
+            assert!(!file.path.is_symlink());
+            assert!(!files::cache(&file.path).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_palette_link_follows_its_target_through_replacement_and_a_missing_file() {
         store::tests::with_home(|| {
             let directory = store::theme_directory().unwrap();
@@ -340,6 +415,7 @@ mod tests {
                 "mode = 'light'\nbackground = '#fafafa'\nforeground = '#222'\naccent = '#3333aa'";
             let mut read = Vec::new();
             store::write_file(&target, dark).unwrap();
+            files::refresh_link(&link, &target).unwrap();
             assert!(reread(&directory, &mut read));
             let first = read[0].themes[0];
             assert_eq!(first.name, "Desktop");
@@ -348,7 +424,12 @@ mod tests {
             std::fs::remove_file(&target).unwrap();
             assert!(!reread(&directory, &mut read));
             assert_eq!(read[0].themes[0], first);
+            assert!(files::refresh_link(&link, &target).is_err());
+            read.clear();
+            assert!(reread(&directory, &mut read));
+            assert_eq!(read[0].themes[0], first);
             store::write_file(&target, light).unwrap();
+            files::refresh_link(&link, &target).unwrap();
             assert!(reread(&directory, &mut read));
             let second = read[0].themes[0];
             assert_eq!(second.name, first.name);

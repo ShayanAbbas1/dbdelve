@@ -1577,7 +1577,7 @@ impl Workspace {
         cx.spawn_in(window, async move |workspace, cx| {
             loop {
                 cx.background_executor().timer(THEME_RECHECK).await;
-                spawn_blocking(cx.background_executor(), theme::user::reload).await;
+                spawn_blocking(cx.background_executor(), theme::user::poll).await;
                 if workspace
                     .update_in(cx, |workspace, window, cx| {
                         workspace.wear_reloaded_themes(window, cx)

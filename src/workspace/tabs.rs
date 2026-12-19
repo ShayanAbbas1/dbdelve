@@ -1010,7 +1010,9 @@ impl Workspace {
         let system = theme::Appearance::of_system(window.appearance());
         let (slot, shows) = self.settings.pick_target(side, system);
         let unchanged = slot.is_none_or(|slot| self.settings.theme_for(slot) == theme.name)
-            && (!shows || !self.matches_system_colors() && theme::theme(cx).name == theme.name);
+            && (!shows
+                || !self.matches_system_colors()
+                    && self.theme_before_preview.unwrap_or(*theme::theme(cx)).name == theme.name);
         if unchanged {
             self.retry_theme_choice(cx);
             return;
@@ -1050,6 +1052,9 @@ impl Workspace {
 
     fn switch_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
         let theme = theme.with_opacity(self.settings.opacity_for(&theme));
+        if self.update_theme_previews(theme, window, cx) {
+            return;
+        }
         install_theme(theme, window, cx);
         let percent = opacity_percent(theme.opacity).to_string();
         self.opacity_input
@@ -1227,12 +1232,41 @@ impl Workspace {
         }
     }
 
+    fn can_change_theme_files(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.store_unreadable {
+            self.note(
+                "Cannot change theme files while settings are protected.".into(),
+                cx,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn remember_theme_file_change(&mut self, cx: &mut Context<Self>) {
+        if self.store_unreadable {
+            self.note(
+                "The theme file changed, but settings are protected and could not be saved.".into(),
+                cx,
+            );
+        } else if let Err(error) = self.remember_profiles_or_fail(cx) {
+            self.remember_profiles_soon(cx);
+            self.note(
+                format!("The theme file changed, but settings could not be saved. {error}"),
+                cx,
+            );
+        }
+    }
+
     pub(super) fn add_theme(
         &mut self,
         how: theme::user::Add,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_change_theme_files(cx) {
+            return;
+        }
         let action = if matches!(how, theme::user::Add::Import) {
             "Import"
         } else {
@@ -1274,20 +1308,17 @@ impl Workspace {
 
     pub(super) fn rename_theme(
         &mut self,
-        old: &'static str,
+        file: theme::user::ThemeFile,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_change_theme_files(cx) {
+            return;
+        }
+        let old = file.name;
         cx.spawn_in(window, async move |workspace, cx| {
-            let result = spawn_blocking(cx.background_executor(), move || {
-                theme::user::files()
-                    .into_iter()
-                    .find(|file| file.name == old)
-                    .ok_or("The theme is no longer available.")?
-                    .rename(&name)
-            })
-            .await;
+            let result = spawn_blocking(cx.background_executor(), move || file.rename(&name)).await;
             _ = workspace.update_in(cx, |workspace, window, cx| match result {
                 Ok(theme) => workspace.keep_renamed_theme(old, theme, window, cx),
                 Err(message) => workspace.note(message, cx),
@@ -1319,14 +1350,19 @@ impl Workspace {
         if let Some(opacity) = opacity {
             self.settings.set_opacity_for(&theme, opacity);
         }
-        if theme::theme(cx).name.eq_ignore_ascii_case(old) {
+        if self
+            .theme_before_preview
+            .unwrap_or(*theme::theme(cx))
+            .name
+            .eq_ignore_ascii_case(old)
+        {
             if self.matches_system_colors() {
                 self.system_color_base = Some(theme);
             }
             self.switch_theme(self.system_colors_preview(theme), window, cx);
             cx.refresh_windows();
         }
-        self.remember_theme_choice(cx);
+        self.remember_theme_file_change(cx);
     }
 
     pub(super) fn remove_theme(
@@ -1353,8 +1389,8 @@ impl Workspace {
             &[PromptButton::ok(action), PromptButton::cancel("Cancel")],
             window,
             cx,
-            move |_, answer, window, cx| {
-                if answer != 0 {
+            move |workspace, answer, window, cx| {
+                if answer != 0 || !workspace.can_change_theme_files(cx) {
                     return;
                 }
                 let name = file.name;
@@ -1384,7 +1420,7 @@ impl Workspace {
                     .set_theme_for(side, theme::starting_theme(side).name);
             }
         }
-        let shown = *theme::theme(cx);
+        let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
         if shown.name.eq_ignore_ascii_case(name) {
             let mut base = theme::starting_theme(shown.appearance);
             if self.matches_system_colors() {
@@ -1394,7 +1430,7 @@ impl Workspace {
             self.switch_theme(base, window, cx);
             cx.refresh_windows();
         }
-        self.remember_theme_choice(cx);
+        self.remember_theme_file_change(cx);
     }
 
     /// The theme is written into dbdelve's own directory first, so picking it

@@ -87,8 +87,52 @@ pub fn add(source: &Path, how: Add) -> Result<Theme, String> {
         use std::os::windows::fs::symlink_file as symlink;
         symlink(source, &path).map_err(|e| format!("Could not link the palette. {e}"))?;
     }
-    reload();
-    Ok(theme)
+    let result = (|| {
+        if !matches!(how, Add::Import) {
+            refresh_link(&path, source)?;
+        }
+        reload();
+        let registered = super::themes().into_iter().find(|t| t.name == theme.name);
+        registered
+            .filter(|_| {
+                files()
+                    .iter()
+                    .any(|file| file.name == theme.name && file.path == path)
+            })
+            .ok_or_else(|| "The theme could not be registered.".to_string())
+    })();
+    if result.is_err() && fs::read_link(&path).as_deref().ok() == Some(source) {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(cache(&path));
+        reload();
+    }
+    result
+}
+
+pub(super) fn cache(path: &Path) -> PathBuf {
+    path.with_file_name(".linked")
+        .join(path.file_name().unwrap())
+}
+
+fn read_palette(path: &Path) -> Result<String, String> {
+    if !path.is_file() {
+        return Err("The palette file is unavailable.".into());
+    }
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    palette::parse(path, &text)?;
+    Ok(text)
+}
+
+pub(super) fn refresh_link(path: &Path, target: &Path) -> Result<(), String> {
+    let text = read_palette(path)?;
+    if fs::read_link(path).as_deref().ok() != Some(target) {
+        return Err("The palette link changed.".into());
+    }
+    let cached = cache(path);
+    if fs::read_to_string(&cached).ok().as_ref() != Some(&text) {
+        store::write_file(&cached, &text)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -148,7 +192,18 @@ impl ThemeFile {
                 .is_some_and(|s| s.ends_with(".accent"));
             let suffix = if glass { ".accent.toml" } else { ".toml" };
             let path = self.path.with_file_name(format!("{name}{suffix}"));
+            let text = read_palette(&self.path)?;
+            self.check_current()?;
+            if self.linked() {
+                if path.is_symlink() || path.exists() {
+                    return Err("Choose a unique theme name.".into());
+                }
+                store::write_file(&cache(&path), &text)?;
+            }
             store::rename_no_replace(&self.path, &path).map_err(|e| e.to_string())?;
+            if self.linked() {
+                let _ = fs::remove_file(cache(&self.path));
+            }
         } else {
             // JSON stores the display name inside the file. Keep fields that
             // the theme reader doesn't use, including Zed metadata.
@@ -200,6 +255,9 @@ impl ThemeFile {
     pub fn remove(&self) -> Result<(), String> {
         self.check_current()?;
         fs::remove_file(&self.path).map_err(|e| e.to_string())?;
+        if self.linked() {
+            let _ = fs::remove_file(cache(&self.path));
+        }
         reload();
         Ok(())
     }

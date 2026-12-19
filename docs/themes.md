@@ -123,9 +123,11 @@ so use just one. DBDelve adjusts the accent for readability.
 Use opaque hex colours for `background`, `foreground` and `accent`. Set
 `mode` to `light` or `dark`, or leave it out to infer the appearance from
 the foreground and background. The full palette can also supply `magenta`,
-`green`, `yellow`, `blue` and `cyan` for SQL highlighting. DBDelve keeps the
-last valid theme while the file is missing or incomplete. To stop following
-it, choose **⋯ → Unlink…** on its row in **Select Theme**.
+`green`, `yellow`, `blue` and `cyan` for SQL highlighting. DBDelve saves the
+last valid palette in `themes/.linked` so it can start even when the source
+is missing or incomplete. It checks the source in the background and
+applies changes when the file is readable again. **⋯ → Unlink…** removes
+the link and its cached copy. The source file stays in place.
 
 ## Writing your own
 
