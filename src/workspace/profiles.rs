@@ -4416,9 +4416,22 @@ fn restored_config(
     let transports = usize::from(stored.ssh.is_some())
         + usize::from(stored.ssm.is_some())
         + usize::from(stored.proxy.is_some())
-        + usize::from(stored.kubernetes.is_some());
+        + usize::from(stored.kubernetes.is_some())
+        + usize::from(stored.cloud_sql.is_some());
     if transports > 1 {
-        return Err("Choose one of SSH, AWS SSM, a proxy or Kubernetes, not more than one.".into());
+        return Err(crate::db::ONE_WAY_IN.into());
+    }
+    // A plugin's connection string carries its own address, so a Cloud SQL
+    // table beside it would be dropped and the plugin would connect directly.
+    let cloud_sql_target = match stored.engine.as_deref() {
+        None => true,
+        Some(tag) if tag.starts_with(store::PLUGIN_TAG) => false,
+        Some(tag) => {
+            Engine::parse(tag).is_ok_and(|engine| Target::built_in(engine).takes_cloud_sql())
+        }
+    };
+    if stored.cloud_sql.is_some() && !cloud_sql_target {
+        return Err("Cloud SQL needs a Postgres, MySQL or SQL Server connection.".into());
     }
     if let Some(tag) = stored.engine.as_deref()
         && !tag.starts_with(store::PLUGIN_TAG)
@@ -4581,6 +4594,7 @@ fn stored_config(
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
                 kubernetes: stored.kubernetes.clone(),
+                cloud_sql: stored.cloud_sql.clone(),
                 ssh: stored.ssh.clone(),
                 schema: stored.schema.clone(),
                 time_zone,
@@ -4999,6 +5013,63 @@ target = 'i-0123456789abcdef0'
             ],
             "names only: no key, secret or token is ever written"
         );
+    }
+
+    #[test]
+    fn cloud_sql_restore_keeps_the_tunnel_and_refuses_engines_it_does_not_run() {
+        let text = r#"[[profiles]]
+id = 'csql'
+name = 'Orders'
+engine = { cloud_sql = { engine = 'postgres' } }
+host = 'localhost'
+port = 5432
+database = 'app'
+user = 'reader'
+[profiles.cloud_sql]
+instance = 'my-proj:europe-west6:db-1'
+ip = 'private'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Disable, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::Postgres);
+        assert_eq!(config.cloud_sql(), stored.cloud_sql.as_ref());
+
+        for engine in ["mysql", "sqlserver"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Disable, &[]).is_ok(),
+                "{engine}"
+            );
+        }
+        for engine in [
+            "mariadb",
+            "redis",
+            "mongodb",
+            "clickhouse",
+            "sqlite",
+            "plugin:odbc",
+        ] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Disable, &[]).is_err(),
+                "{engine}"
+            );
+        }
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection = Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db;PORT=50000".into());
+        let error = restored_config(&external, SslMode::Disable, &[store::tests::odbc_plugin()])
+            .unwrap_err();
+        assert!(error.contains("Cloud SQL needs"), "{error}");
+
+        stored.engine = Some("postgres".into());
+        stored.kubernetes = Some(crate::db::k8s::test_tunnel());
+        let error = restored_config(&stored, SslMode::Disable, &[]).unwrap_err();
+        assert!(error.contains("not more than one"), "{error}");
     }
 
     #[test]

@@ -194,7 +194,7 @@ pub fn resolve_kubectl(explicit: Option<&Path>) -> Result<PathBuf, String> {
     find_on_path(binary).ok_or_else(no_kubectl)
 }
 
-fn find_on_path(name: &Path) -> Option<PathBuf> {
+pub(super) fn find_on_path(name: &Path) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     std::env::split_paths(&path_env).find_map(|dir| {
         let candidate = dir.join(name);
@@ -202,7 +202,7 @@ fn find_on_path(name: &Path) -> Option<PathBuf> {
     })
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(super) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
@@ -220,7 +220,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn flag_arg(flag: &str, value: &std::ffi::OsStr) -> OsString {
+pub(super) fn flag_arg(flag: &str, value: &std::ffi::OsStr) -> OsString {
     let mut arg = OsString::from(flag);
     arg.push("=");
     arg.push(value);
@@ -495,10 +495,24 @@ fn run_kubectl_capture(
     timeout: Duration,
 ) -> Result<String, String> {
     let program = resolve_kubectl(kubectl)?;
-    let mut command = Command::new(&program);
+    let mut full = Vec::new();
     if let Some(kubeconfig) = kubeconfig.filter(|p| !p.as_os_str().is_empty()) {
-        command.arg(flag_arg("--kubeconfig", kubeconfig.as_os_str()));
+        full.push(flag_arg("--kubeconfig", kubeconfig.as_os_str()));
     }
+    full.extend_from_slice(args);
+    run_capture(&program, "kubectl", no_kubectl, &full, timeout)
+}
+
+/// Runs a discovery command to completion and returns its stdout, killing its
+/// whole process group at `timeout`: a credential helper can outlive the tool.
+pub(super) fn run_capture(
+    program: &Path,
+    tool: &str,
+    not_found: fn() -> String,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut command = Command::new(program);
     command
         .args(args)
         .stdin(Stdio::null())
@@ -518,9 +532,9 @@ fn run_kubectl_capture(
 
     let mut child = crate::db::spawn(&mut command).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            no_kubectl()
+            not_found()
         } else {
-            format!("Could not start kubectl: {error}")
+            format!("Could not start {tool}: {error}")
         }
     })?;
 
@@ -528,7 +542,7 @@ fn run_kubectl_capture(
     let _job = super::ssh::kill_on_close_job(&child).map_err(|error| {
         let _ = child.kill();
         let _ = child.wait();
-        format!("Could not start kubectl: {error}")
+        format!("Could not start {tool}: {error}")
     })?;
 
     let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
@@ -547,7 +561,7 @@ fn run_kubectl_capture(
     });
 
     let deadline = Instant::now() + timeout;
-    // A credential helper can inherit stderr and outlive kubectl. Keep the group
+    // A credential helper can inherit stderr and outlive the tool. Keep the group
     // leader unreaped until both pipes close so its ID cannot be reused.
     let stop = |child: &mut Child| {
         #[cfg(unix)]
@@ -565,23 +579,23 @@ fn run_kubectl_capture(
                 Ok(None) => {}
                 Err(error) => {
                     stop(&mut child);
-                    return Err(format!("Could not wait for kubectl: {error}"));
+                    return Err(format!("Could not wait for {tool}: {error}"));
                 }
             }
         }
         if Instant::now() >= deadline {
             stop(&mut child);
-            return Err("kubectl did not answer in time.".into());
+            return Err(format!("{tool} did not answer in time."));
         }
         thread::sleep(Duration::from_millis(15));
     };
 
     let stdout_bytes = stdout_handle
         .join()
-        .map_err(|_| "Could not read kubectl output.".to_string())?;
+        .map_err(|_| format!("Could not read {tool} output."))?;
     let stderr_bytes = stderr_handle
         .join()
-        .map_err(|_| "Could not read kubectl errors.".to_string())?;
+        .map_err(|_| format!("Could not read {tool} errors."))?;
 
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -593,7 +607,7 @@ fn run_kubectl_capture(
         let skip = lines.len().saturating_sub(SHOWN_LINES);
         let shown = lines[skip..].join("\n");
         if shown.is_empty() {
-            return Err(format!("kubectl exited ({status})."));
+            return Err(format!("{tool} exited ({status})."));
         }
         return Err(shown);
     }
@@ -608,14 +622,24 @@ pub(crate) fn parse_forwarding_port(line: &str) -> Option<u16> {
 }
 
 #[derive(Default)]
-struct Said {
-    lines: VecDeque<String>,
-    local_port: Option<u16>,
+pub(super) struct Said {
+    pub(super) lines: VecDeque<String>,
+    pub(super) local_port: Option<u16>,
+    /// Set by a tool whose ready line comes after the one naming its port.
+    pub(super) ready: bool,
     unfinished: String,
 }
 
 impl Said {
-    fn shown(&self) -> String {
+    pub(super) fn shown_all(&self) -> String {
+        self.lines
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(super) fn shown(&self) -> String {
         let skip = self.lines.len().saturating_sub(SHOWN_LINES);
         self.lines
             .iter()
@@ -893,7 +917,7 @@ fn spawn(program: &Path, args: &[OsString], target_label: &str) -> io::Result<Tu
     }
 }
 
-fn drain_pipe(
+pub(super) fn drain_pipe(
     mut reader: impl Read + Send + 'static,
     said: Arc<Mutex<Said>>,
     track_unfinished: bool,
@@ -925,7 +949,7 @@ fn drain_pipe(
     })
 }
 
-fn drained_stderr(draining: JoinHandle<()>, said: &Mutex<Said>) {
+pub(super) fn drained_stderr(draining: JoinHandle<()>, said: &Mutex<Said>) {
     let deadline = Instant::now() + EXPLAINED_WITHIN;
     while !draining.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));

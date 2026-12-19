@@ -1812,7 +1812,8 @@ the form first, finds no handler there and lets it through
 the connection the way **Connect** would (keychain password, Read-only hold)
 and throws it away, so a profile can be checked before it is saved.
 **Tunnel** picks one way in, `Transport`: None, SSH, AWS SSM
-(`Target::takes_ssm_tunnel`) or Proxy (`Target::takes_proxy`). One selector
+(`Target::takes_ssm_tunnel`), Proxy (`Target::takes_proxy`), Kubernetes
+(`Target::takes_k8s_tunnel`) or Cloud SQL (`Target::takes_cloud_sql`). One selector
 rather than a switch each, so a profile saved from the form never names two
 (`tunnel::selected` refuses one that does); the fields of the transports not
 picked keep what was typed, unread, and only the picked one is saved.

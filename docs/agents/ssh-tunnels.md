@@ -410,8 +410,9 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
 ## Kubernetes
 
 `TunnelConfig::Kubernetes` (`src/db/k8s.rs`) forwards to an ephemeral local port
-(`0:<remote_port>`) and connects through `localhost`, so no static host port is
-configured or persisted on the form (`Fields::Server` hides `Host` and `Port`).
+(`0:<remote_port>`) and connects through `localhost`, so no static local port is
+configured or persisted. `Host` and `Port` stay on the form: they name the
+database for the login and for TLS, as for every tunnel.
 It shares `Target::takes_k8s_tunnel` with `takes_ssm_tunnel`, refusing MongoDB for
 the same reason (its driver opens sockets directly without dialing the tunnel).
 
@@ -424,3 +425,53 @@ the same reason (its driver opens sockets directly without dialing the tunnel).
   `dial` re-checks `try_wait`. Discovery runs via `spawn_blocking` keyed to tool
   paths, context, namespace, and resource kind, with `StoredEngine::Kubernetes`
   preventing older builds from dialing `localhost` unguarded.
+
+## Cloud SQL
+
+`TunnelConfig::CloudSql` (`src/db/cloudsql.rs`) runs the user's
+`cloud-sql-proxy` v2 for one instance and dials it on loopback, offered on the
+built-in Postgres, MySQL and SQL Server targets (`Target::takes_cloud_sql`).
+The process code is k8s's: `Said`, `drain_pipe`, `drained_stderr` and
+`run_capture` are shared, not copied, and the watchdog and Job Object are
+ssh's.
+
+- **The instance name is an allowlist** (`validate_instance`): lower-case
+  letters, digits and hyphens in `project:region:instance`, a dotted domain
+  allowed in front. The proxy reads `instance?key=value` as per-instance
+  flags, and `?address=0.0.0.0` opens its listener to the network whatever
+  `--address` says. The same check guards the project passed to `gcloud`.
+- **No `CSQL_PROXY_*` variable reaches the proxy**, matched without regard to
+  case because Go reads them that way on Windows. Each is a flag: an extra
+  instance, a private IP, a config file.
+- **DBDelve picks the port.** The proxy's `--port 0` means the engine's
+  default port, not an ephemeral one, and a taken port is fatal. A port free
+  when DBDelve looks can be taken a moment later; the proxy then fails saying
+  so (`ponytail:` in the code).
+- **Ready is `Connection test passed` after our port's `Listening` line.**
+  `--run-connection-test` makes the proxy reach the Admin API and the instance
+  before it is used, so a missing role or API surfaces at connect. The proxy
+  prints Listening and "ready for new connections" before that test runs,
+  so neither alone is ready (`heard`).
+- **Errors are the proxy's terminal-error line, with a hint in front** where
+  the cause is known (`reason`): the last line holding `terminal error:`, or
+  the last non-blank line when none does. The proxy follows that line with a
+  multi-line `Details:` block, so every kept stderr line is searched for it;
+  the block itself is not read. Raw
+  text goes to the log at debug only: it names the project, the instance and
+  the signed-in identity.
+- **IAM goes through Password command** (`gcloud sql generate-login-token`),
+  never `--auto-iam-authn`. The proxy would then log in for whoever dials the
+  loopback port, the boundary the Unix socket bridge exists to avoid. With a
+  password, the boundary is `ssh -L`'s.
+- **TLS is the driver's, end to end.** The proxy wraps the bytes, so a
+  driver's own TLS still reaches the server, and on Postgres and SQL Server
+  its name check reads Host. MySQL refuses `verify-full` through any tunnel,
+  as above. Picking Cloud SQL never changes the mode: the proxy's encryption
+  to Google does not stand in for the driver's.
+- **Stored behind a guard**, `engine = { cloud_sql = { engine = … } }`
+  (`StoredEngine::CloudSql`), so every older build holds the profile back.
+  The IP type is a slug string, not a serde enum: a value from a newer build
+  fails that profile's connect, not the whole file's load.
+- **Explore…** lists instances with `gcloud sql instances list` as chips under
+  the Instance row, as Kubernetes lists ports; a blank Project takes
+  `gcloud config get-value project`.

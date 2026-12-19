@@ -2648,6 +2648,7 @@ mod tests {
             client_key: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             statement_timeout: 0,
             ssh: None,
             ssm: None,

@@ -273,6 +273,7 @@ pub fn config_from_url(url: &str) -> Result<MongoConfig, String> {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -666,6 +667,11 @@ impl Connection {
         }
         if config.server.kubernetes.is_some() {
             return Err(plain_error("Kubernetes port forwarding is not supported on MongoDB: its background connections cannot check tunnel liveness before opening sockets.".into()));
+        }
+        if config.server.cloud_sql.is_some() {
+            return Err(plain_error(
+                "Cloud SQL runs Postgres, MySQL and SQL Server, not MongoDB.".into(),
+            ));
         }
         let server = &config.server;
         if let Some(secret) = aws_secret_in(&config.options).or_else(|| config.aws_keys()) {
@@ -4097,6 +4103,13 @@ mod tests {
             panic!("kubernetes on MongoDB connected");
         };
         assert!(error.message.contains("Kubernetes"), "{}", error.message);
+
+        let mut cloud_sql = mongo("localhost", None);
+        cloud_sql.server.cloud_sql = Some(crate::db::cloudsql::test_tunnel());
+        let Err(error) = Connection::open(&cloud_sql) else {
+            panic!("cloud sql on MongoDB connected");
+        };
+        assert!(error.message.contains("Cloud SQL"), "{}", error.message);
     }
 
     #[test]
