@@ -196,7 +196,8 @@ fn rendered(sample: &QueryResult, options: &Delimited) -> Option<String> {
             Engine::default(),
             &InsertTarget::default(),
             &sample.columns,
-            options.header,
+            // As the file's writer is made, before it is given the options.
+            true,
         )
         .ok()?
         // As the file's writer does: a row it refuses is not drawn.
@@ -710,6 +711,22 @@ mod tests {
         assert_eq!(
             rendered(&sample, &headless).as_deref(),
             Some("\"\u{feff}1\",a↵\n\u{feff}2,b↵")
+        );
+        // A column name there, under options of the user's own: the header is
+        // where the file starts.
+        let mut named = sample.clone();
+        named.columns[0].name = "\u{feff}id".into();
+        let semicolons = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        assert_eq!(
+            rendered(&named, &semicolons).as_deref(),
+            Some("\"\u{feff}id\";note↵\n\u{feff}1;a↵\n\u{feff}2;b↵")
+        );
+        assert_eq!(
+            rendered(&named, &Delimited::default()).as_deref(),
+            Some("\u{feff}id,note↵\n\u{feff}1,a↵\n\u{feff}2,b↵")
         );
     }
 
