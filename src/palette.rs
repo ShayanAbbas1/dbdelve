@@ -3529,113 +3529,54 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Crumb {
-    Project,
-    Connection,
-    Database,
-    Schema,
-}
+mod crumb;
+pub(crate) use crumb::{Crumb, CrumbPicker};
 
-impl Crumb {
-    pub(crate) fn menu(
-        self,
-        menu: PopupMenu,
-        workspace: WeakEntity<Workspace>,
-        window: &Window,
-        cx: &App,
-    ) -> PopupMenu {
-        let Some(handle) = workspace.upgrade() else {
-            return menu;
-        };
-        let w = handle.read(cx);
-        let (Some(index), Some(profile)) = (w.active, w.profile()) else {
-            return menu;
-        };
-        let id = profile.id.clone();
-        let manage = |label: &str, glyph, command| {
-            Item::new(label, glyph, command).group(Group::Named(MANAGE))
-        };
-        let items = match self {
-            Self::Project => {
-                let Some(at) = w.projects.iter().position(|p| p.connections.contains(&id)) else {
-                    return menu;
-                };
-                vec![
-                    Item::new("New connection…", icon::PLUS, Command::NewConnection),
-                    Item::new(
-                        "Rename project…",
-                        icon::RENAME,
-                        Command::NameProject(Some(at)),
-                    ),
-                    manage(
-                        "Delete project…",
-                        icon::DELETE,
-                        Command::Confirm(Target::Project(at)),
-                    ),
-                ]
-            }
-            Self::Connection => {
-                let mut items = w
-                    .current_group_members()
-                    .into_iter()
-                    .map(|i| {
-                        let member = &w.profiles[i];
-                        Item::new(
-                            member.name.clone(),
-                            member.config.target().logo(),
-                            Command::SwitchProfile(i),
-                        )
-                        .hint(if i == index { "current" } else { "" })
-                    })
-                    .collect::<Vec<_>>();
-                items.push(manage(
-                    "Edit connection…",
-                    icon::RENAME,
-                    Command::EditConnection(index),
-                ));
-                items.push(manage(
-                    "New connection…",
-                    icon::PLUS,
-                    Command::NewConnection,
-                ));
-                items
-            }
-            Self::Database => {
-                let mut items = database_items(profile);
-                items.push(manage(
-                    "Refresh and search databases…",
-                    icon::SEARCH,
-                    Command::SelectDatabase,
-                ));
-                items
-            }
-            Self::Schema => {
-                let mut items = schema_items(profile, SchemaPick::Activate);
-                items.push(manage(
-                    "Search schemas…",
-                    icon::SEARCH,
-                    Command::SelectSchema,
-                ));
-                items
-            }
-        };
-        action_menu(
-            menu.check_side(gpui_component::Side::Right),
-            items,
-            window,
-            cx,
-            move |command, window, cx| {
-                _ = workspace.update(cx, |w, cx| {
-                    if w.profile().is_some_and(|profile| profile.id == id)
-                        && w.pending_import.is_none()
-                    {
-                        w.run_command(command, window, cx);
-                    }
-                });
-            },
+pub(crate) fn project_menu(
+    menu: PopupMenu,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) -> PopupMenu {
+    let Some(handle) = workspace.upgrade() else {
+        return menu;
+    };
+    let w = handle.read(cx);
+    let Some(profile) = w.profile() else {
+        return menu;
+    };
+    let id = profile.id.clone();
+    let Some(at) = w.projects.iter().position(|p| p.connections.contains(&id)) else {
+        return menu;
+    };
+    let items = vec![
+        Item::new("New connection…", icon::PLUS, Command::NewConnection),
+        Item::new(
+            "Rename project…",
+            icon::RENAME,
+            Command::NameProject(Some(at)),
+        ),
+        Item::new(
+            "Delete project…",
+            icon::DELETE,
+            Command::Confirm(Target::Project(at)),
         )
-    }
+        .group(Group::Named(MANAGE)),
+    ];
+    action_menu(
+        menu.check_side(gpui_component::Side::Right),
+        items,
+        window,
+        cx,
+        move |command, window, cx| {
+            _ = workspace.update(cx, |w, cx| {
+                if w.profile().is_some_and(|profile| profile.id == id) && w.pending_import.is_none()
+                {
+                    w.run_command(command, window, cx);
+                }
+            });
+        },
+    )
 }
 
 /// The server's databases in the order it listed them, its own after the

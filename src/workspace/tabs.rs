@@ -1332,6 +1332,10 @@ impl Workspace {
             cx.propagate();
             return;
         }
+        if self.crumb_picker.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.close_palette(window, cx) {
             return;
         }

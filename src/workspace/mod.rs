@@ -489,6 +489,7 @@ pub(crate) struct Workspace {
     /// Each search snapshots the catalog and tab in front. A connection form
     /// can suspend the search that opened it until the user cancels.
     pub(crate) palette: Option<Entity<Palette>>,
+    pub(crate) crumb_picker: Option<crate::palette::CrumbPicker>,
     /// The rows last confirmed in the palette, by scope and label, newest
     /// first, for its Recent group. Kept for the session only.
     pub(crate) palette_recents: Vec<(Scope, String)>,
@@ -788,6 +789,7 @@ impl Workspace {
             store_unreadable: false,
             next_generation: 0,
             palette: None,
+            crumb_picker: None,
             palette_recents: Vec::new(),
             collapsed_projects: HashSet::new(),
             theme_before_preview: None,

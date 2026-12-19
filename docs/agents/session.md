@@ -243,11 +243,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   tab to lift it); another connection's chip is reordered after a click.
 - **The titlebar's All connections button opens the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
-  The breadcrumb uses dropdowns for project actions, connections in the
-  current group, and loaded databases and schemas. Search opens the full
-  picker and refreshes the database list when choosing a database.
-  A connection form opened from search suspends that search until the form
-  is cancelled or saved. Only cancellation restores the list and its focus.
+  The project menu holds actions. The other breadcrumb menus filter the
+  current group's connections, databases or schemas in place. Typing only
+  filters local rows. Refresh reads databases or schemas again without
+  clearing the filter. An empty database list loads on open because the
+  simple sidebar does not request it.
+  A form opened from search keeps the search through the background
+  credential read for a duplicate. Cancelling reconciles the catalog
+  before restoring the list, since it can finish loading behind the form.
   The Connections scope is a tree
   (`palette::tree`, over the rows `palette::listed_connections` builds): the
   connections in no project first, under No project ("Connections" when

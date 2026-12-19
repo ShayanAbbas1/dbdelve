@@ -2248,6 +2248,10 @@ impl Workspace {
     /// Closes the form without saving, from its ×, Cancel or Escape.
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
         if let Some(list) = self.form.take().and_then(|form| form.return_palette) {
+            // A catalog may have finished loading while the search was suspended.
+            if let Some(profile) = self.profile() {
+                list.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
+            }
             self.palette = Some(list);
         } else {
             self.refocus_front();
@@ -5514,7 +5518,6 @@ impl Workspace {
         };
         let project_name = self.current_group().map(str::to_string);
         let project = cx.weak_entity();
-        let connection = cx.weak_entity();
         div()
             .flex_shrink_0()
             .flex()
@@ -5533,7 +5536,7 @@ impl Workspace {
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
                     .dropdown_menu(move |menu, window, cx| {
-                        Crumb::Project.menu(menu, project.clone(), window, cx)
+                        crate::palette::project_menu(menu, project.clone(), window, cx)
                     }),
                 )
                 .child(crumb_separator(t))
@@ -5553,9 +5556,7 @@ impl Workspace {
                     active_color.filter(|_| !self.settings.color_titlebar),
                     |pill, color| pill.bg(color.chip(t)),
                 )
-                .dropdown_menu(move |menu, window, cx| {
-                    Crumb::Connection.menu(menu, connection.clone(), window, cx)
-                }),
+                .map(|button| Crumb::Connection.picker(button, self, cx)),
             )
             .into_any_element()
     }
@@ -5578,8 +5579,6 @@ impl Workspace {
                 layout::SIDEBAR_DEFAULT_WIDTH / 2.,
             )
         };
-        let databases = cx.weak_entity();
-        let schemas = cx.weak_entity();
         let separator = || crumb_separator(t);
         let mut steps = Vec::new();
         if profile.config.target().switches_database() {
@@ -5589,9 +5588,7 @@ impl Workspace {
             steps.push(separator());
             steps.push(
                 segment("database-switcher", database, false)
-                    .dropdown_menu(move |menu, window, cx| {
-                        Crumb::Database.menu(menu, databases.clone(), window, cx)
-                    })
+                    .map(|button| Crumb::Database.picker(button, self, cx))
                     .into_any_element(),
             );
         }
@@ -5604,9 +5601,7 @@ impl Workspace {
                     schema.unwrap_or("Schema").to_string(),
                     schema.is_none(),
                 )
-                .dropdown_menu(move |menu, window, cx| {
-                    Crumb::Schema.menu(menu, schemas.clone(), window, cx)
-                })
+                .map(|button| Crumb::Schema.picker(button, self, cx))
                 .into_any_element(),
             );
         }
