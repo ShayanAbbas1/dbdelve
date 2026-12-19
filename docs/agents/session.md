@@ -241,9 +241,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   drag, because the strip's bounds and glide are keyed by `TabKey`, which is
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
-- **The titlebar's project and connection open the palette on Connections**
-  (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
-  there is no switcher panel of its own. That scope is a tree
+- **The titlebar's All connections button opens the palette on Connections**
+  (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
+  The breadcrumb uses dropdowns for project actions, connections in the
+  current group, and loaded databases and schemas. Search opens the full
+  picker and refreshes the database list when choosing a database.
+  A connection form opened from search suspends that search until the form
+  is cancelled or saved. Only cancellation restores the list and its focus.
+  The Connections scope is a tree
   (`palette::tree`, over the rows `palette::listed_connections` builds): the
   connections in no project first, under No project ("Connections" when
   there are no projects and another group stands beside them), then under

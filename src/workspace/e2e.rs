@@ -611,6 +611,64 @@ fn startup_restores_system_colors_with_the_saved_theme_as_fallback(cx: &mut Test
     });
 }
 
+#[gpui::test]
+fn breadcrumb_menu_keeps_the_tab_and_opens_the_form_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let before = cx.debug_bounds("profile-switcher").unwrap();
+        click_selector(cx, "profile-switcher");
+        assert_eq!(cx.debug_bounds("profile-switcher"), Some(before));
+        assert!(palette_mode(&workspace, cx).is_none());
+        cx.simulate_keystrokes("up enter");
+        settle(cx);
+        assert!(workspace.update(cx, |w, _| w.form.is_some()));
+        click_selector(cx, "cancel-connection");
+        assert!(workspace.update(cx, |w, _| w.form.is_none() && w.palette.is_none()));
+        click_selector(cx, "all-connections");
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Search(Scope::Connections))
+        ));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_returns_to_the_filtered_list_then_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        let tab = workspace.update(cx, |w, _| w.profile().unwrap().session.active);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new connection");
+        settle(cx);
+        let list = workspace.update(cx, |w, _| w.palette.clone().unwrap());
+        for dismiss in [None, Some("cancel-connection"), Some("close-connection")] {
+            click_selector(cx, "palette-label-New connection…");
+            assert!(workspace.update(cx, |w, _| w.form.is_some()));
+            if let Some(button) = dismiss {
+                click_selector(cx, button);
+            } else {
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+            }
+            assert!(workspace.update(cx, |w, _| w.palette.as_ref() == Some(&list)));
+            assert!(cx.debug_bounds("palette-label-New connection…").is_some());
+        }
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        run_command(&workspace, cx, Command::NewConnection);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        assert_eq!(
+            workspace.update(cx, |w, _| w.profile().unwrap().session.active),
+            tab
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A theme file in the test home's theme directory, written whole.
 fn write_user_theme(file: &str, name: &str, appearance: &str, surface: &str) {
     let path = store::dbdelve_directory()

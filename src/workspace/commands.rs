@@ -623,7 +623,12 @@ impl Workspace {
             return;
         }
         self.palette_from_settings = from_settings;
+        let from_search = searching && self.form.is_none();
         self.run_command(command, window, cx);
+        if from_search && let Some(form) = &mut self.form {
+            // Keep the search, selection and scroll only for the lifetime of this form.
+            form.return_palette = Some(palette.clone());
+        }
         // Kept only for a list the command put up in the palette's place.
         if self.palette.is_none() {
             self.palette_from_settings = false;

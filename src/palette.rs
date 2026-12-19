@@ -4,7 +4,7 @@
 //! its tables and routines, its saved queries, the statements it has run and
 //! the other connections -- and the scope pills narrow it to one of those.
 //! `cmd+p` opens on Objects, `cmd+shift+p` on Commands, and the titlebar's
-//! connection name on Connections, a tree of every project and the
+//! Connections button on Connections, a tree of every project and the
 //! connections in it; `tab` moves between scopes, and so do `left` and
 //! `right` once the caret is at the field's edge. The pickers a command opens (themes, fonts, databases,
 //! schemas, columns, projects) are the same card over a list of their own,
@@ -33,6 +33,7 @@ use gpui::{
 use gpui_component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
+    menu::{PopupMenu, PopupMenuItem},
     v_virtual_list,
 };
 
@@ -2877,6 +2878,42 @@ fn listed_connections(
     items
 }
 
+fn action_menu(
+    mut menu: PopupMenu,
+    items: Vec<Item>,
+    window: &Window,
+    cx: &App,
+    run: impl Fn(Command, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let t = popup_theme(cx);
+    // PopupMenu reserves a scrollbar even when every item fits.
+    let limit = (window.viewport_size().height * 0.5).min(px(450.));
+    menu = menu.scrollable(px(layout::CONTROL_HEIGHT * items.len() as f32) > limit);
+    let mut group = None;
+    for item in items {
+        if group
+            .as_ref()
+            .is_some_and(|previous| previous != &item.group)
+        {
+            menu = menu.separator();
+        }
+        group = Some(item.group);
+        let run = run.clone();
+        let command = item.command;
+        let glyph = icon(item.icon).when(item.icon == icon::DELETE, |i| i.text_color(t.danger));
+        menu = menu.item(
+            PopupMenuItem::new(item.label)
+                .icon(glyph)
+                .checked(matches!(item.hint.as_ref(), "current" | "active"))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    run(command.clone(), window, cx);
+                }),
+        );
+    }
+    menu
+}
+
 /// Everything that can be done to one connection, then to the project it is
 /// in.
 fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
@@ -3490,6 +3527,115 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
             .hint(hint)
         })
         .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Crumb {
+    Project,
+    Connection,
+    Database,
+    Schema,
+}
+
+impl Crumb {
+    pub(crate) fn menu(
+        self,
+        menu: PopupMenu,
+        workspace: WeakEntity<Workspace>,
+        window: &Window,
+        cx: &App,
+    ) -> PopupMenu {
+        let Some(handle) = workspace.upgrade() else {
+            return menu;
+        };
+        let w = handle.read(cx);
+        let (Some(index), Some(profile)) = (w.active, w.profile()) else {
+            return menu;
+        };
+        let id = profile.id.clone();
+        let manage = |label: &str, glyph, command| {
+            Item::new(label, glyph, command).group(Group::Named(MANAGE))
+        };
+        let items = match self {
+            Self::Project => {
+                let Some(at) = w.projects.iter().position(|p| p.connections.contains(&id)) else {
+                    return menu;
+                };
+                vec![
+                    Item::new("New connection…", icon::PLUS, Command::NewConnection),
+                    Item::new(
+                        "Rename project…",
+                        icon::RENAME,
+                        Command::NameProject(Some(at)),
+                    ),
+                    manage(
+                        "Delete project…",
+                        icon::DELETE,
+                        Command::Confirm(Target::Project(at)),
+                    ),
+                ]
+            }
+            Self::Connection => {
+                let mut items = w
+                    .current_group_members()
+                    .into_iter()
+                    .map(|i| {
+                        let member = &w.profiles[i];
+                        Item::new(
+                            member.name.clone(),
+                            member.config.target().logo(),
+                            Command::SwitchProfile(i),
+                        )
+                        .hint(if i == index { "current" } else { "" })
+                    })
+                    .collect::<Vec<_>>();
+                items.push(manage(
+                    "Edit connection…",
+                    icon::RENAME,
+                    Command::EditConnection(index),
+                ));
+                items.push(manage(
+                    "New connection…",
+                    icon::PLUS,
+                    Command::NewConnection,
+                ));
+                items
+            }
+            Self::Database => {
+                let mut items = database_items(profile);
+                items.push(manage(
+                    "Refresh and search databases…",
+                    icon::SEARCH,
+                    Command::SelectDatabase,
+                ));
+                items
+            }
+            Self::Schema => {
+                let mut items = schema_items(profile, SchemaPick::Activate);
+                items.push(manage(
+                    "Search schemas…",
+                    icon::SEARCH,
+                    Command::SelectSchema,
+                ));
+                items
+            }
+        };
+        action_menu(
+            menu.check_side(gpui_component::Side::Right),
+            items,
+            window,
+            cx,
+            move |command, window, cx| {
+                _ = workspace.update(cx, |w, cx| {
+                    if w.profile().is_some_and(|profile| profile.id == id)
+                        && w.pending_import.is_none()
+                    {
+                        w.run_command(command, window, cx);
+                    }
+                });
+            },
+        )
+    }
 }
 
 /// The server's databases in the order it listed them, its own after the
