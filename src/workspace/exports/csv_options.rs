@@ -164,50 +164,58 @@ fn sample_of(result: &QueryResult) -> QueryResult {
 
 /// `sample` as a file written with `options` begins, through the file's own
 /// writer, a line per record with its tabs and line breaks drawn: `→` for a
-/// tab, `↵` for LF, `␍` for CR, so CRLF ends a line in `␍↵`. Each record is
-/// written on its own, so a line break inside a quoted value is drawn inside
-/// its record's line rather than starting another; a delimited writer carries
-/// nothing from one row to the next, so the records are the file's bytes.
+/// tab, `↵` for LF, `␍` for CR, so CRLF ends a line in `␍↵`. One writer
+/// writes the whole sample, as it would the file, and each record's bytes are
+/// cut from its output as they land, so a line break inside a quoted value is
+/// drawn inside its record's line rather than starting another, and what the
+/// file quotes for its position (its first value) is quoted here alike.
 /// `None` when no line would be written.
 fn rendered(sample: &QueryResult, options: &Delimited) -> Option<String> {
     if sample.columns.is_empty() {
         return None;
     }
-    let record = |rows: &[Row], cell_types: &[Vec<&str>], header: bool| {
-        // A delimited file is spelled the same whatever the engine.
-        let mut writer = ExportFormat::Csv
-            .writer(
-                Vec::new(),
-                Engine::default(),
-                &InsertTarget::default(),
-                &sample.columns,
-                header,
-            )
-            .ok()?
-            .delimited(Delimited {
-                header,
-                ..options.clone()
-            });
-        writer.rows(rows, cell_types).ok()?;
-        let bytes = writer.finish().ok()?;
-        Some(
-            String::from_utf8_lossy(&bytes)
-                .chars()
-                .map(|c| match c {
-                    '\t' => '→',
-                    '\r' => '␍',
-                    '\n' => '↵',
-                    other => other,
-                })
-                .collect::<String>(),
-        )
+    let drawn = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .chars()
+            .map(|c| match c {
+                '\t' => '→',
+                '\r' => '␍',
+                '\n' => '↵',
+                other => other,
+            })
+            .collect::<String>()
     };
-    let header = options.header.then(|| record(&[], &[], true)).flatten();
-    let rows = sample.rows.iter().enumerate().filter_map(|(index, row)| {
+    // A delimited file is spelled the same whatever the engine.
+    let mut writer = ExportFormat::Csv
+        .writer(
+            Vec::new(),
+            Engine::default(),
+            &InsertTarget::default(),
+            &sample.columns,
+            options.header,
+        )
+        .ok()?
+        // As the file's writer does: a row it refuses is not drawn.
+        .refusing_nul()
+        .delimited(options.clone());
+    let mut lines = Vec::new();
+    // No rows yet: the header alone, where the options ask for one.
+    writer.rows(&[], &[]).ok()?;
+    let mut start = writer.get_ref().len();
+    if start > 0 {
+        lines.push(drawn(writer.get_ref()));
+    }
+    for (index, row) in sample.rows.iter().enumerate() {
         let cell_types = sample.cell_types.get(index..=index).unwrap_or_default();
-        record(std::slice::from_ref(row), cell_types, false)
-    });
-    let lines: Vec<String> = header.into_iter().chain(rows).collect();
+        // The export stops at a value the format cannot hold, and so does
+        // the preview of it.
+        if writer.rows(std::slice::from_ref(row), cell_types).is_err() {
+            break;
+        }
+        let out = writer.get_ref();
+        lines.push(drawn(&out[start..]));
+        start = out.len();
+    }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -233,6 +241,7 @@ impl Workspace {
             .and_then(|profile| profile.session.active_results())
             .map(|results| sample_of(results.read(cx).delegate().result()))
             .unwrap_or_default();
+        self.adopt_saved_csv_export();
         let dialog = CsvOptionsDialog::new(&self.settings.csv_export, sample, window, cx);
         // Enter in either field is Apply, as a form's default button is: the
         // dialog's ring passes over a form with fields of its own.
@@ -246,6 +255,25 @@ impl Workspace {
         }
         self.csv_options = Some(dialog);
         cx.notify();
+    }
+
+    /// Take on the CSV options `profiles.toml` holds now, which another
+    /// window may have applied since this one read them, so the dialog opens
+    /// on them and an export writes with what a restart would restore. Ones
+    /// this window applied and no save has written yet stand, and a file that
+    /// cannot be read leaves the ones in force.
+    pub(crate) fn adopt_saved_csv_export(&mut self) {
+        if self.csv_export_choice.is_some() {
+            return;
+        }
+        let Some(saved) = store::peek_profiles(&self.plugins) else {
+            return;
+        };
+        let stored = saved
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.csv_export.as_ref());
+        self.settings.csv_export = read_csv_export(stored).0;
     }
 
     fn edit_csv_options(
@@ -268,6 +296,19 @@ impl Workspace {
         let Some(Ok(draft)) = self.csv_options.as_ref().map(|dialog| dialog.draft(cx)) else {
             return;
         };
+        // A session that saves nothing, to leave a profiles.toml it could not
+        // take in whole as it is, answers every save as done: the options
+        // would not outlive it, and so are not put in force.
+        if self.store_unreadable {
+            self.note(
+                "The CSV options were not applied: this session is not saving to \
+                 profiles.toml, which it could not read in full at launch."
+                    .into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let before = (
             self.settings.csv_export.clone(),
             self.csv_export_choice.replace(draft.clone()),
@@ -591,6 +632,43 @@ mod tests {
         assert_eq!(rendered(&empty, &headless), None);
     }
 
+    /// The preview is the file's first bytes: only a headerless file's first
+    /// value is quoted for a leading U+FEFF, as the export quotes it.
+    #[test]
+    fn the_preview_quotes_a_byte_order_mark_only_where_the_file_does() {
+        let sample = result(&[
+            &[Some("\u{feff}1"), Some("a")],
+            &[Some("\u{feff}2"), Some("b")],
+        ]);
+        assert_eq!(
+            rendered(&sample, &Delimited::default()).as_deref(),
+            Some("id,note↵\n\u{feff}1,a↵\n\u{feff}2,b↵")
+        );
+        let headless = Delimited {
+            header: false,
+            ..Delimited::default()
+        };
+        assert_eq!(
+            rendered(&sample, &headless).as_deref(),
+            Some("\"\u{feff}1\",a↵\n\u{feff}2,b↵")
+        );
+    }
+
+    /// The file's writer refuses a NUL, which CSV cannot hold, and the export
+    /// fails there: the preview stops with it rather than drawing the row.
+    #[test]
+    fn the_preview_stops_at_a_row_the_export_refuses() {
+        let sample = result(&[
+            &[Some("1"), Some("a")],
+            &[Some("2"), Some("x\0y")],
+            &[Some("3"), Some("c")],
+        ]);
+        assert_eq!(
+            rendered(&sample, &Delimited::default()).as_deref(),
+            Some("id,note↵\n1,a↵")
+        );
+    }
+
     #[test]
     fn the_preview_samples_only_the_first_five_rows() {
         let rows: Vec<[Option<&str>; 2]> = (0..7).map(|_| [Some("1"), Some("x")]).collect();
@@ -810,6 +888,34 @@ mod tests {
                 assert!(workspace.csv_options.is_none());
                 assert_eq!(workspace.settings.csv_export.quote, Quoting::All);
             });
+            quit(workspace, cx);
+        });
+    }
+
+    /// A save over a file that could not be read writes nothing, so Apply
+    /// puts nothing in force over it and says why, with the dialog left open.
+    #[gpui::test]
+    fn apply_over_an_unreadable_file_keeps_the_dialog_and_the_options(cx: &mut TestAppContext) {
+        store::tests::with_home(|| {
+            let (workspace, cx) = launch(cx);
+            let before = saved();
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.store_unreadable = true;
+                workspace.open_csv_options(window, cx);
+            });
+            workspace.update(cx, |workspace, cx| {
+                workspace.edit_csv_options(|dialog, _| dialog.header = false, cx);
+                workspace.apply_csv_options(cx);
+                assert!(workspace.csv_options.is_some());
+                assert_eq!(workspace.settings.csv_export, Delimited::default());
+                assert_eq!(workspace.csv_export_choice, None);
+                assert!(
+                    workspace.welcome_notice.as_deref().is_some_and(
+                        |notice| notice.starts_with("The CSV options were not applied")
+                    )
+                );
+            });
+            assert_eq!(saved(), before);
             quit(workspace, cx);
         });
     }

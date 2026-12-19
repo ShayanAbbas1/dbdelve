@@ -495,7 +495,11 @@ where
     let value = readable_or_none::<_, toml::Table>(deserializer)?
         .and_then(|table| toml::Value::Table(table).try_into().ok());
     if value.is_none() {
-        tracing::warn!("csv export options in profiles.toml could not be read; using defaults");
+        // Once: the file is read again at every save and export.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("csv export options in profiles.toml could not be read; using defaults");
+        });
     }
     Ok(value)
 }

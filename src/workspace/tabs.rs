@@ -1358,6 +1358,11 @@ impl Workspace {
         if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
             return;
         }
+        // Only while in front, as with About: the CSV options go up over the
+        // welcome surface's name field, which is not put away under them.
+        if self.dialog_in_front.get() == Some("csv-options") && self.close_csv_options(cx) {
+            return;
+        }
         if self.project_name.is_some() {
             self.drop_project_name();
             cx.notify();

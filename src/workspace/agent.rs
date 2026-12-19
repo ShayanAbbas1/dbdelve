@@ -1837,7 +1837,7 @@ impl Workspace {
             self.settings.agent_policy.set(*row, *level);
         }
         self.settings.csv_export = self.csv_export_choice.clone().unwrap_or_else(|| {
-            super::restored_csv_export(settings.and_then(|settings| settings.csv_export.as_ref()))
+            super::read_csv_export(settings.and_then(|settings| settings.csv_export.as_ref())).0
         });
         self.agent.saved_modes = saved
             .profiles

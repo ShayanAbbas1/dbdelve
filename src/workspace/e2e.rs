@@ -16746,6 +16746,101 @@ fn a_save_keeps_the_csv_options_another_window_applied(cx: &mut TestAppContext) 
     });
 }
 
+/// The dialog opens on what `profiles.toml` holds, and an export takes it on
+/// as it starts, so options another window applied are neither shown stale
+/// nor written away by an Apply here. This window's own unsaved ones stand.
+#[gpui::test]
+fn the_csv_options_open_on_what_another_window_applied(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        let mut saved = store::peek_profiles(&[]).expect("the file reads");
+        saved
+            .settings
+            .as_mut()
+            .expect("settings are saved")
+            .csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            let dialog = workspace.csv_options.as_mut().unwrap();
+            assert_eq!(dialog.draft(cx), Ok(theirs.clone()));
+            dialog.header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let ours = Delimited {
+            header: false,
+            ..theirs.clone()
+        };
+        assert_eq!(saved_csv_options(), ours);
+
+        // What an export does as it starts.
+        saved.settings.as_mut().unwrap().csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+        workspace.update(cx, |workspace, _| {
+            workspace.adopt_saved_csv_export();
+            assert_eq!(workspace.settings.csv_export, theirs);
+            workspace.csv_export_choice = Some(ours.clone());
+            workspace.settings.csv_export = ours.clone();
+            workspace.adopt_saved_csv_export();
+            assert_eq!(workspace.settings.csv_export, ours);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// On the welcome surface the dialog goes up over the project-name field, so
+/// `escape` closes it and leaves the name being typed; the next one drops it.
+#[gpui::test]
+fn escape_closes_the_csv_options_before_the_project_name_under_them(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        run_command(&workspace, cx, Command::NewProject);
+        workspace.read_with(cx, |workspace, _| assert!(workspace.project_name.is_some()));
+        run_command(&workspace, cx, Command::CsvExportOptions);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert!(workspace.project_name.is_some());
+        });
+        press(cx, "escape");
+        workspace.read_with(cx, |workspace, _| assert!(workspace.project_name.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+/// The connection form does not draw the dialog, so opening it puts the
+/// dialog away rather than leaving it to come back when the form closes.
+#[gpui::test]
+fn the_connection_form_puts_the_csv_options_away(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::CsvExportOptions);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+        run_command(&workspace, cx, Command::NewConnection);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_some());
+            assert!(workspace.csv_options.is_none());
+        });
+        press(cx, "escape");
+        workspace.read_with(cx, |workspace, _| assert!(workspace.form.is_none()));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
 /// Apply puts in force only options the file has taken: one it could not
 /// save leaves the dialog open over them and the options in force as they were.
 #[gpui::test]

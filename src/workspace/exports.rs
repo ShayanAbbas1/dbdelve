@@ -310,6 +310,7 @@ impl Workspace {
         let then = move |workspace: &mut Workspace, path: PathBuf, cx: &mut Context<Workspace>| {
             // Taken as the panel answers, when the export starts: options
             // applied while it writes are the next export's.
+            workspace.adopt_saved_csv_export();
             let csv = workspace.settings.csv_export.clone();
             cx.spawn(async move |workspace, cx| {
                 // The panel is modeless, and a DuckDB connection follows a
@@ -654,6 +655,7 @@ impl Workspace {
         }
         // Taken now, on this thread: options applied while the rows stream
         // are the next export's.
+        self.adopt_saved_csv_export();
         let csv = self.settings.csv_export.clone();
         self.run_export(
             id,
