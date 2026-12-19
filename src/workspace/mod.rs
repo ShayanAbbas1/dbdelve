@@ -522,6 +522,11 @@ pub(crate) struct Workspace {
     /// The CSV Options dialog. The workspace's, not a connection's: the
     /// options are app-wide.
     pub(crate) csv_options: Option<CsvOptionsDialog>,
+    /// The CSV options as this window applied them, while no save has written
+    /// them yet. Every read of the file takes on the file's options and then
+    /// these, as with [`agent::AgentState::ai_features_choice`], so a save
+    /// here never writes back options another window has since applied.
+    pub(crate) csv_export_choice: Option<Delimited>,
     /// The Show Grants dialog.
     pub(crate) grants_view: Option<GrantsView>,
     pub(crate) last_grants_request: u64,
@@ -805,6 +810,7 @@ impl Workspace {
             last_filter_request: 0,
             role_form: None,
             csv_options: None,
+            csv_export_choice: None,
             grants_view: None,
             last_grants_request: 0,
             agent_visibility_prompt: None,

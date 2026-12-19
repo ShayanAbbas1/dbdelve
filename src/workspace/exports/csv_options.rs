@@ -261,14 +261,25 @@ impl Workspace {
     }
 
     /// Store the options and close, when they are valid. Nothing is exported:
-    /// the next Export to file writes with them.
+    /// the next Export to file writes with them. Options the file could not
+    /// take are not put in force either: the dialog stays open with them,
+    /// and the next export writes what the next launch would restore.
     pub(crate) fn apply_csv_options(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(draft)) = self.csv_options.as_ref().map(|dialog| dialog.draft(cx)) else {
             return;
         };
-        self.csv_options = None;
+        let before = (
+            self.settings.csv_export.clone(),
+            self.csv_export_choice.replace(draft.clone()),
+        );
         self.settings.csv_export = draft;
-        self.remember_profiles(cx);
+        match self.remember_profiles_or_fail(cx) {
+            Ok(()) => self.csv_options = None,
+            Err(message) => {
+                (self.settings.csv_export, self.csv_export_choice) = before;
+                self.note(message, cx);
+            }
+        }
         cx.notify();
     }
 

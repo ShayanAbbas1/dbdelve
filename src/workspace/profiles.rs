@@ -374,6 +374,7 @@ impl Workspace {
         self.agent.ai_features_choice = None;
         self.agent.policy_choices.clear();
         self.agent.mode_choices.clear();
+        self.csv_export_choice = None;
         Ok(())
     }
 
