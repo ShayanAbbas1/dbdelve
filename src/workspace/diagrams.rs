@@ -187,6 +187,16 @@ impl Workspace {
             })
     }
 
+    /// A database titles the drawing only when it contains the schemas.
+    /// A catalog that lists databases as schemas has no such heading.
+    fn diagram_database(&self, view: &Entity<DiagramView>) -> Option<String> {
+        let profile = self.profile()?;
+        let tab = (profile.session.objects.iter()).find(
+            |tab| matches!(&tab.body, ObjectBody::Diagram { view: shown, .. } if shown == view),
+        )?;
+        arrangement_database(profile, tab.database.as_deref()).flatten()
+    }
+
     /// The diagram tab in front, written as its Export menu would.
     pub(crate) fn export_front_diagram(&mut self, file: DiagramFile, cx: &mut Context<Self>) {
         if let Some(view) = self.front_diagram() {
@@ -225,9 +235,11 @@ impl Workspace {
         file: DiagramFile,
         cx: &mut Context<Self>,
     ) {
+        let database = self.diagram_database(view);
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
+        let drawing = drawing.titled(database);
         let Some(profile) = self.profile() else {
             return;
         };

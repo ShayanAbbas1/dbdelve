@@ -9,11 +9,16 @@ use std::fmt::Write;
 use crate::db::{GraphColumn, KeyTarget, SchemaGraph};
 use crate::theme::color::Srgb;
 
-use super::geometry::{Detail, HEADER_HEIGHT, ROW_HEIGHT, Rect, Segment, Stroke, type_room};
+use super::geometry::{
+    Detail, FRAME_TITLE, HEADER_HEIGHT, ROW_HEIGHT, Rect, Segment, Stroke, type_room,
+};
 use super::layout::{Layout, Subject};
+use super::schema_color::{FRAME_OPACITY, HEADER_ACCENT_HEIGHT, HEADER_OPACITY, SchemaColors};
 
 /// Room around the drawn diagram, in pixels at 100%.
 pub const MARGIN: f32 = 32.0;
+/// The band above a drawing with frames that the database's name is set in.
+const HEADING: f32 = 48.0;
 const CARD_PAD: f32 = 10.0;
 const ICON_GAP: f32 = 6.0;
 const EDGE_WIDTH: f32 = 1.25;
@@ -56,9 +61,16 @@ pub fn frame(layout: &Layout) -> Rect {
     layout.bounds().inflate(MARGIN)
 }
 
-/// The name a card shows: its table's, or a stub's schema-qualified one.
+/// The name a card shows: its table's, schema-qualified in a graph of more
+/// than one schema, or a stub's schema-qualified one.
 pub fn card_name(graph: &SchemaGraph, subject: Subject) -> Cow<'_, str> {
-    let table = |table: u32| Cow::Borrowed(&*graph.tables[table as usize].name);
+    let table = |table: u32| {
+        let table = &graph.tables[table as usize];
+        match graph.schemas.len() > 1 {
+            true => Cow::Owned(format!("{}.{}", table.schema, table.name)),
+            false => Cow::Borrowed(&*table.name),
+        }
+    };
     match subject {
         Subject::Table(index) => table(index),
         Subject::Stub(key) => match &graph.keys[key as usize].referenced {
@@ -68,10 +80,20 @@ pub fn card_name(graph: &SchemaGraph, subject: Subject) -> Cow<'_, str> {
     }
 }
 
-/// The SVG document for `layout`, a layout of `graph`.
-pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style) -> String {
+/// The SVG document for `layout`, a layout of `graph`. A layout with frames
+/// is titled with `database`, the one its schemas are in, where it is known.
+pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style, database: Option<&str>) -> String {
     let detail = detail(layout);
-    let frame = frame(layout);
+    let schema_colors = SchemaColors::new(graph);
+    let heading = database.filter(|_| !layout.groups.is_empty());
+    let mut frame = frame(layout);
+    if heading.is_some() {
+        (frame.y, frame.height) = (frame.y - HEADING, frame.height + HEADING);
+    }
+    let title = match heading {
+        Some(database) => Cow::Borrowed(database),
+        None => Cow::Owned(graph.schemas.join(", ")),
+    };
     let p = &style.palette;
     let mut out = String::with_capacity(512 + layout.cards.len() * 1024);
     let (chrome, grid) = (
@@ -82,6 +104,22 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style) -> String {
         family(&style.grid, "ui-monospace, Menlo, Consolas, monospace"),
     );
     let icon_size = icon_size(style);
+    // Written only where there are frames, so a drawing of one schema is
+    // the same file it was before frames.
+    let frame_style = match layout.groups.is_empty() {
+        true => String::new(),
+        false => format!(
+            ".frame{{fill:{header};fill-opacity:0.35;stroke:{border};stroke-width:1}}\n\
+             .frame-title{{font-family:{chrome};font-size:{name_size}px;font-weight:600;fill:{muted}}}\n\
+             .heading{{font-family:{chrome};font-size:{heading_size}px;font-weight:600;fill:{text}}}\n",
+            header = hex(style.palette.header),
+            border = hex(style.palette.border),
+            name_size = num(style.name_size),
+            heading_size = num(style.name_size * 1.5),
+            muted = hex(style.palette.muted),
+            text = hex(style.palette.text),
+        ),
+    };
     _ = write!(
         out,
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -97,7 +135,7 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style) -> String {
 .title{{font-weight:600}}
 .type{{font-family:{grid};font-size:{type_size}px;fill:{muted};text-anchor:end}}
 .more{{font-family:{chrome};font-size:{name_size}px;fill:{muted}}}
-</style>
+{frame_style}</style>
 <defs>
 <symbol id="pk" viewBox="0 0 24 24" fill="none" stroke="{primary}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{pk}</symbol>
 <symbol id="fk" viewBox="0 0 24 24" fill="none" stroke="{foreign}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{fk}</symbol>
@@ -108,7 +146,7 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style) -> String {
         y = num(frame.y),
         w = num(frame.width),
         h = num(frame.height),
-        title = escape(&graph.schemas.join(", ")),
+        title = escape(&title),
         card = hex(p.card),
         header = hex(p.header),
         edge_fill = hex(p.canvas),
@@ -125,6 +163,53 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style) -> String {
         pk = icondata_lu::LuKey.data,
         fk = icondata_lu::LuLink.data,
     );
+
+    if let Some(database) = heading {
+        let room = frame.width - 2.0 * MARGIN;
+        if let Some(text) = fitted(database, room, style.name_size * 1.5, Face::Title) {
+            _ = writeln!(
+                out,
+                r#"<text class="heading" x="{}" y="{}">{}</text>"#,
+                num(frame.x + MARGIN),
+                num(baseline(frame.y, HEADING + MARGIN, style.name_size * 1.5)),
+                escape(&text),
+            );
+        }
+    }
+    if !layout.groups.is_empty() {
+        out.push_str("<g class=\"frames\">\n");
+        for group in &layout.groups {
+            let rect = group.rect;
+            let outline = schema_colors
+                .for_frame(group)
+                .map_or_else(String::new, |accent| {
+                    format!(
+                        r#" style="stroke:{};stroke-opacity:{}""#,
+                        hex(accent),
+                        num(FRAME_OPACITY),
+                    )
+                });
+            _ = writeln!(
+                out,
+                r#"<rect class="frame" x="{}" y="{}" width="{}" height="{}" rx="14"{outline}/>"#,
+                num(rect.x),
+                num(rect.y),
+                num(rect.width),
+                num(rect.height),
+            );
+            let room = rect.width - 4.0 * CARD_PAD;
+            if let Some(label) = fitted(&group.label, room, style.name_size, Face::Title) {
+                _ = writeln!(
+                    out,
+                    r#"<text class="frame-title" x="{}" y="{}">{}</text>"#,
+                    num(rect.x + 2.0 * CARD_PAD),
+                    num(baseline(rect.y, FRAME_TITLE, style.name_size)),
+                    escape(&label),
+                );
+            }
+        }
+        out.push_str("</g>\n");
+    }
 
     out.push_str("<g class=\"edges\">\n");
     for edge in 0..layout.edges.len() as u32 {
@@ -199,6 +284,18 @@ pub fn svg(graph: &SchemaGraph, layout: &Layout, style: &Style) -> String {
             r#"<path class="head" d="{}"/>"#,
             header_path(rect, head, radius, bottom_radius)
         );
+        if let Some(accent) = schema_colors.for_card(graph, shown.subject) {
+            _ = writeln!(
+                out,
+                r#"<rect class="schema-accent" x="{}" y="{}" width="{}" height="{}" fill="{}" opacity="{}"/>"#,
+                num(x + radius),
+                num(y + head - HEADER_ACCENT_HEIGHT),
+                num(w - 2.0 * radius),
+                num(HEADER_ACCENT_HEIGHT),
+                hex(accent),
+                num(HEADER_OPACITY),
+            );
+        }
         _ = writeln!(
             out,
             r#"<rect class="outline" x="{}" y="{}" width="{}" height="{}" rx="{}"/>"#,
@@ -486,7 +583,7 @@ pub(crate) mod tests {
     use crate::db::{GraphColumn, GraphKey, GraphTable};
     use crate::diagram::index::{Placement, Scene};
     use crate::diagram::layout::schema;
-    use crate::diagram::tests::graph;
+    use crate::diagram::tests::{graph, three_schemas};
 
     pub(crate) fn style() -> Style {
         let tone = Srgb::from_hex;
@@ -523,7 +620,7 @@ pub(crate) mod tests {
     fn a_file_has_a_card_per_table_a_path_per_key_and_text_for_every_name() {
         let graph = graph(3, &[(1, 0), (2, 1)]);
         let layout = schema(&graph, false);
-        let document = svg(&graph, &layout, &style());
+        let document = svg(&graph, &layout, &style(), None);
         assert!(document.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg "));
         assert!(document.ends_with("</svg>\n"));
         assert_eq!(count(&document, r#"<rect class="card""#), 3);
@@ -561,7 +658,7 @@ pub(crate) mod tests {
         graph.tables[1].columns[1].name = "bell\u{7}tab\tnul\0".into();
         graph.types[0] = "enum<'a'>".into();
         let layout = schema(&graph, false);
-        let document = svg(&graph, &layout, &style());
+        let document = svg(&graph, &layout, &style(), None);
         assert!(document.contains("<title>a&amp;b</title>"));
         assert!(document.contains(">&lt;script&gt;&quot;x&quot; &amp; &apos;y&apos;</text>"));
         assert!(document.contains(">bell\u{FFFD}tab nul\u{FFFD}</text>"));
@@ -579,7 +676,7 @@ pub(crate) mod tests {
         let mut graph = graph(1, &[]);
         graph.schemas = vec!["s\u{FFFE}".into()];
         graph.tables[0].name = "t\u{FFFF}".into();
-        let document = svg(&graph, &schema(&graph, false), &style());
+        let document = svg(&graph, &schema(&graph, false), &style(), None);
         assert!(document.contains("<title>s\u{FFFD}</title>"));
         assert!(document.contains(">t\u{FFFD}</text>"));
         parses(&document);
@@ -589,7 +686,7 @@ pub(crate) mod tests {
     fn a_self_reference_draws_a_loop_with_its_marks() {
         let graph = graph(1, &[(0, 0)]);
         let layout = schema(&graph, false);
-        let document = svg(&graph, &layout, &style());
+        let document = svg(&graph, &layout, &style(), None);
         let card = &layout.cards[0];
         let right = num(card.origin.x + card.width);
         let path = document
@@ -631,7 +728,7 @@ pub(crate) mod tests {
             },
         });
         let layout = schema(&graph, false);
-        let document = svg(&graph, &layout, &style());
+        let document = svg(&graph, &layout, &style(), None);
         assert_eq!(count(&document, r#"<rect class="card""#), 2);
         assert!(document.contains(">auth.users</text>"));
         assert!(document.contains(">bigint?</text>"), "nullable wears a ?");
@@ -670,7 +767,7 @@ pub(crate) mod tests {
                 height: Some(HEADER_HEIGHT + 4.0 * ROW_HEIGHT + 8.0),
             },
         );
-        let document = svg(&graph, scene.layout(), &style());
+        let document = svg(&graph, scene.layout(), &style(), None);
         assert!(
             document.contains(">+7 more</text>"),
             "three rows and the cut"
@@ -692,7 +789,7 @@ pub(crate) mod tests {
             unique: false,
         });
         let layout = schema(&graph, true);
-        let document = svg(&graph, &layout, &style());
+        let document = svg(&graph, &layout, &style(), None);
         assert!(!document.contains(">payload</text>"));
         assert!(document.contains(">t0_id</text>"));
         assert!(
@@ -706,7 +803,7 @@ pub(crate) mod tests {
         let mut graph = graph(1, &[]);
         graph.tables[0].name = "a_table_name_far_too_long_to_fit_on_any_card_at_all".into();
         let layout = schema(&graph, false);
-        let document = svg(&graph, &layout, &style());
+        let document = svg(&graph, &layout, &style(), None);
         let title = document
             .lines()
             .find(|line| line.contains("class=\"name title\""))
@@ -734,5 +831,68 @@ pub(crate) mod tests {
         assert_eq!(num(-3.5), "-3.5");
         assert_eq!(family("Evil'};<x>", "serif"), "'Evilx', serif");
         assert_eq!(family("  ", "serif"), "serif");
+    }
+
+    /// A schema's name, with `&` in it, on every table in it.
+    fn renamed(mut graph: SchemaGraph, from: &str, to: &str) -> SchemaGraph {
+        for schema in graph.schemas.iter_mut() {
+            if schema == from {
+                *schema = to.into();
+            }
+        }
+        for table in graph.tables.iter_mut() {
+            if table.schema == from {
+                table.schema = to.into();
+            }
+        }
+        graph
+    }
+
+    #[test]
+    fn several_schemas_are_framed_behind_the_cards_and_titled_with_the_database() {
+        let graph = renamed(three_schemas(), "b", "b&");
+        let layout = schema(&graph, false);
+        let document = svg(&graph, &layout, &style(), Some("shop & co"));
+        parses(&document);
+        assert!(
+            document.contains("<title>shop &amp; co</title>"),
+            "{document}"
+        );
+        assert_eq!(count(&document, r#"<text class="heading""#), 1);
+        assert_eq!(count(&document, r#"<rect class="frame""#), 4);
+        let frames: Vec<_> = document
+            .lines()
+            .filter(|line| line.starts_with(r#"<rect class="frame""#))
+            .collect();
+        for frame in &frames[..3] {
+            assert!(frame.contains("stroke-opacity:0.55"));
+        }
+        assert!(!frames[3].contains("stroke-opacity"));
+        assert_eq!(
+            count(&document, r#"class="schema-accent""#),
+            graph.tables.len()
+        );
+        for label in ["a", "b&amp;", "c", "Across schemas"] {
+            assert!(document.contains(&format!(">{label}</text>")), "{label}");
+        }
+        assert!(document.contains(">a.users</text>"));
+        assert!(document.contains(">b&amp;.users</text>"));
+        let at = |needle: &str| document.find(needle).expect(needle);
+        assert!(at(r#"<g class="frames">"#) < at(r#"<g class="edges">"#));
+
+        // Where the database is not known, the schemas title it as before
+        // and nothing claims to be its name.
+        let untitled = svg(&graph, &layout, &style(), None);
+        parses(&untitled);
+        assert!(untitled.contains("<title>a, b&amp;, c</title>"));
+        assert_eq!(count(&untitled, r#"class="heading""#), 0);
+
+        // One schema has no frames, and its file has no heading either.
+        let one = crate::diagram::tests::graph(3, &[(1, 0), (2, 1)]);
+        let layout = schema(&one, false);
+        let plain = svg(&one, &layout, &style(), None);
+        assert_eq!(svg(&one, &layout, &style(), Some("shop")), plain);
+        assert_eq!(count(&plain, "frame"), 0);
+        assert_eq!(count(&plain, "schema-accent"), 0);
     }
 }

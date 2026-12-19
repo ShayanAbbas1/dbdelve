@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::db::{KeyTarget, SchemaGraph};
 
 use super::geometry::{
-    CARD_WIDTH, ChildMark, Detail, LOOP_CONTROL, ParentMark, Point, auto_height, card_height,
+    CARD_WIDTH, ChildMark, Detail, LOOP_CONTROL, ParentMark, Point, Rect, auto_height, card_height,
     row_offset,
 };
 
@@ -29,6 +29,9 @@ const ASPECT: f32 = 1.6;
 /// A lane pulls harder than a card towards its neighbours, so a long edge
 /// runs straight rather than stepping at every layer.
 const LANE_WEIGHT: f32 = 2.0;
+/// The title of the frame that holds components whose tables are in more
+/// than one schema.
+pub const ACROSS_SCHEMAS: &str = "Across schemas";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
@@ -36,7 +39,25 @@ pub struct Layout {
     pub keys_only: bool,
     pub cards: Vec<Card>,
     pub edges: Vec<Edge>,
+    /// A titled frame per schema, in a graph of more than one: empty
+    /// otherwise.
+    pub groups: Vec<Group>,
     pub stats: Stats,
+}
+
+/// A schema's frame: the components whose tables are all in it and its
+/// tables with no keys, or [`ACROSS_SCHEMAS`]'s, the components that span
+/// schemas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub label: String,
+    /// The mixed frame owns no schema, even if a schema has the same label.
+    pub across_schemas: bool,
+    /// Around its cards and their edges, with its title above
+    /// ([`Layout::frame_around`]), kept so as a card is dragged.
+    pub rect: Rect,
+    /// In card order.
+    pub cards: Vec<u32>,
 }
 
 /// What a card stands for.
@@ -109,7 +130,8 @@ pub struct Stats {
 
 /// The whole schema, layered left to right: referenced tables left of those
 /// that reference them, long edges through lanes, tables with no keys packed
-/// in a block after the rest.
+/// in a block after the rest. A graph of several schemas is packed into a
+/// frame per schema ([`frame`]).
 pub fn schema(graph: &SchemaGraph, keys_only: bool) -> Layout {
     let mut builder = Builder::new(graph, keys_only);
     for table in 0..graph.tables.len() as u32 {
@@ -125,45 +147,44 @@ pub fn schema(graph: &SchemaGraph, keys_only: bool) -> Layout {
         .iter()
         .map(|component| layer_component(&mut layout, component))
         .collect();
+    match graph.schemas.len() > 1 {
+        true => frame(graph, &mut layout, &components, &sizes, &keyless),
+        false => {
+            let every: Vec<usize> = (0..components.len()).collect();
+            pack(&mut layout, &components, &sizes, &every, &keyless);
+        }
+    }
+    layout
+}
 
-    let mut packing: Vec<usize> = (0..components.len()).collect();
+/// Lays `members` of `components` out from the origin in rows, biggest
+/// first, and `keyless` in a block of columns below them.
+fn pack(
+    layout: &mut Layout,
+    components: &[Component],
+    sizes: &[(f32, f32)],
+    members: &[usize],
+    keyless: &[u32],
+) {
+    let mut packing: Vec<usize> = (0..members.len()).collect();
     packing.sort_by_key(|&index| {
-        (
-            Reverse(components[index].cards.len()),
-            components[index].cards[0],
-        )
+        let component = &components[members[index]];
+        (Reverse(component.cards.len()), component.cards[0])
     });
     let keyless_area: f32 = keyless
         .iter()
         .map(|&card| (CARD_WIDTH + LAYER_GAP) * (layout.cards[card as usize].height + CARD_GAP))
         .sum();
-    let area: f32 = sizes
-        .iter()
-        .map(|(width, height)| (width + COMPONENT_GAP) * (height + COMPONENT_GAP))
-        .sum::<f32>()
-        + keyless_area;
-    let widest = sizes.iter().map(|size| size.0).fold(CARD_WIDTH, f32::max);
-    let row_width = (area * ASPECT).sqrt().max(widest);
-
-    let (mut x, mut y, mut row_height) = (0.0, 0.0, 0.0f32);
-    for index in packing {
-        let (width, height) = sizes[index];
-        if x > 0.0 && x + width > row_width {
-            y += row_height + COMPONENT_GAP;
-            (x, row_height) = (0.0, 0.0);
-        }
-        translate(&mut layout, &components[index], Point::new(x, y));
-        x += width + COMPONENT_GAP;
-        row_height = row_height.max(height);
+    let sizes: Vec<(f32, f32)> = members.iter().map(|&member| sizes[member]).collect();
+    let (places, row_width, top) = shelve(&sizes, &packing, keyless_area);
+    for (index, place) in places.into_iter().enumerate() {
+        let component = &components[members[index]];
+        translate(layout, &component.cards, &component.edges, place);
     }
 
-    let top = match components.is_empty() {
-        true => 0.0,
-        false => y + row_height + COMPONENT_GAP,
-    };
     let columns = (((row_width + LAYER_GAP) / (CARD_WIDTH + LAYER_GAP)) as usize).max(1);
     let mut bottoms = vec![top; columns];
-    for card in keyless {
+    for &card in keyless {
         let (column, &bottom) = bottoms
             .iter()
             .enumerate()
@@ -173,8 +194,135 @@ pub fn schema(graph: &SchemaGraph, keys_only: bool) -> Layout {
         card.origin = Point::new(column as f32 * (CARD_WIDTH + LAYER_GAP), bottom);
         bottoms[column] = bottom + card.height + CARD_GAP;
     }
+}
 
-    layout
+/// Places boxes of `sizes`, in `order`, into rows about [`ASPECT`] times
+/// wider than they are tall, with room for `extra_area` more: where each
+/// goes, the rows' width and the top of what goes below them.
+fn shelve(sizes: &[(f32, f32)], order: &[usize], extra_area: f32) -> (Vec<Point>, f32, f32) {
+    let area: f32 = sizes
+        .iter()
+        .map(|(width, height)| (width + COMPONENT_GAP) * (height + COMPONENT_GAP))
+        .sum::<f32>()
+        + extra_area;
+    let widest = sizes.iter().map(|size| size.0).fold(CARD_WIDTH, f32::max);
+    let row_width = (area * ASPECT).sqrt().max(widest);
+
+    let mut places = vec![Point::default(); sizes.len()];
+    let (mut x, mut y, mut row_height) = (0.0, 0.0, 0.0f32);
+    for &index in order {
+        let (width, height) = sizes[index];
+        if x > 0.0 && x + width > row_width {
+            y += row_height + COMPONENT_GAP;
+            (x, row_height) = (0.0, 0.0);
+        }
+        places[index] = Point::new(x, y);
+        x += width + COMPONENT_GAP;
+        row_height = row_height.max(height);
+    }
+    let top = match sizes.is_empty() {
+        true => 0.0,
+        false => y + row_height + COMPONENT_GAP,
+    };
+    (places, row_width, top)
+}
+
+/// Packs each schema's components and keyless tables into a frame of its
+/// own, the components that span schemas into one [`ACROSS_SCHEMAS`] frame,
+/// then packs the frames. Every edge stays inside its component, so inside
+/// one frame, and frames hold their edges' envelopes: no edge runs under a
+/// card of another frame.
+///
+/// ponytail: a component that spans schemas is drawn whole in one mixed
+/// frame, so a heavily cross-linked database collapses into a single frame.
+/// The upgrade is schema bands inside the layered layout: each layer's cards
+/// ordered by schema and each schema's run framed, at the cost of the
+/// crossing reduction working around the bands.
+fn frame(
+    graph: &SchemaGraph,
+    layout: &mut Layout,
+    components: &[Component],
+    sizes: &[(f32, f32)],
+    keyless: &[u32],
+) {
+    // Stubs stand for tables of schemas that were not read, so only a
+    // component's own tables say which frame it goes in.
+    let mut labels: Vec<&str> = graph.schemas.iter().map(|schema| &**schema).collect();
+    let mut slot = |card: u32, layout: &Layout| match layout.cards[card as usize].subject {
+        Subject::Table(table) => {
+            let schema = &*graph.tables[table as usize].schema;
+            Some(match labels.iter().position(|label| *label == schema) {
+                Some(at) => at,
+                None => {
+                    labels.push(schema);
+                    labels.len() - 1
+                }
+            })
+        }
+        Subject::Stub(_) => None,
+    };
+    let read: &Layout = layout;
+    let component_slots: Vec<Option<usize>> = (components.iter())
+        .map(|component| {
+            let mut schemas = component.cards.iter().filter_map(|&card| slot(card, read));
+            let first = schemas.next();
+            first.filter(|&first| schemas.all(|schema| schema == first))
+        })
+        .collect();
+    let keyless_slots: Vec<Option<usize>> = keyless.iter().map(|&card| slot(card, read)).collect();
+    // A set per schema, then the one across schemas: its components and its
+    // keyless cards.
+    let across = labels.len();
+    let mut sets: Vec<(Vec<usize>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); across + 1];
+    for (component, at) in component_slots.into_iter().enumerate() {
+        sets[at.unwrap_or(across)].0.push(component);
+    }
+    for (&card, at) in keyless.iter().zip(keyless_slots) {
+        sets[at.unwrap_or(across)].1.push(card);
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for (at, (set, keyless)) in sets.into_iter().enumerate() {
+        if set.is_empty() && keyless.is_empty() {
+            continue;
+        }
+        pack(layout, components, sizes, &set, &keyless);
+        let mut cards: Vec<u32> = (set.iter())
+            .flat_map(|&component| components[component].cards.iter().copied())
+            .chain(keyless)
+            .collect();
+        cards.sort_unstable();
+        groups.push(Group {
+            label: labels
+                .get(at)
+                .copied()
+                .unwrap_or(ACROSS_SCHEMAS)
+                .to_string(),
+            across_schemas: at == across,
+            rect: layout.frame_around(&cards),
+            cards,
+        });
+    }
+
+    let frames: Vec<(f32, f32)> = (groups.iter())
+        .map(|group| (group.rect.width, group.rect.height))
+        .collect();
+    let order: Vec<usize> = (0..groups.len()).collect();
+    let (places, _, _) = shelve(&frames, &order, 0.0);
+    for (group, place) in groups.iter_mut().zip(places) {
+        let by = Point::new(place.x - group.rect.x, place.y - group.rect.y);
+        // Each edge once, from its child's side.
+        let shared: &Layout = layout;
+        let edges: Vec<u32> = (group.cards.iter())
+            .flat_map(|&card| {
+                (shared.cards[card as usize].edges.iter().copied())
+                    .filter(move |&edge| shared.edges[edge as usize].child == card)
+            })
+            .collect();
+        translate(layout, &group.cards, &edges, by);
+        (group.rect.x, group.rect.y) = (place.x, place.y);
+    }
+    layout.groups = groups;
 }
 
 /// One table in the middle, the tables it references stacked on its left and
@@ -279,6 +427,7 @@ impl<'a> Builder<'a> {
                 keys_only,
                 cards: Vec::new(),
                 edges: Vec::new(),
+                groups: Vec::new(),
                 stats: Stats::default(),
             },
         }
@@ -439,13 +588,13 @@ fn components(layout: &Layout) -> (Vec<Component>, Vec<u32>) {
     (components, keyless)
 }
 
-/// Moves a laid-out component, its cards and its lanes, by `by`.
-fn translate(layout: &mut Layout, component: &Component, by: Point) {
-    for &card in &component.cards {
+/// Moves laid-out cards and the lanes of `edges` between them by `by`.
+fn translate(layout: &mut Layout, cards: &[u32], edges: &[u32], by: Point) {
+    for &card in cards {
         let origin = &mut layout.cards[card as usize].origin;
         (origin.x, origin.y) = (origin.x + by.x, origin.y + by.y);
     }
-    for &edge in &component.edges {
+    for &edge in edges {
         for lane in &mut layout.edges[edge as usize].lanes {
             lane.y += by.y;
             lane.left += by.x;
@@ -919,8 +1068,9 @@ fn inversions(values: &mut [f32], scratch: &mut [f32]) -> u64 {
 mod tests {
     use super::*;
     use crate::db::{GraphColumn, GraphKey, KeyTarget};
+    use crate::diagram::geometry::FRAME_TITLE;
     use crate::diagram::geometry::HEADER_HEIGHT;
-    use crate::diagram::tests::graph;
+    use crate::diagram::tests::{assert_framed, graph, three_schemas};
 
     fn x(layout: &Layout, table: u32) -> f32 {
         layout.cards[table as usize].origin.x
@@ -1099,6 +1249,35 @@ mod tests {
             })
             .collect();
         assert_eq!(marks, [ChildMark::One, ChildMark::One, ChildMark::Many]);
+    }
+
+    #[test]
+    fn each_schema_is_framed_and_components_across_schemas_share_a_frame() {
+        let graph = three_schemas();
+        let layout = schema(&graph, false);
+        let frames: Vec<(&str, &[u32])> = (layout.groups.iter())
+            .map(|group| (&*group.label, &*group.cards))
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                ("a", &[0, 1, 2, 3, 10][..]),
+                // The stub goes with the table whose key it stands at.
+                ("b", &[4, 5, 11][..]),
+                ("c", &[9][..]),
+                (ACROSS_SCHEMAS, &[6, 7, 8][..]),
+            ]
+        );
+        assert_eq!(layout.cards[11].subject, Subject::Stub(5));
+        assert_framed(&layout);
+        // A frame's title band is clear of its cards.
+        for group in &layout.groups {
+            let top = (group.cards.iter())
+                .map(|&card| layout.cards[card as usize].origin.y)
+                .fold(f32::INFINITY, f32::min);
+            assert!(top >= group.rect.y + FRAME_TITLE, "{}", group.label);
+        }
+        assert_eq!(layout, schema(&graph, false), "the same on every run");
     }
 
     #[test]
