@@ -26,56 +26,70 @@ pub fn mermaid(graph: &SchemaGraph, layout: &Layout) -> String {
         .map(|card| unique(entity(&card_name(graph, card.subject)), &mut taken))
         .collect();
     let mut out = String::from("erDiagram\n");
-    for (card, name) in layout.cards.iter().zip(&names) {
-        let table = match card.subject {
-            Subject::Table(table) => table,
-            Subject::Stub(_) => {
-                _ = writeln!(out, "    %% In another schema: its columns are not read.");
+    // Mermaid has no groups: a frame's entities are listed together under a
+    // comment naming its schema.
+    let sections: Vec<(Option<&str>, Vec<u32>)> = match layout.groups.is_empty() {
+        true => vec![(None, (0..layout.cards.len() as u32).collect())],
+        false => (layout.groups.iter())
+            .map(|group| (Some(&*group.label), group.cards.clone()))
+            .collect(),
+    };
+    for (label, cards) in sections {
+        if let Some(label) = label {
+            _ = writeln!(out, "    %% {}", quoted(label));
+        }
+        for card in cards {
+            let (card, name) = (&layout.cards[card as usize], &names[card as usize]);
+            let table = match card.subject {
+                Subject::Table(table) => table,
+                Subject::Stub(_) => {
+                    _ = writeln!(out, "    %% In another schema: its columns are not read.");
+                    _ = writeln!(out, "    {name}");
+                    continue;
+                }
+            };
+            let columns = &graph.tables[table as usize].columns;
+            let shown: Vec<&GraphColumn> = match detail {
+                Detail::Columns => columns.iter().collect(),
+                _ => (card.key_rows.iter())
+                    .map(|&column| &columns[column as usize])
+                    .collect(),
+            };
+            if shown.is_empty() {
                 _ = writeln!(out, "    {name}");
                 continue;
             }
-        };
-        let columns = &graph.tables[table as usize].columns;
-        let shown: Vec<&GraphColumn> = match detail {
-            Detail::Columns => columns.iter().collect(),
-            _ => (card.key_rows.iter())
-                .map(|&column| &columns[column as usize])
-                .collect(),
-        };
-        if shown.is_empty() {
-            _ = writeln!(out, "    {name}");
-            continue;
-        }
-        _ = writeln!(out, "    {name} {{");
-        for column in shown {
-            let type_label = &*graph.types[column.type_label as usize];
-            _ = write!(out, "        {} {}", word(type_label), word(&column.name));
-            let keys: Vec<&str> = [
-                (column.primary, "PK"),
-                (column.foreign, "FK"),
-                (column.unique && !column.primary, "UK"),
-            ]
-            .into_iter()
-            .filter_map(|(holds, key)| holds.then_some(key))
-            .collect();
-            if !keys.is_empty() {
-                _ = write!(out, " {}", keys.join(", "));
+            _ = writeln!(out, "    {name} {{");
+            for column in shown {
+                let type_label = &*graph.types[column.type_label as usize];
+                _ = write!(out, "        {} {}", word(type_label), word(&column.name));
+                let keys: Vec<&str> = [
+                    (column.primary, "PK"),
+                    (column.foreign, "FK"),
+                    (column.unique && !column.primary, "UK"),
+                ]
+                .into_iter()
+                .filter_map(|(holds, key)| holds.then_some(key))
+                .collect();
+                if !keys.is_empty() {
+                    _ = write!(out, " {}", keys.join(", "));
+                }
+                // A type whose spaces became underscores reads the same; one
+                // that lost more (a comma, a quote) is worth its real spelling.
+                let respelled: Vec<&str> = [
+                    (&*column.name, word(&column.name) != *column.name),
+                    (type_label, word(type_label) != type_label.replace(' ', "_")),
+                ]
+                .into_iter()
+                .filter_map(|(text, respelled)| respelled.then_some(text))
+                .collect();
+                if !respelled.is_empty() {
+                    _ = write!(out, " \"{}\"", quoted(&respelled.join(" ")));
+                }
+                out.push('\n');
             }
-            // A type whose spaces became underscores reads the same; one
-            // that lost more (a comma, a quote) is worth its real spelling.
-            let respelled: Vec<&str> = [
-                (&*column.name, word(&column.name) != *column.name),
-                (type_label, word(type_label) != type_label.replace(' ', "_")),
-            ]
-            .into_iter()
-            .filter_map(|(text, respelled)| respelled.then_some(text))
-            .collect();
-            if !respelled.is_empty() {
-                _ = write!(out, " \"{}\"", quoted(&respelled.join(" ")));
-            }
-            out.push('\n');
+            out.push_str("    }\n");
         }
-        out.push_str("    }\n");
     }
 
     for edge in &layout.edges {
@@ -227,7 +241,7 @@ mod tests {
     use super::*;
     use crate::db::{GraphKey, KeyTarget};
     use crate::diagram::layout::{neighbourhood, schema};
-    use crate::diagram::tests::graph;
+    use crate::diagram::tests::{graph, spread, three_schemas};
 
     #[test]
     fn tables_list_their_columns_and_keys_draw_their_cardinality() {
@@ -463,5 +477,38 @@ mod tests {
             looped.contains("    \"t3\" ||..o{ \"t3\" : \"t3_id\"\n"),
             "{looped}"
         );
+    }
+
+    #[test]
+    fn several_schemas_list_each_frames_tables_under_its_name_by_qualified_name() {
+        let mut graph = three_schemas();
+        let payload = "c%%{init:{'theme':'dark'}}%%";
+        graph.schemas[2] = payload.into();
+        for table in [7, 9] {
+            graph.tables[table].schema = payload.into();
+        }
+        let text = mermaid(&graph, &schema(&graph, false));
+        assert!(!text.contains("%%{") && !text.contains("}%%"), "{text}");
+        let at = |needle: &str| text.find(needle).expect(needle);
+        assert!(at("    %% a\n") < at("    \"a.users\" {"));
+        assert!(at("    \"a.users\" {") < at("    %% b\n"));
+        assert!(at("    %% b\n") < at("    \"b.users\" {"));
+        assert!(at("    \"b.users\" {") < at("    %% Across schemas\n"));
+        assert!(
+            text.contains("    \"a.users\" ||..o{ \"a.t1\" : \"t0_id\"\n"),
+            "{text}"
+        );
+        assert!(text.contains("    \"billing.accounts\"\n"));
+    }
+
+    #[test]
+    fn qualified_names_that_spell_alike_stay_apart() {
+        let mut graph = graph(2, &[]);
+        graph.tables[0].name = "b.c".into();
+        graph.tables[1].name = "c".into();
+        let graph = spread(graph, &["a", "a.b"], |table| table);
+        let text = mermaid(&graph, &schema(&graph, false));
+        assert!(text.contains("    \"a.b.c\" {"), "{text}");
+        assert!(text.contains("    \"a.b.c_2\" {"), "{text}");
     }
 }

@@ -222,7 +222,7 @@ A thousand cards as divs would be a thousand layouts a frame, so the diagram
 the model for any other that must.
 
 - **One `canvas()`**, whose paint closure draws everything in the pane: dots,
-  edges, cards, rows, text. Cards and rows are quads, edges are tessellated
+  schema frames, edges, cards, rows, text. Cards and rows are quads, edges are tessellated
   meshes cached per edge and look, and zoom is our own transform over world
   coordinates, never a scaled element.
 - **Few paths, few draw orders.** gpui batches primitives of one kind only
@@ -237,6 +237,15 @@ the model for any other that must.
   edge segment in a uniform grid in world space; a frame asks it for
   `visible(world, zoom)` and paints only that, and a mouse move looks in one or
   two cells rather than scanning. Dragging or resizing refiles the one card.
+  Schema frames (`Layout::groups`, a graph of several schemas only) are few
+  and never hit-tested, so they are not filed. During a drag or resize,
+  `Scene::reshape` grows the frame around just the changed card and its edges.
+  Refit the frame on release and each frame once after restoring placements
+  so a mouse move never scans every table in a schema. The paint skips
+  frames off screen. Schema frames
+  and table headers share an accent in multi-schema diagrams, including the
+  tables in Across schemas. The mixed frame and external stubs keep their
+  neutral tones. SVG and PNG use the same swatches.
 - **Shape text once.** `ShapedLine`s are cached by text, size step and ink
   role, and the whole cache is dropped when the theme, opacity or font
   changes (`Stamp`), since each line holds its colour and family. Sizes are

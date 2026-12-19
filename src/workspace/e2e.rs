@@ -8480,12 +8480,16 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
         let (workspace, cx) = launch(cx);
         // Bring the profile forward without connecting. The fixtures below are
         // the grid and plan left by completion, before the normal disk save.
-        workspace.update(cx, |workspace, _| {
+        workspace.update(cx, |workspace, cx| {
             workspace.active = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == "mongo");
+            cx.notify();
         });
+        // Let the headless window mount the selected profile before changing
+        // what its results pane holds.
+        settle(cx);
         let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
         let key = store::query_grid_key(id);
         let columns = vec!["answer".into()];
@@ -8603,7 +8607,7 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
 
         // Identical text can be a typed long or a literal subdocument.
         for ambiguous in [true, false] {
-            workspace.update(cx, |workspace, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
                 let target = workspace.target();
                 let tab = workspace
                     .profile_mut()
@@ -8627,10 +8631,17 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
                 tab.query = restored_state(&grid.stored());
                 tab.results
                     .update(cx, |table, _| *table.delegate_mut() = grid);
+                // The fixture bypasses the result-arrival path which
+                // normally invalidates the editor and results view.
+                window.refresh();
                 cx.notify();
             });
             settle(cx);
             click_selector(cx, "json-results");
+            assert!(
+                cx.debug_bounds("json-result-pane").is_some(),
+                "the restored query opens JSON (ambiguous={ambiguous})"
+            );
             assert_eq!(cx.debug_bounds("json-copy-warning").is_some(), ambiguous);
             click_selector(cx, "table-results");
         }
@@ -25340,6 +25351,36 @@ fn exported_file(path: &std::path::Path, cx: &mut VisualTestContext) -> Vec<u8> 
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     std::fs::read(path).expect("the file is written")
+}
+
+#[gpui::test]
+fn a_diagram_spanning_databases_keeps_its_schema_names_on_export(cx: &mut TestAppContext) {
+    use crate::diagram::{index::Scene, layout, tests::three_schemas};
+    use crate::diagram_view::{Load, Ready};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, DIAGRAM_SCHEMA);
+        let view = show_diagram(&workspace, cx);
+        // A current database need not contain the schemas in the catalog.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().databases.current = Some("unrelated".into());
+        });
+        view.update(cx, |view, cx| {
+            let graph = three_schemas();
+            let scene = Scene::new(layout::schema(&graph, false));
+            view.set_load(Load::Ready(Box::new(Ready::new(graph, scene))), cx);
+        });
+        settle(cx);
+        super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
+        pick_diagram_export(2, cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(
+            super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone),
+            ["a-b-c.svg"]
+        );
+        quit(workspace, cx);
+    });
 }
 
 #[gpui::test]
