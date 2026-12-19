@@ -3799,6 +3799,7 @@ mod tests {
 
     fn definition(name: &str, nullable: bool, default: Option<&str>) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.to_string(),
             data_type: "text".to_string(),
             nullable,

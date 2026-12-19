@@ -8984,6 +8984,7 @@ mod tests {
 
     fn column(name: &str, default: Option<&str>) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: "integer".into(),
             nullable: true,

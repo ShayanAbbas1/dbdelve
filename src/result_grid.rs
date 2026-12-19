@@ -11142,6 +11142,7 @@ mod tests {
     #[test]
     fn a_by_default_identity_takes_a_value_on_an_added_row() {
         let definition = |name: &str, default: &str| db::ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: "int4".into(),
             nullable: false,

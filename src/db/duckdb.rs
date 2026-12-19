@@ -40,8 +40,8 @@ use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, Databases, DbError, EditTarget, Engine, Fetch,
     IncomingKey, QueryResult, RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure,
     Unpicked, VerifiedStep, assemble_catalog, assemble_foreign_keys, assemble_references,
-    assemble_schema_graph, assemble_sequences, assemble_structure, plain_error, required_cell,
-    schema_literals, terminated,
+    assemble_schema_graph, assemble_sequences, assemble_structure, optional_cell, plain_error,
+    required_cell, schema_literals, terminated,
 };
 
 // Workaround for duckdb-rs#920, fixed upstream by #923 but unreleased past
@@ -733,6 +733,7 @@ impl Connection {
         );
         let columns = self.internal_query(&format!(
             "SELECT column_name, lower(data_type) AS data_type,
+                        data_type AS declared_type,
                         CASE WHEN is_nullable THEN 'yes' ELSE 'no' END AS nullable,
                         CASE WHEN is_generated
                              THEN 'GENERATED ALWAYS AS (' || generation_expression || ')'
@@ -777,7 +778,11 @@ impl Connection {
                    AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
                  ORDER BY constraint_index"
         ))?;
+        let choices = enum_choices(&columns);
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for (column, choices) in structure.columns.iter_mut().zip(choices) {
+            column.choices = choices;
+        }
         structure.foreign_keys = assemble_foreign_keys(&self.internal_query(&format!(
             "SELECT unnest(constraint_column_names) AS column_name,
                         schema_name AS referenced_schema,
@@ -1100,6 +1105,27 @@ fn run(connection: &duckdb::Connection, sql: &str, fetch: Fetch) -> Result<Query
 /// the characters), lists of text, structs and maps (rendered without quoting,
 /// so a comma splits a value and a struct or a map does not read back), enums,
 /// fixed-size arrays and the rest.
+/// Each column's enum values, read out of its type as declared: the
+/// `data_type` the structure shows is lowercased, and a value's case is its
+/// own. A named enum type is spelled out as `ENUM('a', 'b')` there, and a list
+/// of them as `ENUM(…)[]`, which lists nothing.
+fn enum_choices(columns: &QueryResult) -> Vec<Vec<String>> {
+    let spelling = super::EnumSpelling {
+        heads: &["ENUM"],
+        backslash: false,
+        numbered: false,
+    };
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            optional_cell(columns, row, "declared_type")
+                .and_then(|declared| super::enum_labels(declared, spelling))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 fn is_matchable(data_type: &str) -> bool {
     const LISTED: &[&str] = &[
         "TINYINT",
@@ -2929,6 +2955,31 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(error.message, INTERRUPTED);
         assert_eq!(count(&connection), "1");
+    }
+
+    #[test]
+    fn an_enum_columns_values_read_back_in_their_own_case_and_a_list_of_them_offers_none() {
+        let connection = memory(
+            "CREATE TYPE mood AS ENUM ('Sad', 'it''s ok', 'a, b');
+             CREATE TABLE feelings (id INTEGER, named mood, inline ENUM('X', 'y'),
+                                    many mood[], note VARCHAR);",
+        );
+        let structure = connection.structure("main", "feelings").unwrap();
+        let choices: Vec<_> = structure
+            .columns
+            .iter()
+            .map(|column| (column.name.as_str(), column.choices.clone()))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("id", vec![]),
+                ("named", vec!["Sad".into(), "it's ok".into(), "a, b".into()]),
+                ("inline", vec!["X".into(), "y".into()]),
+                ("many", vec![]),
+                ("note", vec![]),
+            ]
+        );
     }
 
     #[test]

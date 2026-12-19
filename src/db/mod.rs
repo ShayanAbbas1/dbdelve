@@ -4929,6 +4929,10 @@ pub struct ColumnDefinition {
     /// As the server stores it; `None` where there is none or the engine keeps
     /// none, never an empty string.
     pub comment: Option<String>,
+    /// The values an enum column holds, in the server's own order. Empty for
+    /// every other column, and for an array of enums: its value is a list,
+    /// not one of these.
+    pub choices: Vec<String>,
 }
 
 /// A constraint, as the name plus the server's own rendering of it. Postgres
@@ -6140,6 +6144,7 @@ pub(super) fn assemble_structure(
             // Optional, so an engine whose catalog keeps no comment need not
             // invent the column.
             comment: optional_cell(&columns, row, "column_comment").map(str::to_string),
+            choices: Vec::new(),
         });
     }
 
@@ -6443,6 +6448,77 @@ fn optional_cell<'a>(result: &'a QueryResult, row: &'a Row, column_name: &str) -
 
 pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
     plain_error(format!("Catalog query returned unknown {label} {value}."))
+}
+
+/// How an engine spells an enum in the type text its catalog gives,
+/// `head('a', 'b')`, for [`enum_labels`].
+#[derive(Clone, Copy)]
+pub(super) struct EnumSpelling {
+    /// The type's name, matched in any case: `enum`, `Enum8`.
+    pub heads: &'static [&'static str],
+    /// A backslash escapes the character after it inside a label, as well as
+    /// a doubled quote standing for one.
+    pub backslash: bool,
+    /// Each label is followed by `= n`, its number.
+    pub numbered: bool,
+}
+
+/// The labels an enum's type text lists, in its order. `None` for any other
+/// type, and for text that does not read back whole: a list cut short or
+/// spelled some way this does not know offers no values rather than wrong ones.
+pub(super) fn enum_labels(data_type: &str, spelling: EnumSpelling) -> Option<Vec<String>> {
+    let open = data_type.find('(')?;
+    let head = &data_type[..open];
+    if !spelling
+        .heads
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(head))
+    {
+        return None;
+    }
+    let list = data_type[open + 1..].strip_suffix(')')?;
+    let mut chars = list.chars().peekable();
+    let mut labels = Vec::new();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.next()? != '\'' {
+            return None;
+        }
+        let mut label = String::new();
+        loop {
+            match chars.next()? {
+                '\'' if chars.next_if_eq(&'\'').is_some() => label.push('\''),
+                '\'' => break,
+                '\\' if spelling.backslash => label.push(match chars.next()? {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '0' => '\0',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    other => other,
+                }),
+                c => label.push(c),
+            }
+        }
+        labels.push(label);
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if spelling.numbered {
+            if chars.next()? != '=' {
+                return None;
+            }
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            chars.next_if_eq(&'-');
+            chars.next_if(char::is_ascii_digit)?;
+            while chars.next_if(char::is_ascii_digit).is_some() {}
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        }
+        match chars.next() {
+            None => return Some(labels),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
 }
 
 /// `row` counts from 1 in the order the rows arrived, kept or not: a table's
@@ -6952,6 +7028,80 @@ pub(super) fn fill_placeholders(template: &str, schema: &str, relation: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const QUOTED: EnumSpelling = EnumSpelling {
+        heads: &["enum"],
+        backslash: false,
+        numbered: false,
+    };
+
+    #[test]
+    fn an_enums_labels_read_back_through_quotes_commas_and_case() {
+        assert_eq!(
+            enum_labels("ENUM('Sad', 'it''s ok', 'a, b', '')", QUOTED),
+            Some(vec![
+                "Sad".to_string(),
+                "it's ok".to_string(),
+                "a, b".to_string(),
+                String::new(),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_backslash_escapes_only_where_the_engine_writes_one() {
+        let text = r"enum('back\\slash','new\nline')";
+        assert_eq!(
+            enum_labels(
+                text,
+                EnumSpelling {
+                    backslash: true,
+                    ..QUOTED
+                }
+            ),
+            Some(vec!["back\\slash".to_string(), "new\nline".to_string()])
+        );
+        assert_eq!(
+            enum_labels(text, QUOTED),
+            Some(vec![r"back\\slash".to_string(), r"new\nline".to_string()])
+        );
+    }
+
+    #[test]
+    fn numbered_labels_read_back_with_their_numbers_dropped() {
+        let numbered = EnumSpelling {
+            heads: &["Enum8"],
+            backslash: true,
+            numbered: true,
+        };
+        assert_eq!(
+            enum_labels(r"Enum8('a, b' = -3, 'it\'s' = 2, 'x=y' = 10)", numbered),
+            Some(vec![
+                "a, b".to_string(),
+                "it's".to_string(),
+                "x=y".to_string()
+            ])
+        );
+        assert_eq!(enum_labels("Enum8('a', 'b')", numbered), None);
+    }
+
+    /// A list that does not read back whole offers nothing rather than the
+    /// part it could read.
+    #[test]
+    fn another_type_or_a_list_cut_short_offers_no_labels() {
+        for text in [
+            "varchar(10)",
+            "set('x','y')",
+            "enum",
+            "enum('a','b'",
+            "enum('a','b",
+            "enum('a' 'b')",
+            "enum('a',)",
+            "ENUM('a')[]",
+        ] {
+            assert_eq!(enum_labels(text, QUOTED), None, "{text}");
+        }
+    }
 
     #[test]
     fn only_mysql_and_mariadb_commit_an_open_transaction_at_a_begin() {
@@ -9591,6 +9741,7 @@ mod tests {
             structure.columns,
             vec![
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "id".into(),
                     data_type: "bigint".into(),
                     nullable: false,
@@ -9598,6 +9749,7 @@ mod tests {
                     comment: Some("Surrogate key".into()),
                 },
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "label".into(),
                     data_type: "text".into(),
                     nullable: true,
@@ -9677,6 +9829,7 @@ mod tests {
         let structure = |constraints: &[&str]| Structure {
             columns: ["id", "line, no", "code"]
                 .map(|name| ColumnDefinition {
+                    choices: Vec::new(),
                     name: name.into(),
                     data_type: "int".into(),
                     nullable: false,
@@ -10083,6 +10236,7 @@ mod tests {
     fn a_table_is_written_back_with_its_constraints_and_only_its_own_indexes() {
         let column =
             |name: &str, data_type: &str, nullable, default: Option<&str>| ColumnDefinition {
+                choices: Vec::new(),
                 name: name.into(),
                 data_type: data_type.into(),
                 nullable,
