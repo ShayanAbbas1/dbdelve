@@ -2104,6 +2104,11 @@ impl Render for Workspace {
         if self.form.is_some() && self.settings_open {
             self.drop_settings(window, cx);
         }
+        // The CSV options are not drawn over the form either, and would come
+        // back with a stale draft the same way.
+        if self.form.is_some() {
+            self.csv_options = None;
+        }
         // All three deferred to render for the `&mut Window` a background task
         // does not have: a connect finds the picked database gone, the
         // catalog that names these tabs resolves, off-thread, and neither a
@@ -3796,8 +3801,21 @@ pub(crate) fn restored_opacity(stored: Option<f32>) -> f32 {
 /// together would write a file Import Rows cannot read back is dropped whole:
 /// which field is the wrong one is a guess.
 pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> Delimited {
+    let (restored, lost) = read_csv_export(stored);
+    // One line per load, whichever way the options were lost.
+    if let Some(lost) = lost {
+        tracing::warn!("{lost}");
+    }
+    restored
+}
+
+/// [`restored_csv_export`] and what there is to log of it, for a read made
+/// again while the app runs, which says nothing: the load already did.
+pub(crate) fn read_csv_export(
+    stored: Option<&store::StoredCsvExport>,
+) -> (Delimited, Option<&'static str>) {
     let Some(stored) = stored else {
-        return Delimited::default();
+        return (Delimited::default(), None);
     };
     let default = Delimited::default();
     let delimiter = stored
@@ -3846,15 +3864,15 @@ pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> De
         quote: quote.unwrap_or(default.quote),
         line_end: line_end.unwrap_or(default.line_end),
     };
-    // One line per load, whichever way the options were lost.
     if restored.check().is_err() {
-        tracing::warn!("csv export options in profiles.toml were invalid; using defaults");
-        return default;
+        return (
+            default,
+            Some("csv export options in profiles.toml were invalid; using defaults"),
+        );
     }
-    if dropped {
-        tracing::warn!("a csv export option in profiles.toml was invalid; using its default");
-    }
-    restored
+    let lost =
+        dropped.then_some("a csv export option in profiles.toml was invalid; using its default");
+    (restored, lost)
 }
 
 /// The CSV Options as `profiles.toml` holds them: only those that differ from

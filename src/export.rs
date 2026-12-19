@@ -1119,6 +1119,12 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
+    /// What has been written so far, for a caller that reads the output as
+    /// it grows: the CSV Options preview splits one file into its records.
+    pub(crate) fn get_ref(&self) -> &W {
+        &self.out
+    }
+
     pub fn finish(self) -> io::Result<W> {
         self.finish_unless(&|| false)
     }
