@@ -720,6 +720,7 @@ impl Workspace {
     pub(crate) fn duplicate_profile(
         &mut self,
         index: usize,
+        return_palette: Option<Entity<Palette>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -766,6 +767,7 @@ impl Workspace {
                     return;
                 };
                 let mut form = ConnectionForm::duplicating(profile, name, secrets, window, cx);
+                form.return_palette = return_palette;
                 form.project = workspace.group_of(&id).map(str::to_string);
                 workspace.form = Some(form);
                 cx.notify();
@@ -3051,6 +3053,19 @@ impl Workspace {
         if !profile.config.target().levels().lists_other_databases() {
             return;
         }
+        self.refresh_database_list(id, generation, cx);
+    }
+
+    // The titlebar also needs this list when the sidebar only shows the front database.
+    pub(crate) fn refresh_database_list(
+        &mut self,
+        id: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.issued_to(id, generation) else {
+            return;
+        };
         let Some(connection) = profile.connection() else {
             return;
         };
@@ -4149,6 +4164,7 @@ impl Workspace {
             self.note(message, cx);
         }
         self.active = Some(index);
+        self.crumb_picker = None;
         self.form = None;
         // Written here rather than at quit, so the profile in front survives a
         // crash as well as a close.

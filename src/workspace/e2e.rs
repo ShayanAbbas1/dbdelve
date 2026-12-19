@@ -611,6 +611,122 @@ fn startup_restores_system_colors_with_the_saved_theme_as_fallback(cx: &mut Test
     });
 }
 
+#[gpui::test]
+fn breadcrumb_menu_keeps_the_tab_and_opens_the_form_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let before = cx.debug_bounds("profile-switcher").unwrap();
+        click_selector(cx, "profile-switcher");
+        assert_eq!(cx.debug_bounds("profile-switcher"), Some(before));
+        assert!(palette_mode(&workspace, cx).is_none());
+        cx.simulate_keystrokes("up enter");
+        settle(cx);
+        assert!(workspace.update(cx, |w, _| w.form.is_some()));
+        click_selector(cx, "cancel-connection");
+        assert!(workspace.update(cx, |w, _| w.form.is_none() && w.palette.is_none()));
+        click_selector(cx, "all-connections");
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Search(Scope::Connections))
+        ));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_filters_and_refreshes_databases_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        click_selector(cx, "database-switcher");
+        assert!(cx.debug_bounds("crumb-choice-e2e").is_some());
+        cx.simulate_input("OTH");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_some());
+        workspace.update(cx, |w, cx| {
+            w.profile_mut().unwrap().databases.names.clear();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_none());
+        click_selector(cx, "crumb-refresh");
+        assert!(cx.debug_bounds("crumb-choice-e2e").is_none());
+        assert!(cx.debug_bounds("crumb-choice-other").is_some());
+        assert!(palette_mode(&workspace, cx).is_none());
+        cx.simulate_input("xyz");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_none());
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-refresh").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_restores_search_with_the_new_catalog(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text)");
+        run_in_front(&workspace, cx, "select * from birds");
+        let catalog = workspace.update(cx, |w, _| {
+            std::mem::replace(&mut w.profile_mut().unwrap().catalog, CatalogState::Loading)
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        cx.simulate_input("duplicate connection");
+        settle(cx);
+        click_selector(cx, "palette-label-Duplicate connection…");
+        workspace.update(cx, |w, cx| {
+            assert!(w.form.is_some());
+            w.profile_mut().unwrap().catalog = catalog;
+            w.catalog_landed("e2e", cx);
+        });
+        click_selector(cx, "cancel-connection");
+        assert!(
+            cx.debug_bounds("palette-label-Duplicate connection…")
+                .is_some()
+        );
+        cx.simulate_keystrokes("secondary-a backspace tab");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["main.birds"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_returns_to_the_filtered_list_then_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        let tab = workspace.update(cx, |w, _| w.profile().unwrap().session.active);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new connection");
+        settle(cx);
+        let list = workspace.update(cx, |w, _| w.palette.clone().unwrap());
+        for dismiss in [None, Some("cancel-connection"), Some("close-connection")] {
+            click_selector(cx, "palette-label-New connection…");
+            assert!(workspace.update(cx, |w, _| w.form.is_some()));
+            if let Some(button) = dismiss {
+                click_selector(cx, button);
+            } else {
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+            }
+            assert!(workspace.update(cx, |w, _| w.palette.as_ref() == Some(&list)));
+            assert!(cx.debug_bounds("palette-label-New connection…").is_some());
+        }
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        run_command(&workspace, cx, Command::NewConnection);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        assert_eq!(
+            workspace.update(cx, |w, _| w.profile().unwrap().session.active),
+            tab
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A theme file in the test home's theme directory, written whole.
 fn write_user_theme(file: &str, name: &str, appearance: &str, surface: &str) {
     let path = store::dbdelve_directory()
@@ -4380,7 +4496,7 @@ fn editing_a_filtered_profile_in_the_form_keeps_its_filter_and_a_duplicate_start
         });
 
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
@@ -5758,7 +5874,7 @@ fn a_duplicate_starts_with_the_copied_depth(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_duckdb(cx, "introspection_depth = \"relations\"");
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
@@ -27106,7 +27222,7 @@ fn adding_renaming_and_removing_a_connection_redraws_the_connections_tree(cx: &m
 
         // A duplicate is a form until it is saved, and the save adds the row.
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {

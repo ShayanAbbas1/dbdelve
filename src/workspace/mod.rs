@@ -486,11 +486,10 @@ pub(crate) struct Workspace {
     /// one that overwrites it, whatever it has made since.
     pub(crate) store_unreadable: bool,
     pub(crate) next_generation: u64,
-    /// The palette, built from scratch every time it opens. Its rows are a
-    /// snapshot of what the catalog held and which tab was in front, and both
-    /// can move underneath it — so it is thrown away on the way out rather
-    /// than kept and refreshed.
+    /// Each search snapshots the catalog and tab in front. A connection form
+    /// can suspend the search that opened it until the user cancels.
     pub(crate) palette: Option<Entity<Palette>>,
+    pub(crate) crumb_picker: Option<crate::palette::CrumbPicker>,
     /// The rows last confirmed in the palette, by scope and label, newest
     /// first, for its Recent group. Kept for the session only.
     pub(crate) palette_recents: Vec<(Scope, String)>,
@@ -790,6 +789,7 @@ impl Workspace {
             store_unreadable: false,
             next_generation: 0,
             palette: None,
+            crumb_picker: None,
             palette_recents: Vec::new(),
             collapsed_projects: HashSet::new(),
             theme_before_preview: None,
@@ -3400,6 +3400,20 @@ impl Render for Workspace {
                             .debug_selector(|| "toggle-sidebar".into())
                             .on_click(cx.listener(|workspace, _, window, cx| {
                                 workspace.toggle_sidebar(&ToggleSidebar, window, cx);
+                            }))
+                            .into_any_element(),
+                            icon_button(
+                                "all-connections",
+                                icon::DATABASE,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "all-connections".into())
+                            .accessibility_label("All connections")
+                            .tooltip("All connections")
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.open_connections(window, cx)
                             }))
                             .into_any_element(),
                             self.render_connection_name(cx),

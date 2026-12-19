@@ -32,7 +32,7 @@ use crate::explorer::{
     ShortcutDatabase, Shortcuts, is_schema_row, landing, relation_copies, saved_query,
 };
 use crate::icons::{queries_group_icon, saved_query_icon};
-use crate::palette::K8sPicker;
+use crate::palette::{Crumb, K8sPicker};
 use crate::scroller::{SmoothScrollable, smooth_scoped};
 use crate::session::{Depth, PendingDelete};
 use crate::sidebar::{NodeAction, NodeKind, SelectedNode, SelectionAction, node_actions};
@@ -236,6 +236,7 @@ impl Workspace {
             )
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "close-connection".into())
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -1525,6 +1526,7 @@ impl Workspace {
             )
             .child(
                 button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "cancel-connection".into())
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
@@ -2243,10 +2245,17 @@ impl Workspace {
         .detach();
     }
 
-    /// Closes the form without saving, from its × or its Cancel.
+    /// Closes the form without saving, from its ×, Cancel or Escape.
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
-        self.form = None;
-        self.refocus_front();
+        if let Some(list) = self.form.take().and_then(|form| form.return_palette) {
+            // A catalog may have finished loading while the search was suspended.
+            if let Some(profile) = self.profile() {
+                list.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
+            }
+            self.palette = Some(list);
+        } else {
+            self.refocus_front();
+        }
         cx.notify();
     }
 
@@ -5474,10 +5483,6 @@ impl Workspace {
         )
     }
 
-    /// The titlebar's project and connection, the first steps of its path,
-    /// each of which opens the palette over every connection. It is the one
-    /// place the connection is named, so it stays reachable with the sidebar
-    /// folded.
     pub(crate) fn render_connection_name(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *theme(cx);
         let active_name = self
@@ -5512,13 +5517,7 @@ impl Workspace {
             _ => active_logo,
         };
         let project_name = self.current_group().map(str::to_string);
-        let open_from_project = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-        let open_from_connection = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-
+        let project = cx.weak_entity();
         div()
             .flex_shrink_0()
             .flex()
@@ -5536,7 +5535,9 @@ impl Workspace {
                         false,
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
-                    .on_click(open_from_project),
+                    .dropdown_menu(move |menu, window, cx| {
+                        crate::palette::project_menu(menu, project.clone(), window, cx)
+                    }),
                 )
                 .child(crumb_separator(t))
             })
@@ -5555,7 +5556,7 @@ impl Workspace {
                     active_color.filter(|_| !self.settings.color_titlebar),
                     |pill, color| pill.bg(color.chip(t)),
                 )
-                .on_click(open_from_connection),
+                .map(|button| Crumb::Connection.picker(button, self, cx)),
             )
             .into_any_element()
     }
@@ -5587,9 +5588,7 @@ impl Workspace {
             steps.push(separator());
             steps.push(
                 segment("database-switcher", database, false)
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.select_database(&SelectDatabase, window, cx);
-                    }))
+                    .map(|button| Crumb::Database.picker(button, self, cx))
                     .into_any_element(),
             );
         }
@@ -5602,9 +5601,7 @@ impl Workspace {
                     schema.unwrap_or("Schema").to_string(),
                     schema.is_none(),
                 )
-                .on_click(cx.listener(|workspace, _, window, cx| {
-                    workspace.select_schema(window, cx);
-                }))
+                .map(|button| Crumb::Schema.picker(button, self, cx))
                 .into_any_element(),
             );
         }
@@ -7140,10 +7137,11 @@ fn crumb(
     label: impl Into<gpui::SharedString>,
     placeholder: bool,
     max_width: f32,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
+) -> Button {
+    let label = label.into();
+    ui::control(id, Tone::Quiet, Control::Compact)
+        .debug_selector(move || id.into())
+        .accessibility_label(label.clone())
         .flex_shrink_0()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -7153,7 +7151,6 @@ fn crumb(
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .text_color(t.text)
         .font_weight(FontWeight::MEDIUM)
-        .hover(|style| style.bg(t.element_hover))
         .children(marker)
         .child(
             div()
@@ -7162,7 +7159,7 @@ fn crumb(
                 .text_ellipsis()
                 .whitespace_nowrap()
                 .when(placeholder, |label| label.italic())
-                .child(label.into()),
+                .child(label),
         )
         .child(row_icon(t, icon::CHEVRON_DOWN))
 }

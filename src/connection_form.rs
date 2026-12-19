@@ -47,6 +47,7 @@ pub(crate) struct K8sCache<K, T> {
 }
 
 pub(crate) struct ConnectionForm {
+    pub(crate) return_palette: Option<Entity<crate::palette::Palette>>,
     pub(crate) url: Entity<InputState>,
     /// Which set of fields below is the connection. Every input is built once
     /// and kept; the engine decides which are drawn and which are read, so
@@ -778,6 +779,7 @@ impl ConnectionForm {
             }));
         }
         let mut form = Self {
+            return_palette: None,
             needs_focus: None,
             url,
             engine,
