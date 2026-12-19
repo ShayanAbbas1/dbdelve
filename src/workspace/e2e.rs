@@ -16687,6 +16687,105 @@ fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
     });
 }
 
+/// The CSV options as `profiles.toml` holds them now.
+fn saved_csv_options() -> crate::export::Delimited {
+    let saved = store::peek_profiles(&[]).expect("the file reads");
+    super::restored_csv_export(
+        saved
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.csv_export.as_ref()),
+    )
+}
+
+/// Another window's Apply stands through a save here of something else, and
+/// this window takes it on; this window's own Apply is what it then writes.
+#[gpui::test]
+fn a_save_keeps_the_csv_options_another_window_applied(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        let mut saved = store::peek_profiles(&[]).expect("the file reads");
+        saved
+            .settings
+            .as_mut()
+            .expect("settings are saved")
+            .csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        assert_eq!(saved_csv_options(), theirs);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.settings.csv_export, theirs);
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let ours = Delimited {
+            header: false,
+            ..theirs
+        };
+        assert_eq!(saved_csv_options(), ours);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, ours);
+            assert_eq!(workspace.csv_export_choice, None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Apply puts in force only options the file has taken: one it could not
+/// save leaves the dialog open over them and the options in force as they were.
+#[gpui::test]
+fn csv_options_the_file_cannot_take_are_not_put_in_force(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).expect("the directory is creatable");
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_some());
+            assert_eq!(workspace.settings.csv_export, Delimited::default());
+            assert_eq!(workspace.csv_export_choice, None);
+            assert!(workspace.profile().unwrap().session.notice.is_some());
+        });
+
+        std::fs::remove_dir(&path).expect("the directory is removable");
+        workspace.update(cx, |workspace, cx| workspace.apply_csv_options(cx));
+        let headerless = Delimited {
+            header: false,
+            ..Delimited::default()
+        };
+        assert_eq!(saved_csv_options(), headerless);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, headerless);
+        });
+        quit(workspace, cx);
+    });
+}
+
 /// The CSV Options shape files only: `cmd+c` in CSV writes the bytes it wrote
 /// under the defaults, whatever options are in force, while Export to file
 /// writes with them.
@@ -16710,6 +16809,7 @@ fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
         settle(cx);
         let set_options = |options: Delimited, cx: &mut VisualTestContext| {
             workspace.update(cx, |workspace, cx| {
+                workspace.csv_export_choice = Some(options.clone());
                 workspace.settings.csv_export = options;
                 cx.notify();
             });

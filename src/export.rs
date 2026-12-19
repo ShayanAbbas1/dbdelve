@@ -521,6 +521,11 @@ enum Shape {
         options: Delimited,
         names: Vec<String>,
         header_written: bool,
+        /// A headerless file whose first byte is still to come. Import Rows
+        /// strips a leading U+FEFF as a byte-order mark, so a first value that
+        /// starts with one is quoted to keep it. Only a file asks: a copy's
+        /// text is never read back from a file.
+        bare_start: bool,
     },
     /// Each column's key, already spelled as a JSON string, and the spacing
     /// between the pieces.
@@ -587,6 +592,7 @@ impl Shape {
             options,
             names: columns.iter().map(|column| column.name.clone()).collect(),
             header_written: false,
+            bare_start: false,
         }
     }
 
@@ -852,7 +858,13 @@ impl<W: Write> Writer<W> {
     /// A CSV or TSV file written with the user's options, given before any
     /// row. Every other format is left as it is.
     pub fn delimited(mut self, options: Delimited) -> Self {
-        if let Shape::Delimited { options: own, .. } = &mut self.shape {
+        if let Shape::Delimited {
+            options: own,
+            bare_start,
+            ..
+        } = &mut self.shape
+        {
+            *bare_start = !options.header;
             *own = options;
         }
         self
@@ -882,12 +894,14 @@ impl<W: Write> Writer<W> {
                 options,
                 names,
                 header_written,
+                bare_start,
             } => {
                 if !*header_written {
                     write_header(out, options, names)?;
                     *header_written = true;
                 }
                 for row in rows {
+                    let first = std::mem::take(bare_start);
                     for (index, cell) in row.iter().enumerate() {
                         if index > 0 {
                             write_char(out, options.delimiter)?;
@@ -906,6 +920,9 @@ impl<W: Write> Writer<W> {
                                     io::ErrorKind::InvalidData,
                                     "CSV and TSV cannot round-trip a NUL character. Choose JSON or INSERTs to preserve the value.",
                                 ));
+                            }
+                            Some(value) if first && index == 0 && value.starts_with('\u{feff}') => {
+                                write_quoted(out, value)?
                             }
                             Some(value) => write_field(out, options, value)?,
                         }
@@ -1123,6 +1140,7 @@ impl<W: Write> Writer<W> {
                 options,
                 names,
                 header_written: false,
+                ..
             } => write_header(&mut self.out, options, names)?,
             _ => {}
         }
@@ -1159,6 +1177,11 @@ fn write_field(out: &mut impl Write, options: &Delimited, value: &str) -> io::Re
     if !quoted {
         return out.write_all(value.as_bytes());
     }
+    write_quoted(out, value)
+}
+
+/// `value` in quotes, each quote in it doubled.
+fn write_quoted(out: &mut impl Write, value: &str) -> io::Result<()> {
     out.write_all(b"\"")?;
     for (index, part) in value.split('"').enumerate() {
         if index > 0 {
@@ -3060,6 +3083,44 @@ mod tests {
                 assert_eq!(&read_back, written, "{options:?}");
             }
         }
+    }
+
+    /// With no header, the file's first bytes are the first value, and Import
+    /// Rows takes a leading U+FEFF there for a byte-order mark. That one value
+    /// is quoted, so it reads back whole; the same value further in is not.
+    #[test]
+    fn a_headerless_file_keeps_a_first_value_that_starts_with_a_byte_order_mark() {
+        use crate::import_rows::read;
+        let columns = vec![column("a"), column("b")];
+        let cells = vec![
+            vec![Some("\u{feff}x".to_string()), Some("\u{feff}y".to_string())],
+            vec![Some("\u{feff}z".to_string()), None],
+        ];
+        for format in [Format::Csv, Format::Tsv] {
+            let options = Delimited {
+                header: false,
+                ..Delimited::default()
+            }
+            .for_format(format);
+            let text = delimited_bytes(format, &options, &columns, &rows(cells.clone()));
+            let d = options.delimiter;
+            assert_eq!(text, format!("\"\u{feff}x\"{d}\u{feff}y\n\u{feff}z{d}\n"));
+            let table = read(text.as_bytes(), &import_options(&options)).unwrap();
+            assert_eq!(table.rows.len(), 2, "{format:?}");
+            assert!(
+                matches!(&table.rows[0].cells[0], crate::import_rows::Cell::Text { text, .. } if text == "\u{feff}x"),
+                "{format:?}"
+            );
+        }
+        // A header comes first, so nothing changes there, nor on the
+        // clipboard, which no file is read from.
+        let options = Delimited::default();
+        let text = delimited_bytes(Format::Csv, &options, &columns, &rows(cells.clone()));
+        assert_eq!(text, "a,b\n\u{feff}x,\u{feff}y\n\u{feff}z,\n");
+        assert_eq!(
+            render_rows(Format::Csv, &columns, &rows(cells), &[]),
+            "a,b\n\u{feff}x,\u{feff}y\n\u{feff}z,\n"
+        );
     }
 
     /// The clipboard never takes the options: its CSV and TSV, and every
