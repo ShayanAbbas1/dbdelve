@@ -240,11 +240,24 @@ impl Workspace {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.remember_profiles_after(|_| Ok(()), cx)
+    }
+
+    /// [`Self::remember_profiles_or_fail`] for a change that is made against
+    /// what the file holds now: `change` runs under the lock, once the file's
+    /// choices are taken on and before the write, and its refusal leaves the
+    /// file as it is.
+    pub(crate) fn remember_profiles_after(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<(), String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         // One read of the file under the lock: the flags it holds are the ones
         // written, and the calls of every profile it hid are rejected, so no
         // hide is written without its sweep.
         let _held = store::lock_profiles()?;
         self.adopt_saved_visibility(cx);
+        change(self)?;
         self.write_profiles(cx)?;
         self.profiles_unsaved = false;
         Ok(())

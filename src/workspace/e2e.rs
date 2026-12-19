@@ -16798,6 +16798,86 @@ fn the_csv_options_open_on_what_another_window_applied(cx: &mut TestAppContext) 
     });
 }
 
+/// Options another window applies while the dialog is open here are kept by
+/// Apply wherever this dialog left an option alone, and a mix of the two that
+/// would not read back is refused rather than stored.
+#[gpui::test]
+fn apply_keeps_what_another_window_applied_while_the_dialog_was_open(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+            });
+        };
+        let another_window_applies = |options: &Delimited| {
+            let mut saved = store::peek_profiles(&[]).expect("the file reads");
+            saved
+                .settings
+                .as_mut()
+                .expect("settings are saved")
+                .csv_export = super::stored_csv_export(options);
+            store::save_profiles(&saved).expect("the file is writable");
+        };
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+
+        // Only the header is changed here: their delimiter stands.
+        open(cx);
+        another_window_applies(&theirs);
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let both = Delimited {
+            header: false,
+            ..theirs.clone()
+        };
+        assert_eq!(saved_csv_options(), both);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, both);
+            assert_eq!(workspace.csv_export_choice, None);
+        });
+
+        // A NULL text typed here that holds the delimiter they have since
+        // picked: nothing is stored, and theirs are the ones in force.
+        another_window_applies(&Delimited::default());
+        open(cx);
+        another_window_applies(&theirs);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let dialog = workspace.csv_options.as_mut().unwrap();
+            dialog.null_custom = true;
+            dialog
+                .null_input
+                .update(cx, |input, cx| input.set_value("a;b", window, cx));
+            assert!(dialog.draft(cx).is_ok());
+            workspace.apply_csv_options(cx);
+        });
+        assert_eq!(saved_csv_options(), theirs);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_some());
+            assert_eq!(workspace.settings.csv_export, theirs);
+            assert_eq!(workspace.csv_export_choice, None);
+            assert!(
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("The CSV options were not applied"))
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
 /// On the welcome surface the dialog goes up over the project-name field, so
 /// `escape` closes it and leaves the name being typed; the next one drops it.
 #[gpui::test]
