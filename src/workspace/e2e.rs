@@ -631,9 +631,54 @@ fn poll_themes(cx: &mut VisualTestContext) -> theme::Theme {
     cx.update(|_, cx| *theme::theme(cx))
 }
 
+#[gpui::test]
+fn renaming_a_json_theme_keeps_its_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        write_user_theme("mine.json", "Rewritten", "dark", "#102030");
+        let mut picks = ThemePicks::launch(
+            "theme = \"Rewritten\"\nmatch_system_appearance = false\ndark_theme = \"Rewritten\"\n[settings.theme_opacity]\nRewritten = 0.6\n",
+            cx,
+        );
+        picks.highlight("Rewritten");
+        let row = picks.cx.debug_bounds("palette-actions-Rewritten").unwrap();
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        assert_eq!(
+            picks.cx.debug_bounds("palette-actions-Rewritten"),
+            Some(row)
+        );
+        let menu = picks.cx.debug_bounds("palette-row-menu").unwrap();
+        assert!(menu.size.height > row.size.height && menu.size.height < gpui::px(120.));
+        assert!(menu.size.width > row.size.width && menu.size.width < gpui::px(300.));
+        assert!(matches!(
+            palette_mode(&picks.workspace, picks.cx),
+            Some(PaletteMode::Theme(None))
+        ));
+        picks.press("escape");
+        assert!(picks.cx.debug_bounds("palette-row-menu").is_none());
+        assert!(picks.cx.debug_bounds("palette-label-Rewritten").is_some());
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        picks.press("down enter");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Dracula");
+        settle(picks.cx);
+        picks.press("enter");
+        assert_eq!(picks.shown().name, "Rewritten");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Lagoon");
+        settle(picks.cx);
+        picks.press("enter");
+        let saved = picks.saved();
+        assert_eq!(saved.dark_theme.as_deref(), Some("Lagoon"));
+        assert_eq!(saved.theme_opacity.unwrap().get("Lagoon"), Some(&0.6));
+        assert_eq!(picks.shown().name, "Lagoon");
+        assert_eq!(picks.shown().surface.hex(), "#102030");
+        quit(picks.workspace, picks.cx);
+    });
+}
+
 #[cfg(unix)]
 #[gpui::test]
-fn manage_custom_themes_keeps_the_original_file(cx: &mut TestAppContext) {
+fn theme_row_actions_keep_the_original_file(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let mut picks =
             ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
@@ -658,8 +703,8 @@ fn manage_custom_themes_keeps_the_original_file(cx: &mut TestAppContext) {
                 "Unlink",
             ),
         ] {
-            picks.pick("Manage custom themes");
-            for row in std::iter::once(action).chain(style) {
+            picks.pick(action);
+            if let Some(row) = style {
                 picks.cx.simulate_input(row);
                 settle(picks.cx);
                 picks.press("enter");
@@ -672,15 +717,30 @@ fn manage_custom_themes_keeps_the_original_file(cx: &mut TestAppContext) {
             assert_eq!(picks.shown().name, name);
             assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
             assert_eq!(directory.join(file).is_symlink(), style.is_some());
+            picks.highlight(name);
+            picks.press("shift-enter");
+            picks.press("down enter");
+            picks.press("secondary-a");
+            picks.cx.simulate_input("Woods");
+            settle(picks.cx);
+            picks.press("enter");
+            let renamed = directory.join(file.replace(name, "Woods"));
+            assert!(!directory.join(file).exists());
+            assert_eq!(renamed.is_symlink(), style.is_some());
+            assert_eq!(picks.shown().name, "Woods");
+            assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
+            assert_eq!(picks.saved().theme.as_deref(), Some("Woods"));
+            picks.pick("Dracula");
+            picks.pick("Woods");
+            assert_eq!(picks.shown().name, "Woods");
             for button in ["Cancel", remove] {
-                picks.pick("Manage custom themes");
-                picks.cx.simulate_input(name);
-                settle(picks.cx);
-                picks.press("enter");
+                picks.highlight("Woods");
+                picks.press("shift-enter");
+                picks.press("up enter");
                 answer_platform_prompt(picks.cx, button);
-                assert_eq!(directory.join(file).exists(), button == "Cancel");
+                assert_eq!(renamed.exists(), button == "Cancel");
             }
-            assert_ne!(picks.saved().theme.as_deref(), Some(name));
+            assert_ne!(picks.saved().theme.as_deref(), Some("Woods"));
             assert_eq!(std::fs::read_to_string(&source).unwrap(), colors);
         }
         quit(picks.workspace, picks.cx);

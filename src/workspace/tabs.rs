@@ -1272,6 +1272,63 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn rename_theme(
+        &mut self,
+        old: &'static str,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = spawn_blocking(cx.background_executor(), move || {
+                theme::user::files()
+                    .into_iter()
+                    .find(|file| file.name == old)
+                    .ok_or("The theme is no longer available.")?
+                    .rename(&name)
+            })
+            .await;
+            _ = workspace.update_in(cx, |workspace, window, cx| match result {
+                Ok(theme) => workspace.keep_renamed_theme(old, theme, window, cx),
+                Err(message) => workspace.note(message, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn keep_renamed_theme(
+        &mut self,
+        old: &str,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for side in [theme::Appearance::Light, theme::Appearance::Dark] {
+            if self.settings.theme_for(side).eq_ignore_ascii_case(old) {
+                self.settings.set_theme_for(side, theme.name);
+            }
+        }
+        let mut opacity = None;
+        self.settings.theme_opacity.retain(|key, value| {
+            if key.eq_ignore_ascii_case(old) {
+                opacity = Some(*value);
+                return false;
+            }
+            true
+        });
+        if let Some(opacity) = opacity {
+            self.settings.set_opacity_for(&theme, opacity);
+        }
+        if theme::theme(cx).name.eq_ignore_ascii_case(old) {
+            if self.matches_system_colors() {
+                self.system_color_base = Some(theme);
+            }
+            self.switch_theme(self.system_colors_preview(theme), window, cx);
+            cx.refresh_windows();
+        }
+        self.remember_theme_choice(cx);
+    }
+
     pub(super) fn remove_theme(
         &mut self,
         file: theme::user::ThemeFile,

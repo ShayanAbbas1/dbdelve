@@ -57,7 +57,7 @@ picks a free filename instead.
 
 ## Managing custom themes
 
-Open **Select Theme** and choose **Manage custom themes…**.
+Open **Select Theme**. The **Import** section follows the list of themes.
 
 - **Import theme file…** copies a single JSON theme or TOML palette into
   the themes folder. Edit the copy there to change the theme.
@@ -73,10 +73,17 @@ Choose a unique theme name and file name. DBDelve selects the new theme
 after adding it. With **Match system appearance** on, a dark theme takes
 effect when the system is dark and a light theme when it is light.
 
-To remove a theme, select it under **Your themes** and confirm. **Unlink**
-leaves the original file in place. **Remove** permanently deletes the local
-file in the themes folder, including any edits you made there. If you remove
-the theme on screen, DBDelve switches to its default for that appearance.
+Open **⋯** on a custom theme, right-click its row or press **Shift+Enter**.
+The menu opens beside the row. **Esc** closes it and keeps your search.
+Pressing **Enter** on the row applies the theme.
+
+- **Rename…** keeps the selection and opacity. For a linked palette, only
+  the link in the themes folder changes name. For a local JSON theme, the
+  name changes inside the file.
+- **Unlink…** keeps the original file.
+- **Remove…** permanently deletes the local file, including edits you made
+  to it. Both removal actions ask for confirmation. Removing the current
+  theme restores the default for its appearance.
 
 ## Following a palette file
 
@@ -118,7 +125,7 @@ Use opaque hex colours for `background`, `foreground` and `accent`. Set
 the foreground and background. The full palette can also supply `magenta`,
 `green`, `yellow`, `blue` and `cyan` for SQL highlighting. DBDelve keeps the
 last valid theme while the file is missing or incomplete. To stop following
-it, use **Unlink** in **Manage custom themes…**.
+it, choose **⋯ → Unlink…** on its row in **Select Theme**.
 
 ## Writing your own
 

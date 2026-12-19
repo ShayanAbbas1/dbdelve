@@ -1,4 +1,4 @@
-//! Files chosen in Manage custom themes. A link keeps the selected path,
+//! Files chosen in Select Theme. A link keeps the selected path,
 //! including any symlink in a parent folder that a palette generator swaps.
 
 use std::fs;
@@ -123,7 +123,67 @@ impl ThemeFile {
         self.target.is_some()
     }
 
-    pub fn remove(&self) -> Result<(), String> {
+    pub fn can_rename(&self) -> bool {
+        !self.linked() || self.path.extension().is_some_and(|ext| ext == "toml")
+    }
+
+    pub fn rename(&self, name: &str) -> Result<Theme, String> {
+        self.check_current()?;
+        if !self.can_rename()
+            || name.trim().is_empty()
+            || Theme::all()
+                .iter()
+                .any(|t| t.name != self.name && t.name.eq_ignore_ascii_case(name))
+        {
+            return Err("Choose a unique theme name.".into());
+        }
+        if self.path.extension().is_some_and(|ext| ext == "toml") {
+            if store::path_component(name) != name || name.ends_with(".accent") {
+                return Err("Choose a valid file name without the .accent suffix.".into());
+            }
+            let glass = self
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.ends_with(".accent"));
+            let suffix = if glass { ".accent.toml" } else { ".toml" };
+            let path = self.path.with_file_name(format!("{name}{suffix}"));
+            store::rename_no_replace(&self.path, &path).map_err(|e| e.to_string())?;
+        } else {
+            // JSON stores the display name inside the file. Keep fields that
+            // the theme reader doesn't use, including Zed metadata.
+            let text = zed::read_text(&self.path)?;
+            if hash(text.as_bytes()) != self.hash {
+                return Err("The theme file changed.".into());
+            }
+            let mut json: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            // A failed reload retains the last valid theme. Don't edit a
+            // partial save or a family that now contains other themes.
+            let field = if json.get("themes").is_some() {
+                "/themes/0/name"
+            } else {
+                "/name"
+            };
+            let [current] = zed::parse_own(&text)?[..] else {
+                return Err("The theme file changed. Reopen Select Theme.".into());
+            };
+            let label = json.pointer_mut(field).ok_or("Missing theme name.")?;
+            if current.name != self.name {
+                return Err("The theme name changed.".into());
+            }
+            *label = name.into();
+            let updated = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+            store::write_file(&self.path, &updated)?;
+        }
+        reload();
+        super::themes()
+            .into_iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| "The renamed theme could not be loaded.".into())
+    }
+
+    fn check_current(&self) -> Result<(), String> {
         let unchanged = match &self.target {
             Some(target) => fs::read_link(&self.path).as_ref().ok() == Some(target),
             None => {
@@ -132,8 +192,13 @@ impl ThemeFile {
             }
         };
         if !unchanged || self.path.parent() != Some(store::theme_directory()?.as_path()) {
-            return Err("The theme file changed. Reopen Manage custom themes.".into());
+            return Err("The theme file changed. Reopen Select Theme.".into());
         }
+        Ok(())
+    }
+
+    pub fn remove(&self) -> Result<(), String> {
+        self.check_current()?;
         fs::remove_file(&self.path).map_err(|e| e.to_string())?;
         reload();
         Ok(())
