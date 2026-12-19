@@ -415,8 +415,6 @@ impl Workspace {
             PaletteMode::NameProject(_)
                 | PaletteMode::Projects(_)
                 | PaletteMode::MoveToProject(_)
-                | PaletteMode::ConnectionActions(_)
-                | PaletteMode::ProjectActions(_)
                 | PaletteMode::Confirm(_)
         );
         if names_projects && self.pending_import.is_some() {
@@ -664,7 +662,11 @@ impl Workspace {
         let mode = palette.read(cx).mode();
         let picks_setting = matches!(
             mode,
-            PaletteMode::Theme(_) | PaletteMode::ImportTheme(..) | PaletteMode::Font(_)
+            PaletteMode::Theme(_)
+                | PaletteMode::ImportTheme(..)
+                | PaletteMode::NameTheme(_)
+                | PaletteMode::LinkPalette
+                | PaletteMode::Font(_)
         );
         self.end_theme_preview(window, cx);
         let to_settings = std::mem::take(&mut self.palette_from_settings)
@@ -937,13 +939,7 @@ impl Workspace {
             Command::SwitchConnection => self.open_connections(window, cx),
             Command::ShowSsmCleanup => self.show_pending_cleanup(window, cx),
             Command::Disconnect => self.disconnect(&Disconnect, window, cx),
-            Command::ConnectionActions(index) => {
-                self.open_palette(PaletteMode::ConnectionActions(index), window, cx)
-            }
             Command::ToggleProject(at) => self.toggle_project(at, cx),
-            Command::ProjectActions(at) => {
-                self.open_palette(PaletteMode::ProjectActions(at), window, cx)
-            }
             Command::SetProjectViewMode(at, mode) => self.set_project_view_mode(at, mode, cx),
             Command::SetProjectListing(at, scope) => self.set_project_listing(at, scope, cx),
             Command::EditConnection(index) => self.edit_profile(index, window, cx),
@@ -1066,6 +1062,15 @@ impl Workspace {
             Command::BrowseThemes(source, side) => {
                 self.open_palette(PaletteMode::ImportTheme(source, side), window, cx)
             }
+            Command::NameTheme(name) => self.open_palette(PaletteMode::NameTheme(name), window, cx),
+            Command::RenameTheme(old, name) => self.rename_theme(old, name, window, cx),
+            Command::LinkPalette => self.open_palette(PaletteMode::LinkPalette, window, cx),
+            Command::OpenThemesFolder => match theme::user::directory() {
+                Ok(path) => cx.open_with_system(&path),
+                Err(message) => self.note(message, cx),
+            },
+            Command::AddTheme(how) => self.add_theme(how, window, cx),
+            Command::RemoveTheme(file) => self.remove_theme(file, window, cx),
             Command::ImportTheme(source, index, side) => {
                 self.import_theme(source, index, side, window, cx)
             }

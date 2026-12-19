@@ -632,6 +632,157 @@ fn poll_themes(cx: &mut VisualTestContext) -> theme::Theme {
 }
 
 #[gpui::test]
+fn renaming_a_json_theme_keeps_its_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        write_user_theme("mine.json", "Rewritten", "dark", "#102030");
+        let mut picks = ThemePicks::launch(
+            "theme = \"Rewritten\"\nmatch_system_appearance = false\ndark_theme = \"Rewritten\"\n[settings.theme_opacity]\nRewritten = 0.6\n",
+            cx,
+        );
+        picks.highlight("Rewritten");
+        let row = picks.cx.debug_bounds("palette-actions-Rewritten").unwrap();
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        assert_eq!(
+            picks.cx.debug_bounds("palette-actions-Rewritten"),
+            Some(row)
+        );
+        let menu = picks.cx.debug_bounds("palette-row-menu").unwrap();
+        assert!(menu.size.height > row.size.height && menu.size.height < gpui::px(120.));
+        assert!(menu.size.width > row.size.width && menu.size.width < gpui::px(300.));
+        assert!(matches!(
+            palette_mode(&picks.workspace, picks.cx),
+            Some(PaletteMode::Theme(None))
+        ));
+        picks.press("escape");
+        assert!(picks.cx.debug_bounds("palette-row-menu").is_none());
+        assert!(picks.cx.debug_bounds("palette-label-Rewritten").is_some());
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        picks.press("down enter");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Dracula");
+        settle(picks.cx);
+        picks.press("enter");
+        assert_eq!(picks.shown().name, "Rewritten");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Lagoon");
+        settle(picks.cx);
+        picks.press("enter");
+        let saved = picks.saved();
+        assert_eq!(saved.dark_theme.as_deref(), Some("Lagoon"));
+        assert_eq!(saved.theme_opacity.unwrap().get("Lagoon"), Some(&0.6));
+        assert_eq!(picks.shown().name, "Lagoon");
+        assert_eq!(picks.shown().surface.hex(), "#102030");
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn theme_row_actions_keep_the_original_file(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        let source = picks.path.with_file_name("Forest.toml");
+        let colors = "background = '#101010'\nforeground = '#eeeeee'\naccent = '#78cc55'\n";
+        std::fs::write(&source, colors).unwrap();
+        let directory = store::theme_directory().unwrap();
+        for (action, style, name, file, remove) in [
+            ("Import theme file", None, "Forest", "Forest.toml", "Remove"),
+            (
+                "Link palette file",
+                Some("Full palette"),
+                "Forest",
+                "Forest.toml",
+                "Unlink",
+            ),
+            (
+                "Link palette file",
+                Some("Glass accent"),
+                "Forest Glass",
+                "Forest Glass.accent.toml",
+                "Unlink",
+            ),
+        ] {
+            picks.pick(action);
+            if let Some(row) = style {
+                picks.cx.simulate_input(row);
+                settle(picks.cx);
+                picks.press("enter");
+            }
+            assert!(picks.cx.did_prompt_for_paths());
+            picks
+                .cx
+                .simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+            settle(picks.cx);
+            assert_eq!(picks.shown().name, name);
+            assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
+            assert_eq!(directory.join(file).is_symlink(), style.is_some());
+            picks.highlight(name);
+            picks.press("shift-enter");
+            picks.press("down enter");
+            picks.press("secondary-a");
+            picks.cx.simulate_input("Woods");
+            settle(picks.cx);
+            picks.press("enter");
+            let renamed = directory.join(file.replace(name, "Woods"));
+            assert!(!directory.join(file).exists());
+            assert_eq!(renamed.is_symlink(), style.is_some());
+            assert_eq!(picks.shown().name, "Woods");
+            assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
+            assert_eq!(picks.saved().theme.as_deref(), Some("Woods"));
+            picks.pick("Dracula");
+            picks.pick("Woods");
+            assert_eq!(picks.shown().name, "Woods");
+            for button in ["Cancel", remove] {
+                picks.highlight("Woods");
+                picks.press("shift-enter");
+                picks.press("up enter");
+                answer_platform_prompt(picks.cx, button);
+                assert_eq!(renamed.exists(), button == "Cancel");
+            }
+            assert_ne!(picks.saved().theme.as_deref(), Some("Woods"));
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), colors);
+        }
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn a_palette_theme_follows_a_replaced_file_without_changing_the_saved_choice(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let directory = store::theme_directory().unwrap();
+        let file = directory.join("Desktop.toml");
+        let write = |accent: &str| {
+            store::write_file(&file, &format!(
+                "mode = \"dark\"\nbackground = \"#0a120f\"\nforeground = \"#d6e6ce\"\naccent = \"{accent}\"\n"
+            )).unwrap();
+        };
+        write("#3bc754");
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        picks.pick("Desktop");
+        let before = picks.shown();
+        assert_eq!(before.name, "Desktop");
+        assert_eq!(before.surface.hex(), "#0a120f");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Desktop"));
+        let saved = std::fs::read(&picks.path).unwrap();
+        picks.highlight("Dracula");
+        write("#ff99aa");
+        assert_eq!(poll_themes(picks.cx).name, "Dracula");
+        picks.press("escape");
+        let after = picks.shown();
+        assert_eq!(after.name, before.name);
+        assert_ne!(after.accent, before.accent);
+        std::fs::write(&file, "accent = ").unwrap();
+        assert_eq!(poll_themes(picks.cx), after);
+        assert_eq!(std::fs::read(&picks.path).unwrap(), saved);
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
 fn a_rewritten_user_theme_is_worn_again_without_a_restart(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let directory = store::dbdelve_directory().unwrap();

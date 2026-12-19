@@ -651,7 +651,7 @@ impl Workspace {
     /// The platform's own dialog where it has one (macOS, Windows), and
     /// `crate::prompt`'s where it does not; in either, the `PromptButton::Ok`
     /// takes Return and the `PromptButton::Cancel` Escape.
-    fn ask(
+    pub(super) fn ask(
         &mut self,
         message: &str,
         answers: &[PromptButton],

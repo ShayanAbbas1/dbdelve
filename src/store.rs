@@ -1956,7 +1956,7 @@ pub fn rename_saved_query(profile_id: &str, previous: &str, name: &str) -> Resul
     }
     let from = query_path(profile_id, previous)?;
     let to = query_path(profile_id, name)?;
-    rename_query(&from, &to).map_err(|error| match error.kind() {
+    rename_no_replace(&from, &to).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => format!("{previous} no longer exists."),
         _ => format!(
             "Could not rename {} to {}: {error}",
@@ -2790,7 +2790,7 @@ fn write_file_with(
 
 /// The filesystem, not a preceding existence check, decides whether the
 /// destination is free or is the source entry under different casing.
-fn rename_query(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::ffi::CString;
@@ -7277,7 +7277,7 @@ open_objects = []
                         scope.spawn(move || {
                             let result = write_file_with(path, sql, |from, to| {
                                 ready.wait();
-                                rename_query(from, to)
+                                rename_no_replace(from, to)
                             });
                             (sql, result)
                         })

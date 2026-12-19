@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError, RwLock};
 
+mod files;
+pub use files::{Add, ThemeFile, add, directory, files};
+
 use super::{Theme, vscode, zed};
 use crate::store;
 
@@ -160,7 +163,7 @@ pub(crate) fn revision() -> u64 {
 /// theme on screen never falls back while it is being saved. A file that does
 /// not read is left as it was, to be read again on the next pass.
 fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
-    let paths = match json_files(directory) {
+    let paths = match theme_files(directory) {
         Ok(paths) => paths,
         // Unlisted is not empty: every theme stays until a pass lists again.
         Err(error) => {
@@ -192,7 +195,13 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
                 changed = true;
                 let parsed = String::from_utf8(bytes)
                     .map_err(|error| error.to_string())
-                    .and_then(|text| zed::parse_own(&text));
+                    .and_then(|text| {
+                        if path.extension().is_some_and(|ext| ext == "toml") {
+                            super::palette::parse(&path, &text).map(|theme| vec![theme])
+                        } else {
+                            zed::parse_own(&text)
+                        }
+                    });
                 let themes = match parsed {
                     Ok(themes) => themes,
                     Err(error) => {
@@ -210,9 +219,9 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
     changed
 }
 
-/// [`zed::json_files`], failing rather than empty when the listing breaks; a
-/// directory that is not there is one with no files.
-fn json_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+/// A failed listing keeps the last themes. A directory that is not there
+/// is one with no files.
+fn theme_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(directory) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries?,
@@ -222,7 +231,7 @@ fn json_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.retain(|path| {
         path.extension()
-            .is_some_and(|extension| extension == "json")
+            .is_some_and(|extension| extension == "json" || extension == "toml")
     });
     paths.sort();
     Ok(paths)
@@ -315,6 +324,40 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_palette_link_follows_its_target_through_replacement_and_a_missing_file() {
+        store::tests::with_home(|| {
+            let directory = store::theme_directory().unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
+            let target = directory.parent().unwrap().join("colors.toml");
+            let link = directory.join("Desktop.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let dark =
+                "mode = 'dark'\nbackground = '#101010'\nforeground = '#eee'\naccent = '#3bc754'";
+            let light =
+                "mode = 'light'\nbackground = '#fafafa'\nforeground = '#222'\naccent = '#3333aa'";
+            let mut read = Vec::new();
+            store::write_file(&target, dark).unwrap();
+            assert!(reread(&directory, &mut read));
+            let first = read[0].themes[0];
+            assert_eq!(first.name, "Desktop");
+            assert_eq!(first.appearance, super::super::Appearance::Dark);
+            assert!(!reread(&directory, &mut read));
+            std::fs::remove_file(&target).unwrap();
+            assert!(!reread(&directory, &mut read));
+            assert_eq!(read[0].themes[0], first);
+            store::write_file(&target, light).unwrap();
+            assert!(reread(&directory, &mut read));
+            let second = read[0].themes[0];
+            assert_eq!(second.name, first.name);
+            assert_eq!(second.appearance, super::super::Appearance::Light);
+            assert_ne!(second.accent, first.accent);
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read_to_string(target).unwrap(), light);
+        });
+    }
 
     #[test]
     fn an_import_overwrites_only_the_file_holding_its_own_name() {
