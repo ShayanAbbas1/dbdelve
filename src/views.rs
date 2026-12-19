@@ -4333,9 +4333,10 @@ fn render_tab_strip(
                 let group = format!("unsaved-query-tab-{pid}-{id}");
                 let open_workspace = workspace.clone();
                 let close_workspace = workspace.clone();
-                let label = match position {
-                    0 => "New Query".to_string(),
-                    _ => format!("New Query {}", position + 1),
+                let label = match (&tab.title, position) {
+                    (Some(title), _) => title.clone(),
+                    (None, 0) => "New Query".to_string(),
+                    (None, _) => format!("New Query {}", position + 1),
                 };
                 chip(active_is(this), tint)
                     .id(SharedString::from(format!("unsaved-query-tab-{pid}-{id}")))
@@ -4374,9 +4375,18 @@ fn render_tab_strip(
                                 }),
                             ),
                     )
-                    .on_click(move |_, window, cx| {
+                    // The first click of a double click has brought it forward,
+                    // so the name is taken for the tab in front.
+                    .on_click(move |event, window, cx| {
                         _ = open_workspace.update(cx, |workspace, cx| {
                             workspace.activate_chip(index, this, window, cx);
+                            if event.click_count() == 2 {
+                                workspace.open_palette(
+                                    crate::palette::Mode::NameTab(id),
+                                    window,
+                                    cx,
+                                );
+                            }
                         });
                     })
                     .map(|chip| wire(chip, TabKey::Unsaved(id), index, this, is_front))

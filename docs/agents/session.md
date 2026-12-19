@@ -1053,6 +1053,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   then name a tab that is gone, which every lookup by id already answers with
   `None`, and focus falls back to the window so the bindings that open a tab
   still work.
+- **An untitled tab is called by its place** ("New Query 2") until it is
+  given a name (`QueryTab::title`, stored as `StoredQueryTab::title`), by a
+  double click on its chip or the palette's Rename tab, which take it in the
+  palette's own field (`palette::Mode::NameTab`). A place moves as tabs before
+  it close; a name does not. Two tabs may share one, since nothing finds a tab
+  by it, and an empty field takes it off. A file tab is never named: it is
+  called by its file, and a name would hide which file a Save writes.
 - **A query tab is untitled or bound to a `.sql` file** (`QueryTab::file`,
   a `FileBinding`: the path, the text as last read or written, whether
   the file began with a byte order mark, and its `sql_file::Stamp`, the

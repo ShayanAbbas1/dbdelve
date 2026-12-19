@@ -191,6 +191,9 @@ pub enum Mode {
     /// The field takes a project's name, and the one row confirms it: a new
     /// project, or the one at this index renamed.
     NameProject(Option<usize>),
+    /// The field takes a name for the untitled query tab with this id, in the
+    /// connection in front.
+    NameTab(u64),
     /// Every project, to rename or delete one.
     Projects(ProjectVerb),
     /// Every saved query, to delete one.
@@ -260,6 +263,7 @@ impl Mode {
             Mode::MoveToProject(_) => "Move to a project…",
             Mode::NameProject(None) => "Name the new project…",
             Mode::NameProject(Some(_)) => "Rename the project…",
+            Mode::NameTab(_) => "Name the tab…",
             Mode::Projects(ProjectVerb::Rename) => "Rename a project…",
             Mode::Projects(ProjectVerb::Delete) => "Delete a project…",
             Mode::DeleteQuery => "Delete a saved query…",
@@ -296,6 +300,7 @@ impl Mode {
             Mode::MoveToProject(_) => "Move to project",
             Mode::NameProject(None) => "New project",
             Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => "Rename project",
+            Mode::NameTab(_) => "Rename tab",
             Mode::Projects(ProjectVerb::Delete) | Mode::Confirm(Target::Project(_)) => {
                 "Delete project"
             }
@@ -313,7 +318,7 @@ impl Mode {
             Mode::Search(_) | Mode::Columns | Mode::References => "Open",
             Mode::MoveToProject(_) => "Move",
             Mode::NameProject(None) => "Create",
-            Mode::NameProject(Some(_)) => "Rename",
+            Mode::NameProject(Some(_)) | Mode::NameTab(_) => "Rename",
             Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
             Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
             _ => "Select",
@@ -386,6 +391,10 @@ pub enum Command {
     ImportRowsFromClipboard,
     CloseObject(u64),
     CloseAllTabs,
+    /// Put the palette back up to take a name for this query tab.
+    NameTab(u64),
+    /// Name this query tab, or with `None` call it by its place again.
+    RenameTab(u64, Option<String>),
     /// Stage a `NULL`, the empty string or `DEFAULT` on the active cell. The
     /// rows are how the gestures stop being folklore; the cell menu dispatches
     /// the same actions.
@@ -1248,7 +1257,9 @@ pub enum PaletteEvent {
 
 /// What the name field of [`Mode::NameProject`] is checked against.
 struct Naming {
-    /// The project's name as it was, on a rename.
+    /// The query tab being named, by id, or `None` for a project.
+    tab: Option<u64>,
+    /// The project's or the tab's name as it was, on a rename.
     renaming: Option<String>,
     taken: Vec<String>,
     /// Why what is typed cannot be the name, drawn where the row would be.
@@ -1341,7 +1352,7 @@ impl Palette {
             (Mode::Projects(verb), _) => project_items(verb, &workspace.projects),
             (Mode::DeleteQuery, Some(profile)) => delete_query_items(profile),
             (Mode::Confirm(target), _) => confirm_items(workspace, target),
-            (Mode::NameProject(_), _) => Vec::new(),
+            (Mode::NameProject(_) | Mode::NameTab(_), _) => Vec::new(),
             (Mode::Search(_), Some(profile)) => search_items(workspace, profile, cx),
             (Mode::Font(slot), _) => font_items(slot, cx),
             (Mode::Database, Some(profile)) => database_items(profile),
@@ -1360,7 +1371,18 @@ impl Palette {
             items.retain(|item| !waits_for_import(item.scope, &item.command));
         }
         let naming = match mode {
+            Mode::NameTab(id) => Some(Naming {
+                tab: Some(id),
+                renaming: workspace
+                    .profile()
+                    .and_then(|profile| profile.session.query_tab(id))
+                    .and_then(|tab| tab.title.clone()),
+                // Two tabs may share a name: nothing finds a tab by it.
+                taken: Vec::new(),
+                refusal: None,
+            }),
             Mode::NameProject(renaming) => Some(Naming {
+                tab: None,
                 renaming: renaming
                     .and_then(|at| workspace.projects.get(at))
                     .map(|project| project.name.clone()),
@@ -2170,13 +2192,19 @@ impl Palette {
 
     fn render_empty(&self, t: Theme) -> impl IntoElement {
         let (title, line) = match self.mode {
-            Mode::NameProject(_) => match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
-                Some(refusal) => ("Pick another name".to_string(), refusal),
-                None => (
-                    "Name the project".to_string(),
-                    "Type its name, then press Enter.".to_string(),
-                ),
-            },
+            Mode::NameProject(_) | Mode::NameTab(_) => {
+                match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
+                    Some(refusal) => ("Pick another name".to_string(), refusal),
+                    None => (
+                        match self.mode {
+                            Mode::NameTab(_) => "Name the tab",
+                            _ => "Name the project",
+                        }
+                        .to_string(),
+                        "Type its name, then press Enter.".to_string(),
+                    ),
+                }
+            }
             Mode::ImportTheme(source, side) if self.items.is_empty() => (
                 "No themes found".to_string(),
                 match side {
@@ -3194,6 +3222,9 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
 /// has now, which would rename it to itself.
 fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
     let name = typed.trim();
+    if let Some(id) = naming.tab {
+        return tab_naming_items(id, name, naming.renaming.as_deref());
+    }
     if name.is_empty() {
         return (Vec::new(), None);
     }
@@ -3220,6 +3251,33 @@ fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
         ),
     };
     (vec![item], None)
+}
+
+/// [`naming_items`] for a query tab. An empty field on a named tab offers to
+/// take the name off, which is the only way back to its place in the strip.
+fn tab_naming_items(id: u64, name: &str, old: Option<&str>) -> (Vec<Item>, Option<String>) {
+    match (name, old) {
+        ("", None) => (Vec::new(), None),
+        ("", Some(old)) => (
+            vec![Item::new(
+                format!("Remove the name {old}"),
+                icon::RENAME,
+                Command::RenameTab(id, None),
+            )],
+            None,
+        ),
+        (name, Some(old)) if name == old => {
+            (Vec::new(), Some(format!("Type a new name for {name}.")))
+        }
+        (name, _) => (
+            vec![Item::new(
+                format!("Name the tab {name}"),
+                icon::RENAME,
+                Command::RenameTab(id, Some(name.to_string())),
+            )],
+            None,
+        ),
+    }
 }
 
 /// The columns of the grid in front, in their order, with their types.
@@ -5224,6 +5282,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     items.extend(appearance_items(overrides));
     items.extend(agent_items(workspace));
     items.extend(workspace.update.iter().flat_map(update_items));
+    if let Some(tab) = profile.session.active_query_tab()
+        && tab.file.is_none()
+    {
+        items.push(command(
+            "Rename tab…",
+            icon::RENAME,
+            Command::NameTab(tab.id),
+            TAB,
+        ));
+    }
     if !profile.session.strip_tabs().is_empty() {
         items.push(bound(
             command("Close all tabs", icon::CLOSE, Command::CloseAllTabs, TAB),
@@ -6515,6 +6583,7 @@ mod tests {
     #[test]
     fn the_name_field_offers_one_row_unless_the_name_is_empty_or_taken() {
         let naming = |renaming: Option<&str>| Naming {
+            tab: None,
             renaming: renaming.map(str::to_string),
             taken: vec!["Billing".into(), "Analytics".into()],
             refusal: None,
@@ -6539,6 +6608,7 @@ mod tests {
     #[test]
     fn a_rename_to_the_name_it_has_offers_no_row() {
         let naming = Naming {
+            tab: None,
             renaming: Some("Billing".into()),
             taken: vec!["Billing".into()],
             refusal: None,
@@ -6546,6 +6616,31 @@ mod tests {
         let (items, refusal) = naming_items(" Billing ", &naming);
         assert!(items.is_empty());
         assert_eq!(refusal.as_deref(), Some("Type a new name for Billing."));
+    }
+
+    #[test]
+    fn a_tab_takes_any_name_and_an_empty_field_takes_its_name_off() {
+        let naming = |renaming: Option<&str>| Naming {
+            tab: Some(7),
+            renaming: renaming.map(str::to_string),
+            taken: Vec::new(),
+            refusal: None,
+        };
+        let (items, refusal) = naming_items("  ", &naming(None));
+        assert!(items.is_empty() && refusal.is_none());
+        let (items, _) = naming_items(" Monthly close ", &naming(None));
+        assert!(matches!(
+            &items[0].command,
+            Command::RenameTab(7, Some(name)) if name == "Monthly close"
+        ));
+        let (items, _) = naming_items("", &naming(Some("Monthly close")));
+        assert!(matches!(&items[0].command, Command::RenameTab(7, None)));
+        let (items, refusal) = naming_items("Monthly close", &naming(Some("Monthly close")));
+        assert!(items.is_empty());
+        assert_eq!(
+            refusal.as_deref(),
+            Some("Type a new name for Monthly close.")
+        );
     }
 
     #[test]
