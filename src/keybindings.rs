@@ -180,6 +180,8 @@ registry! {
     ("refresh_connection", "Refresh Schema", None, ["secondary-shift-r"], RefreshConnection),
     ("next_tab", "Next Tab", None, ["ctrl-tab"], NextTab),
     ("previous_tab", "Previous Tab", None, ["ctrl-shift-tab"], PreviousTab),
+    // An input hands Backspace to its ancestors at the start of a line.
+    ("previous_tab_outside_input", "Previous Tab Outside Text Fields", Some("Workspace && !Input && !Dialog && !PopupMenu && !ConnectionForm && !Palette"), ["backspace"], PreviousTab),
     ("next_profile", "Next Connection", None, ["ctrl-`"], NextProfile),
     ("previous_profile", "Previous Connection", None, ["ctrl-shift-`"], PreviousProfile),
     ("show_editor", "Dismiss", None, ["escape"], ShowEditor),

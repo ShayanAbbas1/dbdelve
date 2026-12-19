@@ -50,10 +50,10 @@ use crate::{
     actions::{
         AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
         CustomRowLimit, ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard,
-        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, RemoveFilter, RollbackTransaction,
-        RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
-        SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit, ToggleComment,
-        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
+        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, PreviousTab, RemoveFilter,
+        RollbackTransaction, RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn,
+        SetFilterOperator, SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit,
+        ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -4591,6 +4591,28 @@ fn render_tab_strip(
         .border_b_1()
         .border_color(t.border)
         .text_size(px(layout::chrome(layout::TEXT_SM)))
+        .when(tabs.len() > 1, |bar| {
+            bar.child(
+                div()
+                    .flex_shrink_0()
+                    .debug_selector(|| "previous-tab".into())
+                    .child(
+                        icon_button(
+                            "previous-tab",
+                            icon::CHEVRON_LEFT,
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .tooltip_with_action("Previous tab", &PreviousTab, None)
+                        .on_click(cx.listener(
+                            |workspace, _, window, cx| {
+                                workspace.previous_tab(&PreviousTab, window, cx);
+                            },
+                        )),
+                    ),
+            )
+        })
         .child(
             div()
                 .id("query-tabs-scroll")

@@ -1330,6 +1330,49 @@ fn a_note_about_one_tab_shows_only_while_that_tab_is_in_front(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn previous_tab_leaves_backspace_to_text_fields(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let active = |cx: &mut VisualTestContext| query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let first = active(cx);
+        new_query_tab(&workspace, cx);
+        let second = active(cx);
+        assert_ne!(first, second);
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        assert_eq!(active(cx), second);
+        assert_eq!(buffer(&workspace, cx), "a");
+        cx.simulate_keystrokes("left backspace");
+        settle(cx);
+        assert_eq!(active(cx), second);
+        assert_eq!(buffer(&workspace, cx), "a");
+
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("backspace backspace");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_some());
+        assert_eq!(active(cx), second);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus.focus(window, cx)
+        });
+        settle(cx);
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        assert_eq!(active(cx), first);
+        click_selector(cx, "previous-tab");
+        assert_eq!(active(cx), second);
+        assert_eq!(buffer(&workspace, cx), "a");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_move_tab_chords_reorder_the_strip(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
