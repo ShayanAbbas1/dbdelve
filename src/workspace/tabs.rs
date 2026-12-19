@@ -1358,6 +1358,11 @@ impl Workspace {
         if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
             return;
         }
+        // Only while in front, as with About: the CSV options go up over the
+        // welcome surface's name field, which is not put away under them.
+        if self.dialog_in_front.get() == Some("csv-options") && self.close_csv_options(cx) {
+            return;
+        }
         if self.project_name.is_some() {
             self.drop_project_name();
             cx.notify();
@@ -1440,6 +1445,18 @@ impl Workspace {
             self.cancel_quit(cx);
             return;
         }
+        // The agent's confirmations are drawn over the CSV options, the
+        // Writes-Auto one on top.
+        if self.cancel_agent_writes_auto(cx) {
+            return;
+        }
+        if self.cancel_agent_visibility(cx) {
+            return;
+        }
+        // Drawn over the schema export and the missing-file question.
+        if self.close_csv_options(cx) {
+            return;
+        }
         if self.cancel_forget_file(cx) {
             return;
         }
@@ -1450,12 +1467,6 @@ impl Workspace {
             return;
         }
         if self.cancel_discard_close(cx) {
-            return;
-        }
-        if self.cancel_agent_visibility(cx) {
-            return;
-        }
-        if self.cancel_agent_writes_auto(cx) {
             return;
         }
         if self.cancel_delete_query(cx) {

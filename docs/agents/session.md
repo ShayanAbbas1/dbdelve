@@ -1541,6 +1541,19 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   the clipboard's only. A cancelled or failed export leaves no `.partial` file
   and no spool, and nothing under the name the user chose.
 
+  CSV Options (delimiter, header, NULL text, quoting, line ending) are
+  app-wide (`Settings.csv_export`, saved as `[settings.csv_export]` with only
+  the fields that differ from the default, and not at all while none do).
+  They apply to every Export to File in CSV and TSV, TSV keeping its tab
+  (`Delimited::for_format`), through `Writer::delimited` in `file_writer`,
+  snapshotted when the write starts: options applied meanwhile are the next
+  export's. They never reach the clipboard or `copy_rows_*`, because a paste
+  into the grid and users' keymaps read those bytes. The delimited header is
+  written with the first row, or at `finish`, so the options can still turn
+  it off. Text that reads as the NULL word (trimmed, as Import Rows matches
+  it) is quoted, so it reads back as text. `Delimited::check` refuses options
+  Import Rows could not read back, and the dialog's Apply waits on it.
+
   An export of every row shows its progress at the right end of the notice
   line, above the Export buttons, and a click on it cancels the export. A
   notice shows beside it, so a refusal made while the export runs is read at

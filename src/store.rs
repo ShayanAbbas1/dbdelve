@@ -483,6 +483,27 @@ where
     })
 }
 
+/// [`readable_or_none`] for `[settings.csv_export]` as a whole, which says in
+/// the log that it was dropped. Called only for a key that is there, so none
+/// is always a value this build cannot read, and `workspace` then has nothing
+/// to say about it. Only a table reads: serde's derive would take an array's
+/// elements as the fields in order. The value is never logged.
+fn csv_export_or_none<'de, D>(deserializer: D) -> Result<Option<StoredCsvExport>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = readable_or_none::<_, toml::Table>(deserializer)?
+        .and_then(|table| toml::Value::Table(table).try_into().ok());
+    if value.is_none() {
+        // Once: the file is read again at every save and export.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("csv export options in profiles.toml could not be read; using defaults");
+        });
+    }
+    Ok(value)
+}
+
 /// One entry in a folder or the pins: a saved query by `query`, a folder by
 /// `folder` (a pin only), or else a database object. Every field optional
 /// rather than an enum, so an entry a newer build wrote costs that entry, not
@@ -957,11 +978,91 @@ pub struct StoredSettings {
     /// below the scalars.
     #[serde(default)]
     pub theme_opacity: Option<HashMap<String, f32>>,
+    /// The CSV Options a file export is written with. Absent while every
+    /// option is its default, and then only the options that differ: an
+    /// older build ignores the table, and a default set writes nothing. One
+    /// this build cannot read costs the CSV Options, not the file.
+    #[serde(
+        default,
+        deserialize_with = "csv_export_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub csv_export: Option<StoredCsvExport>,
     /// Per-tool and per-class AI Features policy overrides, keyed by
     /// `PolicyRow::slug()` and valued by `PolicyLevel::slug()`. A table, so it
     /// stays below the scalars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_policy: Option<BTreeMap<String, String>>,
+}
+
+/// `[settings.csv_export]`: strings and bools only. A value of the wrong type
+/// reads as absent and sets `unread`, and one of the right type that is no
+/// option is dropped field by field in `workspace`, so either costs that
+/// option alone, and `workspace` says once that one was dropped.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ReadCsvExport")]
+pub struct StoredCsvExport {
+    /// Exactly one character. TOML has no character type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub null: Option<String>,
+    /// `as-needed` or `all`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// `lf` or `crlf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<String>,
+    /// Whether the table held a value of the wrong type. Never written.
+    #[serde(skip)]
+    pub unread: bool,
+}
+
+/// [`StoredCsvExport`] as the file holds it, each value read or not.
+#[derive(Deserialize)]
+struct ReadCsvExport {
+    #[serde(default)]
+    delimiter: Option<Readable<String>>,
+    #[serde(default)]
+    header: Option<Readable<bool>>,
+    #[serde(default)]
+    null: Option<Readable<String>>,
+    #[serde(default)]
+    quote: Option<Readable<String>>,
+    #[serde(default)]
+    line_end: Option<Readable<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Readable<T> {
+    Read(T),
+    Unread(IgnoredAny),
+}
+
+impl From<ReadCsvExport> for StoredCsvExport {
+    fn from(read: ReadCsvExport) -> Self {
+        fn take<T>(value: Option<Readable<T>>, unread: &mut bool) -> Option<T> {
+            match value? {
+                Readable::Read(value) => Some(value),
+                Readable::Unread(_) => {
+                    *unread = true;
+                    None
+                }
+            }
+        }
+        let mut unread = false;
+        Self {
+            delimiter: take(read.delimiter, &mut unread),
+            header: take(read.header, &mut unread),
+            null: take(read.null, &mut unread),
+            quote: take(read.quote, &mut unread),
+            line_end: take(read.line_end, &mut unread),
+            unread,
+        }
+    }
 }
 
 impl StoredSettings {
@@ -4574,6 +4675,99 @@ user = "shayan"
     }
 
     #[test]
+    fn settings_without_csv_options_read_as_none() {
+        let settings = toml::from_str::<ProfileFile>("[settings]\ntheme = \"Dark\"\n")
+            .expect("settings must decode")
+            .settings
+            .expect("settings were written");
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn csv_options_read_back_field_by_field() {
+        let settings = toml::from_str::<ProfileFile>(
+            "[settings]\n[settings.csv_export]\ndelimiter = \";\"\nline_end = \"crlf\"\n",
+        )
+        .expect("settings must decode")
+        .settings
+        .expect("settings were written");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                delimiter: Some(";".into()),
+                line_end: Some("crlf".into()),
+                ..StoredCsvExport::default()
+            })
+        );
+    }
+
+    #[test]
+    fn csv_options_of_the_wrong_type_cost_only_themselves() {
+        let read = |table: &str| {
+            decode_profiles(&format!("[settings]\ntheme = \"Dark\"\n{table}"), &[])
+                .expect("a bad csv_export must not fail the file")
+                .settings
+                .expect("settings were written")
+        };
+        let settings = read(
+            "[settings.csv_export]\ndelimiter = 1\nheader = \"yes\"\nnull = [1]\n\
+             quote = \"all\"\nline_end = false\n",
+        );
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                quote: Some("all".into()),
+                unread: true,
+                ..StoredCsvExport::default()
+            })
+        );
+        let settings = read("[settings.csv_export]\nheader = false\nquote = 3\n");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                header: Some(false),
+                unread: true,
+                ..StoredCsvExport::default()
+            })
+        );
+        // Not a table at all, and an array is not read by position.
+        for value in ["5", "[\";\", false]"] {
+            let settings = read(&format!("csv_export = {value}\n"));
+            assert_eq!(settings.theme.as_deref(), Some("Dark"), "{value}");
+            assert_eq!(settings.csv_export, None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_settings_table_this_build_does_not_know_still_decodes() {
+        // What v0.8.2 meets in a file a later build wrote: `[settings]` has no
+        // `deny_unknown_fields`, so `csv_export` is skipped like this one.
+        let list = decode_profiles(
+            "[settings]\ntheme = \"Dark\"\n[settings.future]\nanything = 1\n",
+            &[],
+        )
+        .expect("an unknown settings table must not fail the file");
+        let settings = list.settings.expect("settings were written");
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn default_settings_write_no_csv_options_table() {
+        let text = encode_profiles(&ProfileList {
+            profiles: Vec::new(),
+            active: None,
+            fonts: None,
+            settings: Some(StoredSettings::default()),
+            projects: Vec::new(),
+            unavailable: Vec::new(),
+        })
+        .expect("settings must encode");
+        assert!(!text.contains("csv_export"), "{text}");
+    }
+
+    #[test]
     fn a_profile_written_before_a_field_existed_still_loads() {
         // Every field added after the first release is `serde(default)`, and this
         // is the file already on disk for anyone who has run dbdelve before. A
@@ -6353,6 +6547,14 @@ open_objects = []
                     "cmd-shift-s".to_string(),
                 )])),
                 theme_opacity: Some(HashMap::from([("Dark".to_string(), 0.6)])),
+                csv_export: Some(StoredCsvExport {
+                    delimiter: Some(";".into()),
+                    header: Some(false),
+                    null: Some("\\N".into()),
+                    quote: Some("all".into()),
+                    line_end: Some("crlf".into()),
+                    unread: false,
+                }),
                 agent_policy: Some(BTreeMap::from([(
                     "list_tables".to_string(),
                     "deny".to_string(),

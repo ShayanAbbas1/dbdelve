@@ -16,7 +16,7 @@ mod diagrams;
 mod e2e;
 mod editing;
 mod exports;
-use exports::{ExportFormatMenu, ExportMenu};
+use exports::{ExportFormatMenu, ExportMenu, export_label};
 use transactions::Leaving;
 pub(crate) use transactions::answer_quit_from_app;
 mod files;
@@ -52,11 +52,11 @@ use std::collections::{HashMap, HashSet};
 /// replace arrives as create, rename and remove) for no gain at this size.
 pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-use crate::export::{ExportFormat, InsertTarget};
+use crate::export::{Delimited, ExportFormat, InsertTarget, LineEnd, Quoting};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
-pub(crate) use exports::SchemaExportDialog;
+pub(crate) use exports::{CsvOptionsDialog, SchemaExportDialog};
 pub(crate) use import_dialog::PreviewGrid;
 pub(crate) use launch::{Opener, paths_from_args, paths_from_urls};
 #[cfg(test)]
@@ -154,6 +154,8 @@ pub(crate) struct Settings {
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
+    /// The CSV Options every CSV or TSV file export is written with.
+    pub(crate) csv_export: Delimited,
     /// Master switch for AI Features (MCP server, titlebar mark, policy).
     /// Off by default; `agent_access` alone never turns it on.
     pub(crate) ai_features: bool,
@@ -206,6 +208,7 @@ impl Default for Settings {
             show_counts: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
+            csv_export: Delimited::default(),
             ai_features: false,
             agent_policy: crate::agent::policy::AgentPolicy::default(),
         }
@@ -516,6 +519,14 @@ pub(crate) struct Workspace {
     pub(crate) last_filter_request: u64,
     /// The New User, New Role, Edit or Reset Password dialog.
     pub(crate) role_form: Option<RoleForm>,
+    /// The CSV Options dialog. The workspace's, not a connection's: the
+    /// options are app-wide.
+    pub(crate) csv_options: Option<CsvOptionsDialog>,
+    /// The CSV options as this window applied them, while no save has written
+    /// them yet. Every read of the file takes on the file's options and then
+    /// these, as with [`agent::AgentState::ai_features_choice`], so a save
+    /// here never writes back options another window has since applied.
+    pub(crate) csv_export_choice: Option<Delimited>,
     /// The Show Grants dialog.
     pub(crate) grants_view: Option<GrantsView>,
     pub(crate) last_grants_request: u64,
@@ -798,6 +809,8 @@ impl Workspace {
             filter_picker: None,
             last_filter_request: 0,
             role_form: None,
+            csv_options: None,
+            csv_export_choice: None,
             grants_view: None,
             last_grants_request: 0,
             agent_visibility_prompt: None,
@@ -978,6 +991,8 @@ impl Workspace {
                 ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
+                workspace.settings.csv_export =
+                    restored_csv_export(stored_settings.csv_export.as_ref());
                 let consent =
                     crate::map::tiles::MapTiles::from_slug(stored_settings.map_tiles.as_deref());
                 workspace
@@ -2089,6 +2104,11 @@ impl Render for Workspace {
         if self.form.is_some() && self.settings_open {
             self.drop_settings(window, cx);
         }
+        // The CSV options are not drawn over the form either, and would come
+        // back with a stale draft the same way.
+        if self.form.is_some() {
+            self.csv_options = None;
+        }
         // All three deferred to render for the `&mut Window` a background task
         // does not have: a connect finds the picked database gone, the
         // catalog that names these tabs resolves, off-thread, and neither a
@@ -2427,6 +2447,9 @@ impl Render for Workspace {
                         // both arrive here as well as in front of a profile.
                         ("agent-approval", self.render_agent_approval(cx)),
                         ("agent-audit", self.render_agent_audit(cx)),
+                        // App-wide options, set with no connection open too;
+                        // stacked as in front of a profile.
+                        ("csv-options", self.render_csv_options(cx)),
                         ("agent-visibility", self.render_agent_visibility(cx)),
                         ("agent-writes-auto", self.render_agent_writes_auto(cx)),
                         ("about", self.render_about(cx)),
@@ -2965,7 +2988,13 @@ impl Render for Workspace {
                                 .child(
                                     button(
                                         "export-format",
-                                        format!("Export as: {}", export_shown_as.label()),
+                                        format!(
+                                            "Export as: {}",
+                                            export_label(
+                                                export_shown_as,
+                                                &self.settings.csv_export
+                                            )
+                                        ),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -3454,6 +3483,7 @@ impl Render for Workspace {
                             ("discard", self.render_discard_confirmation(cx)),
                             ("forget-file", self.render_forget_file(cx)),
                             ("schema-export", self.render_schema_export(cx)),
+                            ("csv-options", self.render_csv_options(cx)),
                             ("end-transaction", self.render_end_transaction(cx)),
                             ("about", self.render_about(cx)),
                             ("import-choice", self.render_import_choice(cx)),
@@ -3764,6 +3794,102 @@ pub(crate) fn restored_opacity(stored: Option<f32>) -> f32 {
         .filter(|opacity| opacity.is_finite())
         .map(|opacity| opacity.clamp(theme::OPACITY_MIN, theme::OPACITY_MAX))
         .unwrap_or(theme::OPACITY_DEFAULT)
+}
+
+/// CSV Options read back from disk, each field on its own, so one this build
+/// cannot read costs that option alone. A set whose fields each read but that
+/// together would write a file Import Rows cannot read back is dropped whole:
+/// which field is the wrong one is a guess.
+pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> Delimited {
+    let (restored, lost) = read_csv_export(stored);
+    // One line per load, whichever way the options were lost.
+    if let Some(lost) = lost {
+        tracing::warn!("{lost}");
+    }
+    restored
+}
+
+/// [`restored_csv_export`] and what there is to log of it, for a read made
+/// again while the app runs, which says nothing: the load already did.
+pub(crate) fn read_csv_export(
+    stored: Option<&store::StoredCsvExport>,
+) -> (Delimited, Option<&'static str>) {
+    let Some(stored) = stored else {
+        return (Delimited::default(), None);
+    };
+    let default = Delimited::default();
+    let delimiter = stored
+        .delimiter
+        .as_deref()
+        .and_then(|text| {
+            let mut chars = text.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        })
+        .filter(|&delimiter| {
+            Delimited {
+                delimiter,
+                ..Delimited::default()
+            }
+            .check()
+            .is_ok()
+        });
+    // Checked against a tab, which the NULL text may never hold anyway, so
+    // only its own rules decide here and the delimiter's are left to the
+    // whole set below.
+    let null = stored.null.clone().filter(|null| {
+        Delimited {
+            delimiter: '\t',
+            null: null.clone(),
+            ..Delimited::default()
+        }
+        .check()
+        .is_ok()
+    });
+    let quote = [Quoting::AsNeeded, Quoting::All]
+        .into_iter()
+        .find(|quote| stored.quote.as_deref() == Some(quote.slug()));
+    let line_end = [LineEnd::Lf, LineEnd::CrLf]
+        .into_iter()
+        .find(|line_end| stored.line_end.as_deref() == Some(line_end.slug()));
+    // One this build cannot read or use costs that option alone.
+    let dropped = stored.unread
+        || (stored.delimiter.is_some() && delimiter.is_none())
+        || (stored.null.is_some() && null.is_none())
+        || (stored.quote.is_some() && quote.is_none())
+        || (stored.line_end.is_some() && line_end.is_none());
+    let restored = Delimited {
+        delimiter: delimiter.unwrap_or(default.delimiter),
+        header: stored.header.unwrap_or(default.header),
+        null: null.unwrap_or_default(),
+        quote: quote.unwrap_or(default.quote),
+        line_end: line_end.unwrap_or(default.line_end),
+    };
+    if restored.check().is_err() {
+        return (
+            default,
+            Some("csv export options in profiles.toml were invalid; using defaults"),
+        );
+    }
+    let lost =
+        dropped.then_some("a csv export option in profiles.toml was invalid; using its default");
+    (restored, lost)
+}
+
+/// The CSV Options as `profiles.toml` holds them: only those that differ from
+/// the default, and nothing at all while none does.
+pub(crate) fn stored_csv_export(options: &Delimited) -> Option<store::StoredCsvExport> {
+    if options.is_default() {
+        return None;
+    }
+    let default = Delimited::default();
+    Some(store::StoredCsvExport {
+        delimiter: (options.delimiter != default.delimiter).then(|| options.delimiter.to_string()),
+        header: (options.header != default.header).then_some(options.header),
+        null: (options.null != default.null).then(|| options.null.clone()),
+        quote: (options.quote != default.quote).then(|| options.quote.slug().into()),
+        line_end: (options.line_end != default.line_end).then(|| options.line_end.slug().into()),
+        unread: false,
+    })
 }
 
 pub(crate) fn opacity_percent(opacity: f32) -> u32 {
@@ -4108,5 +4234,214 @@ mod export_status_tests {
             export_status_label(ExportFormat::Csv, 9, true),
             "Cancelling the export as CSV\u{2026}"
         );
+    }
+}
+
+#[cfg(test)]
+mod csv_export_tests {
+    use super::*;
+
+    /// Every combination the export tests write, as `profiles.toml` holds it.
+    fn grid() -> Vec<Delimited> {
+        let mut grid = Vec::new();
+        for delimiter in [',', ';', '\t', '|', '^', '§'] {
+            for header in [true, false] {
+                for null in ["", "NULL", "\\N"] {
+                    for quote in [Quoting::AsNeeded, Quoting::All] {
+                        for line_end in [LineEnd::Lf, LineEnd::CrLf] {
+                            grid.push(Delimited {
+                                delimiter,
+                                header,
+                                null: null.into(),
+                                quote,
+                                line_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    /// `options` saved to TOML text and read back, as a save and the next
+    /// launch would.
+    fn through_the_file(options: &Delimited) -> Delimited {
+        let text = toml::to_string(&store::StoredSettings {
+            csv_export: stored_csv_export(options),
+            ..store::StoredSettings::default()
+        })
+        .expect("settings must encode");
+        let read: store::StoredSettings = toml::from_str(&text).expect("settings must decode");
+        restored_csv_export(read.csv_export.as_ref())
+    }
+
+    #[test]
+    fn every_option_combination_reads_back_as_it_was_saved() {
+        let grid = grid();
+        assert_eq!(grid.len(), 144);
+        for options in grid {
+            assert_eq!(
+                restored_csv_export(stored_csv_export(&options).as_ref()),
+                options
+            );
+            assert_eq!(through_the_file(&options), options);
+        }
+    }
+
+    #[test]
+    fn default_options_write_no_table() {
+        assert_eq!(stored_csv_export(&Delimited::default()), None);
+        let text = toml::to_string(&store::StoredSettings {
+            csv_export: stored_csv_export(&Delimited::default()),
+            ..store::StoredSettings::default()
+        })
+        .expect("settings must encode");
+        assert!(!text.contains("csv_export"), "{text}");
+        assert_eq!(restored_csv_export(None), Delimited::default());
+    }
+
+    #[test]
+    fn only_the_options_that_differ_are_written() {
+        let stored = stored_csv_export(&Delimited {
+            delimiter: ';',
+            line_end: LineEnd::CrLf,
+            ..Delimited::default()
+        });
+        assert_eq!(
+            stored,
+            Some(store::StoredCsvExport {
+                delimiter: Some(";".into()),
+                line_end: Some("crlf".into()),
+                ..store::StoredCsvExport::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_costs_only_its_own_option() {
+        let stored = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            line_end: Some("crlf".into()),
+            unread: true,
+            ..store::StoredCsvExport::default()
+        };
+        assert_eq!(
+            restored_csv_export(Some(&stored)),
+            Delimited {
+                delimiter: ';',
+                line_end: LineEnd::CrLf,
+                ..Delimited::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_field_that_does_not_read_falls_back_to_its_own_default() {
+        let good = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            header: Some(false),
+            null: Some("NULL".into()),
+            quote: Some("all".into()),
+            line_end: Some("crlf".into()),
+            unread: false,
+        };
+        let expected = restored_csv_export(Some(&good));
+        assert_eq!(
+            expected,
+            Delimited {
+                delimiter: ';',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            }
+        );
+        let cases: [(store::StoredCsvExport, Delimited); 7] = [
+            (
+                store::StoredCsvExport {
+                    delimiter: Some(String::new()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    delimiter: Some("ab".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    delimiter: Some("\"".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    quote: Some("bogus".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    quote: Quoting::AsNeeded,
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    line_end: Some("bogus".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    line_end: LineEnd::Lf,
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    null: Some("a\"b".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    null: String::new(),
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    null: Some(" NULL".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    null: String::new(),
+                    ..expected.clone()
+                },
+            ),
+        ];
+        for (stored, restored) in cases {
+            assert_eq!(restored_csv_export(Some(&stored)), restored, "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn options_that_each_read_but_clash_fall_back_whole() {
+        let stored = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            header: Some(false),
+            null: Some("a;b".into()),
+            ..store::StoredCsvExport::default()
+        };
+        assert_eq!(restored_csv_export(Some(&stored)), Delimited::default());
     }
 }
