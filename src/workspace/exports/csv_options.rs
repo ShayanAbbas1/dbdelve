@@ -36,6 +36,9 @@ pub(crate) struct CsvOptionsDialog {
     pub(crate) header: bool,
     pub(crate) quote: Quoting,
     pub(crate) line_end: LineEnd,
+    /// The options the dialog opened on. Apply stores only what differs from
+    /// them, over whatever another window has saved since.
+    opened: Delimited,
     /// The front result's columns and first rows, taken as the dialog opened.
     sample: QueryResult,
     /// The sample as the options last written valid render it, shown while
@@ -69,6 +72,7 @@ impl CsvOptionsDialog {
             header: true,
             quote: Quoting::default(),
             line_end: LineEnd::default(),
+            opened: options.clone(),
             sample,
             last_preview: None,
         };
@@ -219,6 +223,35 @@ fn rendered(sample: &QueryResult, options: &Delimited) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// `draft` over `saved`: each option the dialog changed from the ones it
+/// `opened` on, and the saved one for each it left alone, so options another
+/// window applied while the dialog was open are kept where this one did not
+/// touch them. With nothing saved since, that is the draft.
+fn merged(opened: &Delimited, draft: Delimited, saved: &Delimited) -> Delimited {
+    Delimited {
+        delimiter: match draft.delimiter == opened.delimiter {
+            true => saved.delimiter,
+            false => draft.delimiter,
+        },
+        header: match draft.header == opened.header {
+            true => saved.header,
+            false => draft.header,
+        },
+        null: match draft.null == opened.null {
+            true => saved.null.clone(),
+            false => draft.null,
+        },
+        quote: match draft.quote == opened.quote {
+            true => saved.quote,
+            false => draft.quote,
+        },
+        line_end: match draft.line_end == opened.line_end {
+            true => saved.line_end,
+            false => draft.line_end,
+        },
+    }
+}
+
 fn delimiter_label(pick: &DelimiterPick) -> SharedString {
     match pick {
         DelimiterPick::Preset(delimiter) => {
@@ -292,8 +325,18 @@ impl Workspace {
     /// the next Export to file writes with them. Options the file could not
     /// take are not put in force either: the dialog stays open with them,
     /// and the next export writes what the next launch would restore.
+    ///
+    /// What is stored is the draft over the options the file holds as it is
+    /// written, read under the save's lock: another window may have applied
+    /// its own since the dialog opened, and those stand wherever this one
+    /// left an option alone. A mix that would write a file Import Rows cannot
+    /// read back is refused, with the dialog left open.
     pub(crate) fn apply_csv_options(&mut self, cx: &mut Context<Self>) {
-        let Some(Ok(draft)) = self.csv_options.as_ref().map(|dialog| dialog.draft(cx)) else {
+        let Some((opened, Ok(draft))) = self
+            .csv_options
+            .as_ref()
+            .map(|dialog| (dialog.opened.clone(), dialog.draft(cx)))
+        else {
             return;
         };
         // A session that saves nothing, to leave a profiles.toml it could not
@@ -309,15 +352,31 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let before = (
-            self.settings.csv_export.clone(),
-            self.csv_export_choice.replace(draft.clone()),
+        // The options in force once the file's are taken on, which is what
+        // stays in force if nothing is stored.
+        let mut saved = None;
+        let stored = self.remember_profiles_after(
+            |workspace| {
+                let held = saved.insert(workspace.settings.csv_export.clone());
+                let options = merged(&opened, draft, held);
+                options.check().map_err(|_| {
+                    "The CSV options were not applied: they were changed in another window, \
+                     and no longer fit with the ones set here. Reopen CSV Options to see them."
+                        .to_string()
+                })?;
+                workspace.csv_export_choice = Some(options.clone());
+                workspace.settings.csv_export = options;
+                Ok(())
+            },
+            cx,
         );
-        self.settings.csv_export = draft;
-        match self.remember_profiles_or_fail(cx) {
+        match stored {
             Ok(()) => self.csv_options = None,
             Err(message) => {
-                (self.settings.csv_export, self.csv_export_choice) = before;
+                self.csv_export_choice = None;
+                if let Some(saved) = saved {
+                    self.settings.csv_export = saved;
+                }
                 self.note(message, cx);
             }
         }
@@ -677,6 +736,39 @@ mod tests {
         let text = rendered(&sample, &Delimited::default()).unwrap();
         // The header and five records.
         assert_eq!(text.lines().count(), 1 + SAMPLE_ROWS);
+    }
+
+    #[test]
+    fn a_draft_is_merged_over_the_saved_options_field_by_field() {
+        let opened = Delimited::default();
+        let draft = Delimited {
+            header: false,
+            null: "NULL".into(),
+            ..Delimited::default()
+        };
+        // Nothing saved since the dialog opened: the draft whole.
+        assert_eq!(merged(&opened, draft.clone(), &opened), draft);
+        // Saved since: theirs where the dialog left an option alone, and the
+        // dialog's where both changed it.
+        let saved = Delimited {
+            delimiter: ';',
+            header: true,
+            null: "\\N".into(),
+            quote: Quoting::All,
+            line_end: LineEnd::CrLf,
+        };
+        assert_eq!(
+            merged(&opened, draft, &saved),
+            Delimited {
+                delimiter: ';',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            }
+        );
+        // Nothing changed in the dialog: what is saved stands.
+        assert_eq!(merged(&opened, opened.clone(), &saved), saved);
     }
 
     fn set(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
