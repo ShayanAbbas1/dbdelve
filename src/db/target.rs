@@ -177,6 +177,13 @@ impl Target {
             )
     }
 
+    /// Whether an IAM token works as the password through the Cloud SQL
+    /// tunnel: SQL Server has no IAM login, and MySQL's goes as cleartext,
+    /// which DBDelve sends only over TLS it can check.
+    pub fn takes_cloud_sql_iam_login(self) -> bool {
+        self.takes_cloud_sql() && self.engine == Engine::Postgres
+    }
+
     /// The `databaseVersion` prefix of the instances this target connects to.
     pub fn cloud_sql_family(self) -> Option<&'static str> {
         match self.engine {

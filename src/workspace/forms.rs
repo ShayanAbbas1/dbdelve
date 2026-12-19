@@ -1245,7 +1245,7 @@ impl Workspace {
                 );
             }
             if form.active_transport() == Transport::CloudSql {
-                security.extend(self.render_cloud_sql_rows(window, t, mono.clone(), cx));
+                security.extend(self.render_cloud_sql_rows(t, mono.clone(), cx));
             }
         }
 
@@ -1947,7 +1947,6 @@ impl Workspace {
 
     fn render_cloud_sql_rows(
         &self,
-        window: &mut Window,
         t: Theme,
         mono: gpui::SharedString,
         cx: &mut Context<Self>,
@@ -1956,7 +1955,6 @@ impl Workspace {
         let Some(form) = &self.form else {
             return Vec::new();
         };
-        let _ = window;
         let reveal = !cx.reduce_motion();
         let nested =
             |id: &'static str, label: &'static str, input: &Entity<InputState>, control: Input| {
@@ -2071,7 +2069,6 @@ impl Workspace {
                                             && let Some(ip) = instance.ips.first()
                                         {
                                             form.cloud_sql_ip = *ip;
-                                            form.cloud_sql_unknown_ip = None;
                                         }
                                         form.needs_focus = Some(form.cloud_sql_instance.clone());
                                         form.error = None;
@@ -2195,8 +2192,7 @@ impl Workspace {
             ));
             let paths = "Paths are optional. Leave blank to use cloud-sql-proxy and gcloud on \
                  PATH and Application Default Credentials.";
-            // MySQL IAM login is not supported through the tunnel, SQL Server has none.
-            rows.push(help(if family == Some("POSTGRES") {
+            rows.push(help(if form.target().takes_cloud_sql_iam_login() {
                 format!(
                     "{paths} For IAM login, set Password command to gcloud sql generate-login-token."
                 )

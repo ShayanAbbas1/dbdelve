@@ -175,8 +175,6 @@ pub(crate) struct ConnectionForm {
     /// back with it, and whether the user chose the mode themselves, which the
     /// picker then leaves alone.
     pub(crate) sslmode_before_aws: Option<SslMode>,
-    /// The Encryption picking Cloud SQL moved off, to put back when the
-    /// connection stops going through it.
     pub(crate) sslmode_picked: bool,
     /// The session time zone, where `Target::takes_time_zone`. Blank is none.
     /// Kept, not read, under any other target, as another engine's fields are.
@@ -901,9 +899,6 @@ impl ConnectionForm {
             aws_profiles_loading: false,
             options_before_aws: None,
             sslmode_before_aws: None,
-            // A Cloud SQL profile saved at Disable gets the default back if it
-            // leaves Cloud SQL: Disable is only safe behind the proxy, and the
-            // profile does not say whether it was picked.
             // A profile saved as an AWS IAM login was saved with its mode.
             sslmode_picked: mongo.is_some_and(MongoConfig::signs_with_aws),
             time_zone,
