@@ -925,6 +925,7 @@ impl Workspace {
                 self.export_results(format, cx)
             }
             Command::SetExportFormat(format) => self.set_export_format(format, cx),
+            Command::CsvExportOptions => self.open_csv_options(window, cx),
             Command::ExportDiagram(file) => self.export_front_diagram(file, cx),
             Command::CopyDiagramMermaid => self.copy_front_diagram_mermaid(cx),
             Command::CancelExport => self.cancel_export(cx),

@@ -197,6 +197,8 @@ pub(super) fn export_schema(
                     engine,
                     target,
                     path,
+                    // INSERTs, which the CSV options do not shape.
+                    csv: &Delimited::default(),
                     out: Some(&mut *out),
                     writer: None,
                     progress,

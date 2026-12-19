@@ -16494,6 +16494,562 @@ fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppCo
     });
 }
 
+/// Whether a dropdown's menu is up.
+fn menu_is_up(cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, _| {
+        window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("PopupMenu"))
+    })
+}
+
+/// The CSV Options dialog from the palette, driven by the keyboard alone:
+/// Tab reaches each control, a dropdown opens on `space` and picks on `enter`,
+/// `enter` in the NULL field applies, and `escape` cancels.
+#[gpui::test]
+fn escape_closes_the_csv_options_and_keeps_the_missing_file_question_under_them(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let gone = store::home().unwrap().join("gone.sql");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.pending_forget = Some(gone.clone());
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("forget-file"));
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("forget-file"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .pending_forget
+                    .as_deref(),
+                Some(gone.as_path())
+            );
+        });
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn escape_answers_the_agent_confirmations_over_the_csv_options_first(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let gone = store::home().unwrap().join("gone.sql");
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile_mut().unwrap().session.pending_forget = Some(gone.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.agent_visibility_prompt = Some(workspace.profile().unwrap().id.clone());
+            workspace.agent_writes_auto_prompt = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-writes-auto"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("agent-visibility"));
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), Some("forget-file"));
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert!(!workspace.agent_writes_auto_prompt);
+            assert_eq!(workspace.agent_visibility_prompt, None);
+        });
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn csv_options_are_set_from_the_keyboard_and_escape_keeps_the_ones_in_force(
+    cx: &mut TestAppContext,
+) {
+    use crate::export::{Delimited, ExportFormat};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text);
+             insert into people values (1, 'ana'), (2, null);",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(ExportFormat::Csv, cx)
+        });
+        settle(cx);
+        let draft = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .csv_options
+                    .as_ref()
+                    .map(|dialog| dialog.draft(cx))
+            })
+        };
+        let in_force = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.settings.csv_export.clone())
+        };
+        let label = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                super::exports::export_label(
+                    workspace.export_format(),
+                    &workspace.settings.csv_export,
+                )
+            })
+        };
+        assert_eq!(label(cx), "CSV");
+        let open = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input("Export: CSV Options");
+            press(cx, "enter");
+            assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+            assert!(dialog_has_keyboard(&workspace, cx));
+        };
+        // A dropdown's `downs`th entry, counting the first as one.
+        let pick = |downs: usize, cx: &mut VisualTestContext| {
+            press(cx, "space");
+            assert!(menu_is_up(cx), "space opened no list");
+            cx.simulate_keystrokes(&"down ".repeat(downs));
+            press(cx, "enter");
+            assert!(!menu_is_up(cx));
+        };
+
+        open(cx);
+        assert_eq!(draft(cx), Some(Ok(Delimited::default())));
+        // Comma, Semicolon, Tab, Pipe, then Custom.
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(2, cx);
+        assert_eq!(draft(cx).unwrap().unwrap().delimiter, ';');
+        // Empty field, then Custom text, whose field comes next.
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(2, cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        cx.simulate_input("NULL");
+        settle(cx);
+        assert_eq!(draft(cx).unwrap().unwrap().null, "NULL");
+        press(cx, "enter");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.csv_options.is_none()));
+        let applied = Delimited {
+            delimiter: ';',
+            null: "NULL".into(),
+            ..Delimited::default()
+        };
+        assert_eq!(in_force(cx), applied);
+        // What the selector's button reads, `Export as: …`; the label is read
+        // off the workspace because the test platform draws no text to read.
+        assert!(cx.debug_bounds("export-format").is_some());
+        assert_eq!(label(cx), "CSV ; •");
+
+        // A change escaped is a change dropped.
+        open(cx);
+        assert_eq!(draft(cx), Some(Ok(applied.clone())));
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        pick(4, cx);
+        assert_eq!(draft(cx).unwrap().unwrap().delimiter, '|');
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.csv_options.is_none()));
+        assert_eq!(in_force(cx), applied);
+        assert_eq!(label(cx), "CSV ; •");
+
+        quit(workspace, cx);
+    });
+}
+
+/// The CSV options as `profiles.toml` holds them now.
+fn saved_csv_options() -> crate::export::Delimited {
+    let saved = store::peek_profiles(&[]).expect("the file reads");
+    super::restored_csv_export(
+        saved
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.csv_export.as_ref()),
+    )
+}
+
+/// Another window's Apply stands through a save here of something else, and
+/// this window takes it on; this window's own Apply is what it then writes.
+#[gpui::test]
+fn a_save_keeps_the_csv_options_another_window_applied(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        let mut saved = store::peek_profiles(&[]).expect("the file reads");
+        saved
+            .settings
+            .as_mut()
+            .expect("settings are saved")
+            .csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        assert_eq!(saved_csv_options(), theirs);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.settings.csv_export, theirs);
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let ours = Delimited {
+            header: false,
+            ..theirs
+        };
+        assert_eq!(saved_csv_options(), ours);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, ours);
+            assert_eq!(workspace.csv_export_choice, None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// The dialog opens on what `profiles.toml` holds, and an export takes it on
+/// as it starts, so options another window applied are neither shown stale
+/// nor written away by an Apply here. This window's own unsaved ones stand.
+#[gpui::test]
+fn the_csv_options_open_on_what_another_window_applied(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+        let mut saved = store::peek_profiles(&[]).expect("the file reads");
+        saved
+            .settings
+            .as_mut()
+            .expect("settings are saved")
+            .csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            let dialog = workspace.csv_options.as_mut().unwrap();
+            assert_eq!(dialog.draft(cx), Ok(theirs.clone()));
+            dialog.header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let ours = Delimited {
+            header: false,
+            ..theirs.clone()
+        };
+        assert_eq!(saved_csv_options(), ours);
+
+        // What an export does as it starts.
+        saved.settings.as_mut().unwrap().csv_export = super::stored_csv_export(&theirs);
+        store::save_profiles(&saved).expect("the file is writable");
+        workspace.update(cx, |workspace, _| {
+            workspace.adopt_saved_csv_export();
+            assert_eq!(workspace.settings.csv_export, theirs);
+            workspace.csv_export_choice = Some(ours.clone());
+            workspace.settings.csv_export = ours.clone();
+            workspace.adopt_saved_csv_export();
+            assert_eq!(workspace.settings.csv_export, ours);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Options another window applies while the dialog is open here are kept by
+/// Apply wherever this dialog left an option alone, and a mix of the two that
+/// would not read back is refused rather than stored.
+#[gpui::test]
+fn apply_keeps_what_another_window_applied_while_the_dialog_was_open(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| assert!(workspace.remember_profiles(cx)));
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+            });
+        };
+        let another_window_applies = |options: &Delimited| {
+            let mut saved = store::peek_profiles(&[]).expect("the file reads");
+            saved
+                .settings
+                .as_mut()
+                .expect("settings are saved")
+                .csv_export = super::stored_csv_export(options);
+            store::save_profiles(&saved).expect("the file is writable");
+        };
+        let theirs = Delimited {
+            delimiter: ';',
+            ..Delimited::default()
+        };
+
+        // Only the header is changed here: their delimiter stands.
+        open(cx);
+        another_window_applies(&theirs);
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        let both = Delimited {
+            header: false,
+            ..theirs.clone()
+        };
+        assert_eq!(saved_csv_options(), both);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, both);
+            assert_eq!(workspace.csv_export_choice, None);
+        });
+
+        // A NULL text typed here that holds the delimiter they have since
+        // picked: nothing is stored, and theirs are the ones in force.
+        another_window_applies(&Delimited::default());
+        open(cx);
+        another_window_applies(&theirs);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let dialog = workspace.csv_options.as_mut().unwrap();
+            dialog.null_custom = true;
+            dialog
+                .null_input
+                .update(cx, |input, cx| input.set_value("a;b", window, cx));
+            assert!(dialog.draft(cx).is_ok());
+            workspace.apply_csv_options(cx);
+        });
+        assert_eq!(saved_csv_options(), theirs);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_some());
+            assert_eq!(workspace.settings.csv_export, theirs);
+            assert_eq!(workspace.csv_export_choice, None);
+            assert!(
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("The CSV options were not applied"))
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// On the welcome surface the dialog goes up over the project-name field, so
+/// `escape` closes it and leaves the name being typed; the next one drops it.
+#[gpui::test]
+fn escape_closes_the_csv_options_before_the_project_name_under_them(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        run_command(&workspace, cx, Command::NewProject);
+        workspace.read_with(cx, |workspace, _| assert!(workspace.project_name.is_some()));
+        run_command(&workspace, cx, Command::CsvExportOptions);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert!(workspace.project_name.is_some());
+        });
+        press(cx, "escape");
+        workspace.read_with(cx, |workspace, _| assert!(workspace.project_name.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+/// The connection form does not draw the dialog, so opening it puts the
+/// dialog away rather than leaving it to come back when the form closes.
+#[gpui::test]
+fn the_connection_form_puts_the_csv_options_away(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::CsvExportOptions);
+        assert_eq!(front_dialog(&workspace, cx), Some("csv-options"));
+        run_command(&workspace, cx, Command::NewConnection);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_some());
+            assert!(workspace.csv_options.is_none());
+        });
+        press(cx, "escape");
+        workspace.read_with(cx, |workspace, _| assert!(workspace.form.is_none()));
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// Apply puts in force only options the file has taken: one it could not
+/// save leaves the dialog open over them and the options in force as they were.
+#[gpui::test]
+fn csv_options_the_file_cannot_take_are_not_put_in_force(cx: &mut TestAppContext) {
+    use crate::export::Delimited;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).expect("the directory is creatable");
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx))
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.csv_options.as_mut().unwrap().header = false;
+            workspace.apply_csv_options(cx);
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_some());
+            assert_eq!(workspace.settings.csv_export, Delimited::default());
+            assert_eq!(workspace.csv_export_choice, None);
+            assert!(workspace.profile().unwrap().session.notice.is_some());
+        });
+
+        std::fs::remove_dir(&path).expect("the directory is removable");
+        workspace.update(cx, |workspace, cx| workspace.apply_csv_options(cx));
+        let headerless = Delimited {
+            header: false,
+            ..Delimited::default()
+        };
+        assert_eq!(saved_csv_options(), headerless);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.csv_options.is_none());
+            assert_eq!(workspace.settings.csv_export, headerless);
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// The CSV Options shape files only: `cmd+c` in CSV writes the bytes it wrote
+/// under the defaults, whatever options are in force, while Export to file
+/// writes with them.
+#[gpui::test]
+fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
+    use crate::export::{Delimited, ExportFormat, LineEnd, Quoting};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table people (id integer primary key, name text, note text);
+             insert into people values (1, 'ana', 'a,b'), (2, null, 'NULL'), (3, 'cy', '');",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_input("select * from people order by id");
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_export_format(ExportFormat::Csv, cx)
+        });
+        settle(cx);
+        let set_options = |options: Delimited, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.csv_export_choice = Some(options.clone());
+                workspace.settings.csv_export = options;
+                cx.notify();
+            });
+            settle(cx);
+        };
+        // Every row, picked at the gutter, then copied with `cmd+c`.
+        let copy = |cx: &mut VisualTestContext| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            let first = cx.debug_bounds("row-number-0").unwrap().center();
+            cx.simulate_click(first, gpui::Modifiers::default());
+            let last = cx.debug_bounds("row-number-2").unwrap().center();
+            cx.simulate_click(last, gpui::Modifiers::shift());
+            settle(cx);
+            cx.simulate_keystrokes("secondary-c");
+            settle(cx);
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .expect("something was copied")
+        };
+
+        let default = copy(cx);
+        assert_eq!(
+            default, "id,name,note\n1,ana,\"a,b\"\n2,,NULL\n3,cy,\"\"\n",
+            "the selection is all three rows, in CSV"
+        );
+        set_options(
+            Delimited {
+                delimiter: ';',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            },
+            cx,
+        );
+        assert_eq!(copy(cx), default);
+
+        // The same options shape the file the Export menu writes.
+        let path = store::dbdelve_directory().unwrap().join("people.csv");
+        let bounds = cx
+            .debug_bounds("export-results")
+            .expect("Export button is drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        // "Copy to clipboard", then "Export to file".
+        cx.simulate_keystrokes("down down");
+        press(cx, "enter");
+        let chosen = path.clone();
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        for _ in 0..500 {
+            settle(cx);
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the file is written"),
+            "\"1\";\"ana\";\"a,b\"\r\n\"2\";NULL;\"NULL\"\r\n\"3\";\"cy\";\"\"\r\n"
+        );
+
+        quit(workspace, cx);
+    });
+}
+
 /// A relation tab of `birds` with the selector on INSERTs and two rows
 /// picked at the gutter, ready for a copy that waits on the table.
 fn birds_tab_with_two_rows_picked(
