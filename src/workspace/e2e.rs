@@ -634,6 +634,57 @@ fn breadcrumb_menu_keeps_the_tab_and_opens_the_form_in_place(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn breadcrumb_menu_enter_uses_the_remaining_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        click_selector(cx, "database-switcher");
+        cx.simulate_input("e");
+        settle(cx);
+        cx.simulate_keystrokes("down");
+        workspace.update(cx, |w, cx| {
+            w.profile_mut()
+                .unwrap()
+                .databases
+                .names
+                .retain(|name| name == "other");
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-refresh").is_none());
+        workspace.update(cx, |w, _| {
+            assert_eq!(
+                w.profile().unwrap().active_database().as_deref(),
+                Some("other")
+            )
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_drops_search_after_a_switch(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            let other = w.profiles.iter().position(|p| p.id == "b").unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
+            w.activate(other, cx);
+        });
+        settle(cx);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn breadcrumb_menu_filters_and_refreshes_databases_in_place(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = duckdb_with_other_attached(cx);

@@ -59,8 +59,7 @@ impl Crumb {
                             }
                             InputEvent::PressEnter { .. } => {
                                 if let Some(picker) = &w.crumb_picker
-                                    && let Some(item) =
-                                        picker.items(w, cx).into_iter().nth(picker.selected)
+                                    && let Some(item) = picker.selected_item(w, cx)
                                 {
                                     CrumbPicker::choose(w, item.command, window, cx);
                                 }
@@ -157,12 +156,23 @@ impl CrumbPicker {
         cx.notify();
     }
 
+    // A refresh can shorten the list between keystrokes.
+    fn selection(&self, count: usize) -> usize {
+        self.selected.min(count.saturating_sub(1))
+    }
+
+    fn selected_item(&self, w: &Workspace, cx: &App) -> Option<Item> {
+        let items = self.items(w, cx);
+        let selected = self.selection(items.len());
+        items.into_iter().nth(selected)
+    }
+
     fn step(w: &mut Workspace, count: usize, delta: isize, cx: &mut Context<Workspace>) {
         if let Some(picker) = &mut w.crumb_picker
             && count > 0
         {
             picker.selected =
-                (picker.selected as isize + delta).rem_euclid(count as isize) as usize;
+                (picker.selection(count) as isize + delta).rem_euclid(count as isize) as usize;
             picker
                 .scroll
                 .scroll_to_item(picker.selected, ScrollStrategy::Nearest);
@@ -176,7 +186,7 @@ impl CrumbPicker {
         let count = items.len();
         let kind = self.kind;
         let height = px(Control::Standard.height());
-        let selected = self.selected;
+        let selected = self.selection(count);
         let field = div()
             .flex()
             .items_center()

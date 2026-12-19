@@ -728,6 +728,7 @@ impl Workspace {
             return;
         };
         let id = profile.id.clone();
+        let origin = self.profile().map(|p| p.id.clone());
         let name = duplicate_profile_name(
             &profile.name,
             &self
@@ -767,7 +768,12 @@ impl Workspace {
                     return;
                 };
                 let mut form = ConnectionForm::duplicating(profile, name, secrets, window, cx);
-                form.return_palette = return_palette;
+                // The search also holds commands bound to the connection in front.
+                form.return_palette = return_palette.filter(|_| {
+                    workspace
+                        .profile()
+                        .is_some_and(|p| Some(&p.id) == origin.as_ref())
+                });
                 form.project = workspace.group_of(&id).map(str::to_string);
                 workspace.form = Some(form);
                 cx.notify();
