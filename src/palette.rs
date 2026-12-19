@@ -392,6 +392,7 @@ pub enum Command {
     SetNull,
     SetEmpty,
     SetDefault,
+    RevertCell,
     /// Generate the one-row `DELETE` and show it for confirmation. Offered only
     /// where the grid can name the row by its primary key (spec §5).
     DeleteRow,
@@ -4935,6 +4936,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "Set cell to default",
             icon::RENAME,
             Command::SetDefault,
+            CELL,
+        ));
+    }
+
+    // Only where the active cell holds an edit to drop.
+    if workspace.has_revertible_cell(cx) {
+        items.push(command(
+            "Revert cell",
+            icon::RENAME,
+            Command::RevertCell,
             CELL,
         ));
     }

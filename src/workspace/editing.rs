@@ -1060,6 +1060,61 @@ impl Workspace {
         self.stage_value(NewValue::Null, window, cx);
     }
 
+    /// Drop the active cell's staged edit, leaving the row's others. Refused
+    /// where staging is (`may_stage_into`): a batch on screen was generated
+    /// from the pending set as it stood.
+    pub(crate) fn revert_cell(
+        &mut self,
+        _: &RevertCell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let tab = profile.session.active;
+        if profile.session.shows_key_tree(tab) || !profile.session.may_stage_into(tab) {
+            return;
+        }
+        let Some(results) = profile.session.active_results().cloned() else {
+            return;
+        };
+        let Some((row, col)) = results.read(cx).delegate().active() else {
+            return;
+        };
+        let (reverted, grid_clean) = results.update(cx, |table, cx| {
+            let reverted = table.delegate_mut().discard_cell(row, col);
+            if reverted {
+                table.refresh(cx);
+            }
+            (reverted, !table.delegate().has_pending())
+        });
+        if reverted {
+            // As `discard_edits` does, once nothing is staged: the tab's
+            // notice (a refusal, a failed batch, edits kept over a refresh)
+            // and the draft's refusal describe the staged set, and while any
+            // other row or cell still holds an edit they still do.
+            if grid_clean {
+                if let Some(profile) = self.profile_mut() {
+                    profile
+                        .session
+                        .tab_notice
+                        .take_if(|(noticed, _)| *noticed == tab);
+                }
+                self.clear_draft_refusal();
+            }
+            // A window with nothing focused has no dispatch path at all.
+            results.focus_handle(cx).focus(window, cx);
+            // Closing the palette asked for the tab's own focus, the editor on
+            // a query tab, which the next render would hand it, off the grid
+            // this just focused.
+            if let Some(profile) = self.profile_mut() {
+                profile.session.editor_needs_focus = false;
+            }
+            cx.notify();
+        }
+    }
+
     /// The empty string, which is a different write from a `NULL` and the one
     /// an input cannot produce: an input closed as it opened records nothing
     /// (`ResultGrid::commit_text`), and a NULL or a staged keyword opens empty,

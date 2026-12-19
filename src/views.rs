@@ -2388,6 +2388,7 @@ fn render_result_body(
                 .on_action(cx.listener(Workspace::set_null))
                 .on_action(cx.listener(Workspace::set_empty))
                 .on_action(cx.listener(Workspace::set_default))
+                .on_action(cx.listener(Workspace::revert_cell))
                 .on_action(cx.listener(Workspace::request_write_mode))
                 .on_action(cx.listener(Workspace::refuse_edit))
                 .on_action(cx.listener(Workspace::step_past_edge))
