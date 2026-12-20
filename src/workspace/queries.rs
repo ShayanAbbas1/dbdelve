@@ -873,21 +873,15 @@ impl Workspace {
             {
                 error.message = format!("{}\n\n{note}", error.message.trim_end());
             }
-            // Only follow the result that just landed if the statement in
-            // flight was what the user was watching. Someone reading an
-            // earlier result stays on it.
-            let following = queue.showing >= queue.done.len();
-            queue.done.push(Finished {
-                sql: sent,
-                start,
-                state,
-                grid,
-            });
-
-            queue.land_sets(queue.done.len(), rest);
-            if following {
-                queue.showing = queue.done.len() - 1;
-            }
+            queue.land_statement(
+                Finished {
+                    sql: sent,
+                    start,
+                    state,
+                    grid,
+                },
+                rest,
+            );
             next_step(failed, &queue.remaining)
         };
 
@@ -3022,8 +3016,22 @@ impl Workspace {
             let mut unrecorded = recorded
                 .as_ref()
                 .map(|entry| answered(entry, &result, feed.is_some(), started.elapsed(), target));
+            // Only the extra grids need a window. The submission still lands
+            // when that window has closed and the workspace is still alive.
+            let extra_count = result.as_ref().map_or(0, |result| result.rest.len());
+            let extra_grids: Vec<_> = if extra_count == 0 {
+                Vec::new()
+            } else {
+                workspace
+                    .update_in(cx, |_, window, cx| {
+                        (0..extra_count)
+                            .map(|_| crate::result_grid::new_grid(window, cx))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             workspace
-                .update_in(cx, |workspace, window, cx| {
+                .update(cx, |workspace, cx| {
                     // A landing for a profile since reconnected is not use of
                     // the new connection.
                     if workspace.issued_to(&id, generation).is_some() {
@@ -3499,8 +3507,9 @@ impl Workspace {
                                 // one's snapshot.
                                 let rest = std::mem::take(&mut result.rest)
                                     .into_iter()
+                                    .zip(extra_grids)
                                     .enumerate()
-                                    .map(|(index, set)| {
+                                    .map(|(index, (set, grid))| {
                                         let state = QueryState::Complete {
                                             rows: set.total_rows(),
                                             bytes: set.bytes,
@@ -3508,7 +3517,6 @@ impl Workspace {
                                             rows_affected: set.rows_affected,
                                             messages: Vec::new(),
                                         };
-                                        let grid = crate::result_grid::new_grid(window, cx);
                                         grid.update(cx, |table, cx| {
                                             *table.delegate_mut() = ResultGrid::new(set, mode)
                                                 .with_engine(engine)

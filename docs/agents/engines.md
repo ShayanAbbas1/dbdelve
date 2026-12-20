@@ -7,11 +7,12 @@ Decided, and not to be re-litigated:
   MariaDB unless a bullet names it. A profile stored before it existed says
   `mysql` and stays MySQL. The `live_` tests in `mysql.rs` run once per server
   (`on_mysql::`, `on_mariadb::`).
-- **A MySQL or MariaDB `CALL` keeps every result set in order.** The first
-  streams and the later sets land in `QueryResult::rest`. The row limit applies
-  to each set, and a capped call still runs to completion because the
-  procedure can write. Its final OK packet does not replace a result set's row
-  count. The procedure's grids are read-only.
+- **A MySQL or MariaDB `CALL` keeps its first 16 result sets in order.** The
+  first streams and stays selected for a standalone call. Later sets land in
+  `QueryResult::rest`. The row limit applies to each kept set, and a capped
+  call still runs to completion because the procedure can write. The status
+  bar says how many sets were omitted. Its final OK packet does not replace
+  a result set's row count. The procedure's grids are read-only.
 - **Ten functions generate the SQL DBDelve runs, and every one quotes through the engine's
   `EngineSpec` (`Engine::quote_*` forwards to it on SQL engines):**
   `explorer::preview_sql`, `explorer::probe_sql` (the reference arrow's

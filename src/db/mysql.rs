@@ -54,6 +54,9 @@ pub(super) const DEFAULT_PORT: u16 = 3306;
 /// it.
 const CANCEL_TIMEOUT_SECONDS: u64 = 5;
 
+/// The most grids one procedure call can add to the result picker.
+const CALL_RESULT_SET_LIMIT: usize = 16;
+
 /// The collation id MySQL uses for "no character set at all". A value in such a
 /// column is bytes, not text — but so is every number in the text protocol, so
 /// this is never the whole test on its own.
@@ -1387,6 +1390,7 @@ impl Connection {
     ) -> Result<(QueryResult, Vec<ProbedColumn>), DbError> {
         let mut result = QueryResult::default();
         let mut rest = Vec::new();
+        let mut omitted_sets = 0;
         let mut probed = Vec::new();
         let procedure = editable
             && crate::sql::bare_words(self.engine, sql)
@@ -1414,25 +1418,9 @@ impl Connection {
             while let Some(mut set) = sets.iter() {
                 earlier += u32::from(warned);
                 warned = 0;
-                // The description borrows the set and iterating it needs the set
-                // mutably, so everything it says is taken first.
-                let described: Vec<ProbedColumn> = set
-                    .columns()
-                    .as_ref()
-                    .iter()
-                    .map(ProbedColumn::describe)
-                    .collect();
-                let columns: Vec<Column> = described
-                    .iter()
-                    .map(|column| Column {
-                        name: column.name.clone(),
-                        data_type: Some(column.type_name.clone()),
-                    })
-                    .collect();
-
                 // No columns is a command rather than a query, and only a
                 // command has rows to have affected.
-                if columns.is_empty() {
+                if set.columns().as_ref().is_empty() {
                     // Read first: draining the set moves the driver past its
                     // OK packet, after which the count reads as zero and the
                     // info as empty.
@@ -1451,6 +1439,32 @@ impl Connection {
                     }
                     continue;
                 }
+
+                // Drain the remaining sets without keeping their rows. A
+                // procedure can still write or fail after returning a set.
+                if procedure && rest.len() == CALL_RESULT_SET_LIMIT - 1 {
+                    omitted_sets += 1;
+                    for row in &mut set {
+                        row.map_err(|error| query_error(&error))?;
+                    }
+                    continue;
+                }
+
+                // The description borrows the set and iterating it needs the
+                // set mutably, so everything it says is taken first.
+                let described: Vec<ProbedColumn> = set
+                    .columns()
+                    .as_ref()
+                    .iter()
+                    .map(ProbedColumn::describe)
+                    .collect();
+                let columns: Vec<Column> = described
+                    .iter()
+                    .map(|column| Column {
+                        name: column.name.clone(),
+                        data_type: Some(column.type_name.clone()),
+                    })
+                    .collect();
 
                 // A CALL feeds its first set to the grid and holds the others
                 // for the result picker. Beginning the feed again would clear
@@ -1555,6 +1569,11 @@ impl Connection {
             set.elapsed = result.elapsed;
         }
         result.rest = rest;
+        if omitted_sets > 0 {
+            result.notice = Some(format!(
+                "Showing the first {CALL_RESULT_SET_LIMIT} result sets. Omitted {omitted_sets} more."
+            ));
+        }
         Ok((result, probed))
     }
 
@@ -5586,6 +5605,44 @@ ORDER BY 1, 2
         assert_eq!(empty.capped_from, None);
     }
 
+    fn live_a_call_caps_its_result_sets_and_finishes_the_procedure(engine: Engine) {
+        let connection = live(engine);
+        let drop = "DROP PROCEDURE IF EXISTS dbdelve_test_many_results";
+        connection.internal_query(drop).unwrap();
+        connection
+            .internal_query(&format!(
+                "CREATE PROCEDURE dbdelve_test_many_results() BEGIN
+                    DECLARE n INT DEFAULT 1;
+                    WHILE n <= {} DO
+                        SELECT n AS item;
+                        SET n = n + 1;
+                    END WHILE;
+                    SET @dbdelve_test_call_finished = 1;
+                END",
+                CALL_RESULT_SET_LIMIT + 2
+            ))
+            .unwrap();
+
+        let result = connection.query("CALL dbdelve_test_many_results()", Fetch::default());
+        connection.internal_query(drop).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.rest.len(), CALL_RESULT_SET_LIMIT - 1);
+        assert_eq!(result.rows[0].get(0), Some("1"));
+        let last = CALL_RESULT_SET_LIMIT.to_string();
+        assert_eq!(
+            result.rest.last().unwrap().rows[0].get(0),
+            Some(last.as_str())
+        );
+        assert_eq!(
+            result.notice.as_deref(),
+            Some("Showing the first 16 result sets. Omitted 2 more.")
+        );
+        let finished = connection
+            .internal_query("SELECT @dbdelve_test_call_finished")
+            .unwrap();
+        assert_eq!(finished.rows[0].get(0), Some("1"));
+    }
+
     fn live_a_read_past_the_limit_is_stopped_rather_than_drained(engine: Engine) {
         let connection = live(engine);
         let started = Instant::now();
@@ -6485,6 +6542,7 @@ ORDER BY 1, 2
         live_a_row_limit_keeps_the_first_rows_and_counts_the_rest,
         live_a_fed_query_hands_its_typed_rows_to_the_feed,
         live_a_call_keeps_each_result_set_and_caps_its_rows_separately,
+        live_a_call_caps_its_result_sets_and_finishes_the_procedure,
         live_a_read_past_the_limit_is_stopped_rather_than_drained,
         live_a_read_inside_the_users_transaction_is_stopped_and_the_transaction_kept,
         live_a_killed_session_is_lost_and_a_failed_statement_is_not,

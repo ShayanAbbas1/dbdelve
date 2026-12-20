@@ -3724,6 +3724,23 @@ impl<G: Clone> Queue<G> {
             .position(|finished| finished.start == start)
     }
 
+    /// A standalone submission opens its result picker on the first set.
+    /// A queue already in progress keeps following its newest result unless
+    /// the user has selected an earlier one.
+    pub(crate) fn land_statement(&mut self, first: Finished<G>, rest: Vec<Finished<G>>) {
+        let first_at = self.done.len();
+        let standalone = self.done.is_empty() && self.remaining.is_empty();
+        self.done.push(first);
+        self.done.extend(rest);
+        if self.showing >= first_at {
+            self.showing = if standalone {
+                first_at
+            } else {
+                self.done.len() - 1
+            };
+        }
+    }
+
     /// Insert the submission's later sets beside its first. Keep the result
     /// being read on screen even if some sets land ahead of it.
     pub(crate) fn land_sets(&mut self, at: usize, rest: Vec<Finished<G>>) {
@@ -6384,6 +6401,29 @@ mod tests {
             awaiting: false,
             spare: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_standalone_submission_opens_its_picker_on_the_first_result() {
+        let finished = |grid| Finished {
+            sql: String::new(),
+            start: 0,
+            state: QueryState::Idle,
+            grid,
+        };
+        let mut queue = finished_queue(0);
+        queue.done.clear();
+        queue.land_statement(finished(0), vec![finished(1), finished(2)]);
+        assert_eq!(queue.done[queue.showing].grid, 0);
+        assert_eq!(queue.done.len(), 3);
+
+        queue.showing = 1;
+        queue.land_statement(finished(3), vec![finished(4)]);
+        assert_eq!(queue.done[queue.showing].grid, 1);
+
+        queue.showing = queue.done.len();
+        queue.land_statement(finished(5), vec![finished(6)]);
+        assert_eq!(queue.done[queue.showing].grid, 6);
     }
 
     #[test]
