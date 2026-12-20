@@ -1867,13 +1867,49 @@ pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
-/// The password a profile's SSH tunnel logs in with, read as [`password`] is.
-pub fn ssh_password(profile_id: &str) -> Result<Option<String>, String> {
-    secret(Secret::SshPassword, profile_id)
+/// An SSH password as its Keychain item holds it: with the SSH host, port
+/// and user it was typed for. No `Debug`, so it reaches no log line.
+#[derive(Serialize, Deserialize)]
+struct SshPasswordItem {
+    host: String,
+    port: Option<u16>,
+    user: String,
+    password: String,
 }
 
-pub fn set_ssh_password(profile_id: &str, password: &str) -> Pending<()> {
-    set_secret(Secret::SshPassword, profile_id, password)
+/// The password `ssh`'s login was saved with, read as [`password`] is. None
+/// when the saved one was typed for another SSH host, port or user, so a
+/// delete that was skipped or failed, or a hand-edited `profiles.toml`, never
+/// hands it to a login it was not for; and none for an item this build did
+/// not write.
+pub fn ssh_password(profile_id: &str, ssh: &SshTunnel) -> Result<Option<String>, String> {
+    Ok(secret(Secret::SshPassword, profile_id)?.and_then(|item| bound_password(&item, ssh)))
+}
+
+fn bound_password(item: &str, ssh: &SshTunnel) -> Option<String> {
+    let item: SshPasswordItem = serde_json::from_str(item).ok()?;
+    let saved_for = SshTunnel {
+        host: item.host,
+        port: item.port,
+        user: item.user,
+        ..SshTunnel::default()
+    };
+    saved_for.same_login(ssh).then_some(item.password)
+}
+
+/// `ssh`'s password, kept with its login. Queued as [`set_password`] is.
+pub fn set_ssh_password(profile_id: &str, ssh: &SshTunnel) -> Pending<()> {
+    set_secret(Secret::SshPassword, profile_id, &ssh_password_item(ssh))
+}
+
+fn ssh_password_item(ssh: &SshTunnel) -> String {
+    serde_json::to_string(&SshPasswordItem {
+        host: ssh.host.clone(),
+        port: ssh.port,
+        user: ssh.user.clone(),
+        password: ssh.password.clone(),
+    })
+    .expect("strings and a port serialize")
 }
 
 /// A profile that no longer has an SSH tunnel keeps no SSH password, for the
@@ -6021,6 +6057,50 @@ folder = "Hot"
         assert_eq!(decoded.profiles, vec![profile]);
         // So a tunnel without Run as saves as it did before the field existed.
         assert!(!text.contains("run_as"), "{text}");
+    }
+
+    #[test]
+    fn a_saved_ssh_password_is_handed_only_to_the_login_it_was_typed_for() {
+        let saved_for = SshTunnel {
+            host: "bastion-a".into(),
+            port: Some(2222),
+            user: "dev@corp".into(),
+            password: "hunter2\nwith a newline".into(),
+            ..SshTunnel::default()
+        };
+        let item = ssh_password_item(&saved_for);
+        assert_eq!(
+            bound_password(&item, &saved_for).as_deref(),
+            Some("hunter2\nwith a newline")
+        );
+        // The password the form carries does not decide it, only the login.
+        let reopened = SshTunnel {
+            password: String::new(),
+            identity_file: Some("~/.ssh/k".into()),
+            ..saved_for.clone()
+        };
+        assert!(bound_password(&item, &reopened).is_some());
+        for moved in [
+            SshTunnel {
+                host: "bastion-b".into(),
+                ..saved_for.clone()
+            },
+            SshTunnel {
+                port: None,
+                ..saved_for.clone()
+            },
+            SshTunnel {
+                user: "root".into(),
+                ..saved_for.clone()
+            },
+        ] {
+            assert_eq!(bound_password(&item, &moved), None, "{moved:?}");
+        }
+        assert_eq!(
+            bound_password("hunter2", &saved_for),
+            None,
+            "not an item of ours"
+        );
     }
 
     #[test]

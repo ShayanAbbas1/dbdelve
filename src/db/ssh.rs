@@ -297,9 +297,10 @@ impl Drop for Tunnel {
 /// tunnel) the bridges multiplex over; Windows' OpenSSH cannot multiplex.
 pub struct SocketBridge {
     ssh: SshTunnel,
+    /// Before `configured`, which runs again for every session: the
+    /// configuration it reads can change between them, and the login a
+    /// password is for, and the hops checked, must be the session's own.
     args: Vec<String>,
-    /// What `ssh -G` made of `args`, for the login a password is for.
-    resolved: Option<String>,
 }
 
 /// One bridged connection's ssh. Dropping it lets ssh deliver what the driver
@@ -326,11 +327,9 @@ impl SocketBridge {
     /// Checks everything and asks `ssh -G` once; runs nothing until
     /// [`Self::connect`].
     pub fn new(ssh: &SshTunnel, socket: &str) -> Result<Self, DbError> {
-        let (args, resolved) = configured(ssh, bridge_args(ssh, socket)?);
         Ok(Self {
             ssh: ssh.clone(),
-            args,
-            resolved,
+            args: bridge_args(ssh, socket)?,
         })
     }
 
@@ -358,10 +357,11 @@ impl SocketBridge {
     /// said, where it was going or who it ran as.
     fn connected(&self) -> Result<(TcpStream, Bridged), (&'static str, DbError)> {
         let host = &self.ssh.host;
+        let (args, resolved) = configured(&self.ssh, self.args.clone());
         let askpass =
-            askpass_for(&self.ssh, self.resolved.as_deref()).map_err(|error| ("askpass", error))?;
+            askpass_for(&self.ssh, resolved.as_deref()).map_err(|error| ("askpass", error))?;
         let mut process =
-            spawn_bridge(&self.args, askpass.as_ref()).map_err(|error| match error.kind() {
+            spawn_bridge(&args, askpass.as_ref()).map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => ("no ssh", no_ssh()),
                 _ => (
                     "spawn",
@@ -747,9 +747,7 @@ fn session_args(
 }
 
 /// `args` as ssh runs them, and what `ssh -G` made of them (None when it
-/// could not say). An effective `ask` becomes `accept-new`, except where a
-/// password is given: trusting a host on first sight would hand it the
-/// password, so with one, a host whose key is not known yet is refused.
+/// could not say), with the host-key checking [`host_key_checking`] decides.
 fn configured(ssh: &SshTunnel, args: Vec<String>) -> (Vec<String>, Option<String>) {
     let mut args = under_test_config(args);
     let resolved = resolved(&args);
@@ -763,11 +761,16 @@ fn configured(ssh: &SshTunnel, args: Vec<String>) -> (Vec<String>, Option<String
 }
 
 /// The `StrictHostKeyChecking` given over what `ssh -G` resolved, if any.
-/// `ssh -G` cannot distinguish a default `ask` from an explicit one, so both
-/// are treated alike; if configuration evaluation fails, nothing is added.
+/// With a password, always `yes`, whatever the configuration says: `no`,
+/// `accept-new` and a known-hosts file of `/dev/null` would each let a host
+/// never checked take the password. Without one, an `ask` becomes
+/// `accept-new`; `ssh -G` cannot tell a default `ask` from an explicit one,
+/// so both are, and if configuration evaluation fails, nothing is added.
 fn host_key_checking(resolved: Option<&str>, password: bool) -> Option<&'static str> {
+    if password {
+        return Some("yes");
+    }
     match resolved.and_then(|config| value_of(config, "stricthostkeychecking")) {
-        Some("ask" | "accept-new") if password => Some("yes"),
         Some("ask") => Some("accept-new"),
         _ => None,
     }
@@ -829,104 +832,90 @@ const DEEPEST_HOP: usize = 8;
 /// Why the password cannot go to `login` safely, if it cannot: a hop runs its
 /// own ssh, which inherits the askpass, and ssh's password prompts name
 /// `user@host` but no port, so a hop that logs in as the same `user@host`
-/// would be handed the password as if it were the SSH host. Each `ProxyJump`
-/// hop, and each of theirs, is resolved by `resolve` (`ssh -G` over the
-/// arguments given) and compared; a `ProxyCommand` that runs ssh cannot be
-/// read, so it is refused whole.
+/// would be handed the password as if it were the SSH host. The `ProxyJump`
+/// hop ssh dials, and each one behind it, is resolved by `resolve` (`ssh -G`)
+/// over the arguments ssh itself runs it with (`jump_args`), and compared;
+/// what cannot be resolved is refused. Any `ProxyCommand` is refused whole:
+/// what it runs, and what that runs, cannot be read.
 fn hop_refusal(
     login: &str,
     resolved: &str,
     resolve: &dyn Fn(Vec<String>) -> Option<String>,
     depth: usize,
 ) -> Option<String> {
-    if value_of(resolved, "proxycommand").is_some_and(runs_ssh) {
+    let set = |key| value_of(resolved, key).filter(|value| !value.eq_ignore_ascii_case("none"));
+    if set("proxycommand").is_some() {
         return Some(
-            "An SSH password can't be used through a ProxyCommand that runs ssh, since \
-             DBDelve can't tell that ssh's password prompts from the SSH host's. Use \
-             ProxyJump instead."
+            "An SSH password can't be used through a ProxyCommand: DBDelve can't tell \
+             what it runs, or whether that is handed the password. Use ProxyJump instead."
                 .to_owned(),
         );
     }
-    for (spec, args) in value_of(resolved, "proxyjump")
-        .map(jump_hops)
-        .unwrap_or_default()
-    {
-        if depth >= DEEPEST_HOP {
-            return Some(format!(
-                "An SSH password can't be used through more than {DEEPEST_HOP} ProxyJump hops."
-            ));
-        }
-        let Some(hop) = resolve(args) else {
-            return Some(format!(
-                "Could not read from ssh's configuration which login the ProxyJump hop \
-                 {spec} makes, so the SSH password is not given."
-            ));
-        };
-        if login_of(&hop).as_deref() == Some(login) {
-            return Some(format!(
-                "The SSH host and its ProxyJump hop {spec} both log in as {login}, so their \
-                 password prompts can't be told apart and the SSH password is not given. \
-                 Give one of them a HostKeyAlias in ~/.ssh/config, or reach the hop by key."
-            ));
-        }
-        if let Some(refused) = hop_refusal(login, &hop, resolve, depth + 1) {
-            return Some(refused);
-        }
+    let chain = set("proxyjump")?;
+    if depth >= DEEPEST_HOP {
+        return Some(format!(
+            "An SSH password can't be used through more than {DEEPEST_HOP} ProxyJump hops."
+        ));
     }
-    None
+    // ssh dials the last hop, which reaches the ones before it itself.
+    let (before, spec) = match chain.rsplit_once(',') {
+        Some((before, last)) => (Some(before.trim()), last.trim()),
+        None => (None, chain.trim()),
+    };
+    let Some(hop) = jump_args(spec, before, resolved).and_then(resolve) else {
+        return Some(format!(
+            "Could not read from ssh's configuration which login the ProxyJump hop \
+             {spec} makes, so the SSH password is not given."
+        ));
+    };
+    if login_of(&hop).as_deref() == Some(login) {
+        return Some(format!(
+            "The SSH host and its ProxyJump hop {spec} both log in as {login}, so their \
+             password prompts can't be told apart and the SSH password is not given. \
+             Give one of them a HostKeyAlias in ~/.ssh/config."
+        ));
+    }
+    hop_refusal(login, &hop, resolve, depth + 1)
 }
 
-/// The hops of a `ProxyJump` value, each as written and as the arguments ssh
-/// resolves it from: `[ssh://][user@]host[:port]`, comma-separated, an IPv6
-/// host in brackets. `none` is no hop.
-fn jump_hops(proxyjump: &str) -> Vec<(String, Vec<String>)> {
-    if proxyjump.eq_ignore_ascii_case("none") {
-        return Vec::new();
+/// The arguments ssh runs a `ProxyJump` hop with, as far as `ssh -G` reads
+/// them: the hop's own `[ssh://][user@]host[:port]` (an IPv6 host in
+/// brackets), the hops before it (`-J`), and the stdio forward to the host
+/// `resolved` names (`-W`, which a `Match sessiontype` turns on). None when
+/// `resolved` names no host and port to forward to.
+fn jump_args(spec: &str, before: Option<&str>, resolved: &str) -> Option<Vec<String>> {
+    let target = format!(
+        "[{}]:{}",
+        value_of(resolved, "hostname")?,
+        value_of(resolved, "port")?
+    );
+    let bare = spec.strip_prefix("ssh://").unwrap_or(spec);
+    let (user, address) = match bare.rsplit_once('@') {
+        Some((user, address)) => (Some(user), address),
+        None => (None, bare),
+    };
+    let (host, port) = match address.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((host, port)) => (host, port.strip_prefix(':')),
+            None => (address, None),
+        },
+        None => match address.split_once(':') {
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            _ => (address, None),
+        },
+    };
+    let mut args = Vec::new();
+    if let Some(user) = user {
+        args.extend(["-l".to_owned(), user.to_owned()]);
     }
-    proxyjump
-        .split(',')
-        .map(str::trim)
-        .filter(|spec| !spec.is_empty())
-        .map(|spec| {
-            let bare = spec.strip_prefix("ssh://").unwrap_or(spec);
-            let (user, address) = match bare.rsplit_once('@') {
-                Some((user, address)) => (Some(user), address),
-                None => (None, bare),
-            };
-            let (host, port) = match address.strip_prefix('[') {
-                Some(rest) => match rest.split_once(']') {
-                    Some((host, port)) => (host, port.strip_prefix(':')),
-                    None => (address, None),
-                },
-                None => match address.split_once(':') {
-                    Some((host, port)) if !port.contains(':') => (host, Some(port)),
-                    _ => (address, None),
-                },
-            };
-            let mut args = Vec::new();
-            if let Some(user) = user {
-                args.extend(["-l".to_owned(), user.to_owned()]);
-            }
-            if let Some(port) = port.filter(|port| !port.is_empty()) {
-                args.extend(["-p".to_owned(), port.to_owned()]);
-            }
-            args.extend(["--".to_owned(), host.to_owned()]);
-            (spec.to_owned(), args)
-        })
-        .collect()
-}
-
-/// Whether a `ProxyCommand` may run ssh, which would inherit the askpass:
-/// any word naming an `ssh` program. Leans wide, as a false refusal costs a
-/// connect and a miss could cost the password.
-fn runs_ssh(command: &str) -> bool {
-    command
-        .split(|char: char| char.is_whitespace() || "'\";|&()`$".contains(char))
-        .filter_map(|word| word.rsplit(['/', '\\']).next())
-        .any(|program| {
-            let program = program.to_ascii_lowercase();
-            program == "ssh" || program == "ssh.exe"
-        })
+    if let Some(port) = port.filter(|port| !port.is_empty()) {
+        args.extend(["-p".to_owned(), port.to_owned()]);
+    }
+    if let Some(before) = before {
+        args.extend(["-J".to_owned(), before.to_owned()]);
+    }
+    args.extend(["-W".to_owned(), target, "--".to_owned(), host.to_owned()]);
+    Some(args)
 }
 
 enum Ready {
@@ -1846,77 +1835,95 @@ mod tests {
     }
 
     #[test]
-    fn a_password_turns_trust_on_first_sight_into_a_refusal() {
+    fn a_password_always_has_the_host_key_checked() {
         let checking = |value: &str| format!("user dev\nstricthostkeychecking {value}\n");
-        for (value, bare, with_password) in [
-            ("ask", Some("accept-new"), Some("yes")),
-            ("accept-new", None, Some("yes")),
-            ("true", None, None),
-            ("false", None, None),
+        for (value, bare) in [
+            ("ask", Some("accept-new")),
+            ("accept-new", None),
+            ("true", None),
+            ("false", None),
         ] {
             let resolved = checking(value);
             assert_eq!(host_key_checking(Some(&resolved), false), bare, "{value}");
             assert_eq!(
                 host_key_checking(Some(&resolved), true),
-                with_password,
+                Some("yes"),
                 "{value}"
             );
         }
-        assert_eq!(host_key_checking(None, true), None);
+        assert_eq!(host_key_checking(None, false), None);
+        assert_eq!(host_key_checking(None, true), Some("yes"));
+    }
+
+    /// What `ssh -G` says of a host: its login, where it is, and any hop.
+    fn host(user: &str, hostname: &str, port: u16, proxyjump: Option<&str>) -> String {
+        let mut config = format!("user {user}\nhostname {hostname}\nport {port}\n");
+        if let Some(proxyjump) = proxyjump {
+            config.push_str(&format!("proxyjump {proxyjump}\n"));
+        }
+        config
     }
 
     #[test]
-    fn a_proxyjump_value_reads_as_the_hops_ssh_resolves() {
-        let hops = jump_hops("ops@jump:2222, ssh://root@[fd00::1]:22,bare,user@host@corp");
-        let args: Vec<Vec<&str>> = hops
-            .iter()
-            .map(|(_, args)| args.iter().map(String::as_str).collect())
-            .collect();
+    fn a_hop_is_resolved_with_the_arguments_ssh_runs_it_with() {
+        let target = host("dev", "db.internal", 22, None);
+        let args = |spec, before| jump_args(spec, before, &target).unwrap();
         assert_eq!(
-            args,
+            args("ops@jump:2222", None),
             [
-                vec!["-l", "ops", "-p", "2222", "--", "jump"],
-                vec!["-l", "root", "-p", "22", "--", "fd00::1"],
-                vec!["--", "bare"],
-                vec!["-l", "user@host", "--", "corp"],
+                "-l",
+                "ops",
+                "-p",
+                "2222",
+                "-W",
+                "[db.internal]:22",
+                "--",
+                "jump"
             ]
         );
-        assert_eq!(hops[0].0, "ops@jump:2222");
-        assert!(jump_hops("none").is_empty());
+        assert_eq!(
+            args("ssh://root@[fd00::1]:22", Some("first,second")),
+            [
+                "-l",
+                "root",
+                "-p",
+                "22",
+                "-J",
+                "first,second",
+                "-W",
+                "[db.internal]:22",
+                "--",
+                "fd00::1"
+            ]
+        );
+        assert_eq!(
+            args("user@host@corp", None),
+            ["-l", "user@host", "-W", "[db.internal]:22", "--", "corp"]
+        );
+        assert_eq!(jump_args("jump", None, "user dev\n"), None);
     }
 
     #[test]
     fn a_hop_that_logs_in_as_the_ssh_login_is_refused_the_password() {
         // The SSH host and its hop, both dev@127.0.0.1 on other ports: ssh's
         // prompts name no port, so they would read the same.
-        let destination = "user dev\nhostname 127.0.0.1\nport 2223\nproxyjump hop\n";
-        let same = |_: Vec<String>| Some("user dev\nhostname 127.0.0.1\nport 2222\n".to_owned());
-        let refused = hop_refusal("dev@127.0.0.1", destination, &same, 0).unwrap();
+        let destination = host("dev", "127.0.0.1", 2223, Some("hop"));
+        let same = |_: Vec<String>| Some(host("dev", "127.0.0.1", 2222, None));
+        let refused = hop_refusal("dev@127.0.0.1", &destination, &same, 0).unwrap();
         assert!(
             refused.contains("both log in as dev@127.0.0.1"),
             "{refused}"
         );
+        assert!(!refused.contains("by key"), "{refused}");
 
-        let other = |_: Vec<String>| Some("user ops\nhostname 127.0.0.1\n".to_owned());
-        assert_eq!(hop_refusal("dev@127.0.0.1", destination, &other, 0), None);
-        // A hop's own hop is checked too, and so is one ssh could not resolve.
-        let deeper = |args: Vec<String>| {
-            Some(if args.last().map(String::as_str) == Some("hop") {
-                "user ops\nhostname 10.0.0.1\nproxyjump inner\n".to_owned()
-            } else {
-                "user dev\nhostname 127.0.0.1\n".to_owned()
-            })
-        };
-        assert!(hop_refusal("dev@127.0.0.1", destination, &deeper, 0).is_some());
+        let other = |_: Vec<String>| Some(host("ops", "127.0.0.1", 2222, None));
+        assert_eq!(hop_refusal("dev@127.0.0.1", &destination, &other, 0), None);
         let unread = |_: Vec<String>| None;
-        assert!(hop_refusal("dev@127.0.0.1", destination, &unread, 0).is_some());
-        // A loop of hops ends at the limit rather than never.
-        let looped = |_: Vec<String>| Some("user ops\nhostname h\nproxyjump hop\n".to_owned());
-        assert!(hop_refusal("dev@127.0.0.1", destination, &looped, 0).is_some());
+        assert!(hop_refusal("dev@127.0.0.1", &destination, &unread, 0).is_some());
         assert_eq!(
             hop_refusal(
                 "dev@127.0.0.1",
-                "user dev\nhostname 127.0.0.1\n",
+                &host("dev", "127.0.0.1", 22, None),
                 &unread,
                 0
             ),
@@ -1925,25 +1932,45 @@ mod tests {
     }
 
     #[test]
-    fn a_proxycommand_that_runs_ssh_is_refused_the_password() {
+    fn a_chain_is_checked_from_the_hop_ssh_dials_back_through_the_ones_it_reaches() {
+        // `-J first,last`: ssh dials `last` with `-J first`, which dials `first`.
+        let destination = host("dev", "127.0.0.1", 2223, Some("first,last"));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let chain = |args: Vec<String>| {
+            asked.borrow_mut().push(args.clone());
+            Some(match args.last().map(String::as_str) {
+                Some("last") => host("ops", "10.0.0.2", 22, Some("first")),
+                _ => host("dev", "127.0.0.1", 22, None),
+            })
+        };
+        let refused = hop_refusal("dev@127.0.0.1", &destination, &chain, 0).unwrap();
+        assert!(refused.contains("hop first both log in"), "{refused}");
+        let asked = asked.into_inner();
+        assert_eq!(
+            asked[0],
+            ["-J", "first", "-W", "[127.0.0.1]:2223", "--", "last"]
+        );
+        assert_eq!(asked[1], ["-W", "[10.0.0.2]:22", "--", "first"]);
+
+        // A loop of hops ends at the limit rather than never.
+        let looped = |_: Vec<String>| Some(host("ops", "h", 22, Some("hop")));
+        assert!(hop_refusal("dev@127.0.0.1", &destination, &looped, 0).is_some());
+    }
+
+    #[test]
+    fn any_proxycommand_is_refused_the_password() {
+        let unread = |_: Vec<String>| None;
         for command in [
             "ssh -W %h:%p jump",
-            "/usr/bin/ssh -W %h:%p jump",
-            "C:\\Windows\\System32\\OpenSSH\\ssh.exe -W %h:%p jump",
-            "sh -c 'exec ssh -W %h:%p jump'",
-        ] {
-            assert!(runs_ssh(command), "{command}");
-            let resolved = format!("user dev\nhostname db\nproxycommand {command}\n");
-            let unread = |_: Vec<String>| None;
-            assert!(hop_refusal("dev@db", &resolved, &unread, 0).is_some());
-        }
-        for command in [
+            "autossh -M 0 -W %h:%p jump",
             "nc -X 5 -x proxy:1080 %h %p",
-            "connect-proxy -S proxy %h %p",
-            "sshuttle",
         ] {
-            assert!(!runs_ssh(command), "{command}");
+            let resolved = format!("user dev\nhostname db\nport 22\nproxycommand {command}\n");
+            let refused = hop_refusal("dev@db", &resolved, &unread, 0).unwrap();
+            assert!(refused.contains("ProxyCommand"), "{command}: {refused}");
         }
+        let none = "user dev\nhostname db\nport 22\nproxycommand none\nproxyjump none\n";
+        assert_eq!(hop_refusal("dev@db", none, &unread, 0), None);
     }
 
     #[test]
@@ -2528,7 +2555,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an ssh executable"]
-    fn live_ssh_accept_new_is_added_only_when_ssh_reports_ask_and_never_with_a_password() {
+    fn live_ssh_accept_new_is_added_only_when_ssh_reports_ask_and_a_password_always_checks() {
         let config = std::env::temp_dir().join(format!("dbdelve-ssh-{}.conf", std::process::id()));
         std::fs::write(
             &config,
@@ -2554,7 +2581,6 @@ mod tests {
         let _ = std::fs::remove_file(&config);
         let accept = Some("accept-new");
         assert_eq!(bare, [accept, accept, None, None, None]);
-        let strict = Some("yes");
-        assert_eq!(with_password, [strict, strict, None, strict, None]);
+        assert_eq!(with_password, [Some("yes"); 5]);
     }
 }

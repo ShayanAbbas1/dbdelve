@@ -84,8 +84,8 @@ already set up on the machine.
   no hand-edited profile id can name another profile's secret as its
   password, and no variant's name, which may not hold a `/`, can spell the
   service. Each sits on `SshTunnel` with `#[serde(skip)]`, is filled in at
-  connect and Test, carried by Duplicate and removed with the profile
-  (`store::delete_secrets`). Blank is none, and with both blank ssh runs
+  connect and Test and removed with the profile (`store::delete_secrets`);
+  Duplicate carries the passphrase but not the password. Blank is none, and with both blank ssh runs
   exactly as without the fields, `BatchMode=yes` and all.
   - **A secret drops `BatchMode`, because `BatchMode` blocks askpass** even
     under `SSH_ASKPASS_REQUIRE=force`. In its place goes `BatchMode=no` (a
@@ -139,22 +139,39 @@ already set up on the machine.
     spell either prompt.
   - **A hop that logs in as the SSH login's `user@host` is refused before any
     password is served** (`hop_refusal`). The prompts carry no port, so a hop
-    on another port of the same machine would pass the filter. Every
-    `ProxyJump` hop, and each hop's own, is resolved with `ssh -G` (under the
-    session's `-F`, which ssh hands its hops) and compared; one that cannot be
-    resolved, a chain deeper than `DEEPEST_HOP`, and a `ProxyCommand` that may
-    run ssh (`runs_ssh`, which leans wide) are refused too. The refusal names
-    `HostKeyAlias` as the way to tell them apart.
-  - **With a password, a host key not yet known is refused, never accepted**
-    (`configured`): an effective `ask` or `accept-new` becomes `yes`, since
-    trusting a host on first sight would hand it the password. `login_hint`
-    says to connect once with ssh in a terminal.
-  - **A saved SSH password belongs to the login it was typed for**
-    (`SshTunnel::same_login`: host, port and user). An edit that changes any
-    of them, like one that drops the tunnel, deletes it unless a new one was
-    typed (`drops_saved_ssh_password`), and Test never fills it in for a form
-    moved elsewhere. The delete is skipped while another profile of the same
-    id still tunnels.
+    on another port of the same machine would pass the filter. The hop ssh
+    dials is resolved with `ssh -G` over the arguments ssh runs it with
+    (`jump_args`: its `-l`/`-p`, `-J` for the hops before it, and `-W` to the
+    host it leads to, which a `Match sessiontype` reads), under the session's
+    `-F`, which ssh hands its hops; then each hop behind it the same way. One
+    that cannot be resolved, and a chain deeper than `DEEPEST_HOP`, are
+    refused too. The refusal names `HostKeyAlias`, which changes the identity
+    compared, as the way to tell them apart.
+  - **Any `ProxyCommand` is refused with a password.** It inherits the
+    askpass, and whatever it runs (`autossh`, a script) may run an ssh whose
+    prompts cannot be told from the SSH host's; no reading of the command
+    text can settle that, so none is attempted. `ProxyJump` is the way
+    through.
+  - **With a password, host keys are always checked** (`host_key_checking`):
+    `StrictHostKeyChecking=yes` whatever the configuration resolves to, since
+    `no`, `accept-new` and a known-hosts file of `/dev/null` would each hand
+    the password to a host never checked. `login_hint` says to connect once
+    with ssh in a terminal, into the same known-hosts files.
+  - **The configuration is read again for every session**, the socket
+    bridge's included (`SocketBridge` keeps its arguments before
+    `configured`), so the login, the hops and the host-key checking are the
+    session's own after a change to `~/.ssh/config`.
+  - **A saved SSH password belongs to the login it was typed for.** Its
+    Keychain item holds the SSH host, port and user beside it
+    (`store::SshPasswordItem`), and `store::ssh_password` hands it out only
+    to a tunnel whose login matches (`SshTunnel::same_login`), at connect and
+    at Test alike, so a delete that was skipped or failed, or a hand-edited
+    `profiles.toml`, can never carry it to another host; an item that is not
+    one of ours is withheld too. An edit that changes the login, like one
+    that drops the tunnel, still deletes it unless a new one was typed
+    (`drops_saved_ssh_password`), skipped while another profile of the same
+    id still tunnels. Duplicate does not copy it: a copy is usually pointed
+    elsewhere, and a prefilled password would follow it there.
   - **A secret is refused on an ssh older than OpenSSH 8.5**, naming it, from
     `ssh -V` (read once per process, and only when a secret is set;
     `OpenSSH_for_Windows_` counts). Before 8.4 ssh ignores

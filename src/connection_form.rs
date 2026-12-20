@@ -1006,12 +1006,14 @@ impl ConnectionForm {
 
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
     /// creates a new profile. Unlike `editing`, the password, the key
-    /// passphrase, the SSH password and the proxy password are prefilled,
-    /// because a duplicate has no Keychain entry of its own to fall back to.
+    /// passphrase and the proxy password are prefilled, because a duplicate
+    /// has no Keychain entry of its own to fall back to. The SSH password is
+    /// not: a duplicate is usually made to point elsewhere, and a prefilled
+    /// one would follow the copy to whatever SSH host it is given.
     pub(crate) fn duplicating(
         profile: &Profile,
         name: String,
-        [password, passphrase, ssh_password, proxy_password]: [Option<String>; 4],
+        [password, passphrase, proxy_password]: [Option<String>; 3],
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
@@ -1025,9 +1027,8 @@ impl ConnectionForm {
             if let Some(passphrase) = passphrase {
                 ssh.passphrase = passphrase;
             }
-            if let Some(password) = ssh_password {
-                ssh.password = password;
-            }
+            // A connected profile's config may hold it, filled in at connect.
+            ssh.password.clear();
         }
         if let Some(password) = proxy_password
             && let Some(proxy) = config.proxy_mut()
@@ -2373,13 +2374,11 @@ pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
         .filter(|passphrase| !passphrase.is_empty())
 }
 
-/// The SSH password that earns a Keychain entry, if any: one typed, since
-/// blank is none.
-pub(crate) fn ssh_password_to_persist(config: &ConnectionConfig) -> Option<&str> {
-    config
-        .ssh()
-        .map(|ssh| ssh.password.as_str())
-        .filter(|password| !password.is_empty())
+/// The tunnel whose SSH password earns a Keychain entry, if any: one typed,
+/// since blank is none. The tunnel rather than the password alone, as the
+/// entry keeps the login it was typed for.
+pub(crate) fn ssh_password_to_persist(config: &ConnectionConfig) -> Option<&SshTunnel> {
+    config.ssh().filter(|ssh| !ssh.password.is_empty())
 }
 
 /// Whether an edit from `old` to `new` leaves a saved SSH password no login to
@@ -3175,7 +3174,7 @@ mod tests {
         };
         let direct = ConnectionConfig::MySql(ServerConfig::default());
         assert_eq!(
-            ssh_password_to_persist(&tunnelled("hunter2")),
+            ssh_password_to_persist(&tunnelled("hunter2")).map(|ssh| ssh.password.as_str()),
             Some("hunter2")
         );
         assert_eq!(ssh_password_to_persist(&tunnelled("")), None);
