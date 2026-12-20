@@ -632,6 +632,42 @@ fn poll_themes(cx: &mut VisualTestContext) -> theme::Theme {
 }
 
 #[gpui::test]
+fn theme_menu_releases_focus_when_its_row_scrolls_away(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        for n in 0..30 {
+            write_user_theme(
+                &format!("{n}.json"),
+                &format!("Lagoon {n:02}"),
+                "dark",
+                "#102030",
+            );
+        }
+        let mut picks = ThemePicks::launch(
+            "theme = \"Lagoon 00\"\nmatch_system_appearance = false\n",
+            cx,
+        );
+        picks.highlight("Lagoon");
+        let row = picks.cx.debug_bounds("palette-label-Lagoon 00").unwrap();
+        click_selector(picks.cx, "palette-actions-Lagoon 00");
+        assert!(picks.cx.debug_bounds("palette-row-menu").is_some());
+        picks.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: row.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1600.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(picks.cx);
+        assert!(picks.cx.debug_bounds("palette-label-Lagoon 00").is_none());
+        picks.cx.simulate_input(" 29");
+        settle(picks.cx);
+        assert_palette_matches(&picks.workspace, picks.cx, &["Lagoon 29"]);
+        picks.press("escape");
+        assert!(palette_mode(&picks.workspace, picks.cx).is_none());
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
 fn theme_rename_rejects_a_replacement_with_the_same_name(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         write_user_theme("mine.json", "Lagoon", "dark", "#102030");
@@ -652,6 +688,7 @@ fn theme_rename_rejects_a_replacement_with_the_same_name(cx: &mut TestAppContext
             .find(|file| file.name == "Lagoon")
             .unwrap();
         picks.highlight("Dracula");
+        picks.wear(theme::system::accent(0.6, 0.85, 0.2));
         picks
             .workspace
             .update_in(picks.cx, |workspace, window, cx| {
@@ -662,6 +699,10 @@ fn theme_rename_rejects_a_replacement_with_the_same_name(cx: &mut TestAppContext
         assert_eq!(picks.saved().theme.as_deref(), Some("Pond"));
         picks.press("escape");
         assert_eq!(picks.shown().name, "Pond");
+        assert_eq!(
+            picks.shown().accent,
+            theme::user::current(picks.shown()).accent
+        );
         assert_eq!(picks.shown().surface.hex(), "#405060");
         quit(picks.workspace, picks.cx);
     });

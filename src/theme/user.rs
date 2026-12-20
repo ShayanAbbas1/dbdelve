@@ -30,6 +30,7 @@ struct Read {
     path: PathBuf,
     hash: u64,
     themes: Vec<Theme>,
+    owns_row: bool,
 }
 
 /// Contents rather than metadata: a replace of the same length inside the
@@ -135,14 +136,15 @@ pub(crate) fn reload() {
     if !reread(&directory, &mut read) {
         return;
     }
-    let mut themes: Vec<Theme> = read
-        .iter()
-        .flat_map(|file| file.themes.iter().copied())
-        .collect();
-    zed::keep_untaken(
-        &mut themes,
-        &mut Theme::built_in().map(|theme| theme.name).to_vec(),
-    );
+    let mut taken = Theme::built_in().map(|theme| theme.name).to_vec();
+    let mut themes = Vec::new();
+    for file in read.iter_mut() {
+        let mut visible = file.themes.clone();
+        zed::keep_untaken(&mut visible, &mut taken);
+        // A hidden file must never supply actions for a winning family.
+        file.owns_row = file.themes.len() == 1 && !visible.is_empty();
+        themes.extend(visible);
+    }
     let mut listed = USER_THEMES.write().unwrap_or_else(PoisonError::into_inner);
     if *listed == themes {
         return;
@@ -153,9 +155,9 @@ pub(crate) fn reload() {
 }
 
 /// A stalled producer must not hold the scan lock, the shared blocking pool
-/// or another palette's refresh. At most one read per link can be outstanding.
+/// or another palette's refresh. A replacement target can load while the old one is still blocked.
 pub(crate) fn poll() {
-    static READING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static READING: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
     reload();
     let Ok(directory) = store::theme_directory() else {
         return;
@@ -171,18 +173,18 @@ pub(crate) fn poll() {
             continue;
         };
         let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
-        if reading.contains(&path) {
+        let key = (path, target);
+        if reading.contains(&key) {
             continue;
         }
-        reading.push(path.clone());
-        let link = path.clone();
+        reading.push(key.clone());
         if std::thread::Builder::new()
             .spawn(move || {
-                let _ = files::refresh_link(&link, &target);
+                let _ = files::refresh_link(&key.0, &key.1);
                 READING
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .retain(|p| *p != link);
+                    .retain(|p| *p != key);
             })
             .is_err()
         {
@@ -255,7 +257,12 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
                         held.map(|held| held.themes).unwrap_or_default()
                     }
                 };
-                next.push(Read { path, hash, themes });
+                next.push(Read {
+                    path,
+                    hash,
+                    themes,
+                    owns_row: false,
+                });
             }
         }
     }
@@ -370,6 +377,51 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_family_hides_the_actions_of_a_shadowed_file() {
+        store::tests::with_home(|| {
+            let directory = directory().unwrap();
+            store::write_file(
+                &directory.join("a.json"),
+                r#"{"themes":[{"name":"Forest"},{"name":"Lake"}]}"#,
+            )
+            .unwrap();
+            store::write_file(&directory.join("b.json"), r#"{"name":"forest"}"#).unwrap();
+            reload();
+            assert!(is_imported("Forest"));
+            assert!(files().is_empty());
+            std::fs::remove_file(directory.join("a.json")).unwrap();
+            reload();
+            assert_eq!(files()[0].name, "forest");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_rename_publishes_the_cache_only_after_the_move() {
+        store::tests::with_home(|| {
+            let directory = directory().unwrap();
+            let source = directory.parent().unwrap().join("Lake.toml");
+            store::write_file(
+                &source,
+                "background = '#101010'\nforeground = '#eee'\naccent = '#3bc754'",
+            )
+            .unwrap();
+            reload();
+            add(&source, Add::Full).unwrap();
+            let file = files().pop().unwrap();
+            let other = directory.join("Pond.toml");
+            store::write_file(&other, "incomplete").unwrap();
+            assert!(file.rename("Pond").is_err());
+            assert!(!files::cache(&other).exists());
+            assert_eq!(file.rename("lake").unwrap().name, "lake");
+            let renamed = files().pop().unwrap();
+            assert!(files::cache(&renamed.path).exists());
+            renamed.remove().unwrap();
+            assert!(!files::cache(&renamed.path).exists());
+        });
+    }
 
     #[cfg(unix)]
     #[test]

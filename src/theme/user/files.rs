@@ -4,9 +4,14 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use super::{READ, Theme, hash, reload, store, zed};
 use crate::theme::palette;
+
+// Read external files before taking this lock. Only publishing a cache and
+// changing the corresponding directory entry must exclude one another.
+static LINK_WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
 pub enum Add {
@@ -101,9 +106,18 @@ pub fn add(source: &Path, how: Add) -> Result<Theme, String> {
             })
             .ok_or_else(|| "The theme could not be registered.".to_string())
     })();
-    if result.is_err() && fs::read_link(&path).as_deref().ok() == Some(source) {
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(cache(&path));
+    if result.is_err() {
+        if matches!(how, Add::Import) {
+            if !path.is_symlink() && fs::read(&path).is_ok_and(|bytes| bytes == text.as_bytes()) {
+                let _ = fs::remove_file(&path);
+            }
+        } else {
+            let _guard = LINK_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+            if fs::read_link(&path).as_deref().ok() == Some(source) {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(cache(&path));
+            }
+        }
         reload();
     }
     result
@@ -125,6 +139,7 @@ fn read_palette(path: &Path) -> Result<String, String> {
 
 pub(super) fn refresh_link(path: &Path, target: &Path) -> Result<(), String> {
     let text = read_palette(path)?;
+    let _guard = LINK_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     if fs::read_link(path).as_deref().ok() != Some(target) {
         return Err("The palette link changed.".into());
     }
@@ -145,13 +160,11 @@ pub struct ThemeFile {
 
 pub fn files() -> Vec<ThemeFile> {
     READ.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .iter()
+        .filter(|file| file.owns_row)
         .filter_map(|file| {
-            // Removing one entry must never take a whole family with it.
-            let [theme] = file.themes.as_slice() else {
-                return None;
-            };
+            let theme = file.themes.first()?;
             Some(ThemeFile {
                 name: theme.name,
                 path: file.path.clone(),
@@ -171,6 +184,15 @@ impl ThemeFile {
         !self.linked() || self.path.extension().is_some_and(|ext| ext == "toml")
     }
 
+    pub fn validate_name(&self, name: &str) -> Result<(), String> {
+        if self.path.extension().is_some_and(|ext| ext == "toml")
+            && (store::path_component(name) != name || name.ends_with(".accent"))
+        {
+            return Err("Choose a valid file name without the .accent suffix.".into());
+        }
+        Ok(())
+    }
+
     pub fn rename(&self, name: &str) -> Result<Theme, String> {
         self.check_current()?;
         if !self.can_rename()
@@ -181,10 +203,8 @@ impl ThemeFile {
         {
             return Err("Choose a unique theme name.".into());
         }
+        self.validate_name(name)?;
         if self.path.extension().is_some_and(|ext| ext == "toml") {
-            if store::path_component(name) != name || name.ends_with(".accent") {
-                return Err("Choose a valid file name without the .accent suffix.".into());
-            }
             let glass = self
                 .path
                 .file_stem()
@@ -193,16 +213,28 @@ impl ThemeFile {
             let suffix = if glass { ".accent.toml" } else { ".toml" };
             let path = self.path.with_file_name(format!("{name}{suffix}"));
             let text = read_palette(&self.path)?;
+            let _guard = LINK_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
             self.check_current()?;
-            if self.linked() {
-                if path.is_symlink() || path.exists() {
-                    return Err("Choose a unique theme name.".into());
+            if self.name.eq_ignore_ascii_case(name) && self.name != name {
+                // Exclusive rename may see the old spelling as a collision on
+                // case-insensitive volumes. Neither move may replace a file.
+                let temp = self.path.with_extension("toml.renaming");
+                store::rename_no_replace(&self.path, &temp).map_err(|e| e.to_string())?;
+                if let Err(error) = store::rename_no_replace(&temp, &path) {
+                    store::rename_no_replace(&temp, &self.path).map_err(|e| e.to_string())?;
+                    return Err(error.to_string());
                 }
-                store::write_file(&cache(&path), &text)?;
+            } else {
+                store::rename_no_replace(&self.path, &path).map_err(|e| e.to_string())?;
             }
-            store::rename_no_replace(&self.path, &path).map_err(|e| e.to_string())?;
             if self.linked() {
-                let _ = fs::remove_file(cache(&self.path));
+                if let Err(error) = store::write_file(&cache(&path), &text) {
+                    store::rename_no_replace(&path, &self.path).map_err(|e| e.to_string())?;
+                    return Err(error);
+                }
+                if !self.path.is_symlink() {
+                    let _ = fs::remove_file(cache(&self.path));
+                }
             }
         } else {
             // JSON stores the display name inside the file. Keep fields that
@@ -253,11 +285,13 @@ impl ThemeFile {
     }
 
     pub fn remove(&self) -> Result<(), String> {
+        let guard = LINK_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
         self.check_current()?;
         fs::remove_file(&self.path).map_err(|e| e.to_string())?;
         if self.linked() {
             let _ = fs::remove_file(cache(&self.path));
         }
+        drop(guard);
         reload();
         Ok(())
     }

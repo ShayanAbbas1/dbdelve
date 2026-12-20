@@ -1242,7 +1242,7 @@ pub enum PaletteEvent {
     Dismiss,
 }
 
-/// The original name and the names already in use.
+/// Renaming must allow the current name through the duplicate check.
 struct Naming {
     renaming: Option<String>,
     taken: Vec<String>,
@@ -1529,6 +1529,7 @@ impl Palette {
     /// The rows for what is typed, leaving the selection and the scroll to
     /// the caller. Returns the row the list would open on.
     fn rebuild(&mut self) -> Option<usize> {
+        self.row_menu = None;
         // The name field is not a filter: what is typed is the name.
         let Arranged { rows, lead } = if self.naming.is_some() {
             let rows: Vec<Row> = (0..self.items.len()).map(Row::Item).collect();
@@ -2421,6 +2422,17 @@ impl Render for Palette {
                         "palette-rows",
                         self.sizes.clone(),
                         |palette, range, _, cx| {
+                            // GPUI first requests 0..1 to measure the list. Only the
+                            // viewport pass can unmount the menu without a DismissEvent.
+                            if range != (0..1)
+                                && palette
+                                    .row_menu
+                                    .as_ref()
+                                    .is_some_and(|(row, _, _)| !range.contains(row))
+                            {
+                                palette.row_menu = None;
+                                cx.notify();
+                            }
                             range
                                 .map(|at| palette.render_row(at, cx))
                                 .collect::<Vec<_>>()
@@ -3642,6 +3654,9 @@ fn theme_name_items(
 ) -> (Vec<Item>, Option<String>) {
     if name.is_empty() {
         return (Vec::new(), None);
+    }
+    if let Err(reason) = file.validate_name(name) {
+        return (Vec::new(), Some(reason));
     }
     let old = file.name;
     if name == old {

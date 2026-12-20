@@ -1356,10 +1356,12 @@ impl Workspace {
             .name
             .eq_ignore_ascii_case(old)
         {
+            let mut renamed = theme;
             if self.matches_system_colors() {
                 self.system_color_base = Some(theme);
+                renamed = self.system_colors_preview(theme);
             }
-            self.switch_theme(self.system_colors_preview(theme), window, cx);
+            self.switch_theme(renamed, window, cx);
             cx.refresh_windows();
         }
         self.remember_theme_file_change(cx);
