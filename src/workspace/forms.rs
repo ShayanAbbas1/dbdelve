@@ -2247,7 +2247,12 @@ impl Workspace {
 
     /// Closes the form without saving, from its ×, Cancel or Escape.
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
-        if let Some(list) = self.form.take().and_then(|form| form.return_palette) {
+        if let Some(list) = self
+            .form
+            .take()
+            .and_then(|form| form.return_palette)
+            .filter(|list| list.read(cx).can_resume(self))
+        {
             // A catalog may have finished loading while the search was suspended.
             if let Some(profile) = self.profile() {
                 list.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
