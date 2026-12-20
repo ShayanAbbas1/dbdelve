@@ -1830,6 +1830,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_databases(true, window, cx);
+    }
+
+    /// Both pickers ask the live session for the same list. The titlebar
+    /// already has a picker open when the answer arrives.
+    pub(crate) fn request_databases(
+        &mut self,
+        open_palette: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(profile) = self.profile() else {
             return;
@@ -1871,7 +1882,7 @@ impl Workspace {
                 // asked again, so the keypress is never lost.
                 if !profile.latest_listing(listing) && profile.shown() != asked {
                     if workspace.profile().is_some_and(|profile| profile.id == id) {
-                        workspace.select_database(&SelectDatabase, window, cx);
+                        workspace.request_databases(open_palette, window, cx);
                     }
                     return;
                 }
@@ -1889,7 +1900,9 @@ impl Workspace {
                 // palette would open over that one's databases. And
                 // `open_palette` toggles, so one already up -- a second press,
                 // another list -- is left as it is, as is the form.
-                if workspace.profile().is_some_and(|profile| profile.id == id)
+                cx.notify();
+                if open_palette
+                    && workspace.profile().is_some_and(|profile| profile.id == id)
                     && workspace.palette.is_none()
                     && workspace.form.is_none()
                 {
@@ -3054,19 +3067,6 @@ impl Workspace {
         if !profile.config.target().levels().lists_other_databases() {
             return;
         }
-        self.refresh_database_list(id, generation, cx);
-    }
-
-    // The titlebar also needs this list when the sidebar only shows the front database.
-    pub(crate) fn refresh_database_list(
-        &mut self,
-        id: &str,
-        generation: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(profile) = self.issued_to(id, generation) else {
-            return;
-        };
         let Some(connection) = profile.connection() else {
             return;
         };

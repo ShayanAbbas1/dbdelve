@@ -5488,6 +5488,8 @@ impl Workspace {
         )
     }
 
+    /// The one place that always names the connection, so it stays reachable
+    /// even with the sidebar folded.
     pub(crate) fn render_connection_name(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *theme(cx);
         let active_name = self
@@ -5522,7 +5524,6 @@ impl Workspace {
             _ => active_logo,
         };
         let project_name = self.current_group().map(str::to_string);
-        let project = cx.weak_entity();
         div()
             .flex_shrink_0()
             .flex()
@@ -5540,9 +5541,7 @@ impl Workspace {
                         false,
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
-                    .dropdown_menu(move |menu, window, cx| {
-                        crate::palette::project_menu(menu, project.clone(), window, cx)
-                    }),
+                    .map(|button| Crumb::Project.picker(button, self, cx)),
                 )
                 .child(crumb_separator(t))
             })

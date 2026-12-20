@@ -33,7 +33,6 @@ use gpui::{
 use gpui_component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
-    menu::{PopupMenu, PopupMenuItem},
     v_virtual_list,
 };
 
@@ -2893,42 +2892,6 @@ fn listed_connections(
     items
 }
 
-fn action_menu(
-    mut menu: PopupMenu,
-    items: Vec<Item>,
-    window: &Window,
-    cx: &App,
-    run: impl Fn(Command, &mut Window, &mut App) + Clone + 'static,
-) -> PopupMenu {
-    let t = popup_theme(cx);
-    // PopupMenu reserves a scrollbar even when every item fits.
-    let limit = (window.viewport_size().height * 0.5).min(px(450.));
-    menu = menu.scrollable(px(layout::CONTROL_HEIGHT * items.len() as f32) > limit);
-    let mut group = None;
-    for item in items {
-        if group
-            .as_ref()
-            .is_some_and(|previous| previous != &item.group)
-        {
-            menu = menu.separator();
-        }
-        group = Some(item.group);
-        let run = run.clone();
-        let command = item.command;
-        let glyph = icon(item.icon).when(item.icon == icon::DELETE, |i| i.text_color(t.danger));
-        menu = menu.item(
-            PopupMenuItem::new(item.label)
-                .icon(glyph)
-                .checked(matches!(item.hint.as_ref(), "current" | "active"))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    run(command.clone(), window, cx);
-                }),
-        );
-    }
-    menu
-}
-
 /// Everything that can be done to one connection, then to the project it is
 /// in.
 fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
@@ -3546,53 +3509,6 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
 
 mod crumb;
 pub(crate) use crumb::{Crumb, CrumbPicker};
-
-pub(crate) fn project_menu(
-    menu: PopupMenu,
-    workspace: WeakEntity<Workspace>,
-    window: &Window,
-    cx: &App,
-) -> PopupMenu {
-    let Some(handle) = workspace.upgrade() else {
-        return menu;
-    };
-    let w = handle.read(cx);
-    let Some(profile) = w.profile() else {
-        return menu;
-    };
-    let id = profile.id.clone();
-    let Some(at) = w.projects.iter().position(|p| p.connections.contains(&id)) else {
-        return menu;
-    };
-    let items = vec![
-        Item::new("New connection…", icon::PLUS, Command::NewConnection),
-        Item::new(
-            "Rename project…",
-            icon::RENAME,
-            Command::NameProject(Some(at)),
-        ),
-        Item::new(
-            "Delete project…",
-            icon::DELETE,
-            Command::Confirm(Target::Project(at)),
-        )
-        .group(Group::Named(MANAGE)),
-    ];
-    action_menu(
-        menu.check_side(gpui_component::Side::Right),
-        items,
-        window,
-        cx,
-        move |command, window, cx| {
-            _ = workspace.update(cx, |w, cx| {
-                if w.profile().is_some_and(|profile| profile.id == id) && w.pending_import.is_none()
-                {
-                    w.run_command(command, window, cx);
-                }
-            });
-        },
-    )
-}
 
 /// The server's databases in the order it listed them, its own after the
 /// user's, the one this connection is in marked the way the theme list marks

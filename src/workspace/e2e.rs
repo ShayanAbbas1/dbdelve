@@ -612,6 +612,37 @@ fn startup_restores_system_colors_with_the_saved_theme_as_fallback(cx: &mut Test
 }
 
 #[gpui::test]
+fn breadcrumb_menu_switches_project_by_fuzzy_name(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "view_mode = \"complex\"",
+            &format!(
+                "[[projects]]\nname = \"Work\"\nconnections = [\"a\"]\n[[projects]]\nname = \"Database Development\"\nconnections = [\"b\"]\n{}{}",
+                sqlite_profile("a", "Birds", ""),
+                sqlite_profile("b", "Flocks", "")
+            ),
+        );
+        click_selector(cx, "project-switcher");
+        assert!(cx.debug_bounds("crumb-choice-Rename project…").is_some());
+        cx.simulate_input("dbdev");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("crumb-choice-Database Development")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("crumb-choice-Work").is_none());
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn breadcrumb_menu_keeps_the_tab_and_opens_the_form_in_place(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -712,7 +743,7 @@ fn breadcrumb_menu_filters_and_refreshes_databases_in_place(cx: &mut TestAppCont
         let (workspace, cx) = duckdb_with_other_attached(cx);
         click_selector(cx, "database-switcher");
         assert!(cx.debug_bounds("crumb-choice-e2e").is_some());
-        cx.simulate_input("OTH");
+        cx.simulate_input("OHR");
         settle(cx);
         assert!(cx.debug_bounds("crumb-choice-other").is_some());
         workspace.update(cx, |w, cx| {
@@ -731,6 +762,7 @@ fn breadcrumb_menu_filters_and_refreshes_databases_in_place(cx: &mut TestAppCont
         cx.simulate_keystrokes("escape");
         settle(cx);
         assert!(cx.debug_bounds("crumb-refresh").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
         quit(workspace, cx);
     });
 }

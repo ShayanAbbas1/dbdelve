@@ -7,6 +7,7 @@ use gpui_component::{Sizable, button::Button, input::Input, popover::Popover};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Crumb {
+    Project,
     Connection,
     Database,
     Schema,
@@ -16,6 +17,7 @@ pub(crate) struct CrumbPicker {
     kind: Crumb,
     profile: String,
     input: Entity<InputState>,
+    fuzzy: std::cell::RefCell<Fuzzy>,
     selected: usize,
     scroll: UniformListScrollHandle,
     _events: Subscription,
@@ -29,6 +31,7 @@ impl Crumb {
         cx: &mut Context<Workspace>,
     ) -> Popover {
         let placeholder = match self {
+            Self::Project => "Search projects…",
             Self::Connection => "Search connections…",
             Self::Database => "Search databases…",
             Self::Schema => "Search schemas…",
@@ -71,12 +74,13 @@ impl Crumb {
                         kind: self,
                         profile: id,
                         input,
+                        fuzzy: Default::default(),
                         selected: 0,
                         scroll: UniformListScrollHandle::new(),
                         _events: events,
                     });
                     if fetch {
-                        self.refresh(w, cx);
+                        self.refresh(w, window, cx);
                     }
                 } else if w.crumb_picker.as_ref().is_some_and(|p| p.kind == self) {
                     w.crumb_picker = None;
@@ -88,12 +92,11 @@ impl Crumb {
             })
     }
 
-    fn refresh(self, w: &mut Workspace, cx: &mut Context<Workspace>) {
-        let Some(profile) = w.profile() else { return };
+    fn refresh(self, w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         match self {
-            Self::Database => w.refresh_database_list(&profile.id.clone(), profile.generation, cx),
+            Self::Database => w.request_databases(false, window, cx),
             Self::Schema => w.refresh_schema(cx),
-            Self::Connection => {}
+            Self::Connection | Self::Project => {}
         }
     }
 }
@@ -103,11 +106,55 @@ impl CrumbPicker {
         w.profile().is_some_and(|p| p.id == self.profile) && w.pending_import.is_none()
     }
 
-    fn items(&self, w: &Workspace, cx: &App) -> Vec<Item> {
+    fn items(&self, w: &Workspace, query: &Query) -> Vec<Item> {
         let (Some(index), Some(profile)) = (w.active, w.profile()) else {
             return vec![];
         };
-        let mut items = match self.kind {
+        let items = match self.kind {
+            Crumb::Project => {
+                let mut items = Vec::new();
+                let group = w.current_group();
+                let mut current = None;
+                for (at, project) in w.projects.iter().enumerate() {
+                    let active = group == Some(project.name.as_str());
+                    let member = if active {
+                        current = Some(at);
+                        Some(index)
+                    } else {
+                        project
+                            .connections
+                            .iter()
+                            .find_map(|id| w.profiles.iter().position(|p| &p.id == id))
+                    };
+                    let command = member.map_or_else(
+                        || Command::NewConnectionIn(Some(project.name.clone())),
+                        Command::SwitchProfile,
+                    );
+                    items.push(
+                        Item::new(project.name.clone(), icon::PROJECT, command).hint(if active {
+                            "current"
+                        } else {
+                            ""
+                        }),
+                    );
+                }
+                if let Some(at) = current {
+                    items.extend([
+                        Item::new("New connection…", icon::PLUS, Command::NewConnection),
+                        Item::new(
+                            "Rename project…",
+                            icon::RENAME,
+                            Command::NameProject(Some(at)),
+                        ),
+                        Item::new(
+                            "Delete project…",
+                            icon::DELETE,
+                            Command::Confirm(Target::Project(at)),
+                        ),
+                    ]);
+                }
+                items
+            }
             Crumb::Connection => {
                 let mut items = w
                     .current_group_members()
@@ -137,11 +184,15 @@ impl CrumbPicker {
             Crumb::Database => database_items(profile),
             Crumb::Schema => schema_items(profile, SchemaPick::Activate),
         };
-        let filter = self.input.read(cx).value().trim().to_lowercase();
-        if !filter.is_empty() {
-            items.retain(|item| item.label.to_lowercase().contains(&filter));
+        if query.is_empty() {
+            return items;
         }
-        items
+        self.fuzzy
+            .borrow_mut()
+            .rank(query, items, |item| &item.label, |_| &[])
+            .into_iter()
+            .map(|(item, _)| item)
+            .collect()
     }
 
     fn choose(
@@ -151,6 +202,7 @@ impl CrumbPicker {
         cx: &mut Context<Workspace>,
     ) {
         if w.crumb_picker.take().is_some_and(|p| p.current(w)) {
+            w.refocus_front();
             w.run_command(command, window, cx);
         }
         cx.notify();
@@ -162,7 +214,8 @@ impl CrumbPicker {
     }
 
     fn selected_item(&self, w: &Workspace, cx: &App) -> Option<Item> {
-        let items = self.items(w, cx);
+        let query = Query::new(&self.input.read(cx).value());
+        let items = self.items(w, &query);
         let selected = self.selection(items.len());
         items.into_iter().nth(selected)
     }
@@ -182,7 +235,8 @@ impl CrumbPicker {
 
     fn render(&self, w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
         let t = popup_theme(cx);
-        let items = self.items(w, cx);
+        let query = Query::new(&self.input.read(cx).value());
+        let items = self.items(w, &query);
         let count = items.len();
         let kind = self.kind;
         let height = px(Control::Standard.height());
@@ -198,11 +252,11 @@ impl CrumbPicker {
                     .min_w_0()
                     .child(Input::new(&self.input).small().appearance(false)),
             )
-            .when(kind != Crumb::Connection, |bar| {
+            .when(matches!(kind, Crumb::Database | Crumb::Schema), |bar| {
                 let label = if kind == Crumb::Database {
                     "Refresh databases"
                 } else {
-                    "Refresh schemas"
+                    "Refresh"
                 };
                 bar.child(
                     icon_button(
@@ -218,7 +272,7 @@ impl CrumbPicker {
                     .on_click(cx.listener(move |w, _, window, cx| {
                         if let Some(picker) = &w.crumb_picker {
                             picker.input.focus_handle(cx).focus(window, cx);
-                            kind.refresh(w, cx);
+                            kind.refresh(w, window, cx);
                         }
                     })),
                 )
@@ -238,7 +292,7 @@ impl CrumbPicker {
             .child(div().my(px(layout::SPACE_XS)).h(px(1.)).bg(t.border))
             .when(count == 0, |list| {
                 let message = match (kind, w.profile()) {
-                    (Crumb::Connection, _) => "No matches",
+                    (Crumb::Connection | Crumb::Project, _) => "No matches",
                     (_, Some(profile)) if profile.connection().is_none() => "Connection not open",
                     (Crumb::Schema, Some(profile))
                         if matches!(profile.catalog, CatalogState::Loading) =>
@@ -256,9 +310,17 @@ impl CrumbPicker {
                     uniform_list(
                         "crumb-results",
                         count,
-                        cx.processor(move |_, range: Range<usize>, _, cx| {
+                        cx.processor(move |w, range: Range<usize>, _, cx| {
+                            let Some(picker) = &w.crumb_picker else {
+                                return Vec::new();
+                            };
+                            let mut fuzzy = picker.fuzzy.borrow_mut();
                             range
-                                .map(|i| Self::row(i, &items[i], i == selected, t, cx))
+                                .map(|i| {
+                                    let item = &items[i];
+                                    let ranges = fuzzy.highlights(&query, &item.label);
+                                    Self::row(i, item, &ranges, i == selected, t, cx)
+                                })
                                 .collect()
                         }),
                     )
@@ -271,6 +333,7 @@ impl CrumbPicker {
     fn row(
         i: usize,
         item: &Item,
+        ranges: &[Range<usize>],
         selected: bool,
         t: Theme,
         cx: &mut Context<Workspace>,
@@ -294,7 +357,11 @@ impl CrumbPicker {
             .cursor_pointer()
             .when(selected, |row| row.bg(t.element_hover))
             .hover(|row| row.bg(t.element_hover))
-            .child(row_icon(t, item.icon))
+            .child(row_icon_tinted(
+                t,
+                item.icon,
+                (item.icon == icon::DELETE).then_some(ConnectionColor::Red),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -302,7 +369,7 @@ impl CrumbPicker {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(item.label.clone()),
+                    .child(highlighted(item.label.clone(), ranges, t)),
             )
             .when(current, |row| row.child(row_icon(t, icon::CHECK)))
             .on_click(

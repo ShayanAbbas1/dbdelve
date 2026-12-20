@@ -1333,6 +1333,7 @@ impl Workspace {
             return;
         }
         if self.crumb_picker.take().is_some() {
+            self.refocus_front();
             cx.notify();
             return;
         }
