@@ -6272,6 +6272,28 @@ fn palette_back_distinguishes_a_connection_from_its_project(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn palette_back_drops_a_search_from_a_different_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new project");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        workspace.update(cx, |w, cx| {
+            let other = w.profiles.iter().position(|p| p.id == "b").unwrap();
+            w.activate(other, cx);
+        });
+        settle(cx);
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn palette_back_refreshes_a_search_after_the_catalog_arrives(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text)");

@@ -1261,7 +1261,7 @@ struct Naming {
 enum SelectionKey {
     Profile(usize),
     Project(usize),
-    Object(ExplorerTarget),
+    Unavailable(usize),
     Action(Scope, std::mem::Discriminant<Command>),
 }
 
@@ -1270,7 +1270,7 @@ impl Item {
         match self.command {
             Command::SwitchProfile(index) => SelectionKey::Profile(index),
             Command::ToggleProject(index) => SelectionKey::Project(index),
-            Command::OpenObject(target) => SelectionKey::Object(target),
+            Command::Confirm(Target::Unavailable(at)) => SelectionKey::Unavailable(at),
             _ => SelectionKey::Action(self.scope, std::mem::discriminant(&self.command)),
         }
     }
@@ -1313,6 +1313,9 @@ pub struct Palette {
     opened: Mode,
     /// Where each connection row reads its state from as it is drawn.
     workspace: WeakEntity<Workspace>,
+    // Query and history rows belong to the active profile, while connection
+    // commands address the entire list by index.
+    search_origin: Option<(Option<usize>, Vec<String>)>,
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
@@ -1440,6 +1443,12 @@ impl Palette {
             naming,
             opened: mode,
             workspace: handle,
+            search_origin: matches!(mode, Mode::Search(_)).then(|| {
+                (
+                    workspace.active,
+                    workspace.profiles.iter().map(|p| p.id.clone()).collect(),
+                )
+            }),
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
@@ -1467,6 +1476,12 @@ impl Palette {
             self.items = items;
             naming.refusal = refusal;
         }
+    }
+
+    pub(crate) fn can_resume(&self, workspace: &Workspace) -> bool {
+        self.search_origin.as_ref().is_none_or(|(active, ids)| {
+            *active == workspace.active && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
+        })
     }
 
     pub fn mode(&self) -> Mode {
@@ -6121,6 +6136,30 @@ mod tests {
         });
         projects[0].connections.push("ch".into());
         (rows, projects)
+    }
+
+    #[test]
+    fn object_selection_survives_reindexing_and_unavailable_rows_stay_distinct() {
+        let object = |relation_index| {
+            Item::new(
+                "main.birds",
+                icon::TABLE,
+                Command::OpenObject(ExplorerTarget::Relation {
+                    schema_index: 0,
+                    relation_index,
+                }),
+            )
+            .scope(Scope::Objects)
+        };
+        let unavailable = |index| {
+            Item::new(
+                "Offline",
+                icon::DATABASE,
+                Command::Confirm(Target::Unavailable(index)),
+            )
+        };
+        assert!(object(1).selection_key() == object(0).selection_key());
+        assert!(unavailable(1).selection_key() != unavailable(0).selection_key());
     }
 
     #[test]

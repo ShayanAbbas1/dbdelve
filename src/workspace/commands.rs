@@ -644,6 +644,9 @@ impl Workspace {
         else {
             return false;
         };
+        if !parent.read(cx).can_resume(self) {
+            return self.close_palette(window, cx);
+        }
         self.end_theme_preview(window, cx);
         if matches!(
             parent.read(cx).mode(),
