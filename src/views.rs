@@ -1884,6 +1884,70 @@ pub(crate) fn copy_to_clipboard(item: ClipboardItem, cx: &mut App) {
     cx.write_to_clipboard(item);
 }
 
+/// The system clipboard as arboard holds it, for a copy as HTML. Kept for the
+/// app's life: on X11 the copy is served from this process, and arboard stops
+/// serving it once the last handle is dropped.
+#[derive(Default)]
+struct HtmlClipboard {
+    #[cfg_attr(test, allow(dead_code))]
+    clipboard: Option<arboard::Clipboard>,
+    /// What a test copied as HTML, where the real clipboard is left alone.
+    #[cfg(test)]
+    written: Option<String>,
+}
+
+impl gpui::Global for HtmlClipboard {}
+
+/// What `copied` holds on the clipboard: its item, and for a table its text as
+/// HTML too, the same markup a text editor pastes. `Err` says it did not go
+/// as HTML and the item went alone, through GPUI as every other copy does.
+pub(crate) fn put_on_clipboard(copied: result_grid::Copied, cx: &mut App) -> Result<(), String> {
+    if !copied.html {
+        copy_to_clipboard(copied.item, cx);
+        return Ok(());
+    }
+    let html = copied.item.text().unwrap_or_default();
+    match write_html(html.clone(), html, cx) {
+        Ok(()) => {
+            if cx.has_global::<JsonCopy>() {
+                cx.global_mut::<JsonCopy>().next_click();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the clipboard refused HTML");
+            copy_to_clipboard(copied.item, cx);
+            Err(format!(
+                "Copied the HTML as text: the clipboard would not take it as HTML here ({error})."
+            ))
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn write_html(html: String, text: String, cx: &mut App) -> Result<(), arboard::Error> {
+    let held = &mut cx.default_global::<HtmlClipboard>().clipboard;
+    let clipboard = match held {
+        Some(clipboard) => clipboard,
+        None => held.insert(arboard::Clipboard::new()?),
+    };
+    clipboard.set().html(html, Some(text))
+}
+
+#[cfg(test)]
+fn write_html(html: String, text: String, cx: &mut App) -> Result<(), arboard::Error> {
+    cx.default_global::<HtmlClipboard>().written = Some(html);
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    Ok(())
+}
+
+/// The HTML the last copy as HTML wrote, in a test.
+#[cfg(test)]
+pub(crate) fn copied_html(cx: &App) -> Option<String> {
+    cx.try_global::<HtmlClipboard>()
+        .and_then(|held| held.written.clone())
+}
+
 /// Reading DDL or formatting an import can finish after a newer Copy JSON.
 pub(crate) fn copy_when_ready(cx: &mut App) -> impl FnOnce(String, &mut App) -> bool + 'static {
     let click = cx.default_global::<JsonCopy>().next_click();

@@ -9,7 +9,7 @@ use std::{
 
 use serde::Deserialize;
 
-use super::{InsertTarget, Writer, rendered_with};
+use super::{COPIED_ROWS_TEXT_LIMIT, InsertTarget, Writer, rendered_with};
 use crate::db::{Column, Engine, QueryResult, Row, Syntax};
 use crate::redis_cmd::edit as redis;
 
@@ -27,6 +27,9 @@ pub enum ExportFormat {
     Markdown,
     UnicodeTable,
     AsciiTable,
+    /// A table a mail or a document takes as a table on paste. A copy offers
+    /// its markup as HTML and, to whatever takes only text, as text.
+    Html,
     /// Every value on one line, as the engine spells a literal, for a
     /// `WHERE ... IN (...)`.
     OneRow,
@@ -35,8 +38,27 @@ pub enum ExportFormat {
 /// Why a copy as a table is refused, when it would not fit the clipboard.
 const TABLE_TOO_LARGE: &str = "Table output exceeds 16 MiB. Copy as TSV/CSV or export to a file.";
 
+/// A copied HTML table, failing the write that takes it past
+/// [`COPIED_ROWS_TEXT_LIMIT`]: a result that large is refused, and the rest of
+/// it is not worth rendering only to be thrown away.
+struct Capped(Vec<u8>);
+
+impl Write for Capped {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len() + bytes.len() > COPIED_ROWS_TEXT_LIMIT {
+            return Err(io::Error::other(TABLE_TOO_LARGE));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ExportFormat {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Tsv,
         Self::Csv,
         Self::Json,
@@ -44,6 +66,7 @@ impl ExportFormat {
         Self::Markdown,
         Self::UnicodeTable,
         Self::AsciiTable,
+        Self::Html,
         Self::OneRow,
     ];
 
@@ -56,6 +79,7 @@ impl ExportFormat {
             Self::Markdown => "Markdown",
             Self::UnicodeTable => "Unicode Table",
             Self::AsciiTable => "ASCII Table",
+            Self::Html => "HTML",
             Self::OneRow => "One-Row",
         }
     }
@@ -68,6 +92,7 @@ impl ExportFormat {
             Self::Json => "json",
             Self::Inserts => "sql",
             Self::Markdown => "md",
+            Self::Html => "html",
             Self::UnicodeTable | Self::AsciiTable | Self::OneRow => "txt",
         }
     }
@@ -96,6 +121,7 @@ impl ExportFormat {
             "json" => Some(Self::Json),
             "sql" | "js" | "redis" => Some(Self::Inserts),
             "md" => Some(Self::Markdown),
+            "html" | "htm" => Some(Self::Html),
             _ => None,
         }
         .filter(|named| *named != self)
@@ -177,6 +203,17 @@ impl ExportFormat {
         match self.effective(engine, target) {
             Self::Markdown | Self::UnicodeTable | Self::AsciiTable => self
                 .table(engine, columns, rows, cell_types)
+                .map_err(|_| TABLE_TOO_LARGE.to_string()),
+            // A table too, and refused past the same size: a file streams it.
+            Self::Html => self
+                .writer(Capped(Vec::new()), engine, target, columns, header)
+                .and_then(|mut writer| {
+                    writer.rows(rows, cell_types)?;
+                    writer.finish()
+                })
+                .map(|Capped(bytes)| {
+                    String::from_utf8(bytes).expect("every piece written is a str")
+                })
                 .map_err(|_| TABLE_TOO_LARGE.to_string()),
             format => rendered_with(
                 format.writer(Vec::new(), engine, target, columns, header),

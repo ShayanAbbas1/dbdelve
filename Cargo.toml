@@ -64,6 +64,14 @@ gpui-base = "=0.8.0"
 # not start another thread. Pinned to the version already locked through GPUI.
 blocking = "=1.6.2"
 
+# Copy as HTML only: GPUI's clipboard holds text, an image or paths, never
+# HTML beside the text, which is what makes a paste into mail a table. Every
+# other copy stays on GPUI's. No default features: they are image support,
+# which pulls in the `image` crate for nothing copied here.
+# `wayland-data-control` is the only way it writes on Wayland, and a compositor
+# without that protocol makes the copy fall back to GPUI's plain text.
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
+
 # Async, driven the way SQL Server's tiberius is below: each connection owns a
 # tokio current-thread runtime and blocks on it from the background executor,
 # so no tokio future reaches GPUI's. Directly rather than through the blocking

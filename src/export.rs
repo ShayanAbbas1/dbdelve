@@ -18,6 +18,7 @@ use serde_json::value::RawValue;
 use unicode_width::UnicodeWidthStr;
 
 mod format;
+mod html;
 mod table;
 pub use format::{ExportFormat, FixedCopy};
 use table::TableText;
@@ -553,6 +554,9 @@ enum Shape {
     },
     /// A padded table, whose rows wait in a temporary file for their widths.
     Table(Box<TableSpool>),
+    /// Whether each column is aligned right, and none for a result with no
+    /// columns, which writes no table.
+    Html(Option<Vec<bool>>),
 }
 
 struct JsonLayout {
@@ -823,8 +827,15 @@ impl<W: Write> Writer<W> {
             ExportFormat::UnicodeTable | ExportFormat::AsciiTable => {
                 Shape::Table(Box::new(TableSpool::new(format, engine, columns)?))
             }
+            ExportFormat::Html => Shape::Html(
+                (!columns.is_empty()).then(|| ExportFormat::numeric_columns(engine, columns)),
+            ),
         };
         let mut writer = Self::with_shape(out, shape)?;
+        if let Shape::Html(Some(numeric)) = &writer.shape {
+            let names = columns.iter().map(|column| column.name.as_str());
+            html::header(&mut writer.out, names, numeric)?;
+        }
         if format == ExportFormat::Markdown && !columns.is_empty() {
             let numeric = ExportFormat::numeric_columns(engine, columns);
             let header: Vec<String> = columns
@@ -1117,6 +1128,17 @@ impl<W: Write> Writer<W> {
                 table.rows(rows, cell_types)?;
                 self.written += rows.len();
             }
+            Shape::Html(None) => {}
+            Shape::Html(Some(numeric)) => {
+                for (row_ix, row) in rows.iter().enumerate() {
+                    let cells = (0..numeric.len()).map(|col_ix| match missing(row_ix, col_ix) {
+                        true => "",
+                        false => row.get(col_ix).unwrap_or("NULL"),
+                    });
+                    html::row(out, "td", cells, numeric)?;
+                    self.written += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -1150,6 +1172,7 @@ impl<W: Write> Writer<W> {
                 header_written: false,
                 bare_start,
             } => write_header(&mut self.out, options, names, bare_start)?,
+            Shape::Html(Some(_)) => html::close(&mut self.out)?,
             _ => {}
         }
         self.out.flush()?;
@@ -2200,6 +2223,65 @@ mod tests {
         assert_eq!(Format::Markdown.extension_on(Engine::Postgres), "md");
         assert_eq!(Format::Inserts.extension_on(Engine::MongoDb), "js");
         assert_eq!(Format::Inserts.extension_on(Engine::Redis), "redis");
+    }
+
+    #[test]
+    fn an_html_table_escapes_its_values_and_aligns_numbers_right() {
+        let columns = vec![
+            Column {
+                name: "n".into(),
+                data_type: Some("numeric".into()),
+            },
+            column("a<b"),
+        ];
+        let data = rows(vec![
+            vec![Some("-1.5".into()), Some("x & y\nz".into())],
+            vec![None, Some("漢字".into())],
+        ]);
+        let html = Format::Html
+            .render_rows(
+                Engine::Postgres,
+                &InsertTarget::default(),
+                &columns,
+                &data,
+                &[],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            html,
+            "<meta charset=\"utf-8\">\n\
+             <table border=\"1\" cellpadding=\"4\" style=\"border-collapse:collapse\">\n\
+             <tr><th align=\"right\">n</th><th align=\"left\">a&lt;b</th></tr>\n\
+             <tr><td align=\"right\">-1.5</td><td>x &amp; y<br>z</td></tr>\n\
+             <tr><td align=\"right\">NULL</td><td>漢字</td></tr>\n\
+             </table>\n"
+        );
+        assert_eq!(Format::Html.extension_on(Engine::Postgres), "html");
+        let no_columns = Format::Html
+            .render_rows(
+                Engine::Postgres,
+                &InsertTarget::default(),
+                &[],
+                &[],
+                &[],
+                true,
+            )
+            .unwrap();
+        assert_eq!(no_columns, "");
+        let huge = rows(vec![vec![
+            Some("1".into()),
+            Some("x".repeat(COPIED_ROWS_TEXT_LIMIT)),
+        ]]);
+        let refused = Format::Html.render_rows(
+            Engine::Postgres,
+            &InsertTarget::default(),
+            &columns,
+            &huge,
+            &[],
+            true,
+        );
+        assert!(refused.unwrap_err().contains("16 MiB"));
     }
 
     #[test]

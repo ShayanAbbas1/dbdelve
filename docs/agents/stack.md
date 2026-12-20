@@ -71,6 +71,14 @@ Without `x11` or `wayland` the Linux backend panics on the first frame.
   winit for a driver's login dialog, which a headless bridge never shows. Raw
   calls go through its `odbc_api::sys` re-export rather than a direct
   `odbc-sys` dependency, so the graph holds the one version odbc-api locks.
+- `arboard`: its defaults are image support, which pulls in the `image` crate
+  for nothing DBDelve copies. It is there for the copy as HTML alone
+  (`views::put_on_clipboard`), since GPUI's clipboard holds no HTML;
+  `wayland-data-control` is the only way it writes on Wayland. It holds one
+  `Clipboard` for the app's life, because on X11 the copy is served from this
+  process and stops when the last handle drops. The other route, an HTML field
+  on GPUI's `ClipboardString` in every platform crate, would mean vendoring
+  `gpui-pre-linux` and `gpui-pre-macos` and re-applying it on each bump.
 
 **unixODBC is compiled into the macOS bridge and nowhere else.** macOS ships no
 driver manager, so the bridge takes odbc-api's `vendored-unix-odbc` (unixODBC's

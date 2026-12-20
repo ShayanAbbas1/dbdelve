@@ -17407,24 +17407,36 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 press(cx, "enter");
                 let (text, metadata) = read_clipboard(cx);
                 assert_eq!(text, expected(format, cx), "menu {format:?}");
-                let metadata = metadata.expect("all successful table copies carry original rows");
-                let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
-                assert_eq!(metadata["rows"][0]["note"], serde_json::Value::Null);
-                assert_eq!(metadata["rows"][1]["note"], "");
-                assert_eq!(metadata["rows"][2]["note"], "NULL");
-                assert!(metadata["columns"][0]["type"].is_string());
-                let (_, bytes, _) = crate::import_rows::pasted(
-                    &text,
-                    Some(&serde_json::to_string(&metadata).unwrap()),
-                    false,
-                )
-                .unwrap();
-                let pasted: Vec<serde_json::Value> = String::from_utf8(bytes)
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                assert_eq!(pasted, metadata["rows"].as_array().unwrap().clone());
+                if format == crate::export::ExportFormat::Html {
+                    // The same markup is offered as HTML and as text.
+                    let html = cx.update(|_, cx| crate::views::copied_html(cx));
+                    assert_eq!(html.as_deref(), Some(text.as_str()));
+                }
+                // HTML goes through the system clipboard, which carries no
+                // rows for a paste back, and a paste back cannot read markup.
+                if format == crate::export::ExportFormat::Html {
+                    assert!(metadata.is_none());
+                } else {
+                    let metadata =
+                        metadata.expect("all successful table copies carry original rows");
+                    let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+                    assert_eq!(metadata["rows"][0]["note"], serde_json::Value::Null);
+                    assert_eq!(metadata["rows"][1]["note"], "");
+                    assert_eq!(metadata["rows"][2]["note"], "NULL");
+                    assert!(metadata["columns"][0]["type"].is_string());
+                    let (_, bytes, _) = crate::import_rows::pasted(
+                        &text,
+                        Some(&serde_json::to_string(&metadata).unwrap()),
+                        false,
+                    )
+                    .unwrap();
+                    let pasted: Vec<serde_json::Value> = String::from_utf8(bytes)
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                    assert_eq!(pasted, metadata["rows"].as_array().unwrap().clone());
+                }
                 settle(cx);
                 cx.update(|window, _| {
                     assert!(
