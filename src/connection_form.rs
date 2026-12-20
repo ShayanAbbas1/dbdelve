@@ -216,6 +216,13 @@ pub(crate) struct ConnectionForm {
     pub(crate) notice: Option<(Status, String)>,
     /// The id of the profile being edited, or `None` for a new connection.
     pub(crate) editing: Option<String>,
+    /// Whether the Keychain holds each secret for the profile being edited,
+    /// in [`SecretField::ALL`]'s order, never what it is. None where it has
+    /// not said: until it answers, for one not asked after or that failed to
+    /// read, and on a new form.
+    pub(crate) saved: [Option<bool>; 4],
+    /// The saved secrets marked to be removed on save.
+    pub(crate) removing: [bool; 4],
     /// The project the connection is saved into, or `None` for No project.
     pub(crate) project: Option<String>,
     /// Whether the project control is the name field for a new project, made
@@ -228,9 +235,9 @@ pub(crate) struct ConnectionForm {
     /// the same ones, are there from the start rather than fading in again.
     pub(crate) backdrop_shown: bool,
     /// The target the target-dependent placeholders were last written for,
-    /// whether a service was typed then, the root certificate's, the
-    /// password's, and whether the host is an SRV name.
-    pub(crate) placeholders_for: Option<(Target, bool, &'static str, &'static str, bool)>,
+    /// whether a service was typed then, the root certificate's, the secret
+    /// fields', and whether the host is an SRV name.
+    pub(crate) placeholders_for: Option<(Target, bool, &'static str, [&'static str; 4], bool)>,
     /// The URL field as of its last change, to tell a URL pasted whole from
     /// one being typed.
     pub(crate) last_url: SharedString,
@@ -923,6 +930,8 @@ impl ConnectionForm {
             test: None,
             notice: None,
             editing: None,
+            saved: [None; 4],
+            removing: [false; 4],
             project: None,
             naming_project: false,
             project_name,
@@ -947,8 +956,9 @@ impl ConnectionForm {
     /// The same form, pointed at a profile that already exists.
     ///
     /// Its name is the profile's own rather than the database name a fresh form
-    /// falls back to, and the password starts blank: what the Keychain holds is
-    /// never read back onto the screen, so leaving it alone keeps it.
+    /// falls back to, and the secrets start blank: what the Keychain holds is
+    /// never read back onto the screen, so leaving one alone keeps it. Which
+    /// are saved arrives later, by [`Self::show_saved`].
     pub(crate) fn editing(
         profile: &Profile,
         window: &mut Window,
@@ -1002,6 +1012,58 @@ impl ConnectionForm {
             });
         }
         form
+    }
+
+    pub(crate) fn secret_input(&self, field: SecretField) -> &Entity<InputState> {
+        match field {
+            SecretField::Password => &self.password,
+            SecretField::SshPassphrase => &self.ssh_passphrase,
+            SecretField::SshPassword => &self.ssh_password,
+            SecretField::ProxyPassword => &self.proxy_password,
+        }
+    }
+
+    /// Takes in which secrets the Keychain holds for the profile being
+    /// edited, as `saved_secrets` read it: whether each is saved, never what
+    /// it is, so nothing saved can be revealed from the form.
+    pub(crate) fn show_saved(
+        &mut self,
+        saved: [Option<bool>; 4],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.saved = saved;
+        self.sync_placeholders(window, cx);
+    }
+
+    /// Whether `field` offers to remove its saved secret: one is saved and
+    /// nothing is typed over it, which would replace it anyway.
+    pub(crate) fn offers_removal(&self, field: SecretField, cx: &App) -> bool {
+        self.saved[field as usize] == Some(true)
+            && self.secret_input(field).read(cx).unmask_value().is_empty()
+    }
+
+    pub(crate) fn is_removing(&self, field: SecretField) -> bool {
+        self.removing[field as usize]
+    }
+
+    pub(crate) fn toggle_removing(
+        &mut self,
+        field: SecretField,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.removing[field as usize] ^= true;
+        self.sync_placeholders(window, cx);
+    }
+
+    /// The saved secrets saving the form removes: marked, and not typed
+    /// over, which saves the typed one instead.
+    pub(crate) fn removed(&self, cx: &App) -> Vec<SecretField> {
+        SecretField::ALL
+            .into_iter()
+            .filter(|field| self.is_removing(*field) && self.offers_removal(*field, cx))
+            .collect()
     }
 
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
@@ -1466,16 +1528,26 @@ impl ConnectionForm {
         }
         let beside_a_service = self.typed_service(cx).is_some();
         let root_certificate = root_certificate_placeholder(self.sslmode, beside_a_service);
-        let password = password_placeholder(
-            self.typed_password_command(cx).is_some(),
-            self.editing.is_some(),
-        );
+        let from_command = self.typed_password_command(cx).is_some();
+        let secrets = SecretField::ALL.map(|field| {
+            let at = field as usize;
+            match self.saved[at] {
+                _ if field == SecretField::Password && from_command => {
+                    password_placeholder(true, true)
+                }
+                Some(true) if self.removing[at] => "Removed on save",
+                Some(true) => "Saved",
+                // Nothing saved, so a blank keeps nothing.
+                Some(false) => password_placeholder(false, false),
+                None => password_placeholder(false, self.editing.is_some()),
+            }
+        });
         let srv_name = self.host_is_srv_name();
         let written = (
             self.target(),
             beside_a_service,
             root_certificate,
-            password,
+            secrets,
             srv_name,
         );
         let host = prefilled_host(self.target(), beside_a_service, srv_name);
@@ -1501,7 +1573,6 @@ impl ConnectionForm {
         } else {
             placeholders(self.target())
         };
-        let passphrase = password_placeholder(false, self.editing.is_some());
         let client = if beside_a_service {
             FROM_THE_SERVICE
         } else {
@@ -1511,10 +1582,10 @@ impl ConnectionForm {
             (&self.root_certificate, SharedString::from(root_certificate)),
             (&self.client_certificate, client.into()),
             (&self.client_key, client.into()),
-            (&self.password, password.into()),
-            (&self.ssh_passphrase, passphrase.into()),
-            (&self.ssh_password, passphrase.into()),
-            (&self.proxy_password, passphrase.into()),
+            (&self.password, secrets[0].into()),
+            (&self.ssh_passphrase, secrets[1].into()),
+            (&self.ssh_password, secrets[2].into()),
+            (&self.proxy_password, secrets[3].into()),
             (&self.name, SharedString::from(blank.name)),
             (&self.host, blank.host.into()),
             (&self.port, blank.port.into()),
@@ -2355,6 +2426,25 @@ pub(crate) fn file_stem(path: &str) -> &str {
         .file_stem()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or(path)
+}
+
+/// The secrets a connection form holds, in the order the arrays over them
+/// keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretField {
+    Password,
+    SshPassphrase,
+    SshPassword,
+    ProxyPassword,
+}
+
+impl SecretField {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Password,
+        Self::SshPassphrase,
+        Self::SshPassword,
+        Self::ProxyPassword,
+    ];
 }
 
 /// Where a profile's connection details came from, which is what decides
