@@ -159,7 +159,13 @@ already set up on the machine.
     `NoHostAuthenticationForLocalhost=no`, because OpenSSH accepts any key
     from a loopback address under that setting before it reads
     `StrictHostKeyChecking`, so anything bound to the forwarded port would
-    get the password. `login_hint` says to connect once
+    get the password; and, where `ssh -G` names it (Apple's ssh),
+    `NoHostAuthenticationForProxyCommand=no`, which otherwise skips the check
+    for any host reached through a proxy, the implicit one a `ProxyJump`
+    becomes included. It is added only where named because an ssh that does
+    not know an option refuses it, and an `IgnoreUnknown` on the command line
+    would win over the user's own, so a config's `IgnoreUnknown UseKeychain`
+    would fail on every ssh but Apple's. `login_hint` says to connect once
     with ssh in a terminal, into the same known-hosts files.
   - **The configuration is read again for every session**, the socket
     bridge's included (`SocketBridge` keeps its arguments before

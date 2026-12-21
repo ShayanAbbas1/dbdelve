@@ -81,8 +81,10 @@ SSH configuration.
   including an explicitly configured `ask`. Other host-key checking settings
   are left unchanged. **With an SSH password, the host key is always
   checked** (`StrictHostKeyChecking=yes` and
-  `NoHostAuthenticationForLocalhost=no`, whatever your configuration says):
-  a host whose key isn't known yet is refused, a loopback address included, since trusting it on first
+  `NoHostAuthenticationForLocalhost=no`, and with Apple's ssh
+  `NoHostAuthenticationForProxyCommand=no`, whatever your configuration
+  says): a host whose key isn't known yet is refused, a loopback address or a
+  host behind a `ProxyJump` included, since trusting it on first
   sight, or not checking at all, would hand it the password. Connect to it
   once with `ssh` in a terminal to check and save its key first, into a
   known-hosts file DBDelve reads: with `DBDELVE_SSH_KNOWN_HOSTS` set, run

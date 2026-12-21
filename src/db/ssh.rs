@@ -767,19 +767,30 @@ fn configured(ssh: &SshTunnel, args: Vec<String>) -> (Vec<String>, Option<String
 /// known-hosts file of `/dev/null` would each let a host never checked take
 /// the password, and `NoHostAuthenticationForLocalhost` skips the check for
 /// a loopback address before `StrictHostKeyChecking` is read, so anything
-/// listening on that port would. Without one, an `ask` becomes
-/// `accept-new`; `ssh -G` cannot tell a default `ask` from an explicit one,
-/// so both are, and if configuration evaluation fails, nothing is added.
-fn host_key_options(resolved: Option<&str>, password: bool) -> &'static [&'static str] {
+/// listening on that port would. Apple's ssh adds
+/// `NoHostAuthenticationForProxyCommand`, which skips it for any host reached
+/// through a proxy, a `ProxyJump` included; it is turned off only where
+/// `ssh -G` names it, since an ssh that does not know it refuses the option
+/// outright, and an `IgnoreUnknown` given here would replace the user's own.
+/// Without a password, an `ask` becomes `accept-new`; `ssh -G` cannot tell a
+/// default `ask` from an explicit one, so both are, and if configuration
+/// evaluation fails, nothing is added.
+fn host_key_options(resolved: Option<&str>, password: bool) -> Vec<&'static str> {
     if password {
-        return &[
+        let mut options = vec![
             "StrictHostKeyChecking=yes",
             "NoHostAuthenticationForLocalhost=no",
         ];
+        if resolved
+            .is_some_and(|config| value_of(config, "nohostauthenticationforproxycommand").is_some())
+        {
+            options.push("NoHostAuthenticationForProxyCommand=no");
+        }
+        return options;
     }
     match resolved.and_then(|config| value_of(config, "stricthostkeychecking")) {
-        Some("ask") => &["StrictHostKeyChecking=accept-new"],
-        _ => &[],
+        Some("ask") => vec!["StrictHostKeyChecking=accept-new"],
+        _ => Vec::new(),
     }
 }
 
@@ -1864,6 +1875,16 @@ mod tests {
         }
         assert!(host_key_options(None, false).is_empty());
         assert_eq!(host_key_options(None, true), checked);
+        // Only an ssh that names the proxy bypass is told to turn it off.
+        let apple = format!(
+            "{}nohostauthenticationforproxycommand yes\n",
+            checking("no")
+        );
+        assert_eq!(
+            host_key_options(Some(&apple), true),
+            [&checked[..], &["NoHostAuthenticationForProxyCommand=no"]].concat()
+        );
+        assert!(host_key_options(Some(&apple), false).is_empty());
     }
 
     /// What `ssh -G` says of a host: its login, where it is, and any hop.
@@ -2585,19 +2606,30 @@ mod tests {
                     "--".to_owned(),
                     host.to_owned(),
                 ]);
-                host_key_options(config.as_deref(), password)
+                (
+                    host_key_options(config.as_deref(), password),
+                    config.is_some_and(|config| {
+                        value_of(&config, "nohostauthenticationforproxycommand").is_some()
+                    }),
+                )
             })
         };
         let (bare, with_password) = (given(false), given(true));
         let _ = std::fs::remove_file(&config);
         let accept = &["StrictHostKeyChecking=accept-new"][..];
-        assert_eq!(bare, [accept, accept, &[], &[], &[]]);
         assert_eq!(
-            with_password,
-            [&[
-                "StrictHostKeyChecking=yes",
-                "NoHostAuthenticationForLocalhost=no"
-            ][..]; 5]
+            bare.map(|(options, _)| options),
+            [accept, accept, &[], &[], &[]]
         );
+        for (options, knows_proxy_bypass) in with_password {
+            let mut checked = vec![
+                "StrictHostKeyChecking=yes",
+                "NoHostAuthenticationForLocalhost=no",
+            ];
+            if knows_proxy_bypass {
+                checked.push("NoHostAuthenticationForProxyCommand=no");
+            }
+            assert_eq!(options, checked);
+        }
     }
 }
