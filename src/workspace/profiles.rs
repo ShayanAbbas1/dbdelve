@@ -785,8 +785,9 @@ impl Workspace {
                 // A form opened while the Keychain answered holds what the
                 // user typed since.
                 if formless && workspace.form.is_some() {
-                    workspace.note(
-                        "The duplicate was not opened over the connection form.".into(),
+                    workspace.help_notice(
+                        crate::ui::Status::Idle,
+                        "The duplicate was not opened over this form.".into(),
                         cx,
                     );
                     return;
@@ -1858,7 +1859,8 @@ impl Workspace {
         self.request_databases(true, window, cx);
     }
 
-    /// Both pickers ask the live session for the same list. The titlebar
+    /// Both pickers ask the connection for the same list, over a session of
+    /// its own while a transaction is open (`metadata_reader`). The titlebar
     /// already has a picker open when the answer arrives.
     pub(crate) fn request_databases(
         &mut self,

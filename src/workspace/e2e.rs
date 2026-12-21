@@ -720,13 +720,17 @@ fn cancelling_connection_duplicate_drops_search_after_reordering_profiles(cx: &m
 fn cancelling_connection_drops_search_after_projects_change(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
-        run_command(&workspace, cx, Command::SwitchConnection);
-        cx.simulate_input("new connection");
+        cx.simulate_keystrokes("secondary-shift-p");
         settle(cx);
-        click_selector(cx, "palette-label-New connection…");
-        workspace.update(cx, |w, _| {
+        // The Keychain read is the one stretch the main surface, and with it
+        // every project control, stays live under a search-opened form.
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
             w.project_named("Later");
         });
+        settle(cx);
         click_selector(cx, "cancel-connection");
         assert!(palette_mode(&workspace, cx).is_none());
         quit(workspace, cx);
@@ -750,10 +754,13 @@ fn a_duplicate_leaves_a_form_opened_while_its_keychain_read_ran(cx: &mut TestApp
                 "not the duplicate"
             );
         });
-        assert_eq!(
-            profile_notice(&workspace, cx).as_deref(),
-            Some("The duplicate was not opened over the connection form.")
-        );
+        workspace.read_with(cx, |w, _| {
+            let notice = w.form.as_ref().and_then(|form| form.notice.clone());
+            assert_eq!(
+                notice.map(|(_, said)| said).as_deref(),
+                Some("The duplicate was not opened over this form.")
+            );
+        });
         quit(workspace, cx);
     });
 }

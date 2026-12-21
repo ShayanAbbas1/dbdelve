@@ -1288,7 +1288,7 @@ pub struct Palette {
     workspace: WeakEntity<Workspace>,
     // Query and history rows belong to the active profile, while connection
     // and project commands address their whole list by index.
-    search_origin: Option<(Option<usize>, Vec<String>, Vec<StoredProject>)>,
+    search_origin: Option<(Option<usize>, Vec<String>, Vec<String>)>,
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
@@ -1418,7 +1418,7 @@ impl Palette {
                 (
                     workspace.active,
                     workspace.profiles.iter().map(|p| p.id.clone()).collect(),
-                    workspace.projects.clone(),
+                    workspace.projects.iter().map(|p| p.name.clone()).collect(),
                 )
             }),
             catalog_loading: workspace
@@ -1456,7 +1456,9 @@ impl Palette {
             .is_none_or(|(active, ids, projects)| {
                 *active == workspace.active
                     && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
-                    && *projects == workspace.projects
+                    && projects
+                        .iter()
+                        .eq(workspace.projects.iter().map(|p| &p.name))
             })
     }
 
