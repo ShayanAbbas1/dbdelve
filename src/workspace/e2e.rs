@@ -2813,11 +2813,34 @@ fn live_a_mariadb_routine_tab_shows_and_copies_the_whole_statement(cx: &mut Test
 #[gpui::test]
 #[ignore = "requires the repository development database configured through dbdelve_MYSQL_URL"]
 fn live_a_mysql_routine_tab_says_when_the_definition_is_withheld(cx: &mut TestAppContext) {
-    on_the_seeds_routine_tab(cx, "mysql", "dbdelve_MYSQL_URL", |_, cx| {
+    on_the_seeds_routine_tab(cx, "mysql", "dbdelve_MYSQL_URL", |workspace, cx| {
         assert!(cx.debug_bounds("routine-failed").is_some());
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
         click_copy_routine(cx);
         assert_eq!(clipboard_text(cx), "before");
+
+        // A visit retries, and the retry stands in for the error until it
+        // lands: a second visit meanwhile asks nothing more.
+        let (id, request) = workspace.update(cx, |workspace, cx| {
+            let id = workspace
+                .active_object_id()
+                .expect("the routine tab is in front");
+            workspace.load_relation(id, cx);
+            let session = &workspace.profile().unwrap().session;
+            (id, session.structure_requests[&id])
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.load_relation(id, cx);
+            let session = &workspace.profile().unwrap().session;
+            assert_eq!(session.structure_requests[&id], request);
+            let tab = session.objects.iter().find(|tab| tab.id == id).unwrap();
+            let ObjectBody::Routine(open) = &tab.body else {
+                panic!("the tab shows a routine");
+            };
+            assert!(matches!(open.definition, super::DdlText::Loading));
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("routine-failed").is_some());
     });
 }
 

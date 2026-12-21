@@ -1548,6 +1548,13 @@ impl Workspace {
         profile.session.last_structure_request += 1;
         let request = profile.session.last_structure_request;
         profile.session.structure_requests.insert(id, request);
+        // A retry clears the error it answers, or a visit before it lands
+        // would read the tab as failed and ask again.
+        let tab = profile.session.objects.iter_mut().find(|tab| tab.id == id);
+        if let Some(ObjectBody::Routine(open)) = tab.map(|tab| &mut tab.body) {
+            open.definition = DdlText::Loading;
+            cx.notify();
+        }
         let task = self.run_routed(
             &profile_id,
             generation,
