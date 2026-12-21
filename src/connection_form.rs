@@ -103,6 +103,9 @@ pub(crate) struct ConnectionForm {
     pub(crate) ssh_host: Entity<InputState>,
     pub(crate) ssh_port: Entity<InputState>,
     pub(crate) ssh_user: Entity<InputState>,
+    /// Kept in the Keychain and never read back onto an edited profile's
+    /// screen, as the key passphrase is.
+    pub(crate) ssh_password: Entity<InputState>,
     pub(crate) ssh_identity_file: Entity<InputState>,
     /// A secret, kept in the Keychain like the password and, like it, never
     /// read back onto the screen of an edited profile.
@@ -642,6 +645,12 @@ impl ConnectionForm {
                 .default_value(value(ssh.map(|ssh| ssh.passphrase.as_str())))
                 .masked(true)
         });
+        let ssh_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .default_value(value(ssh.map(|ssh| ssh.password.as_str())))
+                .masked(true)
+        });
         let proxy_password = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
@@ -755,6 +764,7 @@ impl ConnectionForm {
             &ssh_host,
             &ssh_port,
             &ssh_user,
+            &ssh_password,
             &ssh_identity_file,
             &ssh_passphrase,
             &ssh_run_as,
@@ -857,6 +867,7 @@ impl ConnectionForm {
             ssh_host,
             ssh_port,
             ssh_user,
+            ssh_password,
             ssh_identity_file,
             ssh_passphrase,
             ssh_run_as,
@@ -982,7 +993,12 @@ impl ConnectionForm {
             name.set_value(profile.name.clone(), window, cx);
         });
         form.auto_name = default_profile_name(&profile.config);
-        for secret in [&form.password, &form.ssh_passphrase, &form.proxy_password] {
+        for secret in [
+            &form.password,
+            &form.ssh_password,
+            &form.ssh_passphrase,
+            &form.proxy_password,
+        ] {
             secret.update(cx, |secret, cx| {
                 secret.set_value("", window, cx);
             });
@@ -993,7 +1009,9 @@ impl ConnectionForm {
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
     /// creates a new profile. Unlike `editing`, the password, the key
     /// passphrase and the proxy password are prefilled, because a duplicate
-    /// has no Keychain entry of its own to fall back to.
+    /// has no Keychain entry of its own to fall back to. The SSH password is
+    /// not: a duplicate is usually made to point elsewhere, and a prefilled
+    /// one would follow the copy to whatever SSH host it is given.
     pub(crate) fn duplicating(
         profile: &Profile,
         name: String,
@@ -1007,10 +1025,12 @@ impl ConnectionForm {
         {
             *slot = password;
         }
-        if let Some(passphrase) = passphrase
-            && let Some(ssh) = config.ssh_mut()
-        {
-            ssh.passphrase = passphrase;
+        if let Some(ssh) = config.ssh_mut() {
+            if let Some(passphrase) = passphrase {
+                ssh.passphrase = passphrase;
+            }
+            // A connected profile's config may hold it, filled in at connect.
+            ssh.password.clear();
         }
         if let Some(password) = proxy_password
             && let Some(proxy) = config.proxy_mut()
@@ -1224,9 +1244,10 @@ impl ConnectionForm {
                 read(&self.ssh_run_as),
             ],
         )?;
-        // Untrimmed, as the password is: a space can be part of either.
+        // Untrimmed, as the password is: a space can be part of any of them.
         Ok(tunnel.map(|ssh| SshTunnel {
             passphrase: self.ssh_passphrase.read(cx).unmask_value().to_string(),
+            password: self.ssh_password.read(cx).unmask_value().to_string(),
             ..ssh
         }))
     }
@@ -1494,6 +1515,7 @@ impl ConnectionForm {
             (&self.client_key, client.into()),
             (&self.password, password.into()),
             (&self.ssh_passphrase, passphrase.into()),
+            (&self.ssh_password, passphrase.into()),
             (&self.proxy_password, passphrase.into()),
             (&self.name, SharedString::from(blank.name)),
             (&self.host, blank.host.into()),
@@ -2084,6 +2106,7 @@ fn ssh_tunnel(
         identity_file,
         run_as: Some(run_as).filter(|user| takes_run_as && !user.is_empty()),
         passphrase: String::new(),
+        password: String::new(),
     }))
 }
 
@@ -2351,6 +2374,23 @@ pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
         .ssh()
         .map(|ssh| ssh.passphrase.as_str())
         .filter(|passphrase| !passphrase.is_empty())
+}
+
+/// The tunnel whose SSH password earns a Keychain entry, if any: one typed,
+/// since blank is none. The tunnel rather than the password alone, as the
+/// entry keeps the login it was typed for.
+pub(crate) fn ssh_password_to_persist(config: &ConnectionConfig) -> Option<&SshTunnel> {
+    config.ssh().filter(|ssh| !ssh.password.is_empty())
+}
+
+/// Whether an edit from `old` to `new` leaves a saved SSH password no login to
+/// belong to: the tunnel gone, or its SSH host, port or user changed, so the
+/// password is never carried to a host it was not typed for. Only a tunnel
+/// can have had one saved, so every other edit stays clear of the Keychain,
+/// as [`drops_saved_proxy_password`] does.
+pub(crate) fn drops_saved_ssh_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.ssh()
+        .is_some_and(|old| new.ssh().is_none_or(|new| !old.same_login(new)))
 }
 
 /// The proxy password that earns a Keychain entry, if any: one typed, since
@@ -2680,6 +2720,7 @@ mod tests {
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }))
         );
         assert_eq!(
@@ -2721,6 +2762,7 @@ mod tests {
             identity_file: Some("~/.ssh/id_ed25519".into()),
             run_as: Some("postgres".into()),
             passphrase: String::new(),
+            password: String::new(),
         };
         assert_eq!(
             ssh_tunnel(true, true, ssh_fields(Some(&saved))),
@@ -3117,6 +3159,52 @@ mod tests {
             passphrase_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
             None
         );
+    }
+
+    #[test]
+    fn a_typed_ssh_password_goes_to_the_keychain_and_dropping_the_tunnel_drops_it() {
+        let tunnelled = |password: &str| {
+            ConnectionConfig::MySql(ServerConfig {
+                ssm: None,
+                ssh: Some(SshTunnel {
+                    host: "bastion".into(),
+                    password: password.into(),
+                    ..SshTunnel::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let direct = ConnectionConfig::MySql(ServerConfig::default());
+        assert_eq!(
+            ssh_password_to_persist(&tunnelled("hunter2")).map(|ssh| ssh.password.as_str()),
+            Some("hunter2")
+        );
+        assert_eq!(ssh_password_to_persist(&tunnelled("")), None);
+        assert_eq!(ssh_password_to_persist(&direct), None);
+
+        assert!(drops_saved_ssh_password(&tunnelled(""), &direct));
+        let elsewhere = |field: fn(&mut SshTunnel)| {
+            let mut config = tunnelled("");
+            field(config.ssh_mut().unwrap());
+            config
+        };
+        for moved in [
+            elsewhere(|ssh| ssh.host = "other".into()),
+            elsewhere(|ssh| ssh.port = Some(2222)),
+            elsewhere(|ssh| ssh.user = "root".into()),
+        ] {
+            assert!(drops_saved_ssh_password(&tunnelled(""), &moved));
+        }
+        assert!(!drops_saved_ssh_password(
+            &tunnelled(""),
+            &elsewhere(|ssh| ssh.identity_file = Some("~/.ssh/k".into()))
+        ));
+        // Blank on the form keeps the saved one.
+        assert!(!drops_saved_ssh_password(
+            &tunnelled("hunter2"),
+            &tunnelled("")
+        ));
+        assert!(!drops_saved_ssh_password(&direct, &tunnelled("hunter2")));
     }
 
     #[test]

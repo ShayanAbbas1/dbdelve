@@ -820,6 +820,12 @@ impl Workspace {
                         .child(port_field(&form.ssh_port, t)),
                     nested("ssh-user", "SSH user", &form.ssh_user, bare(&form.ssh_user)),
                     nested(
+                        "ssh-password",
+                        "SSH password",
+                        &form.ssh_password,
+                        bare(&form.ssh_password).mask_toggle(),
+                    ),
+                    nested(
                         "identity-file",
                         "Identity file",
                         &form.ssh_identity_file,

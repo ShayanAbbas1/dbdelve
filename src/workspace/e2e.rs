@@ -13038,6 +13038,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                         identity_file: None,
                         run_as: None,
                         passphrase: String::new(),
+                        password: String::new(),
                     })
                 ),
             ]
