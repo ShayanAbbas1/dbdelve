@@ -1272,8 +1272,10 @@ impl Workspace {
                 {
                     profile.behaviour.startup_script = behaviour.startup_script.clone();
                 }
-                self.save_profile(&id, name, config, color, window, cx);
+                // Queued ahead of the reconnect `save_profile` may start, so
+                // its Keychain read finds the removed secrets already gone.
                 self.forget_secrets(&id, &removed, cx);
+                self.save_profile(&id, name, config, color, window, cx);
                 self.set_behaviour(&id, behaviour, cx);
                 if self.group_of(&id) != project.as_deref()
                     && let Some(index) = self.profiles.iter().position(|profile| profile.id == id)

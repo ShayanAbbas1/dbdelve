@@ -26313,7 +26313,10 @@ fn an_edit_says_which_secrets_are_saved_and_never_holds_them(cx: &mut TestAppCon
             assert!(!form.offers_removal(SecretField::SshPassphrase, cx));
             assert!(form.removed(cx).is_empty());
 
+            // A pass with the saved one says nothing once it is to be removed.
+            form.test = Some(ConnectionTest::Passed(None));
             form.toggle_removing(SecretField::Password, window, cx);
+            assert!(form.test.is_none());
             assert_eq!(shown(&form, SecretField::Password, cx).1, "Removed on save");
             assert_eq!(form.removed(cx), [SecretField::Password]);
 

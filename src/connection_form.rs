@@ -1054,6 +1054,10 @@ impl ConnectionForm {
         cx: &mut App,
     ) {
         self.removing[field as usize] ^= true;
+        // A Test passed or running with the saved secret no longer says
+        // anything about the credentials a save would keep.
+        self.error = None;
+        self.test = None;
         self.sync_placeholders(window, cx);
     }
 
