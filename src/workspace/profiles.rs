@@ -735,6 +735,7 @@ impl Workspace {
     pub(crate) fn duplicate_profile(
         &mut self,
         index: usize,
+        return_palette: Option<Entity<Palette>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -781,6 +782,8 @@ impl Workspace {
                     return;
                 };
                 let mut form = ConnectionForm::duplicating(profile, name, secrets, window, cx);
+                form.return_palette =
+                    return_palette.filter(|list| list.read(cx).can_resume(workspace));
                 form.project = workspace.group_of(&id).map(str::to_string);
                 workspace.form = Some(form);
                 cx.notify();
@@ -1842,6 +1845,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_databases(true, window, cx);
+    }
+
+    /// Both pickers ask the live session for the same list. The titlebar
+    /// already has a picker open when the answer arrives.
+    pub(crate) fn request_databases(
+        &mut self,
+        open_palette: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(profile) = self.profile() else {
             return;
@@ -1883,7 +1897,7 @@ impl Workspace {
                 // asked again, so the keypress is never lost.
                 if !profile.latest_listing(listing) && profile.shown() != asked {
                     if workspace.profile().is_some_and(|profile| profile.id == id) {
-                        workspace.select_database(&SelectDatabase, window, cx);
+                        workspace.request_databases(open_palette, window, cx);
                     }
                     return;
                 }
@@ -1901,7 +1915,9 @@ impl Workspace {
                 // palette would open over that one's databases. And
                 // `open_palette` toggles, so one already up -- a second press,
                 // another list -- is left as it is, as is the form.
-                if workspace.profile().is_some_and(|profile| profile.id == id)
+                cx.notify();
+                if open_palette
+                    && workspace.profile().is_some_and(|profile| profile.id == id)
                     && workspace.palette.is_none()
                     && workspace.form.is_none()
                 {
@@ -4164,6 +4180,7 @@ impl Workspace {
             self.note(message, cx);
         }
         self.active = Some(index);
+        self.crumb_picker = None;
         self.form = None;
         // Written here rather than at quit, so the profile in front survives a
         // crash as well as a close.

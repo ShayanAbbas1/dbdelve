@@ -4,7 +4,7 @@
 //! its tables and routines, its saved queries, the statements it has run and
 //! the other connections -- and the scope pills narrow it to one of those.
 //! `cmd+p` opens on Objects, `cmd+shift+p` on Commands, and the titlebar's
-//! connection name on Connections, a tree of every project and the
+//! Connections button on Connections, a tree of every project and the
 //! connections in it; `tab` moves between scopes, and so do `left` and
 //! `right` once the caret is at the field's edge. The pickers a command opens (themes, fonts, databases,
 //! schemas, columns, projects) are the same card over a list of their own,
@@ -1286,6 +1286,9 @@ pub struct Palette {
     opened: Mode,
     /// Where each connection row reads its state from as it is drawn.
     workspace: WeakEntity<Workspace>,
+    // Query and history rows belong to the active profile, while connection
+    // commands address the entire list by index.
+    search_origin: Option<(Option<usize>, Vec<String>)>,
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
@@ -1411,6 +1414,12 @@ impl Palette {
             naming,
             opened: mode,
             workspace: handle,
+            search_origin: matches!(mode, Mode::Search(_)).then(|| {
+                (
+                    workspace.active,
+                    workspace.profiles.iter().map(|p| p.id.clone()).collect(),
+                )
+            }),
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
@@ -1438,6 +1447,12 @@ impl Palette {
             self.items = items;
             naming.refusal = refusal;
         }
+    }
+
+    pub(crate) fn can_resume(&self, workspace: &Workspace) -> bool {
+        self.search_origin.as_ref().is_none_or(|(active, ids)| {
+            *active == workspace.active && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
+        })
     }
 
     pub fn mode(&self) -> Mode {
@@ -3493,6 +3508,9 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
         })
         .collect()
 }
+
+mod crumb;
+pub(crate) use crumb::{Crumb, CrumbPicker};
 
 /// The server's databases in the order it listed them, its own after the
 /// user's, the one this connection is in marked the way the theme list marks

@@ -1332,6 +1332,11 @@ impl Workspace {
             cx.propagate();
             return;
         }
+        if self.crumb_picker.take().is_some() {
+            self.refocus_front();
+            cx.notify();
+            return;
+        }
         if self.close_palette(window, cx) {
             return;
         }
@@ -1394,9 +1399,7 @@ impl Workspace {
             return;
         }
         if self.form.is_some() {
-            self.form = None;
-            self.refocus_front();
-            cx.notify();
+            self.close_form(cx);
             return;
         }
         // Whatever is in front, in the order it is stacked: the palette paints

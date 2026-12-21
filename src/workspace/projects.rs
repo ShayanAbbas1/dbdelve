@@ -114,7 +114,7 @@ impl Workspace {
             .collect()
     }
 
-    /// The titlebar's connection name, and `SwitchConnection`: the palette
+    /// The titlebar's All connections button and `SwitchConnection`: the palette
     /// over every connection, by project.
     pub(crate) fn switch_connection(
         &mut self,

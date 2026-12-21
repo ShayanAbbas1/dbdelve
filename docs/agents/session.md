@@ -241,9 +241,18 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   drag, because the strip's bounds and glide are keyed by `TabKey`, which is
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
-- **The titlebar's project and connection open the palette on Connections**
-  (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
-  there is no switcher panel of its own. That scope is a tree
+- **The titlebar's All connections button opens the palette on Connections**
+  (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
+  Breadcrumbs use the palette's fuzzy matcher on local rows. A project
+  switches to its first available connection, keeping the current one
+  within its own project. An empty project opens New Connection there.
+  Refresh uses Select Database's list or reloads the catalog without
+  clearing the filter. An empty database list loads on open because the
+  simple sidebar does not request it.
+  A form opened from search keeps the search through the background
+  credential read for a duplicate. Cancelling reconciles the catalog
+  before restoring the list, since it can finish loading behind the form.
+  The Connections scope is a tree
   (`palette::tree`, over the rows `palette::listed_connections` builds): the
   connections in no project first, under No project ("Connections" when
   there are no projects and another group stands beside them), then under

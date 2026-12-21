@@ -397,6 +397,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.crumb_picker = None;
         // With no connection in front, the palette opens only on what the
         // welcome surface can use, and on the connections to pick from or,
         // those this build cannot open, to remove.
@@ -623,7 +624,17 @@ impl Workspace {
             return;
         }
         self.palette_from_settings = from_settings;
-        self.run_command(command, window, cx);
+        let from_search = searching && self.form.is_none();
+        if let Command::DuplicateConnection(index) = command {
+            // The form is created only after the background Keychain read.
+            self.duplicate_profile(index, from_search.then(|| palette.clone()), window, cx);
+        } else {
+            self.run_command(command, window, cx);
+        }
+        if from_search && let Some(form) = &mut self.form {
+            // Keep the search, selection and scroll only for the lifetime of this form.
+            form.return_palette = Some(palette.clone());
+        }
         // Kept only for a list the command put up in the palette's place.
         if self.palette.is_none() {
             self.palette_from_settings = false;
@@ -948,7 +959,7 @@ impl Workspace {
             Command::SetProjectViewMode(at, mode) => self.set_project_view_mode(at, mode, cx),
             Command::SetProjectListing(at, scope) => self.set_project_listing(at, scope, cx),
             Command::EditConnection(index) => self.edit_profile(index, window, cx),
-            Command::DuplicateConnection(index) => self.duplicate_profile(index, window, cx),
+            Command::DuplicateConnection(index) => self.duplicate_profile(index, None, window, cx),
             Command::ShowToAgents(index) => self.open_agent_visibility(index, cx),
             Command::HideFromAgents(index) => {
                 // Resolved to the id before anything else, as the dialog does.
