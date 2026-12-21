@@ -499,6 +499,8 @@ tar = { version = "=0.4.46", default-features = false }
 flate2 = "=1.1.9"
 # The desktop accent, through the portal client GPUI already uses.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
+# GPUI's X11 window icon is an `image::RgbaImage`: the copy it already links.
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The system accent, through the bindings GPUI already uses.
