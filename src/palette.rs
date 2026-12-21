@@ -7,9 +7,8 @@
 //! Connections button on Connections, a tree of every project and the
 //! connections in it; `tab` moves between scopes, and so do `left` and
 //! `right` once the caret is at the field's edge. The pickers a command opens (themes, fonts, databases,
-//! schemas, columns, projects) are the same card over a list of their own,
-//! and so is what can be done to one connection or one project, which
-//! `shift-enter` puts up from its row.
+//! schemas, columns, projects) are the same card over a list of their own.
+//! `shift-enter` opens a menu beside the row without replacing the list.
 //!
 //! The command scope offers only the verbs that apply to what is on screen: a
 //! Run on a tab with no buffer is a row to read past.
@@ -33,6 +32,7 @@ use gpui::{
 use gpui_component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
+    menu::{PopupMenu, PopupMenuItem},
     v_virtual_list,
 };
 
@@ -162,6 +162,8 @@ pub enum Mode {
     /// Every theme one app has on this machine, or one side's, previewed as
     /// the theme list previews, and imported when confirmed.
     ImportTheme(user::Source, Option<Appearance>),
+    NameTheme(&'static str),
+    LinkPalette,
     /// The databases on the active profile's server, as last fetched.
     Database,
     /// The schemas in the active profile's catalog, for what the pick is for.
@@ -181,11 +183,6 @@ pub enum Mode {
     /// The relations holding rows that reference the key in the active cell,
     /// as the arrow on it lists them.
     References,
-    /// What can be done to one connection, by index into the profiles, and to
-    /// the project it is in.
-    ConnectionActions(usize),
-    /// What can be done to one project, by index into the projects.
-    ProjectActions(usize),
     /// The projects one connection can move into, and No project.
     MoveToProject(usize),
     /// The field takes a project's name, and the one row confirms it: a new
@@ -245,6 +242,8 @@ impl Mode {
             Mode::Theme(Some(Appearance::Light)) => "Pick a light theme…",
             Mode::Theme(Some(Appearance::Dark)) => "Pick a dark theme…",
             Mode::ImportTheme(..) => "Import a theme…",
+            Mode::NameTheme(_) => "Rename the theme…",
+            Mode::LinkPalette => "Choose how to use the palette…",
             Mode::Database => "Switch database…",
             Mode::Schema(SchemaPick::Activate) => "Switch schema…",
             Mode::Schema(SchemaPick::Export) => "Export a schema…",
@@ -256,7 +255,6 @@ impl Mode {
             Mode::K8s(K8sPicker::Resource) => "Explore resources and ports…",
             Mode::ImportProject => "Choose the project they join…",
             Mode::References => "Open a referencing table…",
-            Mode::ConnectionActions(_) | Mode::ProjectActions(_) => "Pick an action…",
             Mode::MoveToProject(_) => "Move to a project…",
             Mode::NameProject(None) => "Name the new project…",
             Mode::NameProject(Some(_)) => "Rename the project…",
@@ -280,6 +278,8 @@ impl Mode {
             Mode::Theme(None) => "Themes",
             Mode::Theme(Some(side)) => side.theme_label(),
             Mode::ImportTheme(..) => "Import theme",
+            Mode::NameTheme(_) => "Rename theme",
+            Mode::LinkPalette => "Link palette file",
             Mode::Database => "Databases",
             Mode::Schema(_) => "Schemas",
             Mode::Columns => "Columns",
@@ -291,8 +291,6 @@ impl Mode {
             Mode::ImportProject => "Project",
             Mode::References => "Referenced by",
             Mode::DeleteQuery => "Delete query",
-            Mode::ConnectionActions(_) => "Connection",
-            Mode::ProjectActions(_) => "Project",
             Mode::MoveToProject(_) => "Move to project",
             Mode::NameProject(None) => "New project",
             Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => "Rename project",
@@ -306,14 +304,12 @@ impl Mode {
     /// What `enter` does to the row, for the footer.
     fn verb(self) -> &'static str {
         match self {
-            Mode::Search(Scope::Commands)
-            | Mode::ConnectionActions(_)
-            | Mode::ProjectActions(_) => "Run",
+            Mode::Search(Scope::Commands) => "Run",
             Mode::Search(Scope::Connections) => "Switch",
             Mode::Search(_) | Mode::Columns | Mode::References => "Open",
             Mode::MoveToProject(_) => "Move",
             Mode::NameProject(None) => "Create",
-            Mode::NameProject(Some(_)) => "Rename",
+            Mode::NameProject(Some(_)) | Mode::NameTheme(_) => "Rename",
             Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
             Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
             _ => "Select",
@@ -420,13 +416,9 @@ pub enum Command {
     /// Close the connection in front and go to the welcome surface.
     Disconnect,
     ShowSsmCleanup,
-    /// Put the palette back up over what can be done to this connection.
-    ConnectionActions(usize),
     /// Fold or unfold a project's connections in the Connections scope. The
     /// one row the palette stays up for, since it changes only the list.
     ToggleProject(usize),
-    /// Put the palette back up over what can be done to this project.
-    ProjectActions(usize),
     /// A project's sidebar: its own choice, or with `None` the global setting.
     SetProjectViewMode(usize, Option<ViewMode>),
     /// A project's listing scope: its own choice, or with `None` the global
@@ -485,6 +477,12 @@ pub enum Command {
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
     ImportTheme(user::Source, usize, Option<Appearance>),
+    NameTheme(user::ThemeFile),
+    RenameTheme(user::ThemeFile, String),
+    LinkPalette,
+    AddTheme(user::Add),
+    OpenThemesFolder,
+    RemoveTheme(user::ThemeFile),
     /// Fetch the server's databases and put the palette back up over them.
     SelectDatabase,
     /// Open the filter picker over the front connection's databases.
@@ -1171,8 +1169,6 @@ pub fn waits_for_import(scope: Scope, command: &Command) -> bool {
         || matches!(
             command,
             Command::SwitchConnection
-                | Command::ConnectionActions(_)
-                | Command::ProjectActions(_)
                 | Command::SetProjectViewMode(..)
                 | Command::SetProjectListing(..)
                 | Command::ChooseProject(_)
@@ -1248,9 +1244,8 @@ pub enum PaletteEvent {
     Dismiss,
 }
 
-/// What the name field of [`Mode::NameProject`] is checked against.
+/// Renaming must allow the current name through the duplicate check.
 struct Naming {
-    /// The project's name as it was, on a rename.
     renaming: Option<String>,
     taken: Vec<String>,
     /// Why what is typed cannot be the name, drawn where the row would be.
@@ -1282,6 +1277,8 @@ pub struct Palette {
     /// on from last time would hide runs from someone who forgot setting it.
     history: HistoryView,
     naming: Option<Naming>,
+    pub(crate) rename_file: Option<user::ThemeFile>,
+    row_menu: Option<(usize, Entity<PopupMenu>, Subscription)>,
     /// The mode the palette opened in, for [`stroke`].
     opened: Mode,
     /// Where each connection row reads its state from as it is drawn.
@@ -1313,7 +1310,12 @@ impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Focusable for Palette {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+        // Workspace restores the modal's focus on every render. While its
+        // menu is open, arrows and Escape belong to the menu.
+        match &self.row_menu {
+            Some((_, menu, _)) => menu.focus_handle(cx),
+            None => self.input.focus_handle(cx),
+        }
     }
 }
 
@@ -1332,12 +1334,21 @@ impl Palette {
                 workspace.matches_system_colors(),
             ),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
-            (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
-            (Mode::ProjectActions(at), _) => workspace
-                .projects
-                .get(at)
-                .map(|project| project_action_items(at, project, Group::Bare))
-                .unwrap_or_default(),
+            (Mode::NameTheme(_), _) => Vec::new(),
+            (Mode::LinkPalette, _) => vec![
+                Item::new(
+                    "Full palette",
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Full),
+                )
+                .hint("Use the palette colours"),
+                Item::new(
+                    "Glass accent",
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Glass),
+                )
+                .hint("Keep glass surfaces"),
+            ],
             (Mode::MoveToProject(index), _) => workspace
                 .profiles
                 .get(index)
@@ -1365,6 +1376,14 @@ impl Palette {
             items.retain(|item| !waits_for_import(item.scope, &item.command));
         }
         let naming = match mode {
+            Mode::NameTheme(name) => Some(Naming {
+                renaming: Some(name.to_string()),
+                taken: Theme::all()
+                    .into_iter()
+                    .map(|t| t.name.to_string())
+                    .collect(),
+                refusal: None,
+            }),
             Mode::NameProject(renaming) => Some(Naming {
                 renaming: renaming
                     .and_then(|at| workspace.projects.get(at))
@@ -1412,6 +1431,8 @@ impl Palette {
             .map(|id| chord_for(id, &workspace.settings.custom_keybindings)),
             history: HistoryView::default(),
             naming,
+            rename_file: None,
+            row_menu: None,
             opened: mode,
             workspace: handle,
             search_origin: matches!(mode, Mode::Search(_)).then(|| {
@@ -1443,7 +1464,13 @@ impl Palette {
     /// The name field's one row for what is typed, or why there is none.
     fn name_row(&mut self, typed: &str) {
         if let Some(naming) = &mut self.naming {
-            let (items, refusal) = naming_items(typed, naming);
+            let (items, refusal) = match self.mode {
+                Mode::NameTheme(_) => match &self.rename_file {
+                    Some(file) => theme_name_items(file, typed.trim(), naming),
+                    None => (Vec::new(), None),
+                },
+                _ => naming_items(typed, naming),
+            };
             self.items = items;
             naming.refusal = refusal;
         }
@@ -1519,6 +1546,7 @@ impl Palette {
     /// The rows for what is typed, leaving the selection and the scroll to
     /// the caller. Returns the row the list would open on.
     fn rebuild(&mut self) -> Option<usize> {
+        self.row_menu = None;
         // The name field is not a filter: what is typed is the name.
         let Arranged { rows, lead } = if self.naming.is_some() {
             let rows: Vec<Row> = (0..self.items.len()).map(Row::Item).collect();
@@ -1754,41 +1782,69 @@ impl Palette {
         }
     }
 
-    /// A row's secondary action, if it has one.
-    fn action_at(&self, row: usize) -> Option<Command> {
-        if !matches!(self.mode, Mode::Search(_)) {
-            return None;
-        }
+    fn action_at(&self, row: usize) -> Option<&Item> {
         let &Row::Item(index) = self.rows.get(row)? else {
             return None;
         };
-        match self.items[index].command {
-            Command::SwitchProfile(profile) => Some(Command::ConnectionActions(profile)),
-            Command::ToggleProject(at) => Some(Command::ProjectActions(at)),
+        let item = &self.items[index];
+        match &item.command {
+            Command::SetTheme(_, theme) if user::is_imported(theme.name) => Some(item),
+            Command::SwitchProfile(_) | Command::ToggleProject(_)
+                if matches!(self.mode, Mode::Search(_)) =>
+            {
+                Some(item)
+            }
             _ => None,
         }
     }
 
-    fn row_action(&self) -> Option<Command> {
-        self.action_at(self.selected?)
-    }
-
-    fn act_on(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(command) = self.action_at(row) else {
+    fn act_on(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.action_at(row) else {
             return;
         };
-        let &Row::Item(index) = &self.rows[row] else {
+        let scope = item.scope;
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let scope = self.items[index].scope;
-        cx.emit(PaletteEvent::Act { command, scope });
+        let items = match &item.command {
+            Command::SetTheme(_, theme) => theme_action_items(theme.name),
+            Command::SwitchProfile(index) => connection_action_items(workspace.read(cx), *index),
+            Command::ToggleProject(at) => workspace
+                .read(cx)
+                .projects
+                .get(*at)
+                .map(|project| project_action_items(*at, project, Group::Bare))
+                .unwrap_or_default(),
+            _ => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        let focus = self.input.focus_handle(cx);
+        let palette = cx.weak_entity();
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+            action_menu(
+                menu.action_context(focus),
+                items,
+                window,
+                cx,
+                move |command, _, cx| {
+                    _ = palette.update(cx, |_, cx| cx.emit(PaletteEvent::Act { command, scope }));
+                },
+            )
+        });
+        let dismissed = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+            this.row_menu = None;
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.row_menu = Some((row, menu, dismissed));
+        cx.notify();
     }
 
-    /// `shift-enter` on a row with no actions, and in the name field, is the
-    /// `enter` the field would have taken it for.
-    fn act(&mut self, cx: &mut Context<Self>) {
+    fn act(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected.filter(|&row| self.action_at(row).is_some()) {
-            Some(row) => self.act_on(row, cx),
+            Some(row) => self.act_on(row, window, cx),
             None => self.confirm(self.selected, cx),
         }
     }
@@ -1871,6 +1927,11 @@ impl Palette {
         let ranges = self.highlights(index);
         let selected = self.selected == Some(at);
         let acts = self.action_at(at).is_some();
+        let menu = self
+            .row_menu
+            .as_ref()
+            .filter(|(row, ..)| *row == at)
+            .map(|(_, menu, _)| menu.clone());
         let item = &self.items[index];
         let tree = self.mode == Mode::Search(Scope::Connections);
         // Only drawn in the Connections scope: under All the same rows are a
@@ -2029,8 +2090,10 @@ impl Palette {
                     .when(acts, |row| {
                         row.child(
                             div()
+                                .debug_selector(|| format!("palette-actions-{}", item.label))
                                 .flex_shrink_0()
-                                .when(!selected, |more| {
+                                .relative()
+                                .when(!selected && menu.is_none(), |more| {
                                     more.opacity(0.)
                                         .group_hover(ROW_GROUP, |style| style.opacity(1.))
                                 })
@@ -2044,12 +2107,32 @@ impl Palette {
                                     )
                                     .tooltip("Actions")
                                     .on_click(cx.listener(
-                                        move |palette, _: &ClickEvent, _, cx| {
+                                        move |palette, _: &ClickEvent, window, cx| {
                                             cx.stop_propagation();
-                                            palette.act_on(at, cx);
+                                            palette.act_on(at, window, cx);
                                         },
                                     )),
-                                ),
+                                )
+                                .children(menu.map(|menu| {
+                                    div()
+                                        .absolute()
+                                        .left_full()
+                                        .top_0()
+                                        .ml(px(layout::SPACE_XS))
+                                        .child(
+                                            gpui::deferred(
+                                                gpui::anchored().child(
+                                                    div()
+                                                        .occlude()
+                                                        .debug_selector(|| {
+                                                            "palette-row-menu".into()
+                                                        })
+                                                        .child(menu),
+                                                ),
+                                            )
+                                            .with_priority(gpui_base::POPUP_PRIORITY),
+                                        )
+                                })),
                         )
                     }),
             )
@@ -2061,6 +2144,7 @@ impl Palette {
                 // nor over the row that removes something, which a click only
                 // selects while it is not selected.
                 if palette.selected != Some(at)
+                    && palette.row_menu.is_none()
                     && palette.unpreviewed.is_none()
                     && !matches!(palette.mode, Mode::Confirm(_))
                 {
@@ -2070,9 +2154,9 @@ impl Palette {
             .when(acts, |row| {
                 row.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |palette, _, _, cx| {
+                    cx.listener(move |palette, _, window, cx| {
                         cx.stop_propagation();
-                        palette.act_on(at, cx);
+                        palette.act_on(at, window, cx);
                     }),
                 )
             })
@@ -2187,13 +2271,20 @@ impl Palette {
 
     fn render_empty(&self, t: Theme) -> impl IntoElement {
         let (title, line) = match self.mode {
-            Mode::NameProject(_) => match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
-                Some(refusal) => ("Pick another name".to_string(), refusal),
-                None => (
-                    "Name the project".to_string(),
-                    "Type its name, then press Enter.".to_string(),
-                ),
-            },
+            Mode::NameProject(_) | Mode::NameTheme(_) => {
+                match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
+                    Some(refusal) => ("Pick another name".to_string(), refusal),
+                    None => (
+                        if matches!(self.mode, Mode::NameTheme(_)) {
+                            "Name the theme"
+                        } else {
+                            "Name the project"
+                        }
+                        .to_string(),
+                        "Type its name, then press Enter.".to_string(),
+                    ),
+                }
+            }
             Mode::ImportTheme(source, side) if self.items.is_empty() => (
                 "No themes found".to_string(),
                 match side {
@@ -2295,9 +2386,10 @@ impl Palette {
                     .gap(px(layout::SPACE_LG))
                     .child(footer_hint(&[previous, next], "Navigate", t))
                     .child(footer_hint(&[Some("enter")], self.verb(), t))
-                    .when(self.row_action().is_some(), |hints| {
-                        hints.child(footer_hint(&[actions], "Actions", t))
-                    })
+                    .when(
+                        self.selected.and_then(|row| self.action_at(row)).is_some(),
+                        |hints| hints.child(footer_hint(&[actions], "Actions", t)),
+                    )
                     .when(matches!(self.mode, Mode::Search(_)), |hints| {
                         hints.child(footer_hint(&[left, right], "Scope", t))
                     })
@@ -2347,6 +2439,17 @@ impl Render for Palette {
                         "palette-rows",
                         self.sizes.clone(),
                         |palette, range, _, cx| {
+                            // GPUI first requests 0..1 to measure the list. Only the
+                            // viewport pass can unmount the menu without a DismissEvent.
+                            if range != (0..1)
+                                && palette
+                                    .row_menu
+                                    .as_ref()
+                                    .is_some_and(|(row, _, _)| !range.contains(row))
+                            {
+                                palette.row_menu = None;
+                                cx.notify();
+                            }
                             range
                                 .map(|at| palette.render_row(at, cx))
                                 .collect::<Vec<_>>()
@@ -2424,7 +2527,9 @@ impl Render for Palette {
                     .on_action(cx.listener(|palette, _: &PaletteScopeRight, window, cx| {
                         palette.arrow(1, window, cx)
                     }))
-                    .on_action(cx.listener(|palette, _: &PaletteRowActions, _, cx| palette.act(cx)))
+                    .on_action(cx.listener(|palette, _: &PaletteRowActions, window, cx| {
+                        palette.act(window, cx)
+                    }))
                     .on_action(cx.listener(|palette, _: &PaletteHistoryFilter, _, cx| {
                         palette.cycle_history(
                             |view| HistoryView {
@@ -2669,18 +2774,15 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
         Mode::Theme(_)
         | Mode::ImportTheme(..)
         | Mode::Engine
+        | Mode::NameTheme(_)
+        | Mode::LinkPalette
         | Mode::K8s(_)
         | Mode::Font(_)
         | Mode::ImportProject => Some(mode),
         Mode::Search(Scope::Commands | Scope::All | Scope::Connections) if profiles => Some(mode),
         Mode::Search(_) if profiles || unavailable => Some(Mode::Search(Scope::Connections)),
         Mode::Search(Scope::Commands | Scope::All) => Some(mode),
-        Mode::ConnectionActions(_)
-        | Mode::ProjectActions(_)
-        | Mode::MoveToProject(_)
-        | Mode::Projects(_)
-        | Mode::NameProject(_)
-        | Mode::Confirm(_)
+        Mode::MoveToProject(_) | Mode::Projects(_) | Mode::NameProject(_) | Mode::Confirm(_)
             if profiles =>
         {
             Some(mode)
@@ -2892,6 +2994,42 @@ fn listed_connections(
         }
     }
     items
+}
+
+fn action_menu(
+    mut menu: PopupMenu,
+    items: Vec<Item>,
+    window: &Window,
+    cx: &App,
+    run: impl Fn(Command, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let t = popup_theme(cx);
+    // PopupMenu reserves a scrollbar even when every item fits.
+    let limit = (window.viewport_size().height * 0.5).min(px(450.));
+    menu = menu.scrollable(px(layout::CONTROL_HEIGHT * items.len() as f32) > limit);
+    let mut group = None;
+    for item in items {
+        if group
+            .as_ref()
+            .is_some_and(|previous| previous != &item.group)
+        {
+            menu = menu.separator();
+        }
+        group = Some(item.group);
+        let run = run.clone();
+        let command = item.command;
+        let glyph = icon(item.icon).when(item.icon == icon::DELETE, |i| i.text_color(t.danger));
+        menu = menu.item(
+            PopupMenuItem::new(item.label)
+                .icon(glyph)
+                .checked(matches!(item.hint.as_ref(), "current" | "active"))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    run(command.clone(), window, cx);
+                }),
+        );
+    }
+    menu
 }
 
 /// Everything that can be done to one connection, then to the project it is
@@ -3445,11 +3583,19 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
         "Use the desktop accent"
     })
     .group(Group::Named("Themes"));
+    let files = user::files();
     let themes = listed_themes(side).map(|candidate| {
-        let hint = if !system_colors && candidate.name == picked {
-            "current"
-        } else {
-            ""
+        let current = !system_colors && candidate.name == picked;
+        let file = files
+            .iter()
+            .find(|file| file.name == candidate.name && user::is_imported(candidate.name));
+        let hint = match (file.map(user::ThemeFile::linked), current) {
+            (Some(true), true) => "Linked · current",
+            (Some(true), false) => "Linked",
+            (Some(false), true) => "Local · current",
+            (Some(false), false) => "Local",
+            (None, true) => "current",
+            (None, false) => "",
         };
         Item::new(
             candidate.name,
@@ -3467,10 +3613,90 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
         )
         .group(Group::Named("Import"))
     });
+    let actions = [
+        Item::new(
+            "Import theme file…",
+            icon::PLUS,
+            Command::AddTheme(user::Add::Import),
+        )
+        .hint("Copy JSON or TOML"),
+        Item::new("Link palette file…", icon::LINK, Command::LinkPalette)
+            .hint("Follow a TOML file"),
+        Item::new(
+            "Open themes folder",
+            icon::FOLDER,
+            Command::OpenThemesFolder,
+        ),
+    ];
     std::iter::once(automatic)
         .chain(themes)
         .chain(imports)
+        .chain(
+            actions
+                .into_iter()
+                .map(|item| item.group(Group::Named("Import"))),
+        )
         .collect()
+}
+
+fn theme_action_items(name: &'static str) -> Vec<Item> {
+    let Some(file) = user::files().into_iter().find(|file| file.name == name) else {
+        return vec![Item::new(
+            "Open themes folder",
+            icon::FOLDER,
+            Command::OpenThemesFolder,
+        )];
+    };
+    let mut items = Vec::new();
+    if file.can_rename() {
+        items.push(Item::new(
+            "Rename…",
+            icon::RENAME,
+            Command::NameTheme(file.clone()),
+        ));
+    }
+    let (label, icon) = if file.linked() {
+        ("Unlink…", icon::LINK)
+    } else {
+        ("Remove…", icon::DELETE)
+    };
+    items.push(Item::new(label, icon, Command::RemoveTheme(file)).tint(Some(ConnectionColor::Red)));
+    items
+}
+
+fn theme_name_items(
+    file: &user::ThemeFile,
+    name: &str,
+    naming: &Naming,
+) -> (Vec<Item>, Option<String>) {
+    if name.is_empty() {
+        return (Vec::new(), None);
+    }
+    if let Err(reason) = file.validate_name(name) {
+        return (Vec::new(), Some(reason));
+    }
+    let old = file.name;
+    if name == old {
+        return (Vec::new(), Some(format!("Type a new name for {old}.")));
+    }
+    if naming
+        .taken
+        .iter()
+        .any(|taken| taken != old && taken.eq_ignore_ascii_case(name))
+    {
+        return (
+            Vec::new(),
+            Some(format!("A theme named {name} already exists.")),
+        );
+    }
+    (
+        vec![Item::new(
+            format!("Rename {old} to {name}"),
+            icon::RENAME,
+            Command::RenameTheme(file.clone(), name.to_string()),
+        )],
+        None,
+    )
 }
 
 pub(crate) fn listed_imports(
@@ -5737,6 +5963,7 @@ mod tests {
                     assert_eq!(candidate.appearance, Appearance::Light);
                 }
                 Command::BrowseThemes(_, side) => assert_eq!(*side, light),
+                Command::AddTheme(_) | Command::LinkPalette | Command::OpenThemesFolder => {}
                 _ => panic!("{} is neither a theme nor an import", item.label),
             }
         }
@@ -6289,8 +6516,6 @@ mod tests {
             assert!(open(Mode::Search(scope)) == Some(Mode::Search(Scope::Connections)));
         }
         for mode in [
-            Mode::ConnectionActions(0),
-            Mode::ProjectActions(0),
             Mode::MoveToProject(0),
             Mode::Confirm(Target::Connection(0)),
             Mode::NameProject(None),
@@ -6500,10 +6725,11 @@ mod tests {
                 "Connections in Billing: every project",
             ]
         );
-        assert!(waits_for_import(
-            Scope::Commands,
-            &Command::ProjectActions(0)
-        ));
+        assert!(
+            project_action_items(0, &project("Billing", &[]), Group::Bare)
+                .iter()
+                .all(|item| waits_for_import(Scope::Commands, &item.command))
+        );
     }
 
     #[test]

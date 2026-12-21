@@ -20,6 +20,7 @@
 //! The window is vibrant, so every plane is also a glass: see [`Theme::frost`].
 
 pub mod color;
+mod palette;
 pub(crate) mod system;
 pub mod user;
 mod vscode;
