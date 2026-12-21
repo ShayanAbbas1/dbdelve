@@ -26711,6 +26711,81 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
     });
 }
 
+/// An edit says which secrets are saved without ever holding them: a saved one
+/// is a placeholder over an empty field, its button marks it to be removed on
+/// save and back, and typing over it saves the typed one instead.
+#[gpui::test]
+fn an_edit_says_which_secrets_are_saved_and_never_holds_them(cx: &mut TestAppContext) {
+    use crate::connection_form::SecretField;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "private.example.test".into(),
+                user: "reader".into(),
+                ssh: Some(crate::db::SshTunnel {
+                    host: "bastion".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Tunnelled".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.show_saved([Some(true), Some(false), Some(true), None], window, cx);
+            let shown = |form: &ConnectionForm, field, cx: &App| {
+                let input = form.secret_input(field).read(cx);
+                (
+                    input.unmask_value().to_string(),
+                    input.presentation().placeholder().to_string(),
+                )
+            };
+            assert_eq!(
+                shown(&form, SecretField::Password, cx),
+                (String::new(), "Saved".to_owned())
+            );
+            assert_eq!(shown(&form, SecretField::SshPassword, cx).1, "Saved");
+            assert_eq!(shown(&form, SecretField::SshPassphrase, cx).1, "Optional");
+            assert!(form.offers_removal(SecretField::Password, cx));
+            assert!(!form.offers_removal(SecretField::SshPassphrase, cx));
+            assert!(form.removed(cx).is_empty());
+
+            // A pass with the saved one says nothing once it is to be removed.
+            form.test = Some(ConnectionTest::Passed(None));
+            form.toggle_removing(SecretField::Password, window, cx);
+            assert!(form.test.is_none());
+            assert_eq!(shown(&form, SecretField::Password, cx).1, "Removed on save");
+            assert_eq!(form.removed(cx), [SecretField::Password]);
+
+            // Typed over, the saved one is replaced, not removed.
+            form.toggle_removing(SecretField::SshPassword, window, cx);
+            form.ssh_password
+                .update(cx, |input, cx| input.set_value("typed", window, cx));
+            assert_eq!(form.removed(cx), [SecretField::Password]);
+            let (_, edited) = form.config(cx).unwrap();
+            assert_eq!(edited.ssh().unwrap().password, "typed");
+            assert_eq!(edited.password(), Some(""));
+
+            form.toggle_removing(SecretField::Password, window, cx);
+            assert!(form.removed(cx).is_empty());
+            assert_eq!(shown(&form, SecretField::Password, cx).1, "Saved");
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
     store::tests::with_home(|| {

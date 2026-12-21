@@ -1726,6 +1726,16 @@ one waiting on a column ignores whatever is typed into it.
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
   SSH key's passphrase, an SSH password and a proxy's password, each as an
   item per profile in a service of its own.
+- **An edit form never holds a saved secret.** It says which are saved
+  (`saved_secrets`, a background read whose values are dropped on its
+  thread, then `ConnectionForm::show_saved`), so a saved one is the
+  placeholder "Saved" over an empty field: the eye toggle has nothing to
+  reveal to whoever sits at an unlocked machine. Leaving the field empty
+  keeps it, as an edit always has; typing replaces it; the button at the
+  field's end marks it "Removed on save", and back (`removed`,
+  `Workspace::forget_secrets`), which a Test honours too. Secrets are read
+  for use only at Connect and Test. The read is matched to the form by when
+  it opened, so a slow answer never lands in a later one.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and

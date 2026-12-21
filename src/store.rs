@@ -1912,6 +1912,17 @@ fn ssh_password_item(ssh: &SshTunnel) -> String {
     .expect("strings and a port serialize")
 }
 
+/// The saved password, removed from an edit by asking. Queued as
+/// [`set_password`] is.
+pub fn delete_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::Password, profile_id)
+}
+
+/// The same, for the key passphrase.
+pub fn delete_ssh_passphrase(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::SshPassphrase, profile_id)
+}
+
 /// A profile that no longer has an SSH tunnel keeps no SSH password, for the
 /// reason [`delete_proxy_password`] gives. Queued as [`set_password`] is.
 pub fn delete_ssh_password(profile_id: &str) -> Pending<()> {

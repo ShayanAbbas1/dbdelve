@@ -23,7 +23,8 @@ use super::*;
 use crate::actions::{ConfirmDialog, NextDialogButton, PreviousDialogButton, TickDialogBox};
 use crate::agent::result::Total;
 use crate::connection_form::{
-    ConnectionTest, K8sCache, K8sDiscovery, Reported, Transport, dialects, suggested_dialect,
+    ConnectionTest, K8sCache, K8sDiscovery, Reported, SecretField, Transport, dialects,
+    suggested_dialect,
 };
 use crate::db::proxy::ProxyKind;
 use crate::db::{CloudSqlIp, K8sResourceKind, SslMode};
@@ -360,7 +361,7 @@ impl Workspace {
                 let password_input = if from_command {
                     bare(&form.password).disabled(true)
                 } else {
-                    bare(&form.password).mask_toggle()
+                    secret_field(form, SecretField::Password, t, cx)
                 };
                 connection.push(
                     field_row(
@@ -515,7 +516,7 @@ impl Workspace {
                             "password",
                             "Password",
                             &form.password,
-                            bare(&form.password).mask_toggle(),
+                            secret_field(form, SecretField::Password, t, cx),
                             t,
                         ),
                     ]
@@ -823,7 +824,7 @@ impl Workspace {
                         "ssh-password",
                         "SSH password",
                         &form.ssh_password,
-                        bare(&form.ssh_password).mask_toggle(),
+                        secret_field(form, SecretField::SshPassword, t, cx),
                     ),
                     nested(
                         "identity-file",
@@ -841,7 +842,7 @@ impl Workspace {
                         "ssh-passphrase",
                         "Key passphrase",
                         &form.ssh_passphrase,
-                        bare(&form.ssh_passphrase).mask_toggle(),
+                        secret_field(form, SecretField::SshPassphrase, t, cx),
                     ),
                 ];
                 if socket {
@@ -931,7 +932,7 @@ impl Workspace {
                         "proxy-password",
                         "Proxy password",
                         &form.proxy_password,
-                        bare(&form.proxy_password).mask_toggle(),
+                        secret_field(form, SecretField::ProxyPassword, t, cx),
                     ),
                 ];
                 let reveal = !cx.reduce_motion();
@@ -7652,6 +7653,43 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             shown
         }
     }
+}
+
+/// A secret's field, masked. On an edit whose profile has one saved and
+/// nothing typed over it, it ends in a button that marks the saved one to be
+/// removed on save, and back: the way to remove a secret the field never
+/// shows.
+fn secret_field(
+    form: &crate::connection_form::ConnectionForm,
+    field: SecretField,
+    t: Theme,
+    cx: &Context<Workspace>,
+) -> Input {
+    let input = bare(form.secret_input(field)).mask_toggle();
+    if !form.offers_removal(field, cx) {
+        return input;
+    }
+    let id = match field {
+        SecretField::Password => "remove-password",
+        SecretField::SshPassphrase => "remove-ssh-passphrase",
+        SecretField::SshPassword => "remove-ssh-password",
+        SecretField::ProxyPassword => "remove-proxy-password",
+    };
+    let (icon, tooltip) = if form.is_removing(field) {
+        (icon::RESET, "Keep the saved one")
+    } else {
+        (icon::DELETE, "Remove the saved one")
+    };
+    input.suffix(
+        icon_button(id, icon, Tone::Quiet, Control::Compact, t)
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |workspace, _, window, cx| {
+                if let Some(form) = &mut workspace.form {
+                    form.toggle_removing(field, window, cx);
+                }
+                cx.notify();
+            })),
+    )
 }
 
 fn browse_button(
