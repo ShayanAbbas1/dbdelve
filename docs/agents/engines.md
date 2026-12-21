@@ -296,7 +296,9 @@ Decided, and not to be re-litigated:
   the tunnel, TLS and `.pgpass`, so a password in it never reaches the profile or
   the Keychain, and that connection's side sessions keep what it read.
   What the profile states wins, then the service, then the `PG*` variables, and a
-  setting DBDelve cannot carry is refused by name rather than dropped.
+  setting DBDelve cannot carry is refused by name rather than dropped. A user
+  none of them names is the system login, libpq's default, resolved there too so
+  `.pgpass` and a password command look up the name the server is sent.
   An endpoint with no host still retains an explicit port beside its service:
   startup matching must not replace a service's port with a saved override.
   `ServerConfig::sslmode` has no "unset", so the default `prefer` means the
