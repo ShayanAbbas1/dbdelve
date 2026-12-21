@@ -747,32 +747,39 @@ fn session_args(
 }
 
 /// `args` as ssh runs them, and what `ssh -G` made of them (None when it
-/// could not say), with the host-key checking [`host_key_checking`] decides.
+/// could not say), with the host-key checking [`host_key_options`] decides.
 fn configured(ssh: &SshTunnel, args: Vec<String>) -> (Vec<String>, Option<String>) {
     let mut args = under_test_config(args);
     let resolved = resolved(&args);
-    if let Some(strict) = host_key_checking(resolved.as_deref(), !ssh.password.is_empty()) {
-        args.splice(
-            0..0,
-            ["-o".to_owned(), format!("StrictHostKeyChecking={strict}")],
-        );
-    }
+    let options = host_key_options(resolved.as_deref(), !ssh.password.is_empty());
+    args.splice(
+        0..0,
+        options
+            .iter()
+            .flat_map(|option| ["-o".to_owned(), (*option).to_owned()]),
+    );
     (args, resolved)
 }
 
-/// The `StrictHostKeyChecking` given over what `ssh -G` resolved, if any.
-/// With a password, always `yes`, whatever the configuration says: `no`,
-/// `accept-new` and a known-hosts file of `/dev/null` would each let a host
-/// never checked take the password. Without one, an `ask` becomes
+/// The host-key options given over what `ssh -G` resolved, first so they
+/// win. With a password, the key is always checked, whatever the
+/// configuration says: `StrictHostKeyChecking` `no`, `accept-new` and a
+/// known-hosts file of `/dev/null` would each let a host never checked take
+/// the password, and `NoHostAuthenticationForLocalhost` skips the check for
+/// a loopback address before `StrictHostKeyChecking` is read, so anything
+/// listening on that port would. Without one, an `ask` becomes
 /// `accept-new`; `ssh -G` cannot tell a default `ask` from an explicit one,
 /// so both are, and if configuration evaluation fails, nothing is added.
-fn host_key_checking(resolved: Option<&str>, password: bool) -> Option<&'static str> {
+fn host_key_options(resolved: Option<&str>, password: bool) -> &'static [&'static str] {
     if password {
-        return Some("yes");
+        return &[
+            "StrictHostKeyChecking=yes",
+            "NoHostAuthenticationForLocalhost=no",
+        ];
     }
     match resolved.and_then(|config| value_of(config, "stricthostkeychecking")) {
-        Some("ask") => Some("accept-new"),
-        _ => None,
+        Some("ask") => &["StrictHostKeyChecking=accept-new"],
+        _ => &[],
     }
 }
 
@@ -1836,23 +1843,27 @@ mod tests {
 
     #[test]
     fn a_password_always_has_the_host_key_checked() {
-        let checking = |value: &str| format!("user dev\nstricthostkeychecking {value}\n");
+        let checked = [
+            "StrictHostKeyChecking=yes",
+            "NoHostAuthenticationForLocalhost=no",
+        ];
+        let checking = |value: &str| {
+            format!(
+                "user dev\nstricthostkeychecking {value}\nnohostauthenticationforlocalhost yes\n"
+            )
+        };
         for (value, bare) in [
-            ("ask", Some("accept-new")),
-            ("accept-new", None),
-            ("true", None),
-            ("false", None),
+            ("ask", &["StrictHostKeyChecking=accept-new"][..]),
+            ("accept-new", &[]),
+            ("true", &[]),
+            ("false", &[]),
         ] {
             let resolved = checking(value);
-            assert_eq!(host_key_checking(Some(&resolved), false), bare, "{value}");
-            assert_eq!(
-                host_key_checking(Some(&resolved), true),
-                Some("yes"),
-                "{value}"
-            );
+            assert_eq!(host_key_options(Some(&resolved), false), bare, "{value}");
+            assert_eq!(host_key_options(Some(&resolved), true), checked, "{value}");
         }
-        assert_eq!(host_key_checking(None, false), None);
-        assert_eq!(host_key_checking(None, true), Some("yes"));
+        assert!(host_key_options(None, false).is_empty());
+        assert_eq!(host_key_options(None, true), checked);
     }
 
     /// What `ssh -G` says of a host: its login, where it is, and any hop.
@@ -2574,13 +2585,19 @@ mod tests {
                     "--".to_owned(),
                     host.to_owned(),
                 ]);
-                host_key_checking(config.as_deref(), password)
+                host_key_options(config.as_deref(), password)
             })
         };
         let (bare, with_password) = (given(false), given(true));
         let _ = std::fs::remove_file(&config);
-        let accept = Some("accept-new");
-        assert_eq!(bare, [accept, accept, None, None, None]);
-        assert_eq!(with_password, [Some("yes"); 5]);
+        let accept = &["StrictHostKeyChecking=accept-new"][..];
+        assert_eq!(bare, [accept, accept, &[], &[], &[]]);
+        assert_eq!(
+            with_password,
+            [&[
+                "StrictHostKeyChecking=yes",
+                "NoHostAuthenticationForLocalhost=no"
+            ][..]; 5]
+        );
     }
 }

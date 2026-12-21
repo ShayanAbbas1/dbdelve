@@ -64,8 +64,8 @@ already set up on the machine.
   background past `Drop` and the watchdog, and an existing control master
   would take the forward over from a process DBDelve never held a handle to
   — either way the tunnel would outlive the connection.
-- **An effective `ask` becomes `accept-new`.** `host_key_checking_is_ask`
-  runs `ssh -G` over the same arguments. Its output does not distinguish
+- **An effective `ask` becomes `accept-new`.** `host_key_options` reads
+  `ssh -G` over the same arguments. Its output does not distinguish
   default `ask` from explicit `ask`, so both receive the override. Other
   values are preserved; if `ssh -G` fails, no override is added.
 - **`Tunnel::dial` re-checks the process before every use** — every fresh
@@ -152,10 +152,14 @@ already set up on the machine.
     prompts cannot be told from the SSH host's; no reading of the command
     text can settle that, so none is attempted. `ProxyJump` is the way
     through.
-  - **With a password, host keys are always checked** (`host_key_checking`):
+  - **With a password, host keys are always checked** (`host_key_options`):
     `StrictHostKeyChecking=yes` whatever the configuration resolves to, since
     `no`, `accept-new` and a known-hosts file of `/dev/null` would each hand
-    the password to a host never checked. `login_hint` says to connect once
+    the password to a host never checked; and
+    `NoHostAuthenticationForLocalhost=no`, because OpenSSH accepts any key
+    from a loopback address under that setting before it reads
+    `StrictHostKeyChecking`, so anything bound to the forwarded port would
+    get the password. `login_hint` says to connect once
     with ssh in a terminal, into the same known-hosts files.
   - **The configuration is read again for every session**, the socket
     bridge's included (`SocketBridge` keeps its arguments before
@@ -167,7 +171,10 @@ already set up on the machine.
     to a tunnel whose login matches (`SshTunnel::same_login`), at connect and
     at Test alike, so a delete that was skipped or failed, or a hand-edited
     `profiles.toml`, can never carry it to another host; an item that is not
-    one of ours is withheld too. An edit that changes the login, like one
+    one of ours is withheld too. The binding is the form's login, not the one
+    `ssh -G` resolves: an alias that `~/.ssh/config` points elsewhere keeps
+    it, and the host-key check above is what stands between the password and
+    that host. An edit that changes the login, like one
     that drops the tunnel, still deletes it unless a new one was typed
     (`drops_saved_ssh_password`), skipped while another profile of the same
     id still tunnels. Duplicate does not copy it: a copy is usually pointed

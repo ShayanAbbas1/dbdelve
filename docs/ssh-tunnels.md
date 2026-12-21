@@ -27,7 +27,7 @@ Then, on the profile, turn on **Connect through an SSH tunnel** and fill in:
 | SSH host | The alias (`prod-bastion` above) or a hostname. |
 | SSH port | Optional; blank defers to the config, or 22. |
 | SSH username | Optional; blank defers to the config, or the local user. |
-| SSH password | Optional; for an SSH host that logs you in with a password. Kept in the system keychain, never in the profile file. On a new connection, blank means none, and the host is reached by key alone. When editing, leaving it blank (or clearing it) keeps the saved password. A saved password is kept with the SSH host, port and username it was typed for and is only ever given to that login: change any of them, or turn the tunnel off, and it is forgotten, so type it again for the new host. Duplicate doesn't copy it. |
+| SSH password | Optional; for an SSH host that logs you in with a password. Kept in the system keychain, never in the profile file. On a new connection, blank means none, and the host is reached by key alone. When editing, leaving it blank (or clearing it) keeps the saved password. A saved password is kept with the SSH host, port and username it was typed for and is only ever given to that login: change any of them, or turn the tunnel off, and it is forgotten, so type it again for the new host. The login is the one in the form, so if `~/.ssh/config` later points the same host alias somewhere else, the password goes there; that host still has to have a known key, as below. Duplicate doesn't copy it. |
 | Identity file | Optional; blank defers to the config, or ssh-agent. Absolute, or under `~/`, which `ssh` itself expands — a relative path is refused. |
 | Key passphrase | Optional; for a key file protected by a passphrase. Kept in the system keychain, never in the profile file. Blank means none. |
 
@@ -80,8 +80,9 @@ SSH configuration.
 - DBDelve uses `accept-new` whenever SSH reports `StrictHostKeyChecking=ask`,
   including an explicitly configured `ask`. Other host-key checking settings
   are left unchanged. **With an SSH password, the host key is always
-  checked** (`StrictHostKeyChecking=yes`, whatever your configuration says):
-  a host whose key isn't known yet is refused, since trusting it on first
+  checked** (`StrictHostKeyChecking=yes` and
+  `NoHostAuthenticationForLocalhost=no`, whatever your configuration says):
+  a host whose key isn't known yet is refused, a loopback address included, since trusting it on first
   sight, or not checking at all, would hand it the password. Connect to it
   once with `ssh` in a terminal to check and save its key first, into a
   known-hosts file DBDelve reads: with `DBDELVE_SSH_KNOWN_HOSTS` set, run
