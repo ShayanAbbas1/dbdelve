@@ -1074,7 +1074,9 @@ fn login_hint(ssh: &SshTunnel, said: &Said, answered: Option<Answered>) -> Optio
     {
         return Some(
             "With an SSH password, DBDelve connects only to an SSH host whose key is already \
-             known: connect to it once with ssh in a terminal to check and save its key.",
+             known: connect to it once with ssh in a terminal to check and save its key. If \
+             your ssh configuration skips that check (NoHostAuthenticationForLocalhost or \
+             NoHostAuthenticationForProxyCommand), give that ssh -o <option>=no so it saves it.",
         );
     }
     if !said
@@ -2591,45 +2593,64 @@ mod tests {
         let config = std::env::temp_dir().join(format!("dbdelve-ssh-{}.conf", std::process::id()));
         std::fs::write(
             &config,
-            "Host strict\n    StrictHostKeyChecking yes\n\
+            "IgnoreUnknown NoHostAuthenticationForProxyCommand\n\
+             Host strict\n    StrictHostKeyChecking yes\n\
              Host tofu\n    StrictHostKeyChecking accept-new\n\
              Host ask\n    StrictHostKeyChecking ask\n\
-             Host unchecked\n    StrictHostKeyChecking no\n",
+             Host unchecked\n    StrictHostKeyChecking no\n\
+             Host *\n    NoHostAuthenticationForLocalhost yes\n\
+             \x20   NoHostAuthenticationForProxyCommand yes\n",
         )
         .unwrap();
         let hosts = ["unconfigured", "ask", "strict", "tofu", "unchecked"];
+        let args = |options: &[&str], host: &str| {
+            let mut args: Vec<String> = options
+                .iter()
+                .flat_map(|option| ["-o".to_owned(), (*option).to_owned()])
+                .collect();
+            args.extend(["-F".to_owned(), config.display().to_string()]);
+            args.extend(["--".to_owned(), host.to_owned()]);
+            args
+        };
         let given = |password: bool| {
-            hosts.map(|host| {
-                let config = resolved(&[
-                    "-F".to_owned(),
-                    config.display().to_string(),
-                    "--".to_owned(),
-                    host.to_owned(),
-                ]);
-                (
-                    host_key_options(config.as_deref(), password),
-                    config.is_some_and(|config| {
-                        value_of(&config, "nohostauthenticationforproxycommand").is_some()
-                    }),
-                )
-            })
+            hosts.map(|host| host_key_options(resolved(&args(&[], host)).as_deref(), password))
         };
         let (bare, with_password) = (given(false), given(true));
+        // What ssh makes of the configuration once the password's options go
+        // in front, as `configured` puts them: every check back on, and none
+        // refused as unknown.
+        let checked = hosts.map(|host| {
+            let options = host_key_options(resolved(&args(&[], host)).as_deref(), true);
+            resolved(&args(&options, host))
+        });
         let _ = std::fs::remove_file(&config);
         let accept = &["StrictHostKeyChecking=accept-new"][..];
-        assert_eq!(
-            bare.map(|(options, _)| options),
-            [accept, accept, &[], &[], &[]]
-        );
-        for (options, knows_proxy_bypass) in with_password {
-            let mut checked = vec![
+        assert_eq!(bare, [accept, accept, &[], &[], &[]]);
+        for ((host, options), checked) in hosts.iter().zip(&with_password).zip(&checked) {
+            assert!(options.starts_with(&[
                 "StrictHostKeyChecking=yes",
-                "NoHostAuthenticationForLocalhost=no",
-            ];
-            if knows_proxy_bypass {
-                checked.push("NoHostAuthenticationForProxyCommand=no");
-            }
-            assert_eq!(options, checked);
+                "NoHostAuthenticationForLocalhost=no"
+            ]));
+            let checked = checked
+                .as_deref()
+                .unwrap_or_else(|| panic!("{host}: ssh refused the options"));
+            assert_eq!(
+                value_of(checked, "stricthostkeychecking"),
+                Some("true"),
+                "{host}"
+            );
+            assert_eq!(
+                value_of(checked, "nohostauthenticationforlocalhost"),
+                Some("no"),
+                "{host}"
+            );
+            assert!(
+                matches!(
+                    value_of(checked, "nohostauthenticationforproxycommand"),
+                    None | Some("no")
+                ),
+                "{host}"
+            );
         }
     }
 }
