@@ -767,19 +767,30 @@ fn configured(ssh: &SshTunnel, args: Vec<String>) -> (Vec<String>, Option<String
 /// known-hosts file of `/dev/null` would each let a host never checked take
 /// the password, and `NoHostAuthenticationForLocalhost` skips the check for
 /// a loopback address before `StrictHostKeyChecking` is read, so anything
-/// listening on that port would. Without one, an `ask` becomes
-/// `accept-new`; `ssh -G` cannot tell a default `ask` from an explicit one,
-/// so both are, and if configuration evaluation fails, nothing is added.
-fn host_key_options(resolved: Option<&str>, password: bool) -> &'static [&'static str] {
+/// listening on that port would. Apple's ssh adds
+/// `NoHostAuthenticationForProxyCommand`, which skips it for any host reached
+/// through a proxy, a `ProxyJump` included; it is turned off only where
+/// `ssh -G` names it, since an ssh that does not know it refuses the option
+/// outright, and an `IgnoreUnknown` given here would replace the user's own.
+/// Without a password, an `ask` becomes `accept-new`; `ssh -G` cannot tell a
+/// default `ask` from an explicit one, so both are, and if configuration
+/// evaluation fails, nothing is added.
+fn host_key_options(resolved: Option<&str>, password: bool) -> Vec<&'static str> {
     if password {
-        return &[
+        let mut options = vec![
             "StrictHostKeyChecking=yes",
             "NoHostAuthenticationForLocalhost=no",
         ];
+        if resolved
+            .is_some_and(|config| value_of(config, "nohostauthenticationforproxycommand").is_some())
+        {
+            options.push("NoHostAuthenticationForProxyCommand=no");
+        }
+        return options;
     }
     match resolved.and_then(|config| value_of(config, "stricthostkeychecking")) {
-        Some("ask") => &["StrictHostKeyChecking=accept-new"],
-        _ => &[],
+        Some("ask") => vec!["StrictHostKeyChecking=accept-new"],
+        _ => Vec::new(),
     }
 }
 
@@ -1063,7 +1074,9 @@ fn login_hint(ssh: &SshTunnel, said: &Said, answered: Option<Answered>) -> Optio
     {
         return Some(
             "With an SSH password, DBDelve connects only to an SSH host whose key is already \
-             known: connect to it once with ssh in a terminal to check and save its key.",
+             known: connect to it once with ssh in a terminal to check and save its key. If \
+             your ssh configuration skips that check (NoHostAuthenticationForLocalhost or \
+             NoHostAuthenticationForProxyCommand), give that ssh -o <option>=no so it saves it.",
         );
     }
     if !said
@@ -1864,6 +1877,16 @@ mod tests {
         }
         assert!(host_key_options(None, false).is_empty());
         assert_eq!(host_key_options(None, true), checked);
+        // Only an ssh that names the proxy bypass is told to turn it off.
+        let apple = format!(
+            "{}nohostauthenticationforproxycommand yes\n",
+            checking("no")
+        );
+        assert_eq!(
+            host_key_options(Some(&apple), true),
+            [&checked[..], &["NoHostAuthenticationForProxyCommand=no"]].concat()
+        );
+        assert!(host_key_options(Some(&apple), false).is_empty());
     }
 
     /// What `ssh -G` says of a host: its login, where it is, and any hop.
@@ -2570,34 +2593,64 @@ mod tests {
         let config = std::env::temp_dir().join(format!("dbdelve-ssh-{}.conf", std::process::id()));
         std::fs::write(
             &config,
-            "Host strict\n    StrictHostKeyChecking yes\n\
+            "IgnoreUnknown NoHostAuthenticationForProxyCommand\n\
+             Host strict\n    StrictHostKeyChecking yes\n\
              Host tofu\n    StrictHostKeyChecking accept-new\n\
              Host ask\n    StrictHostKeyChecking ask\n\
-             Host unchecked\n    StrictHostKeyChecking no\n",
+             Host unchecked\n    StrictHostKeyChecking no\n\
+             Host *\n    NoHostAuthenticationForLocalhost yes\n\
+             \x20   NoHostAuthenticationForProxyCommand yes\n",
         )
         .unwrap();
         let hosts = ["unconfigured", "ask", "strict", "tofu", "unchecked"];
+        let args = |options: &[&str], host: &str| {
+            let mut args: Vec<String> = options
+                .iter()
+                .flat_map(|option| ["-o".to_owned(), (*option).to_owned()])
+                .collect();
+            args.extend(["-F".to_owned(), config.display().to_string()]);
+            args.extend(["--".to_owned(), host.to_owned()]);
+            args
+        };
         let given = |password: bool| {
-            hosts.map(|host| {
-                let config = resolved(&[
-                    "-F".to_owned(),
-                    config.display().to_string(),
-                    "--".to_owned(),
-                    host.to_owned(),
-                ]);
-                host_key_options(config.as_deref(), password)
-            })
+            hosts.map(|host| host_key_options(resolved(&args(&[], host)).as_deref(), password))
         };
         let (bare, with_password) = (given(false), given(true));
+        // What ssh makes of the configuration once the password's options go
+        // in front, as `configured` puts them: every check back on, and none
+        // refused as unknown.
+        let checked = hosts.map(|host| {
+            let options = host_key_options(resolved(&args(&[], host)).as_deref(), true);
+            resolved(&args(&options, host))
+        });
         let _ = std::fs::remove_file(&config);
         let accept = &["StrictHostKeyChecking=accept-new"][..];
         assert_eq!(bare, [accept, accept, &[], &[], &[]]);
-        assert_eq!(
-            with_password,
-            [&[
+        for ((host, options), checked) in hosts.iter().zip(&with_password).zip(&checked) {
+            assert!(options.starts_with(&[
                 "StrictHostKeyChecking=yes",
                 "NoHostAuthenticationForLocalhost=no"
-            ][..]; 5]
-        );
+            ]));
+            let checked = checked
+                .as_deref()
+                .unwrap_or_else(|| panic!("{host}: ssh refused the options"));
+            assert_eq!(
+                value_of(checked, "stricthostkeychecking"),
+                Some("true"),
+                "{host}"
+            );
+            assert_eq!(
+                value_of(checked, "nohostauthenticationforlocalhost"),
+                Some("no"),
+                "{host}"
+            );
+            assert!(
+                matches!(
+                    value_of(checked, "nohostauthenticationforproxycommand"),
+                    None | Some("no")
+                ),
+                "{host}"
+            );
+        }
     }
 }
