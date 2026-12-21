@@ -196,10 +196,10 @@ impl Workspace {
         }
     }
 
-    /// The Help commands answer from the connection form too, which hides the
-    /// status bar `note` writes to, so there the answer goes in the form's
-    /// footer for a few seconds instead.
-    fn help_notice(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
+    /// The Help commands answer from the connection form too, as does work
+    /// that finishes behind it, which hides the status bar `note` writes to,
+    /// so there the answer goes in the form's footer for a few seconds instead.
+    pub(super) fn help_notice(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else {
             if status == Status::Failed {
                 self.note(message, cx);

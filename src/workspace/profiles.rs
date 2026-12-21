@@ -758,6 +758,7 @@ impl Workspace {
         let proxied = profile.config.proxy().is_some();
         // A login the AWS SDK signs reads no password, so none is copied.
         let passworded = !profile.config.signs_with_aws();
+        let formless = self.form.is_none();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
@@ -783,6 +784,16 @@ impl Workspace {
                 else {
                     return;
                 };
+                // A form opened while the Keychain answered holds what the
+                // user typed since.
+                if formless && workspace.form.is_some() {
+                    workspace.help_notice(
+                        crate::ui::Status::Idle,
+                        "The duplicate was not opened over this form.".into(),
+                        cx,
+                    );
+                    return;
+                }
                 let mut form = ConnectionForm::duplicating(profile, name, secrets, window, cx);
                 form.return_palette =
                     return_palette.filter(|list| list.read(cx).can_resume(workspace));
@@ -1886,7 +1897,8 @@ impl Workspace {
         self.request_databases(true, window, cx);
     }
 
-    /// Both pickers ask the live session for the same list. The titlebar
+    /// Both pickers ask the connection for the same list, over a session of
+    /// its own while a transaction is open (`metadata_reader`). The titlebar
     /// already has a picker open when the answer arrives.
     pub(crate) fn request_databases(
         &mut self,
@@ -1914,13 +1926,15 @@ impl Workspace {
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
+        let in_transaction = profile.in_transaction;
         let shown = profile.shown();
         let asked = shown.clone();
         let Some(listing) = self.profile_mut().map(Profile::start_listing) else {
             return;
         };
         let fetch = spawn_blocking(cx.background_executor(), move || {
-            connection.databases(target.engine, &shown)
+            metadata_reader(&connection, in_transaction)
+                .and_then(|reader| reader.databases(target.engine, &shown))
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let result = fetch.await;
