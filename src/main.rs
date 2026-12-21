@@ -165,18 +165,14 @@ fn connection_config_from(
         return Ok(None);
     }
 
-    let missing = [
-        ("PGHOST", &host),
-        ("PGDATABASE", &database),
-        ("PGUSER", &user),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.is_none().then_some(name))
-    .collect::<Vec<_>>();
+    let missing = [("PGHOST", &host), ("PGDATABASE", &database)]
+        .into_iter()
+        .filter_map(|(name, value)| value.is_none().then_some(name))
+        .collect::<Vec<_>>();
 
     // Destructured rather than unwrapped, so the compiler -- not a list of
     // names twenty lines up -- is what guarantees these are present.
-    let (Some(host), Some(database), Some(user)) = (host, database, user) else {
+    let (Some(host), Some(database)) = (host, database) else {
         return Err(format!(
             "Connection configuration is missing {}.",
             missing.join(", ")
@@ -207,7 +203,8 @@ fn connection_config_from(
         host,
         port,
         database,
-        user,
+        // Blank signs in as the system login, as psql does without `PGUSER`.
+        user: user.unwrap_or_default(),
         password: variable("PGPASSWORD").unwrap_or_default(),
         password_command: None,
         sslmode,
@@ -630,6 +627,18 @@ mod tests {
         .unwrap();
         assert_eq!(config.service(), Some("harness"));
         assert_eq!(config.server().unwrap().host, "");
+    }
+
+    #[test]
+    fn the_variables_need_no_pguser() {
+        let config = connection_config_from(&|name| match name {
+            "PGHOST" => Some("db.example.test".to_string()),
+            "PGDATABASE" => Some("orders".to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.server().unwrap().user, "");
     }
 
     #[test]

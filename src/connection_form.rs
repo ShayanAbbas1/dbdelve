@@ -1191,8 +1191,9 @@ impl ConnectionForm {
                 },
                 statement_timeout,
             ),
+            // A blank username signs in as the system login, as psql does.
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
-                server: self.server(cx)?,
+                server: self.server_requiring(&[], cx)?,
                 service: self.typed_service(cx),
             }),
             Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
@@ -3053,8 +3054,7 @@ mod tests {
         let postgres = placeholders(Target::built_in(Engine::Postgres));
         assert_eq!(postgres.port, "5432");
         assert_eq!(postgres.database, "postgres");
-        // `server` asks for a user here, and `server_requiring(&[])` there.
-        assert_eq!(postgres.user, "Required");
+        assert_eq!(postgres.user, "System login name");
         let beside_a_service = from_the_service(postgres);
         assert_eq!(beside_a_service.host, "From the service");
         assert_eq!(beside_a_service.user, "From the service");

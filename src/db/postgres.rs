@@ -565,7 +565,8 @@ const TYPES_PATIENCE: Duration = Duration::from_secs(1);
 /// connection service that fills in what they leave blank.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PostgresConfig {
-    /// `host` and `user` may be blank beside a `service`, which answers for them.
+    /// `host` may be blank beside a `service`, which answers for it. `user` may
+    /// be blank anywhere: the service answers, else the system login.
     pub server: ServerConfig,
     /// libpq's `service`: a section of a connection service file.
     pub service: Option<String>,
@@ -585,7 +586,18 @@ impl PostgresConfig {
     /// The server to reach, read as a connection opens: before the tunnel, TLS
     /// and the password file, which all use what a service can supply.
     pub fn resolved(&self) -> Result<ServerConfig, DbError> {
-        service::resolved(self).map_err(plain_error)
+        let mut server = service::resolved(self).map_err(plain_error)?;
+        // libpq's last word on a user nothing else names: the system login, as
+        // psql signs in. Filled here rather than left to the driver so
+        // `.pgpass` and a password command look up the name the server is sent.
+        if server.user.is_empty() {
+            server.user = whoami::username().map_err(|error| {
+                plain_error(format!(
+                    "No username was given, and the system login name could not be read: {error}"
+                ))
+            })?;
+        }
+        Ok(server)
     }
 }
 
@@ -656,11 +668,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
         _ => return Err("Connection URL contains more than one host.".into()),
     };
     let database = parsed.get_dbname().unwrap_or_default().to_string();
-    let user = match parsed.get_user().filter(|value| !value.is_empty()) {
-        Some(user) => user.to_string(),
-        None if service.is_some() => String::new(),
-        None => return Err("Connection URL does not contain a username.".into()),
-    };
+    let user = parsed.get_user().unwrap_or_default().to_string();
     let password = parsed
         .get_password()
         .map(|password| {
@@ -5427,6 +5435,15 @@ mod tests {
                 .unwrap_err()
                 .contains("allow")
         );
+    }
+
+    #[test]
+    fn a_url_naming_no_user_signs_in_as_the_system_login() {
+        let config = config_from_url("postgresql://db.example.test/orders").unwrap();
+        assert_eq!(config.server.user, "", "the profile keeps its blank");
+        let resolved = config.resolved().unwrap();
+        assert_eq!(resolved.user, whoami::username().unwrap());
+        assert!(connection_string(&resolved).contains(&format!("user={}", quote(&resolved.user))));
     }
 
     #[test]
