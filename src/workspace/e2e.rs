@@ -717,6 +717,48 @@ fn cancelling_connection_duplicate_drops_search_after_reordering_profiles(cx: &m
 }
 
 #[gpui::test]
+fn cancelling_connection_drops_search_after_projects_change(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new connection");
+        settle(cx);
+        click_selector(cx, "palette-label-New connection…");
+        workspace.update(cx, |w, _| {
+            w.project_named("Later");
+        });
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_duplicate_leaves_a_form_opened_while_its_keychain_read_ran(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb(cx, "introspection_depth = \"relations\"");
+        workspace.update_in(cx, |w, window, cx| {
+            w.duplicate_profile(0, None, window, cx);
+            w.run_command(Command::NewConnection, window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let form = w.form.as_ref().expect("the new connection form stays open");
+            assert_ne!(
+                form.depth,
+                crate::session::Depth::Relations,
+                "not the duplicate"
+            );
+        });
+        assert_eq!(
+            profile_notice(&workspace, cx).as_deref(),
+            Some("The duplicate was not opened over the connection form.")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn cancelling_connection_duplicate_drops_search_after_a_switch(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = two_connections(cx);
@@ -44014,6 +44056,49 @@ fn live_a_failed_postgres_transaction_only_rolls_back(cx: &mut TestAppContext) {
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
         assert!(auto_commit && !open);
         assert!(!failed(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+/// Against the Postgres the environment names: Select Database, which the
+/// titlebar's database menu shares, lists over a session of its own while a
+/// transaction is open, so a failed one does not refuse it and a failing
+/// listing could not fail the user's.
+#[gpui::test]
+fn live_select_database_lists_beside_a_failed_postgres_transaction(cx: &mut TestAppContext) {
+    if std::env::var_os("PGHOST").is_none() {
+        return;
+    }
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::Full, cx)
+        });
+        settle(cx);
+        toggle_auto_commit(cx);
+        cx.update(|window, cx| {
+            let editor = workspace
+                .read(cx)
+                .profile()
+                .and_then(|profile| profile.session.active_query_tab())
+                .expect("a query tab")
+                .editor
+                .clone();
+            editor.update(cx, |input, cx| input.set_value("SELECT 1/0", window, cx));
+        });
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.profile().unwrap().transaction_failed()));
+
+        cx.dispatch_action(crate::actions::SelectDatabase);
+        settle(cx);
+        assert_eq!(profile_notice(&workspace, cx), None);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Database)
+        ));
         quit(workspace, cx);
     });
 }
