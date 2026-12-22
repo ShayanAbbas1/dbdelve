@@ -6832,8 +6832,7 @@ fn palette_back_restores_the_scope_search_and_selected_row(cx: &mut TestAppConte
         cx.simulate_keystrokes("secondary-a backspace");
         settle(cx);
         assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
-        cx.simulate_keystrokes("backspace");
-        settle(cx);
+        click_selector(cx, "palette-back");
         assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
         assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
         cx.simulate_keystrokes("up enter");
@@ -6860,7 +6859,7 @@ fn palette_back_restores_the_scope_search_and_selected_row(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn palette_back_ignores_held_backspace_repeats(cx: &mut TestAppContext) {
+fn palette_back_leaves_backspace_to_the_input(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         run_command(&workspace, cx, Command::SwitchConnection);
@@ -6876,30 +6875,64 @@ fn palette_back_ignores_held_backspace_repeats(cx: &mut TestAppContext) {
             is_held: true,
             prefer_character_input: false,
         };
+        // Neither fresh nor held Backspace on an empty field leaves the scope.
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
         cx.simulate_event(held_backspace());
         settle(cx);
-        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
         cx.simulate_keystrokes("alt-backspace");
         settle(cx);
         assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
-        cx.simulate_keystrokes("backspace");
-        settle(cx);
+        click_selector(cx, "palette-back");
         assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
         assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
-        // Caret at offset 0 of a non-empty field must not navigate back.
+        // Caret at offset 0 of a non-empty field stays in place.
         cx.simulate_keystrokes("home backspace");
         settle(cx);
         assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
         assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        // Neither fresh nor held Backspace in a nested picker leaves it or edits parent text.
         cx.simulate_keystrokes("enter");
         settle(cx);
         assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
         cx.simulate_input("a");
         cx.simulate_keystrokes("backspace");
         settle(cx);
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
         cx.simulate_event(held_backspace());
         settle(cx);
         assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_restores_theme_picker_on_escape(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::SelectTheme);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Theme(_))
+        ));
+        cx.simulate_input("link palette");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::LinkPalette));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Theme(_))
+        ));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
         quit(workspace, cx);
     });
 }

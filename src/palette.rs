@@ -25,9 +25,9 @@ use std::{
 
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ListSizingBehavior, MouseButton,
-    ParentElement, Pixels, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px, size,
+    FontWeight, InteractiveElement, IntoElement, ListSizingBehavior, MouseButton, ParentElement,
+    Pixels, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, prelude::FluentBuilder, px, size,
 };
 use gpui_component::{
     VirtualListScrollHandle,
@@ -40,9 +40,8 @@ use crate::{
     Workspace,
     actions::LimitTarget,
     actions::{
-        PaletteBack, PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope,
-        PalettePrevious, PalettePreviousScope, PaletteRowActions, PaletteScopeLeft,
-        PaletteScopeRight,
+        PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious,
+        PalettePreviousScope, PaletteRowActions, PaletteScopeLeft, PaletteScopeRight,
     },
     channel::Channel,
     db::{ConnectionConfig, ExplainMode, RelationKind, RoutineKind, Syntax},
@@ -2636,26 +2635,6 @@ impl Render for Palette {
                     .rounded(px(layout::RADIUS_CARD))
                     .map(|card| raised_card(card, t))
                     .overflow_hidden()
-                    .on_action(cx.listener(|palette, _: &PaletteBack, window, cx| {
-                        if palette.row_menu.is_none() {
-                            palette.back(window, cx);
-                        }
-                    }))
-                    // Plain Backspace reaches here only after the input has
-                    // nothing left to delete at offset 0. Checking `!is_held`
-                    // stops key-repeat from walking back through history or
-                    // leaving a picker after clearing its field.
-                    .on_key_down(cx.listener(|palette, event: &KeyDownEvent, window, cx| {
-                        if palette.row_menu.is_none()
-                            && !event.is_held
-                            && event.keystroke.key == "backspace"
-                            && !event.keystroke.modifiers.modified()
-                            && palette.input.read(cx).value().is_empty()
-                        {
-                            palette.back(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
                     .on_action(cx.listener(|palette, _: &PaletteNext, window, cx| {
                         palette.move_selection(1, window, cx)
                     }))
@@ -2709,7 +2688,7 @@ impl Render for Palette {
                                 )
                                 .debug_selector(|| "palette-back".into())
                                 .accessibility_label("Back")
-                                .tooltip_with_action("Back", &PaletteBack, None)
+                                .tooltip("Back")
                                 .on_click(
                                     cx.listener(|palette, _, window, cx| palette.back(window, cx)),
                                 )

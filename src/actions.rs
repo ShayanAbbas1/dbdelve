@@ -237,7 +237,6 @@ actions!(
         FuzzyOpen,
         GoToColumn,
         CommandPalette,
-        PaletteBack,
         PaletteNext,
         PalettePrevious,
         PaletteNextScope,
