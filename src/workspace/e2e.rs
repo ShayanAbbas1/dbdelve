@@ -17353,12 +17353,8 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
         settle(cx);
 
         let read_clipboard = |cx: &mut VisualTestContext| {
-            let item = cx.read_from_clipboard().expect("copy writes the clipboard");
-            let metadata = item.entries().iter().find_map(|entry| match entry {
-                gpui::ClipboardEntry::String(string) => string.metadata.clone(),
-                _ => None,
-            });
-            (item.text().unwrap(), metadata)
+            cx.update(|_, cx| crate::views::read_clipboard(cx))
+                .expect("copy writes the clipboard")
         };
         let expected = |format: crate::export::ExportFormat, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| {
@@ -17401,6 +17397,8 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
                 settle(cx);
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before menu".into()));
+                let (_, stale) = read_clipboard(cx);
+                assert!(stale.is_none(), "an earlier copy's rows stay with its text");
                 open_menu(cx);
                 // "Copy to clipboard", in the format the selector shows.
                 cx.simulate_keystrokes("down");
@@ -17412,31 +17410,24 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                     let html = cx.update(|_, cx| crate::views::copied_html(cx));
                     assert_eq!(html.as_deref(), Some(text.as_str()));
                 }
-                // HTML goes through the system clipboard, which carries no
-                // rows for a paste back, and a paste back cannot read markup.
-                if format == crate::export::ExportFormat::Html {
-                    assert!(metadata.is_none());
-                } else {
-                    let metadata =
-                        metadata.expect("all successful table copies carry original rows");
-                    let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
-                    assert_eq!(metadata["rows"][0]["note"], serde_json::Value::Null);
-                    assert_eq!(metadata["rows"][1]["note"], "");
-                    assert_eq!(metadata["rows"][2]["note"], "NULL");
-                    assert!(metadata["columns"][0]["type"].is_string());
-                    let (_, bytes, _) = crate::import_rows::pasted(
-                        &text,
-                        Some(&serde_json::to_string(&metadata).unwrap()),
-                        false,
-                    )
-                    .unwrap();
-                    let pasted: Vec<serde_json::Value> = String::from_utf8(bytes)
-                        .unwrap()
-                        .lines()
-                        .map(|line| serde_json::from_str(line).unwrap())
-                        .collect();
-                    assert_eq!(pasted, metadata["rows"].as_array().unwrap().clone());
-                }
+                let metadata = metadata.expect("all successful table copies carry original rows");
+                let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+                assert_eq!(metadata["rows"][0]["note"], serde_json::Value::Null);
+                assert_eq!(metadata["rows"][1]["note"], "");
+                assert_eq!(metadata["rows"][2]["note"], "NULL");
+                assert!(metadata["columns"][0]["type"].is_string());
+                let (_, bytes, _) = crate::import_rows::pasted(
+                    &text,
+                    Some(&serde_json::to_string(&metadata).unwrap()),
+                    false,
+                )
+                .unwrap();
+                let pasted: Vec<serde_json::Value> = String::from_utf8(bytes)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(pasted, metadata["rows"].as_array().unwrap().clone());
                 settle(cx);
                 cx.update(|window, _| {
                     assert!(

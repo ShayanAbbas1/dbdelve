@@ -1891,6 +1891,10 @@ pub(crate) fn copy_to_clipboard(item: ClipboardItem, cx: &mut App) {
 struct HtmlClipboard {
     #[cfg_attr(test, allow(dead_code))]
     clipboard: Option<arboard::Clipboard>,
+    /// The last copy as HTML and the rows it was rendered from, which the
+    /// system clipboard has no room for beside the HTML: a paste back takes
+    /// them while the clipboard still holds that markup ([`read_clipboard`]).
+    copied: Option<(String, String)>,
     /// What a test copied as HTML, where the real clipboard is left alone.
     #[cfg(test)]
     written: Option<String>,
@@ -1907,15 +1911,18 @@ pub(crate) fn put_on_clipboard(copied: result_grid::Copied, cx: &mut App) -> Res
         return Ok(());
     }
     let html = copied.item.text().unwrap_or_default();
-    match write_html(html.clone(), html, cx) {
+    let rows = copied.item.metadata().cloned();
+    match write_html(html.clone(), html.clone(), cx) {
         Ok(()) => {
             if cx.has_global::<JsonCopy>() {
                 cx.global_mut::<JsonCopy>().next_click();
             }
+            cx.default_global::<HtmlClipboard>().copied = rows.map(|rows| (html, rows));
             Ok(())
         }
         Err(error) => {
             tracing::debug!(%error, "the clipboard refused HTML");
+            cx.default_global::<HtmlClipboard>().copied = None;
             copy_to_clipboard(copied.item, cx);
             Err(format!(
                 "Copied the HTML as text: the clipboard would not take it as HTML here ({error})."
@@ -1939,6 +1946,27 @@ fn write_html(html: String, text: String, cx: &mut App) -> Result<(), arboard::E
     cx.default_global::<HtmlClipboard>().written = Some(html);
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     Ok(())
+}
+
+/// The clipboard's text and the rows a copy from DBDelve carried beside it:
+/// GPUI's own, or a copy as HTML's, which went through arboard without them.
+pub(crate) fn read_clipboard(cx: &App) -> Option<(String, Option<String>)> {
+    let item = cx.read_from_clipboard()?;
+    let text = item.text()?;
+    let rows = item
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            gpui::ClipboardEntry::String(string) => string.metadata.clone(),
+            _ => None,
+        })
+        .or_else(|| {
+            cx.try_global::<HtmlClipboard>()
+                .and_then(|held| held.copied.as_ref())
+                .filter(|(html, _)| *html == text)
+                .map(|(_, rows)| rows.clone())
+        });
+    Some((text, rows))
 }
 
 /// The HTML the last copy as HTML wrote, in a test.

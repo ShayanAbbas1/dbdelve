@@ -214,7 +214,7 @@ impl ExportFormat {
                 .map(|Capped(bytes)| {
                     String::from_utf8(bytes).expect("every piece written is a str")
                 })
-                .map_err(|_| TABLE_TOO_LARGE.to_string()),
+                .map_err(|error| error.to_string()),
             format => rendered_with(
                 format.writer(Vec::new(), engine, target, columns, header),
                 rows,

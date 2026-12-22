@@ -1503,10 +1503,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   because a mail or a document only makes a table of what the clipboard says
   is HTML, while a text editor pastes the markup the user chose, as a file
   export writes it. GPUI's clipboard cannot say "HTML", so that copy goes
-  through `arboard` and every other copy stays on GPUI's. Where arboard cannot
-  write (a Wayland compositor without the data-control protocol), the markup
-  goes through GPUI as text alone and the status line says so. Such a copy
-  carries no `CopiedRows`, and a paste back into DBDelve cannot read markup.
+  through `arboard` and every other copy stays on GPUI's. On Wayland arboard
+  writes through the data-control protocol, or through XWayland's X11
+  clipboard where the compositor has none; only where neither takes it does
+  the markup go through GPUI as text alone, and the status line says so. The
+  system clipboard has no room for `CopiedRows` beside the HTML, so DBDelve
+  keeps the rows of the last copy as HTML itself, and a paste back takes them
+  while the clipboard still holds that markup (`views::read_clipboard`), as it
+  takes the rows of every other format's copy.
   Like the other tables, a copy past 16 MiB is refused.
   The table spells out only what a default gets wrong (`export::html::row`):
   a `<td>` is left-aligned already, so only numbers say `align="right"`.

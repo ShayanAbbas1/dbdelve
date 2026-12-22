@@ -69,6 +69,10 @@ fn escaped(out: &mut impl Write, value: &str) -> io::Result<()> {
             ' ' if line_start_or_space || matches!(chars.peek(), None | Some('\r' | '\n')) => {
                 out.write_all(b"&nbsp;")?
             }
+            // HTML has no character for a control but a tab or a line break,
+            // and a raw one, a NUL above all, is what other readers of the file
+            // trip on: a reference keeps the value without the byte.
+            c if c.is_ascii_control() && c != '\t' => write!(out, "&#x{:X};", u32::from(c))?,
             c => out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?,
         }
         line_start_or_space = matches!(c, ' ' | '\r' | '\n');
@@ -96,6 +100,7 @@ mod tests {
             cell("one\r\ntwo\nthree\rfour"),
             "one<br>two<br>three<br>four"
         );
+        assert_eq!(cell("a\tb\0c\u{c}d\u{7f}"), "a\tb&#x0;c&#xC;d&#x7F;");
         assert_eq!(
             cell("  a  b \n c"),
             "&nbsp;&nbsp;a &nbsp;b&nbsp;<br>&nbsp;c"

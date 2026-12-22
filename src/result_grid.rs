@@ -72,20 +72,16 @@ pub fn copied_as(
     result: &QueryResult,
 ) -> Result<Copied, String> {
     let text = format.render(engine, target, result)?;
-    let html = format == ExportFormat::Html;
-    // The markup is what was asked for, even where it goes on the clipboard as
-    // text alone: no rows ride beside it for a paste back to take instead.
-    let item = match html {
-        true => ClipboardItem::new_string(text),
-        false => copied_row_slice(
+    Ok(Copied {
+        item: copied_row_slice(
             text,
             format.has_header(true),
             &result.columns,
             &result.rows,
             &result.cell_types,
         ),
-    };
-    Ok(Copied { item, html })
+        html: format == ExportFormat::Html,
+    })
 }
 
 /// ponytail: a column is a few hundred pixels wide, so shaping more than this is
@@ -10155,7 +10151,10 @@ mod tests {
         let html = copied.item.text().unwrap();
         assert!(html.contains("<tr><td>&lt;x&gt;</td></tr>"), "{html}");
         assert!(html.contains("<tr><td>NULL</td></tr>"), "{html}");
-        assert_eq!(copied.item.metadata(), None);
+        assert!(
+            copied.item.metadata().is_some(),
+            "a paste back takes the rows"
+        );
     }
 
     /// Two cells in different rows and columns copy two rows of two fields:

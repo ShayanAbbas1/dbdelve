@@ -74,7 +74,8 @@ Without `x11` or `wayland` the Linux backend panics on the first frame.
 - `arboard`: its defaults are image support, which pulls in the `image` crate
   for nothing DBDelve copies. It is there for the copy as HTML alone
   (`views::put_on_clipboard`), since GPUI's clipboard holds no HTML;
-  `wayland-data-control` is the only way it writes on Wayland. It holds one
+  `wayland-data-control` lets it write on Wayland itself, where it otherwise
+  goes through XWayland's X11 clipboard. It holds one
   `Clipboard` for the app's life, because on X11 the copy is served from this
   process and stops when the last handle drops. The other route, an HTML field
   on GPUI's `ClipboardString` in every platform crate, would mean vendoring
