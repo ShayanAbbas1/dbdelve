@@ -810,6 +810,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   must not reach the server unasked. Rows are reordered in place rather than
   through a display permutation, so every row index in the grid names the row
   on screen; pending edits move with their rows.
+- **A selection of more than one cell is summed in the status bar**
+  (`ResultGrid::selection_aggregates`), over what a copy would take, or every
+  shown column of the rows selected, as fetched (pending edits are not read).
+  `Count` is the non-NULL cells; `Sum`, `Avg`, `Min` and `Max` are over the
+  cells a sort in memory would read as numbers (`typed_numeric`: the cell's
+  own type tag, else its column's, else any text that parses), in `f64`, so
+  never a driver value. It is cached by the rows' revision and the cells, so a
+  whole picked column is read once per selection, not per render.
 - **A view's edit mode is its own (`session::EditMode`).** `Classic`, the
   default, is how editing worked before a view had a mode: cell edits are held
   until Save shows their `UPDATE`s (the review on a table, and on a query tab
