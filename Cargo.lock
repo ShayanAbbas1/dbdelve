@@ -2554,6 +2554,7 @@ dependencies = [
  "icondata_core",
  "icondata_lu",
  "icondata_si",
+ "image",
  "insta",
  "jsonc-parser",
  "keyring",

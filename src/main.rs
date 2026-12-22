@@ -368,6 +368,9 @@ fn main() {
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| channel::Channel::current().slug().into()),
             ),
+            // Wayland reads the icon from the desktop entry; only X11 takes it here.
+            #[cfg(target_os = "linux")]
+            icon: window_icon(),
             ..Default::default()
         };
 
@@ -558,6 +561,19 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
     .collect()
 }
 
+/// A failed decode leaves the window without an icon rather than failing to open.
+#[cfg(target_os = "linux")]
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png: &[u8] = match channel::Channel::current() {
+        channel::Channel::Stable => include_bytes!("../assets/linux/icons/dbdelve-128.png"),
+        channel::Channel::Nightly => {
+            include_bytes!("../assets/linux/icons/dbdelve-nightly-128.png")
+        }
+    };
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    Some(std::sync::Arc::new(image.into_rgba8()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -646,5 +662,14 @@ mod tests {
         let config =
             connection_config_from(&|name| (name == "PGSERVICE").then(String::new)).unwrap();
         assert_eq!(config, None);
+    }
+
+    /// X11's core request is capped at 65535 words unless BIG-REQUESTS is on, and
+    /// `_NET_WM_ICON` is the size pair plus one word per pixel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_window_icon_fits_a_core_x11_request() {
+        let icon = super::window_icon().expect("the bundled icon decodes");
+        assert!(2 + icon.width() * icon.height() < 65_535 - 8);
     }
 }
