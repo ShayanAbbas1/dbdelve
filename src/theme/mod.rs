@@ -102,9 +102,15 @@ pub mod layout {
     /// reads as something that overflowed rather than something placed.
     pub const STATUS_HEIGHT: f32 = 32.0;
     pub const TAB_HEIGHT: f32 = CONTROL_HEIGHT_COMPACT + 2.0 * SPACE_SM;
-    /// A tab is a chip inside the strip, so it gets a chip height rather than
-    /// the full bar.
-    pub const TAB_CHIP_HEIGHT: f32 = CONTROL_HEIGHT_COMPACT;
+    /// A tab's width bounds: the name ellipsizes in between, so a strip of
+    /// short and long names keeps its chips from jumping as tabs come and go.
+    pub const TAB_MIN_WIDTH: f32 = 96.0;
+    pub const TAB_MAX_WIDTH: f32 = 250.0;
+    /// Where a tab's name ellipsizes, leaving the rest of the widest chip to
+    /// its icon, its close button and a little of what follows the name.
+    pub const TAB_NAME_MAX_WIDTH: f32 = 170.0;
+    /// Where a long name stops giving way to what follows it.
+    pub const TAB_NAME_MIN_WIDTH: f32 = 80.0;
     pub const EDITOR_EMPTY_HEIGHT: f32 = 680.0;
     pub const EDITOR_DEFAULT_HEIGHT: f32 = 420.0;
     pub const EDITOR_MIN_HEIGHT: f32 = 120.0;
@@ -903,6 +909,17 @@ impl Theme {
     pub fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
         self
+    }
+
+    /// The rail under the tab in front, the one mark of it. The accent, unless
+    /// a palette's accent sits too close to its chrome to be seen there (One
+    /// Light's, Tokyo Night Day's), and then the ink the tab's name is in.
+    pub fn tab_rail(self) -> Srgb {
+        if contrast_ratio(self.accent, self.surface) >= 3.0 {
+            self.accent
+        } else {
+            self.text
+        }
     }
 
     /// The window frost: the chrome tone over the blurred desktop, and the
@@ -2595,28 +2612,29 @@ mod tests {
     }
 
     #[test]
-    fn a_tinted_tab_chip_reads_in_every_theme() {
+    fn a_tab_rail_reads_in_every_theme() {
+        // No tab has a fill, so everything a tab says sits on the chrome
+        // under the strip: its name, and the rail that marks it in front.
         for t in Theme::all() {
+            check(t, "the front tab's name", t.text, t.surface, AA_TEXT);
+            // An object tab's filter is in this ink too: it is what tells
+            // two tabs of one relation apart.
+            check(t, "a tab behind it", t.text_muted, t.surface, AA_TEXT);
             for color in ConnectionColor::ALL {
-                // The chip in front of a coloured connection sits on the band,
-                // over the panel the editor is on, under the tab's name.
-                let ground = color.band(t).flatten(t.panel);
-                check(t, "a tinted chip's label", t.text, ground, AA_TEXT);
+                // A coloured connection's rail, and the dot on each of its
+                // chips, are its ink.
+                check(t, "a tinted tab's rail", color.ink(t), t.surface, AA_LARGE);
             }
-            // An untinted chip in front takes the sidebar's selected row,
-            // over the chrome the strip sits on.
-            let selected = t.selection.flatten(t.surface);
-            check(t, "the front chip's label", t.text, selected, AA_TEXT);
-            // A chip behind the front one sits on the chrome, its name and
-            // its connection's in the muted ink.
-            check(
-                t,
-                "a chip behind the front one",
-                t.text_muted,
-                t.surface,
-                AA_TEXT,
-            );
         }
+        // `tab_rail` keeps the rail visible by construction, so what can
+        // drift is how often that costs the accent. A palette change that
+        // greys the rail out in another theme should be a decision.
+        let plain: Vec<&str> = Theme::built_in()
+            .iter()
+            .filter(|t| t.tab_rail() != t.accent)
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(plain, ["Tokyo Night Day", "One Light"]);
     }
 
     #[test]
