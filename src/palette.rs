@@ -26,9 +26,9 @@ use std::{
 
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, ListSizingBehavior, MouseButton, ParentElement,
-    Pixels, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder, px, size,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ListSizingBehavior, MouseButton,
+    ParentElement, Pixels, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px, size,
 };
 use gpui_component::{
     VirtualListScrollHandle,
@@ -319,6 +319,20 @@ impl Mode {
             Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
             _ => "Select",
         }
+    }
+
+    /// Modes that rename, move, or remove projects or connections and cannot
+    /// run while an import is asking where its connections go.
+    pub(crate) fn blocked_by_import(self) -> bool {
+        matches!(
+            self,
+            Mode::NameProject(_)
+                | Mode::Projects(_)
+                | Mode::MoveToProject(_)
+                | Mode::ConnectionActions(_)
+                | Mode::ProjectActions(_)
+                | Mode::Confirm(_)
+        )
     }
 }
 
@@ -624,6 +638,10 @@ pub(crate) struct Item {
     group: Group,
     /// What History filters and sorts a row by.
     ran: Ran,
+    /// Stable `(is_routine, schema, name)` identity for catalog objects, so
+    /// colliding qualified labels (e.g. `a` + `b.c` vs `a.b` + `c`) stay distinct
+    /// across catalog reloads without relying on catalog indices.
+    object_identity: Option<(bool, String, String)>,
     command: Command,
 }
 
@@ -773,8 +791,14 @@ impl Item {
             in_all: true,
             group: Group::Bare,
             ran: Ran::default(),
+            object_identity: None,
             command,
         }
+    }
+
+    fn object_identity(mut self, routine: bool, schema: &str, name: &str) -> Self {
+        self.object_identity = Some((routine, schema.to_string(), name.to_string()));
+        self
     }
 
     fn hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -1257,16 +1281,30 @@ struct Naming {
     refusal: Option<String>,
 }
 
+const HISTORY_CAP: usize = 32;
+
 #[derive(PartialEq)]
 enum SelectionKey {
     Profile(usize),
     Project(usize),
     Unavailable(usize),
+    Object {
+        routine: bool,
+        schema: String,
+        name: String,
+    },
     Action(Scope, std::mem::Discriminant<Command>),
 }
 
 impl Item {
     fn selection_key(&self) -> SelectionKey {
+        if let Some((routine, schema, name)) = &self.object_identity {
+            return SelectionKey::Object {
+                routine: *routine,
+                schema: schema.clone(),
+                name: name.clone(),
+            };
+        }
         match self.command {
             Command::SwitchProfile(index) => SelectionKey::Profile(index),
             Command::ToggleProject(index) => SelectionKey::Project(index),
@@ -1313,9 +1351,10 @@ pub struct Palette {
     opened: Mode,
     /// Where each connection row reads its state from as it is drawn.
     workspace: WeakEntity<Workspace>,
-    // Query and history rows belong to the active profile, while connection
-    // commands address the entire list by index.
-    search_origin: Option<(Option<usize>, Vec<String>)>,
+    // Every mode can be retained as a parent while a child picker is open, and
+    // index-addressed modes go stale if the active profile, profile list, or
+    // project list changes underneath them.
+    origin: (Option<usize>, Vec<String>, Vec<String>),
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
@@ -1443,12 +1482,11 @@ impl Palette {
             naming,
             opened: mode,
             workspace: handle,
-            search_origin: matches!(mode, Mode::Search(_)).then(|| {
-                (
-                    workspace.active,
-                    workspace.profiles.iter().map(|p| p.id.clone()).collect(),
-                )
-            }),
+            origin: (
+                workspace.active,
+                workspace.profiles.iter().map(|p| p.id.clone()).collect(),
+                workspace.projects.iter().map(|p| p.name.clone()).collect(),
+            ),
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
@@ -1479,9 +1517,15 @@ impl Palette {
     }
 
     pub(crate) fn can_resume(&self, workspace: &Workspace) -> bool {
-        self.search_origin.as_ref().is_none_or(|(active, ids)| {
-            *active == workspace.active && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
-        })
+        if workspace.pending_import.is_some() && self.mode.blocked_by_import() {
+            return false;
+        }
+        let (active, ids, projects) = &self.origin;
+        *active == workspace.active
+            && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
+            && projects
+                .iter()
+                .eq(workspace.projects.iter().map(|p| &p.name))
     }
 
     pub fn mode(&self) -> Mode {
@@ -1506,7 +1550,7 @@ impl Palette {
 
     fn remember_scope(&mut self, current: Scope, cx: &App) {
         // Holding an arrow at the edge of the field repeats scope changes.
-        if self.visits.len() == 32 {
+        if self.visits.len() == HISTORY_CAP {
             self.visits.remove(0);
         }
         self.visits.push(ScopeVisit {
@@ -2493,10 +2537,20 @@ impl Render for Palette {
                     .map(|card| raised_card(card, t))
                     .overflow_hidden()
                     .on_action(cx.listener(|palette, _: &PaletteBack, window, cx| {
-                        if palette.input.read(cx).value().is_empty() {
+                        palette.back(window, cx);
+                    }))
+                    // Plain Backspace reaches here only after the input has
+                    // nothing left to delete at offset 0. Checking `!is_held`
+                    // stops key-repeat from walking back through history or
+                    // leaving a picker after clearing its field.
+                    .on_key_down(cx.listener(|palette, event: &KeyDownEvent, window, cx| {
+                        if !event.is_held
+                            && event.keystroke.key == "backspace"
+                            && !event.keystroke.modifiers.modified()
+                            && palette.input.read(cx).value().is_empty()
+                        {
                             palette.back(window, cx);
-                        } else {
-                            cx.propagate();
+                            cx.stop_propagation();
                         }
                     }))
                     .on_action(cx.listener(|palette, _: &PaletteNext, window, cx| {
@@ -2727,6 +2781,7 @@ fn object_items(profile: &Profile) -> Vec<Item> {
                             relation_index,
                         }),
                     )
+                    .object_identity(false, &schema.name, &relation.name)
                     .hint(kind_label(kind))
                     .scope(Scope::Objects)
                 }),
@@ -2738,14 +2793,16 @@ fn object_items(profile: &Profile) -> Vec<Item> {
                 .enumerate()
                 .map(|(routine_index, routine)| {
                     let kind = ObjectKind::Routine(routine.kind);
+                    let name = routine_name(routine);
                     Item::new(
-                        format!("{}.{}", schema.name, routine_name(routine)),
+                        format!("{}.{}", schema.name, name),
                         object_icon(kind),
                         Command::OpenObject(ExplorerTarget::Routine {
                             schema_index,
                             routine_index,
                         }),
                     )
+                    .object_identity(true, &schema.name, &name)
                     .hint(kind_label(kind))
                     .scope(Scope::Objects)
                 }),
@@ -6139,16 +6196,29 @@ mod tests {
     }
 
     #[test]
-    fn object_selection_survives_reindexing_and_unavailable_rows_stay_distinct() {
-        let object = |relation_index| {
+    fn object_selection_survives_reindexing_and_colliding_labels_stay_distinct() {
+        let relation = |schema: &str, name: &str, relation_index| {
             Item::new(
-                "main.birds",
+                format!("{schema}.{name}"),
                 icon::TABLE,
                 Command::OpenObject(ExplorerTarget::Relation {
                     schema_index: 0,
                     relation_index,
                 }),
             )
+            .object_identity(false, schema, name)
+            .scope(Scope::Objects)
+        };
+        let routine = |schema: &str, name: &str| {
+            Item::new(
+                format!("{schema}.{name}"),
+                icon::FUNCTION,
+                Command::OpenObject(ExplorerTarget::Routine {
+                    schema_index: 0,
+                    routine_index: 0,
+                }),
+            )
+            .object_identity(true, schema, name)
             .scope(Scope::Objects)
         };
         let unavailable = |index| {
@@ -6158,7 +6228,15 @@ mod tests {
                 Command::Confirm(Target::Unavailable(index)),
             )
         };
-        assert!(object(1).selection_key() == object(0).selection_key());
+        assert!(
+            relation("main", "birds", 1).selection_key()
+                == relation("main", "birds", 0).selection_key()
+        );
+        assert!(relation("a", "b.c", 0).selection_key() != relation("a.b", "c", 0).selection_key());
+        assert!(
+            relation("main", "birds", 0).selection_key()
+                != routine("main", "birds").selection_key()
+        );
         assert!(unavailable(1).selection_key() != unavailable(0).selection_key());
     }
 

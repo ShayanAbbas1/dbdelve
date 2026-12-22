@@ -6362,6 +6362,94 @@ fn palette_back_restores_the_scope_search_and_selected_row(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn palette_back_ignores_held_backspace_repeats(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new");
+        settle(cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+        let held_backspace = || gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("backspace").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        cx.simulate_event(held_backspace());
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::All)));
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Connections)));
+        assert_palette_matches(&workspace, cx, &["New project…", "New connection…"]);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("backspace");
+        settle(cx);
+        cx.simulate_event(held_backspace());
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(None)));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn palette_back_drops_stale_non_search_parent_and_import_blocked_parent(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        // Open Projects(Rename) -> NameProject(Some(0)), then mutate projects underneath.
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_palette(
+                PaletteMode::Projects(crate::palette::ProjectVerb::Rename),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(Some(0))));
+        workspace.update(cx, |w, _| {
+            w.projects[0].name = "Renamed".into();
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+
+        // Open Projects(Rename) -> NameProject(Some(0)), then start a pending import.
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_palette(
+                PaletteMode::Projects(crate::palette::ProjectVerb::Rename),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::NameProject(Some(0))));
+        workspace.update(cx, |w, cx| {
+            w.pending_import = Some(super::PendingImport {
+                source: crate::import::Source::TablePlus,
+                report: crate::import::Report::default(),
+                fresh: 1,
+                project: Some("Imported from TablePlus".into()),
+            });
+            cx.notify();
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn tab_walks_the_import_dialog_and_its_buttons_answer_the_keyboard(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");

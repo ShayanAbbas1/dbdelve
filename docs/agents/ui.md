@@ -69,7 +69,8 @@ are the field's own: the palette's handler propagates, and GPUI hands the
 keystroke to the next binding in line, the input's caret movement.
 Back restores the previous scope, search text and selected row. A held
 arrow can cycle through scopes repeatedly, so the palette keeps the last
-32 visits. Backspace goes back only with an empty field. A picker opened
+32 visits. A fresh Backspace press goes back only with an empty field;
+holding Backspace stops at the empty field. A picker opened
 directly by a palette row retains its parent until dismissed or confirmed.
 Escape backs out of that picker and closes the palette at the root.
 A palette open while the catalog loads says so on Objects, and takes the

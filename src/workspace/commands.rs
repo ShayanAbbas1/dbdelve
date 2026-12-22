@@ -410,16 +410,7 @@ impl Workspace {
         // project it picked be renamed or deleted under it. Its own rows for
         // these are left out meanwhile (`palette::waits_for_import`); this
         // stops the keystrokes and menus that open them directly.
-        let names_projects = matches!(
-            mode,
-            PaletteMode::NameProject(_)
-                | PaletteMode::Projects(_)
-                | PaletteMode::MoveToProject(_)
-                | PaletteMode::ConnectionActions(_)
-                | PaletteMode::ProjectActions(_)
-                | PaletteMode::Confirm(_)
-        );
-        if names_projects && self.pending_import.is_some() {
+        if mode.blocked_by_import() && self.pending_import.is_some() {
             return;
         }
         let stroke = self
@@ -636,6 +627,23 @@ impl Workspace {
         }
     }
 
+    /// Restore a suspended palette if the workspace state it was built against
+    /// still matches, refreshing its catalog objects if they landed meanwhile.
+    pub(super) fn resume_palette(
+        &mut self,
+        palette: Entity<Palette>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !palette.read(cx).can_resume(self) {
+            return false;
+        }
+        if let Some(profile) = self.profile() {
+            palette.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
+        }
+        self.palette = Some(palette);
+        true
+    }
+
     pub(super) fn back_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(parent) = self
             .palette
@@ -644,7 +652,7 @@ impl Workspace {
         else {
             return false;
         };
-        if !parent.read(cx).can_resume(self) {
+        if !self.resume_palette(parent.clone(), cx) {
             return self.close_palette(window, cx);
         }
         self.end_theme_preview(window, cx);
@@ -658,12 +666,7 @@ impl Workspace {
             parent.update(cx, |palette, cx| {
                 palette.set_theme_previews(base, system, window, cx)
             });
-        } else if matches!(parent.read(cx).mode(), PaletteMode::Search(_))
-            && let Some(profile) = self.profile()
-        {
-            parent.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
         }
-        self.palette = Some(parent);
         self.refresh_system_color_watch(window, cx);
         cx.notify();
         true

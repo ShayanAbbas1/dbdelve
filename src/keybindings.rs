@@ -192,7 +192,7 @@ registry! {
     // saved against it keeps working.
     ("fuzzy_open", "Go to Object", None, ["secondary-p"], FuzzyOpen),
     ("go_to_column", "Go to Column", None, ["secondary-shift-o"], GoToColumn),
-    ("command_palette", "Search Commands", None, ["secondary-shift-p"], CommandPalette),
+    ("command_palette", "Command Palette", None, ["secondary-shift-p"], CommandPalette),
     ("switch_connection", "Switch Connection", None, [], SwitchConnection),
     ("disconnect", "Disconnect", None, [], Disconnect),
     ("search_everything", "Search Everything", None, [], SearchEverything),
@@ -200,7 +200,7 @@ registry! {
     ("toggle_auto_commit", "Toggle Auto-commit", None, [], ToggleAutoCommit),
     ("commit_transaction", "Commit", None, [], CommitTransaction),
     ("rollback_transaction", "Roll Back", None, [], RollbackTransaction),
-    ("palette_back", "Palette: Back", Some("Palette > Input"), ["backspace"], PaletteBack),
+    ("palette_back", "Palette: Back", Some("Palette > Input"), [], PaletteBack),
     ("palette_previous", "Palette: Previous Row", Some("Palette > Input"), ["up"], PalettePrevious),
     ("palette_next", "Palette: Next Row", Some("Palette > Input"), ["down"], PaletteNext),
     ("palette_next_scope", "Palette: Next Scope", Some("Palette > Input"), ["tab"], PaletteNextScope),
