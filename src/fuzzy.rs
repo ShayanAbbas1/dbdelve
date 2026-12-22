@@ -13,7 +13,7 @@ use std::{cmp::Reverse, ops::Range};
 
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
-    pattern::{CaseMatching, Normalization, Pattern},
+    pattern::{AtomKind, CaseMatching, Normalization, Pattern},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -27,6 +27,20 @@ impl Query {
     pub fn new(text: &str) -> Self {
         Self {
             pattern: Pattern::parse(text, CaseMatching::Ignore, Normalization::Smart),
+            empty: text.trim().is_empty(),
+        }
+    }
+
+    /// `text` matched as it stands: fzf's atoms are only the characters they
+    /// are written with, for a box whose text is a value rather than a search.
+    pub fn literal(text: &str) -> Self {
+        Self {
+            pattern: Pattern::new(
+                text,
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+            ),
             empty: text.trim().is_empty(),
         }
     }

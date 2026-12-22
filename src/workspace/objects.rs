@@ -1695,8 +1695,8 @@ impl Workspace {
     }
 
     /// Tell a relation tab's grid what its structure says about its columns:
-    /// which carry a foreign key, which the server declared `NOT NULL`, and
-    /// which have a default.
+    /// which carry a foreign key, which the server declared `NOT NULL`, which
+    /// have a default, and the values an enum one takes.
     ///
     /// Called from both the structure's arrival and the rows', because they are
     /// two requests and either can land last. A completed run replaces the whole
@@ -1736,6 +1736,12 @@ impl Workspace {
         let not_nullable = columns_not_nullable(&structure.columns);
         let has_default = columns_with_defaults(engine, &structure.columns);
         let generated = columns_generated(engine, &structure.columns);
+        let choices: Vec<(String, Vec<String>)> = structure
+            .columns
+            .iter()
+            .filter(|column| !column.choices.is_empty())
+            .map(|column| (column.name.clone(), column.choices.clone()))
+            .collect();
         let results = results.clone();
         results.update(cx, |table, cx| {
             let grid = table.delegate_mut();
@@ -1745,6 +1751,7 @@ impl Workspace {
             grid.mark_opened(engine.opened_column());
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
+            grid.mark_choices(&choices);
             cx.notify();
         });
     }

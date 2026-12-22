@@ -2122,6 +2122,7 @@ impl Render for Workspace {
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
         self.sync_row_panel_maps(cx);
+        self.sync_insert_choices(window, cx);
         self.sync_result_map(cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets

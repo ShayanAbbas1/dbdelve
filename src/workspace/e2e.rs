@@ -37398,6 +37398,408 @@ fn row_panel_text_goes_with_the_row_a_click_leaves(cx: &mut TestAppContext) {
     });
 }
 
+/// A table `feelings (id, mood, note)` of one row holding `ok`, whose enum has more
+/// values than its list shows at once.
+fn launch_on_an_enum(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+    launch_duckdb_seeded(
+        cx,
+        "",
+        "mode = \"read-write\"",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy', 'a', 'b', 'c', 'd', 'e', 'f', 'g'); \
+         CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood mood, note TEXT); \
+         INSERT INTO feelings VALUES (1, 'ok', 'n');",
+        "CREATE TABLE u (id INTEGER);",
+    )
+}
+
+fn click_choice(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = cx.debug_bounds(selector).expect("the entry is listed");
+    cx.simulate_click(at.center(), gpui::Modifiers::default());
+    settle(cx);
+}
+
+/// An enum cell's input offers the column's values: `down` moves along them
+/// from the value the cell holds, typing narrows them to the best match, and
+/// Enter takes what is highlighted. Text nothing matches is written as typed,
+/// for the server to decide on, and `NULL` is among the entries where the
+/// column takes it.
+#[gpui::test]
+fn an_enum_cells_input_offers_its_values_and_enter_takes_the_highlighted_one(
+    cx: &mut TestAppContext,
+) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_an_enum(cx);
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        let staged = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().pending_value(0, 1).cloned())
+        };
+        let edit = |cx: &mut VisualTestContext| {
+            focus_grid(&grid, cx);
+            ring_on(&grid, cx, 0, 1);
+            cx.dispatch_action(crate::actions::EditCell);
+            settle(cx);
+        };
+        let value = |value: &str| Some(NewValue::Value(value.to_string().into()));
+
+        edit(cx);
+        cx.simulate_keystrokes("down");
+        press(cx, "enter");
+        assert_eq!(staged(cx), value("happy"));
+
+        for (typed, written) in [("sa", "sad"), ("meh", "meh"), ("!x", "!x")] {
+            edit(cx);
+            cx.simulate_keystrokes("secondary-a");
+            cx.simulate_input(typed);
+            press(cx, "enter");
+            assert_eq!(staged(cx), value(written));
+        }
+
+        edit(cx);
+        cx.simulate_keystrokes("secondary-a backspace");
+        press(cx, "enter");
+        assert_eq!(staged(cx), value(""), "a cleared cell takes no value");
+
+        edit(cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("nul");
+        press(cx, "enter");
+        assert_eq!(staged(cx), Some(NewValue::Null));
+        quit(workspace, cx);
+    });
+}
+
+/// A click on an entry of a cell's list writes it and hands the keyboard back
+/// to the grid, one the list had to scroll to included.
+#[gpui::test]
+fn a_click_takes_a_value_from_an_enum_cells_list(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_an_enum(cx);
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        let staged = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().pending_value(0, 1).cloned())
+        };
+        let edit = |cx: &mut VisualTestContext| {
+            focus_grid(&grid, cx);
+            ring_on(&grid, cx, 0, 1);
+            cx.dispatch_action(crate::actions::EditCell);
+            settle(cx);
+        };
+
+        edit(cx);
+        click_choice(cx, "choice-happy");
+        assert_eq!(staged(cx), Some(NewValue::Value("happy".into())));
+        assert!(cx.debug_bounds("choice-happy").is_none(), "the list closed");
+        cx.update(|window, cx| assert!(grid.focus_handle(cx).is_focused(window)));
+
+        edit(cx);
+        cx.simulate_keystrokes("down down down down down down down");
+        settle(cx);
+        click_choice(cx, "choice-g");
+        assert_eq!(staged(cx), Some(NewValue::Value("g".into())));
+        quit(workspace, cx);
+    });
+}
+
+/// The list is painted over everything at its field, so it goes when the field
+/// is scrolled out of the form.
+#[gpui::test]
+fn an_enum_fields_list_goes_when_the_field_is_scrolled_away(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let columns: String = (0..40).map(|n| format!(", c{n} INTEGER")).collect();
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            &format!(
+                "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+                 CREATE TABLE feelings (mood mood{columns});"
+            ),
+            "CREATE TABLE u (id INTEGER);",
+        );
+        open_own_table(&workspace, cx, "feelings");
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        let input = workspace.read_with(cx, |workspace, _| {
+            let form = workspace.profile().unwrap().session.insert_form.as_ref();
+            form.unwrap().fields[0].input.clone()
+        });
+        cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("choice-happy").is_some());
+
+        let over = cx.debug_bounds("insert-null-c4").expect("in the form");
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: over.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1200.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(cx);
+        let field = cx.debug_bounds("insert-null-mood").expect("in the form");
+        assert!(field.bottom() < gpui::px(0.), "scrolled away: {field:?}");
+        assert!(cx.debug_bounds("choice-happy").is_none());
+        quit(workspace, cx);
+    });
+}
+
+/// A long column name gives way to the chips beside it, however narrow the
+/// form is dragged.
+#[gpui::test]
+fn the_new_row_forms_chips_stay_in_a_narrow_form(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            "CREATE TABLE t (a_column_name_longer_than_the_form_is_wide INTEGER);",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        open_own_table(&workspace, cx, "t");
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        let split = workspace.read_with(cx, |workspace, _| {
+            match &workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_object()
+                .unwrap()
+                .body
+            {
+                ObjectBody::Relation {
+                    row_panel_split, ..
+                } => row_panel_split.clone(),
+                _ => panic!("a relation"),
+            }
+        });
+        cx.update(|window, cx| {
+            split.update(cx, |state, cx| {
+                state.resize_panel(0, gpui::px(5000.), window, cx)
+            })
+        });
+        settle(cx);
+        let chip = cx
+            .debug_bounds("insert-null-a_column_name_longer_than_the_form_is_wide")
+            .expect("the chip is drawn");
+        let right = cx.update(|window, _| window.viewport_size().width);
+        assert!(chip.right() <= right, "{chip:?} past {right:?}");
+        quit(workspace, cx);
+    });
+}
+
+/// `escape` in an enum cell's input puts the list away first and alone, as in
+/// the row panel and the form. Enter then writes the typed text and not a
+/// highlight left behind, `down` steps to the next row again, and a second
+/// `escape` is the edit's.
+#[gpui::test]
+fn escape_in_an_enum_cell_closes_its_list_before_the_edit(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood mood); \
+             INSERT INTO feelings VALUES (1, 'ok'), (2, 'ok');",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        let staged = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().pending_value(0, 1).cloned())
+        };
+        let in_grid = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| grid.focus_handle(cx).is_focused(window))
+        };
+        let type_ha = |cx: &mut VisualTestContext| {
+            focus_grid(&grid, cx);
+            ring_on(&grid, cx, 0, 1);
+            cx.dispatch_action(crate::actions::EditCell);
+            settle(cx);
+            cx.simulate_keystrokes("secondary-a");
+            cx.simulate_input("ha");
+            settle(cx);
+            assert!(cx.debug_bounds("choice-happy").is_some());
+            press(cx, "escape");
+            assert!(cx.debug_bounds("choice-happy").is_none());
+            assert!(!in_grid(cx), "the input stays open");
+        };
+
+        type_ha(cx);
+        press(cx, "enter");
+        assert_eq!(staged(cx), Some(NewValue::Value("ha".into())));
+
+        type_ha(cx);
+        press(cx, "down");
+        assert_eq!(
+            grid.read_with(cx, |grid, _| grid.delegate().active()),
+            Some((1, 1))
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.discard_edits(&crate::actions::DiscardEdits, window, cx)
+        });
+        settle(cx);
+        type_ha(cx);
+        press(cx, "escape");
+        assert!(in_grid(cx), "the edit is cancelled");
+        assert_eq!(staged(cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// The list goes with the keyboard: it is painted over everything, so one left
+/// up would cover the palette opened over the cell.
+#[gpui::test]
+fn an_enum_cells_list_goes_when_the_palette_takes_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_an_enum(cx);
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.dispatch_action(crate::actions::EditCell);
+        settle(cx);
+        assert!(cx.debug_bounds("choice-happy").is_some());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_palette(PaletteMode::Engine, window, cx)
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("choice-happy").is_none());
+        quit(workspace, cx);
+    });
+}
+
+/// `NULL` picked on a Read-only connection stages nothing and raises the mode
+/// prompt. What was typed to find it goes, so no later close of the input
+/// stages `nul` as a value.
+#[gpui::test]
+fn a_refused_null_from_an_enum_list_leaves_no_typed_text(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_an_enum(cx);
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        let prompted = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let prompted = workspace.profile().unwrap().session.pending_run.is_some();
+                workspace.cancel_pending_run(cx);
+                prompted
+            })
+        };
+        let pick_null = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-a");
+            cx.simulate_input("nul");
+            press(cx, "enter");
+        };
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        // The panel's Edit asks for the mode itself, so it is lowered after.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::ReadOnly, cx)
+        });
+        let input = row_panel_input(&workspace, cx, 1);
+        cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        settle(cx);
+        pick_null(cx);
+        assert!(prompted(cx), "the mode is asked for");
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "ok");
+
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.dispatch_action(crate::actions::EditCell);
+        settle(cx);
+        pick_null(cx);
+        assert!(prompted(cx), "the mode is asked for");
+        grid.update(cx, |table, cx| {
+            let grid = table.delegate_mut();
+            assert!(grid.commit_edit(cx), "nothing typed is left to refuse");
+            assert!(grid.pending_value(0, 1).is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// The row panel's field on an enum column offers its values as the cell's
+/// input does, and Enter or a click stages one. The click stages what was
+/// clicked, not the text a blur would have.
+#[gpui::test]
+fn an_enum_field_of_the_row_panel_offers_its_values(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_an_enum(cx);
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        let staged = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().pending_value(0, 1).cloned())
+        };
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let focus = |col: usize, cx: &mut VisualTestContext| {
+            let input = row_panel_input(&workspace, cx, col);
+            cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+            settle(cx);
+        };
+        focus(1, cx);
+
+        cx.simulate_keystrokes("down");
+        press(cx, "enter");
+        assert_eq!(staged(cx), Some(NewValue::Value("happy".into())));
+        assert!(cx.debug_bounds("choice-sad").is_none(), "the list closed");
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("s");
+        settle(cx);
+        click_choice(cx, "choice-sad");
+        assert_eq!(staged(cx), Some(NewValue::Value("sad".into())));
+
+        // Escape puts away the list alone, and the field entered again has it
+        // back.
+        focus(2, cx);
+        focus(1, cx);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.debug_bounds("choice-sad").is_none());
+        assert_eq!(staged(cx), Some(NewValue::Value("sad".into())));
+        focus(2, cx);
+        focus(1, cx);
+        cx.simulate_keystrokes("down down down down down down down down down down");
+        settle(cx);
+        click_choice(cx, "choice-NULL");
+        assert_eq!(staged(cx), Some(NewValue::Null));
+
+        // A field refilled under the keyboard, here by an edit made in the
+        // grid, was not typed in: its list is whole, not that value alone.
+        focus(2, cx);
+        focus(1, cx);
+        grid.update(cx, |table, cx| {
+            let happy = NewValue::Value("happy".into());
+            assert!(table.delegate_mut().stage(0, 1, happy));
+            cx.notify();
+        });
+        settle(cx);
+        let input = row_panel_input(&workspace, cx, 1);
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "happy");
+        assert!(cx.debug_bounds("choice-sad").is_some());
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn row_to_draft_saves_the_dirty_row_first(cx: &mut TestAppContext) {
     use crate::{result_grid::NewValue, session::EditMode};
@@ -40377,6 +40779,72 @@ fn new_row_in_a_classic_view_opens_the_insert_form(cx: &mut TestAppContext) {
             assert_eq!(grid.added_count(), 0);
         });
         assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("2"));
+        quit(workspace, cx);
+    });
+}
+
+/// The New row form offers an enum column's values under its field the way a
+/// cell's input does: typing narrows them, Enter or a click puts one in the
+/// field to be sent, and `NULL` there is the chip's.
+#[gpui::test]
+fn an_enum_field_of_the_new_row_form_offers_its_values(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_an_enum(cx);
+        open_own_table(&workspace, cx, "feelings");
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        // The text, what is sent, and whether the list shows.
+        let field = |cx: &mut VisualTestContext| {
+            let listed = cx.debug_bounds("choice-happy").is_some();
+            workspace.read_with(cx, |workspace, cx| {
+                let form = workspace.profile().unwrap().session.insert_form.as_ref();
+                let field = &form.expect("the form is open").fields[1];
+                let text = field.input.read(cx).value().to_string();
+                let sent = crate::session::insert_value(field.nulled, field.touched, &text);
+                (text, sent, listed)
+            })
+        };
+        let focus = |index: usize, cx: &mut VisualTestContext| {
+            let input = workspace.read_with(cx, |workspace, _| {
+                let form = workspace.profile().unwrap().session.insert_form.as_ref();
+                form.unwrap().fields[index].input.clone()
+            });
+            cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+            settle(cx);
+        };
+        let happy = || Some(Some("happy".to_string()));
+        assert_eq!(field(cx), (String::new(), None, false));
+
+        // A value picked into a field nothing was typed in is sent.
+        focus(1, cx);
+        assert_eq!(field(cx), (String::new(), None, true));
+        click_choice(cx, "choice-happy");
+        assert_eq!(field(cx), ("happy".into(), happy(), false));
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("nul");
+        settle(cx);
+        press(cx, "enter");
+        assert_eq!(field(cx), (String::new(), Some(None), false));
+
+        // Entered again, the whole list is back, and a pick turns NULL off.
+        focus(0, cx);
+        focus(1, cx);
+        assert_eq!(field(cx), (String::new(), Some(None), true));
+        cx.simulate_keystrokes("down down down");
+        press(cx, "enter");
+        assert_eq!(field(cx), ("happy".into(), happy(), false));
+
+        focus(0, cx);
+        focus(1, cx);
+        assert_eq!(field(cx), ("happy".into(), happy(), true));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(
+            field(cx),
+            ("happy".into(), happy(), false),
+            "the form stays"
+        );
         quit(workspace, cx);
     });
 }
