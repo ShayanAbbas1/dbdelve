@@ -848,6 +848,10 @@ fn assemble_show_tables(schema: &str, result: &QueryResult) -> Catalog {
 /// An `ENUM` column's values, read out of its `COLUMN_TYPE`, which spells a
 /// quote in a value as two and a backslash as two. A `SET` holds several of
 /// its values at once, so it is not offered one to pick.
+///
+/// The server builds that text in `utf8mb3` and writes `?` for a character
+/// past it, in `SHOW CREATE TABLE` too, so a value holding a `?` may be
+/// another one, and the column is offered none.
 fn enum_choices(column_type: &str) -> Vec<String> {
     super::enum_labels(
         column_type,
@@ -857,6 +861,7 @@ fn enum_choices(column_type: &str) -> Vec<String> {
             numbered: false,
         },
     )
+    .filter(|labels| !labels.iter().any(|label| label.contains('?')))
     .unwrap_or_default()
 }
 
@@ -7184,6 +7189,8 @@ ORDER BY 1, 2
             "DROP TABLE IF EXISTS dbdelve_test_enums",
             "CREATE TABLE dbdelve_test_enums (id bigint, \
              mood ENUM('Sad', 'it''s ok', 'a, b', 'back\\\\slash', ''), \
+             face ENUM('😀', 'ok') CHARACTER SET utf8mb4, \
+             accent ENUM('é', 'ok') CHARACTER SET utf8mb4, \
              tags SET('x', 'y'), note text)",
         ] {
             connection
@@ -7213,6 +7220,12 @@ ORDER BY 1, 2
                         "back\\slash".to_string(),
                         String::new(),
                     ]
+                ),
+                // The server gives the first value as `?`.
+                ("face".to_string(), vec![]),
+                (
+                    "accent".to_string(),
+                    vec!["é".to_string(), "ok".to_string()]
                 ),
                 ("tags".to_string(), vec![]),
                 ("note".to_string(), vec![]),

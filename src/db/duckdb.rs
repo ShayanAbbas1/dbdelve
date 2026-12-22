@@ -1095,16 +1095,6 @@ fn run(connection: &duckdb::Connection, sql: &str, fetch: Fetch) -> Result<Query
     Ok(result)
 }
 
-/// Whether `=` against a column's value rendered as text finds it, for the
-/// type the catalog gives the column. Fail closed: only types the pinned
-/// engine was seen to match are listed.
-///
-/// ponytail: a type is added when
-/// `tests::every_listed_type_matches_its_row_by_its_rendered_text` exercises it
-/// on the pinned engine. Left off: `BLOB` (rendered as hex, which reads back as
-/// the characters), lists of text, structs and maps (rendered without quoting,
-/// so a comma splits a value and a struct or a map does not read back), enums,
-/// fixed-size arrays and the rest.
 /// Each column's enum values, read out of its type as declared: the
 /// `data_type` the structure shows is lowercased, and a value's case is its
 /// own. A named enum type is spelled out as `ENUM('a', 'b')` there, and a list
@@ -1126,6 +1116,16 @@ fn enum_choices(columns: &QueryResult) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Whether `=` against a column's value rendered as text finds it, for the
+/// type the catalog gives the column. Fail closed: only types the pinned
+/// engine was seen to match are listed.
+///
+/// ponytail: a type is added when
+/// `tests::every_listed_type_matches_its_row_by_its_rendered_text` exercises it
+/// on the pinned engine. Left off: `BLOB` (rendered as hex, which reads back as
+/// the characters), lists of text, structs and maps (rendered without quoting,
+/// so a comma splits a value and a struct or a map does not read back), enums,
+/// fixed-size arrays and the rest.
 fn is_matchable(data_type: &str) -> bool {
     const LISTED: &[&str] = &[
         "TINYINT",

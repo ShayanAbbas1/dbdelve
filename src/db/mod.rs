@@ -4931,7 +4931,8 @@ pub struct ColumnDefinition {
     pub comment: Option<String>,
     /// The values an enum column holds, in the server's own order. Empty for
     /// every other column, and for an array of enums: its value is a list,
-    /// not one of these.
+    /// not one of these. A Postgres domain's `CHECK` is not applied, so one
+    /// over an enum lists the values it refuses too, and the server says so.
     pub choices: Vec<String>,
 }
 
@@ -6496,7 +6497,8 @@ pub(super) fn enum_labels(data_type: &str, spelling: EnumSpelling) -> Option<Vec
                     '0' => '\0',
                     'b' => '\u{8}',
                     'f' => '\u{c}',
-                    other => other,
+                    c @ ('\\' | '\'') => c,
+                    _ => return None,
                 }),
                 c => label.push(c),
             }
@@ -7064,6 +7066,17 @@ mod tests {
         assert_eq!(
             enum_labels(text, QUOTED),
             Some(vec![r"back\\slash".to_string(), r"new\nline".to_string()])
+        );
+        // An escape nothing here knows offers no values, never a guess.
+        assert_eq!(
+            enum_labels(
+                r"enum('ok','x\ay')",
+                EnumSpelling {
+                    backslash: true,
+                    ..QUOTED
+                }
+            ),
+            None
         );
     }
 

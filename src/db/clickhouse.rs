@@ -1412,10 +1412,6 @@ impl Connection {
     }
 }
 
-/// The rows of a body, the first set into `fetch`'s feed, and the sets after
-/// an empty line (`WITH TOTALS`, `extremes`) as further results. Past the
-/// limit the first set is drained to its end and counted, never kept, or for
-/// a read that may stop there, left unread for the caller to `KILL`.
 /// An `Enum8` or `Enum16` column's values, read out of its type, which
 /// numbers each value and escapes with backslashes. A nullable one is
 /// `Nullable(Enum8(…))`; an `Array` of them lists nothing, since its value is
@@ -1439,6 +1435,10 @@ fn enum_choices(data_type: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// The rows of a body, the first set into `fetch`'s feed, and the sets after
+/// an empty line (`WITH TOTALS`, `extremes`) as further results. Past the
+/// limit the first set is drained to its end and counted, never kept, or for
+/// a read that may stop there, left unread for the caller to `KILL`.
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
     super::structure_sql(Engine::ClickHouse, template, schema, relation)
 }
@@ -5472,7 +5472,8 @@ mod live {
             &connection,
             "CREATE OR REPLACE TABLE dbdelve_dev.dbdelve_test_enums \
              (id UInt64, mood Enum8('Sad' = 1, 'it\\'s ok' = 2, 'a, b' = -3), \
-              maybe Nullable(Enum16('x' = 1000, 'y' = 2)), many Array(Enum8('p' = 1))) \
+              maybe Nullable(Enum16('x' = 1000, 'y' = 2)), many Array(Enum8('p' = 1)), \
+              odd Enum8('\\a\\b\\t\\n\\v\\f\\r\\e\\0' = 1)) \
              ENGINE = Memory",
         );
         let structure = live_any(live_config()).structure("dbdelve_dev", "dbdelve_test_enums");
@@ -5494,6 +5495,10 @@ mod live {
                 ),
                 ("maybe".to_string(), vec!["y".to_string(), "x".to_string()]),
                 ("many".to_string(), vec![]),
+                (
+                    "odd".to_string(),
+                    vec!["\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b}\0".to_string()]
+                ),
             ]
         );
     }
