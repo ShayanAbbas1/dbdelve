@@ -68,6 +68,9 @@ pub mod layout {
     /// the settings panel.
     pub const RADIUS_CARD: f32 = 14.0;
     pub const RADIUS_KEYCAP: f32 = 5.0;
+    /// A tab's top corners. Its own radius, larger than a control's, because
+    /// a tab is the top of a page and must not read as one more pill.
+    pub const RADIUS_TAB: f32 = 8.0;
     /// The wells rows sit in: a settings group's, and each section of the
     /// connection form's.
     pub const RADIUS_WELL: f32 = 12.0;
@@ -102,9 +105,13 @@ pub mod layout {
     /// reads as something that overflowed rather than something placed.
     pub const STATUS_HEIGHT: f32 = 32.0;
     pub const TAB_HEIGHT: f32 = CONTROL_HEIGHT_COMPACT + 2.0 * SPACE_SM;
-    /// A tab is a chip inside the strip, so it gets a chip height rather than
-    /// the full bar.
-    pub const TAB_CHIP_HEIGHT: f32 = CONTROL_HEIGHT_COMPACT;
+    /// A tab stands on the strip's bottom edge with the bar's air above it
+    /// only, so the one in front runs straight into the page under it.
+    pub const TAB_CHIP_HEIGHT: f32 = TAB_HEIGHT - SPACE_SM;
+    /// Bounds on a tab's width, so the strip stops jumping as tabs of short
+    /// and long names open and close; a longer name ellipsizes.
+    pub const TAB_MIN_WIDTH: f32 = 96.0;
+    pub const TAB_MAX_WIDTH: f32 = 250.0;
     pub const EDITOR_EMPTY_HEIGHT: f32 = 680.0;
     pub const EDITOR_DEFAULT_HEIGHT: f32 = 420.0;
     pub const EDITOR_MIN_HEIGHT: f32 = 120.0;
@@ -524,6 +531,15 @@ const LIGHT_GLASS_OPACITY_DEFAULT: f32 = 0.79;
 pub const OPACITY_MAX: f32 = 0.95;
 pub const OPACITY_STEP: f32 = 0.05;
 const PANEL_ALPHA: f32 = 0.14;
+/// The least lightness [`Theme::strip_ground`] sits under chrome by: about
+/// the smallest step between two greys that still reads as an edge rather
+/// than as noise at a glance.
+const STRIP_STEP_MIN: f32 = 0.025;
+/// WCAG AA for body text, which a tab's name is.
+const STRIP_INK_CONTRAST: f32 = 4.5;
+/// How finely [`Theme::strip_ink`] walks from the muted ink to the body ink:
+/// fine enough that it stops within a few hundredths of the floor.
+const STRIP_INK_STEPS: u8 = 20;
 const DATA_ALPHA: f32 = 0.14;
 /// The least of its own tone a floating card is allowed on glass: Zeron's menu
 /// fill. A floor, not the fill — see [`Theme::overlay_glass`].
@@ -920,6 +936,53 @@ impl Theme {
         } else {
             OPACITY_DEFAULT
         }
+    }
+
+    /// The tab strip's ground: chrome one step darker, so the tab in front,
+    /// in its page's own tone, reads as the top of that page rather than as
+    /// a control sitting on chrome. The step is the theme's own from chrome
+    /// to the editor, or [`STRIP_STEP_MIN`] where a theme has almost none:
+    /// DBDelve Black's is under a hundredth.
+    pub fn strip_ground(self) -> Rgba {
+        let surface = Oklch::from_srgb(self.surface);
+        let step = (Oklch::from_srgb(self.panel).l - surface.l)
+            .abs()
+            .max(STRIP_STEP_MIN);
+        Oklch::new(surface.l - step, surface.c, surface.h)
+            .to_srgb()
+            .alpha(self.tint(self.opacity))
+    }
+
+    /// What a tab behind the front one is named in: the muted ink, or as
+    /// little of the way from it to the body ink as reads at body contrast on
+    /// the strip's ground. A light theme's muted ink is chosen to clear that
+    /// on chrome by a hair, and the ground is darker than chrome.
+    pub fn strip_ink(self) -> Srgb {
+        let ground = self.strip_ground();
+        let ground = Srgb::new(ground.r, ground.g, ground.b);
+        (0..=STRIP_INK_STEPS)
+            .map(|step| {
+                self.text
+                    .alpha(step as f32 / STRIP_INK_STEPS as f32)
+                    .flatten(self.text_muted)
+            })
+            .find(|ink| contrast_ratio(*ink, ground) >= STRIP_INK_CONTRAST)
+            .unwrap_or(self.text)
+    }
+
+    /// `page`, a tint over [`Theme::frost`], as one fill to lay over
+    /// something else: the tab in front paints its page over the strip's
+    /// ground, where on glass the bare tint would come out a shade of that
+    /// ground rather than of the page.
+    ///
+    /// ponytail: exact on an opaque theme only. On glass the fill keeps the
+    /// frost's alpha, so the ground under it shows through by the frost's
+    /// own transparency and the tab sits a shade darker than its page.
+    /// Painting the ground around the tab in front instead of under it would
+    /// make it exact, at the price of the ground's corners beside the tab's
+    /// rounded ones, which a quad cannot draw.
+    pub fn on_frost(self, page: Rgba) -> Rgba {
+        page.flatten(self.surface).alpha(self.tint(self.opacity))
     }
 
     /// The editor's page, as a tint over [`Theme::frost`].
@@ -2595,27 +2658,56 @@ mod tests {
     }
 
     #[test]
-    fn a_tinted_tab_chip_reads_in_every_theme() {
+    fn a_tab_in_the_strip_reads_in_every_theme() {
         for t in Theme::all() {
-            for color in ConnectionColor::ALL {
-                // The chip in front of a coloured connection sits on the band,
-                // over the panel the editor is on, under the tab's name.
-                let ground = color.band(t).flatten(t.panel);
-                check(t, "a tinted chip's label", t.text, ground, AA_TEXT);
+            // Tone against tone: on glass both are laid over the desktop at
+            // the frost's alpha, which scales the step they make alike.
+            let tone_of = |fill: Rgba| Srgb::new(fill.r, fill.g, fill.b);
+            let ground = tone_of(t.strip_ground());
+            // The tab in front is its page: the editor's tone over a query,
+            // chrome's over a table's filter bar.
+            for (page, tone) in [(t.panel_glass(), "the editor"), (t.frost(), "chrome")] {
+                let page = tone_of(t.on_frost(page));
+                let page_l = Oklch::from_srgb(page).l;
+                let ground_l = Oklch::from_srgb(ground).l;
+                assert!(
+                    page_l - ground_l >= STRIP_STEP_MIN * 0.95,
+                    "{}: a tab in front on {tone} is {:.3} off the strip, too close to see",
+                    t.name,
+                    page_l - ground_l
+                );
+                check(t, "the front tab's name", t.text, page, AA_TEXT);
+                for color in ConnectionColor::ALL {
+                    // A coloured connection's tab in front wears a 2px edge
+                    // in its hue, a graphic held to 3:1 like any other that
+                    // carries meaning. The ink, not the swatch: the swatch's
+                    // fixed lightness sinks into a light page (Tokyo Night
+                    // Day's is under 2:1), where the ink is made to read.
+                    check(t, "a tinted front tab's edge", color.ink(t), page, AA_LARGE);
+                }
             }
-            // An untinted chip in front takes the sidebar's selected row,
-            // over the chrome the strip sits on.
-            let selected = t.selection.flatten(t.surface);
-            check(t, "the front chip's label", t.text, selected, AA_TEXT);
-            // A chip behind the front one sits on the chrome, its name and
-            // its connection's in the muted ink.
+            // The tabs behind sit on the ground, their name and their
+            // connection's in the muted ink, and full ink under the pointer.
             check(
                 t,
-                "a chip behind the front one",
-                t.text_muted,
-                t.surface,
+                "a tab behind the front one",
+                t.strip_ink(),
+                ground,
                 AA_TEXT,
             );
+            // And it stays muted: the ink is moved off the theme's own grey
+            // only as far as the ground needs.
+            assert!(
+                contrast_ratio(t.strip_ink(), ground) < contrast_ratio(t.text, ground),
+                "{}: a tab behind reads as loud as the one in front",
+                t.name
+            );
+            let hovered = t.element_hover.flatten(ground);
+            check(t, "a hovered tab", t.text, hovered, AA_TEXT);
+            for color in ConnectionColor::ALL {
+                // The dot that marks a coloured connection's tabs behind.
+                check(t, "a tinted tab's dot", color.ink(t), ground, AA_LARGE);
+            }
         }
     }
 

@@ -235,9 +235,12 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`close_chip`), because a close acts on the front connection and two
   connections' tab ids collide. Next Tab and Previous Tab walk the whole strip
   and bring a connection forward when they step onto its chip. A coloured
-  connection's chips carry its colour only while `color_titlebar` is on: a bar
-  in its swatch on every chip, the front chip's ground its band (legibility:
-  `a_tinted_tab_chip_reads_in_every_theme`). Only the front connection's chips
+  connection's chips carry its colour only while `color_titlebar` is on: a 2px
+  top edge in its hue on its chip in front, a dot before the icon on the
+  rest (legibility: `a_tab_in_the_strip_reads_in_every_theme`). The chip in
+  front is the top of its page, in that page's tone over a strip one step
+  darker than chrome (`Theme::strip_ground`), so it is never a pill like the
+  toggles under it. Only the front connection's chips
   drag, because the strip's bounds and glide are keyed by `TabKey`, which is
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
