@@ -1505,6 +1505,23 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   per action. TSV is the default because a spreadsheet splits it into cells on
   paste.
 
+  HTML is the one format a copy offers as more than text: the same markup
+  goes on the clipboard as HTML and as text (`views::put_on_clipboard`),
+  because a mail or a document only makes a table of what the clipboard says
+  is HTML, while a text editor pastes the markup the user chose, as a file
+  export writes it. GPUI's clipboard cannot say "HTML", so that copy goes
+  through `arboard` and every other copy stays on GPUI's. On Wayland arboard
+  writes through the data-control protocol, or through XWayland's X11
+  clipboard where the compositor has none; only where neither takes it does
+  the markup go through GPUI as text alone, and the status line says so. The
+  system clipboard has no room for `CopiedRows` beside the HTML, so DBDelve
+  keeps the rows of the last copy as HTML itself, and a paste back takes them
+  while the clipboard still holds that markup (`views::read_clipboard`), as it
+  takes the rows of every other format's copy.
+  Like the other tables, a copy past 16 MiB is refused.
+  The table spells out only what a default gets wrong (`export::html::row`):
+  a `<td>` is left-aligned already, so only numbers say `align="right"`.
+
   INSERTs are the engine's own: `INSERT` on SQL, `insertOne`/`insertMany` on
   MongoDB, and the command that adds a row on a browsed Redis key. A result
   with nowhere to insert (a Redis `KEYS *`) greys it out and is written as
@@ -1541,10 +1558,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   the folder the user had picked. The warning lives on the profile that
   asked (`pending_extension`), because the save panel is modeless and another
   profile can be in front by the time it closes. An unknown extension is the
-  user's choice. Markdown streams without padding. The Unicode and ASCII
-  tables pad each column to its widest cell, unknown until the last row, so
-  an export of every row spools the rows beside the file while measuring and
-  writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
+  user's choice. Markdown streams without padding, and HTML row by row. The
+  Unicode and ASCII tables pad each column to its widest cell, unknown until
+  the last row, so an export of every row spools the rows beside the file
+  while measuring and writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
   the clipboard's only. A cancelled or failed export leaves no `.partial` file
   and no spool, and nothing under the name the user chose.
 

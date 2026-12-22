@@ -56,6 +56,34 @@ pub fn copied_row_slice(
     )
 }
 
+/// What a copy puts on the clipboard: `item`, whose text is also offered as
+/// HTML where `html` says it is a table, for what makes one of it on paste.
+pub struct Copied {
+    pub item: ClipboardItem,
+    pub html: bool,
+}
+
+/// `result` as a copy in `format`, which the caller has made
+/// [`ExportFormat::effective`].
+pub fn copied_as(
+    format: ExportFormat,
+    engine: db::Engine,
+    target: &export::InsertTarget,
+    result: &QueryResult,
+) -> Result<Copied, String> {
+    let text = format.render(engine, target, result)?;
+    Ok(Copied {
+        item: copied_row_slice(
+            text,
+            format.has_header(true),
+            &result.columns,
+            &result.rows,
+            &result.cell_types,
+        ),
+        html: format == ExportFormat::Html,
+    })
+}
+
 /// ponytail: a column is a few hundred pixels wide, so shaping more than this is
 /// work nobody can see -- and `db` deliberately keeps whole values, which run to
 /// megabytes for JSONB and PostGIS. The row inspector is where a whole value
@@ -2843,7 +2871,10 @@ impl ResultGrid {
     #[cfg(test)]
     pub fn copy_as(&self, format: ExportFormat) -> Option<Result<ClipboardItem, String>> {
         let picked = self.pick_copy(format)?;
-        Some(self.render_copy(format, &picked, None))
+        Some(
+            self.render_copy(format, &picked, None)
+                .map(|copied| copied.item),
+        )
     }
 
     /// What [`Self::copy_as`] copies, picked now.
@@ -2880,22 +2911,19 @@ impl ResultGrid {
         format: ExportFormat,
         picked: &Picked,
         relation: Option<(String, String)>,
-    ) -> Result<ClipboardItem, String> {
+    ) -> Result<Copied, String> {
         let result = match picked {
             Picked::Rows(result) => result,
-            Picked::Value(value) => return Ok(ClipboardItem::new_string(value.clone())),
+            Picked::Value(value) => {
+                return Ok(Copied {
+                    item: ClipboardItem::new_string(value.clone()),
+                    html: false,
+                });
+            }
         };
         let format = format.effective(self.engine, &self.export_target());
         let target = self.export_target_of(&result.columns, relation);
-        format.render(self.engine, &target, result).map(|text| {
-            copied_row_slice(
-                text,
-                format.has_header(true),
-                &result.columns,
-                &result.rows,
-                &result.cell_types,
-            )
-        })
+        copied_as(format, self.engine, &target, result)
     }
 
     /// [`Self::copy_as`] in TSV, which is where a tab starts.
@@ -10041,6 +10069,7 @@ mod tests {
         let copied = grid
             .render_copy(ExportFormat::Tsv, &cells, None)
             .unwrap()
+            .item
             .text();
         let copied = copied.unwrap();
         assert!(
@@ -10100,6 +10129,32 @@ mod tests {
         grid.click_row(0, false, false);
         grid.click_row(2, true, false);
         assert_eq!(copied_text(&grid).as_deref(), Some("a\nNULL\nNULL"));
+    }
+
+    /// A copy as HTML is the table, offered as HTML and, to what takes only
+    /// text, as its markup: what the user chose, as a file export writes it.
+    #[test]
+    fn a_copy_as_html_is_its_markup_as_html_and_as_text() {
+        let mut grid = ResultGrid::new(
+            QueryResult {
+                columns: vec![column("a")],
+                rows: rows(vec![vec![Some("<x>".into())], vec![None]]),
+                ..QueryResult::default()
+            },
+            Mode::ReadWrite,
+        );
+        grid.click_row(0, false, false);
+        grid.click_row(1, true, false);
+        let picked = grid.pick_copy(ExportFormat::Html).unwrap();
+        let copied = grid.render_copy(ExportFormat::Html, &picked, None).unwrap();
+        assert!(copied.html);
+        let html = copied.item.text().unwrap();
+        assert!(html.contains("<tr><td>&lt;x&gt;</td></tr>"), "{html}");
+        assert!(html.contains("<tr><td>NULL</td></tr>"), "{html}");
+        assert!(
+            copied.item.metadata().is_some(),
+            "a paste back takes the rows"
+        );
     }
 
     /// Two cells in different rows and columns copy two rows of two fields:

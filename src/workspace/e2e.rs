@@ -17852,12 +17852,8 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
         settle(cx);
 
         let read_clipboard = |cx: &mut VisualTestContext| {
-            let item = cx.read_from_clipboard().expect("copy writes the clipboard");
-            let metadata = item.entries().iter().find_map(|entry| match entry {
-                gpui::ClipboardEntry::String(string) => string.metadata.clone(),
-                _ => None,
-            });
-            (item.text().unwrap(), metadata)
+            cx.update(|_, cx| crate::views::read_clipboard(cx))
+                .expect("copy writes the clipboard")
         };
         let expected = |format: crate::export::ExportFormat, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| {
@@ -17900,12 +17896,19 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
                 settle(cx);
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before menu".into()));
+                let (_, stale) = read_clipboard(cx);
+                assert!(stale.is_none(), "an earlier copy's rows stay with its text");
                 open_menu(cx);
                 // "Copy to clipboard", in the format the selector shows.
                 cx.simulate_keystrokes("down");
                 press(cx, "enter");
                 let (text, metadata) = read_clipboard(cx);
                 assert_eq!(text, expected(format, cx), "menu {format:?}");
+                if format == crate::export::ExportFormat::Html {
+                    // The same markup is offered as HTML and as text.
+                    let html = cx.update(|_, cx| crate::views::copied_html(cx));
+                    assert_eq!(html.as_deref(), Some(text.as_str()));
+                }
                 let metadata = metadata.expect("all successful table copies carry original rows");
                 let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
                 assert_eq!(metadata["rows"][0]["note"], serde_json::Value::Null);
