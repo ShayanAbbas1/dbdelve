@@ -5196,6 +5196,17 @@ pub struct ColumnDefinition {
     pub choices: Vec<String>,
 }
 
+impl ColumnDefinition {
+    /// What a one-line label calls an enum column whose type spells its values
+    /// out, `enum('a', 'b')` or `Nullable(Enum8('a' = 1))`. `None` for any
+    /// other column, a named enum type included: a name ends in no
+    /// parenthesis, since one holding any is quoted. Also for an enum whose
+    /// values could not be read, which offers no `choices`.
+    pub fn enum_label(&self) -> Option<&'static str> {
+        (!self.choices.is_empty() && self.data_type.ends_with(')')).then_some("enum")
+    }
+}
+
 /// A constraint, as the name plus the server's own rendering of it. Postgres
 /// already prints one as readable DDL, so parsing it into fields would only
 /// lose information.
@@ -7351,6 +7362,28 @@ mod tests {
                 String::new(),
             ])
         );
+    }
+
+    #[test]
+    fn an_enum_is_labelled_only_where_its_type_spells_its_values_out() {
+        let column = |data_type: &str, choices: &[&str]| ColumnDefinition {
+            name: "mood".into(),
+            data_type: data_type.into(),
+            nullable: true,
+            default: None,
+            comment: None,
+            choices: choices.iter().map(ToString::to_string).collect(),
+        };
+        for (data_type, label) in [
+            ("enum('a','b')", Some("enum")),
+            ("Nullable(Enum8('a' = 1, 'b' = 2))", Some("enum")),
+            ("mood", None),
+            ("sales.\"Mo(od)\"", None),
+        ] {
+            assert_eq!(column(data_type, &["a", "b"]).enum_label(), label);
+        }
+        assert_eq!(column("set('a','b')", &[]).enum_label(), None);
+        assert_eq!(column("numeric(10,2)", &[]).enum_label(), None);
     }
 
     #[test]

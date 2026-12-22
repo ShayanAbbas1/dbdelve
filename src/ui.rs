@@ -1672,6 +1672,32 @@ pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// How many of an enum's values a tooltip lists, and how much of each: it is
+/// drawn whole, with no scrolling, and MySQL allows 65,535 of them.
+const TOOLTIP_CHOICES: usize = 20;
+const TOOLTIP_CHOICE_CHARS: usize = 60;
+
+/// An enum column's values for a tooltip, one to a line because a value can
+/// hold a comma, and the empty one as `''`, which would be a blank line.
+pub(crate) fn choices_text(choices: &[String]) -> SharedString {
+    let line = |choice: &String| {
+        if choice.is_empty() {
+            return "''".to_string();
+        }
+        let shown = match choice.char_indices().nth(TOOLTIP_CHOICE_CHARS) {
+            Some((end, _)) => format!("{}…", &choice[..end]),
+            None => choice.clone(),
+        };
+        shown.replace(['\n', '\r'], " ")
+    };
+    let mut lines: Vec<String> = choices.iter().take(TOOLTIP_CHOICES).map(line).collect();
+    let more = choices.len().saturating_sub(TOOLTIP_CHOICES);
+    if more > 0 {
+        lines.push(format!("… and {} more", group_thousands(more as u64)));
+    }
+    lines.join("\n").into()
+}
+
 /// One child per line: a single child carrying newlines is one run of text to
 /// the layout.
 pub(crate) fn lines(text: &str) -> impl Iterator<Item = Div> + '_ {
@@ -1744,6 +1770,23 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_enums_tooltip_keeps_a_line_to_each_value_and_stops() {
+        let text = |choices: &[&str]| {
+            let choices: Vec<_> = choices.iter().map(ToString::to_string).collect();
+            choices_text(&choices)
+        };
+        assert_eq!(text(&["a, b", "", "two\nlines"]), "a, b\n''\ntwo lines");
+
+        let long = "x".repeat(TOOLTIP_CHOICE_CHARS + 1);
+        assert_eq!(text(&[&long]), format!("{}…", &long[1..]));
+
+        let listed = text(&["v"; TOOLTIP_CHOICES]);
+        assert_eq!(listed.lines().count(), TOOLTIP_CHOICES);
+        let cut = text(&["v"; TOOLTIP_CHOICES + 2]);
+        assert_eq!(cut, format!("{listed}\n… and 2 more"));
+    }
 
     #[test]
     fn code_is_highlighted_within_itself_whatever_it_holds() {

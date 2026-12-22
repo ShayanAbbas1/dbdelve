@@ -1770,9 +1770,16 @@ impl Workspace {
                         return;
                     };
                     let mut waited = false;
+                    // The grid of a structure not known until now: nothing it
+                    // shows was fitted to what this one marks.
+                    let mut unmarked = None;
                     match &mut tab.body {
-                        ObjectBody::Relation { structure, .. } => {
+                        ObjectBody::Relation {
+                            structure, results, ..
+                        } => {
                             waited = matches!(structure, StructureState::Loading);
+                            unmarked = (!matches!(structure, StructureState::Loaded(_)))
+                                .then(|| results.clone());
                             *structure = loaded(result);
                         }
                         ObjectBody::Structure {
@@ -1803,6 +1810,9 @@ impl Workspace {
                     // The rows and the structure are two requests and either can
                     // land last, so both sides mark.
                     workspace.mark_columns(id, cx);
+                    if let Some(results) = unmarked {
+                        results.update(cx, |table, _| table.delegate_mut().refit_enums());
+                    }
                     // The page `requery_relation` held back for this key.
                     if waited && pages_by_key && !workspace.has_unapplied_edits(Tab::Object(id), cx)
                     {
@@ -1945,6 +1955,7 @@ impl Workspace {
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
             grid.mark_choices(&choices);
+            grid.mark_enums(&structure.columns);
             cx.notify();
         });
     }
