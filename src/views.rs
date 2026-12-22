@@ -4339,10 +4339,10 @@ fn render_tab_strip(
     };
     let name_label = |name: String| {
         div()
-            // Shares the squeeze with a filter or a connection after it, down
-            // to a floor: a crowded chip should still say which table it is,
-            // and on another connection's chip, whose.
-            .min_w(px(layout::chrome(layout::TAB_NAME_MIN_WIDTH)))
+            // Gives way to the connection after it, whose width is capped so
+            // the name keeps most of a crowded chip: it should still say
+            // which table it is, and the label whose.
+            .min_w_0()
             .max_w(px(layout::chrome(layout::TAB_NAME_MAX_WIDTH)))
             .overflow_hidden()
             .text_ellipsis()
@@ -4373,8 +4373,8 @@ fn render_tab_strip(
                     let name = chip_selector("context", &profile.id, tab);
                     move || name
                 })
-                .max_w(px(160.))
-                .min_w_0()
+                .flex_shrink_0()
+                .max_w(px(layout::chrome(layout::TAB_CONTEXT_MAX_WIDTH)))
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
@@ -4387,21 +4387,26 @@ fn render_tab_strip(
     // A coloured connection's chips wear its colour, as its titlebar and its
     // sidebar row do, while the setting that colours them is on: the rail in
     // front is in the connection's ink rather than the accent, and every one
-    // of its chips leads with a dot of that ink, since in complex mode the
+    // of its chips draws its icon in that ink, since in complex mode the
     // strip mixes connections and the colour is the one way to tell them
-    // apart at a glance. A dot rather than a faint rail: a rail under every
-    // tab would read as a row of half-selected tabs.
+    // apart at a glance. The icon rather than a mark of its own: a dot reads
+    // as the unsaved file's, and a faint rail under every tab as a row of
+    // half-selected tabs.
     let tint_of = |profile: &Profile| profile.color.filter(|_| complex && color_titlebar);
-    let tint_dot = |color: ConnectionColor, profile: &Profile, tab: Tab| {
+    let tinted_icon = |color: ConnectionColor, profile: &Profile, tab: Tab, path: &'static str| {
         div()
             .debug_selector({
                 let name = chip_selector("tint", &profile.id, tab);
                 move || name
             })
-            .size(px(6.))
+            .flex()
             .flex_shrink_0()
-            .rounded_full()
-            .bg(color.ink(t))
+            .child(
+                icon(path)
+                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                    .text_color(color.ink(t)),
+            )
+            .into_any_element()
     };
     let rail = |active: bool, tint: Option<ConnectionColor>, group: &str| {
         // `a_tab_rail_reads_in_every_theme` holds the rail in front against
@@ -4518,7 +4523,10 @@ fn render_tab_strip(
         // connection keeps its own tab in front for when it comes back.
         let active_is = |tab: Tab| is_front && session.active == tab;
         let rail_of = |tab: Tab, group: &str| rail(active_is(tab), tint, group);
-        let leading = |tab: Tab| tint.map(|color| tint_dot(color, profile, tab));
+        let icon_of = |tab: Tab, path: &'static str| match tint {
+            Some(color) => tinted_icon(color, profile, tab, path),
+            None => tab_icon(active_is(tab), path),
+        };
         let mut tabs = session
             .queries
             .iter()
@@ -4542,10 +4550,9 @@ fn render_tab_strip(
                         move || name
                     })
                     .child(rail_of(this, &group))
-                    .children(leading(this))
                     // A pen, not a file: an unsaved buffer is a place to write, and
                     // the distinction is what makes the saved tabs read as files.
-                    .child(tab_icon(active, icon::SCRATCH_QUERY))
+                    .child(icon_of(this, icon::SCRATCH_QUERY))
                     .child(name_label(label))
                     .children(context_label(profile, this))
                     .child(
@@ -4595,13 +4602,12 @@ fn render_tab_strip(
                         move || name
                     })
                     .child(rail_of(this, &group))
-                    .children(leading(this))
                     .tooltip({
                         let path = path.display().to_string();
                         move |window, cx| Tooltip::new(path.clone()).build(window, cx)
                     })
-                    .child(tab_icon(
-                        active,
+                    .child(icon_of(
+                        this,
                         saved_query_icon(profile.config.engine().syntax()),
                     ))
                     .child(name_label(crate::explorer::file_label(
@@ -4684,9 +4690,8 @@ fn render_tab_strip(
                     move || name
                 })
                 .child(rail_of(this, &group))
-                .children(leading(this))
-                .child(tab_icon(
-                    active,
+                .child(icon_of(
+                    this,
                     match object.body {
                         ObjectBody::Structure { .. } => icon::STRUCTURE,
                         ObjectBody::Diagram { .. } => icon::DIAGRAM,

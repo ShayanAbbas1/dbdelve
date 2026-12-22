@@ -109,8 +109,10 @@ pub mod layout {
     /// Where a tab's name ellipsizes, leaving the rest of the widest chip to
     /// its icon, its close button and a little of what follows the name.
     pub const TAB_NAME_MAX_WIDTH: f32 = 170.0;
-    /// Where a long name stops giving way to what follows it.
-    pub const TAB_NAME_MIN_WIDTH: f32 = 80.0;
+    /// Where the connection after a tab's name ellipsizes: never squeezed
+    /// below it, and never so wide the name in the widest chip falls under
+    /// what reads as a table name.
+    pub const TAB_CONTEXT_MAX_WIDTH: f32 = 100.0;
     pub const EDITOR_EMPTY_HEIGHT: f32 = 680.0;
     pub const EDITOR_DEFAULT_HEIGHT: f32 = 420.0;
     pub const EDITOR_MIN_HEIGHT: f32 = 120.0;
@@ -2621,7 +2623,7 @@ mod tests {
             // two tabs of one relation apart.
             check(t, "a tab behind it", t.text_muted, t.surface, AA_TEXT);
             for color in ConnectionColor::ALL {
-                // A coloured connection's rail, and the dot on each of its
+                // A coloured connection's rail, and the icon on each of its
                 // chips, are its ink.
                 check(t, "a tinted tab's rail", color.ink(t), t.surface, AA_LARGE);
             }
