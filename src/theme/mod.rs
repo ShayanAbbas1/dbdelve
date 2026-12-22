@@ -109,9 +109,9 @@ pub mod layout {
     /// Where a tab's name ellipsizes, leaving the rest of the widest chip to
     /// its icon, its close button and a little of what follows the name.
     pub const TAB_NAME_MAX_WIDTH: f32 = 170.0;
-    /// Where the connection after a tab's name ellipsizes: never squeezed
-    /// below it, and never so wide the name in the widest chip falls under
-    /// what reads as a table name.
+    /// Where the connection after a tab's name ellipsizes, and never squeezed
+    /// below it. A long filter on the same chip still shares what is left with
+    /// the name, so there the name can show only a few characters.
     pub const TAB_CONTEXT_MAX_WIDTH: f32 = 100.0;
     pub const EDITOR_EMPTY_HEIGHT: f32 = 680.0;
     pub const EDITOR_DEFAULT_HEIGHT: f32 = 420.0;

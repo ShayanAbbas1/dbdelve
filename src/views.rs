@@ -4327,7 +4327,7 @@ fn render_tab_strip(
             })
     };
     // Colour marks the one tab that matters: behind it, every icon is the
-    // muted ink of its name.
+    // muted ink of its name, unless its connection is coloured.
     let tab_icon = |active: bool, path: &'static str| -> AnyElement {
         match active {
             true => row_icon(t, path).into_any_element(),
