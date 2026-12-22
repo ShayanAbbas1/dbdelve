@@ -1252,6 +1252,7 @@ fn render_filter_bar(
                         Control::Compact,
                         t,
                     )
+                    .debug_selector(move || format!("filter-column-{row}"))
                     // So it reads as a dropdown rather than as a button that
                     // does something. Its own colour, for the reason every
                     // button's content carries one.

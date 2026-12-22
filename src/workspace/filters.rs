@@ -5,9 +5,11 @@
 
 use std::rc::Rc;
 
+use gpui::EntityId;
 use gpui_component::input::{CompletionProvider, EditorState};
 
 use super::*;
+use crate::completion::{ValueCompletions, offers_on_pick};
 use crate::filter::{refusal, shape_value};
 use crate::session::AfterEdits;
 
@@ -111,12 +113,13 @@ impl Workspace {
     ///
     /// `before` is the bars as they were when the caller changed them: put
     /// back by Cancel if the tab's edits are what stops the filter running.
+    /// `false` means the change was refused or waits on those edits.
     pub(crate) fn apply_filter(
         &mut self,
         id: u64,
         before: Option<Vec<FilterRow>>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let engine = self.engine();
         let Some(derived) = self.profile().and_then(|profile| {
             let tab = profile.session.objects.iter().find(|tab| tab.id == id)?;
@@ -143,18 +146,21 @@ impl Workspace {
                 | ObjectBody::Users { .. } => None,
             }
         }) else {
-            return;
+            return false;
         };
         let (derived, current) = match derived {
             Ok(derived) => derived,
-            Err(sentence) => return self.note(sentence.to_string(), cx),
+            Err(sentence) => {
+                self.note(sentence.to_string(), cx);
+                return false;
+            }
         };
         // A filter the tab already has runs nothing, as `changed_filter` will
         // say, so it asks nothing either.
         if current.trim() != derived.trim()
             && self.held_for_edits(Tab::Object(id), AfterEdits::Filter { before }, cx)
         {
-            return;
+            return false;
         }
         self.clear_notice();
         self.requery_relation(
@@ -162,6 +168,7 @@ impl Workspace {
             move |filter, _, _, offset| changed_filter(filter, offset, &derived),
             cx,
         );
+        true
     }
 
     /// [`Self::apply_filter`] after a change to the bars, or the bars put back
@@ -173,7 +180,7 @@ impl Workspace {
         id: u64,
         before: Option<Vec<FilterRow>>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let engine = self.engine();
         let refused = self
             .filter_rows_mut(id)
@@ -184,9 +191,40 @@ impl Workspace {
                     *rows = before;
                 }
                 self.note(sentence.to_string(), cx);
+                false
             }
             (_, before) => self.apply_filter(id, before, cx),
         }
+    }
+
+    /// Open the values of the enum column the user just picked for a bar, or
+    /// picked an operator over, while its box is empty: nobody can type the
+    /// start of a value they do not know.
+    ///
+    /// Not over a box emptied since its last Enter, where the next Enter
+    /// clears the filter rather than taking a value.
+    fn show_filter_choices(
+        &mut self,
+        id: u64,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bar) = self.filter_row_mut(id, row) else {
+            return;
+        };
+        let (input, applied) = (bar.value.clone(), !bar.applied.is_empty());
+        let offers = self
+            .filter_choices(id, input.entity_id())
+            .is_some_and(|(operator, choices)| offers_on_pick(choices, operator));
+        if !offers || applied || !input.read(cx).value().is_empty() {
+            return;
+        }
+        // Deferred because the provider reads the workspace, which is being
+        // updated here.
+        window.defer(cx, move |window, cx| {
+            input.update(cx, |input, cx| input.show_completions(window, cx));
+        });
     }
 
     /// Enter in one bar: what it holds now becomes what it applies, and the
@@ -283,13 +321,24 @@ impl Workspace {
             filter.operator = Operator::default();
         }
         let (operator, input) = (filter.operator, filter.value.clone());
+        let completions = ValueCompletions::new(cx.weak_entity(), id, input.entity_id());
         input.update(cx, |input, cx| {
             if was_raw {
                 input.set_value("", window, cx);
             }
-            shape_value(input, engine, false, operator, None, window, cx);
+            shape_value(
+                input,
+                engine,
+                false,
+                operator,
+                Some(Rc::new(completions)),
+                window,
+                cx,
+            );
         });
-        self.apply_changed_filter(id, before, cx);
+        if self.apply_changed_filter(id, before, cx) {
+            self.show_filter_choices(id, action.row, window, cx);
+        }
         cx.notify();
     }
 
@@ -345,7 +394,12 @@ impl Workspace {
             return;
         };
         filter.operator = action.operator;
-        let input = filter.value.clone();
+        let (input, shown) = (filter.value.clone(), filter.shows_value());
+        // An operator that takes no value takes the box away, and the focus
+        // path with it.
+        if !shown && input.focus_handle(cx).is_focused(window) {
+            self.refocus_front();
+        }
         input.update(cx, |input, cx| {
             input.set_placeholder(
                 value_placeholder(self.engine(), false, action.operator),
@@ -353,7 +407,9 @@ impl Workspace {
                 cx,
             );
         });
-        self.apply_changed_filter(id, before, cx);
+        if self.apply_changed_filter(id, before, cx) {
+            self.show_filter_choices(id, action.row, window, cx);
+        }
         cx.notify();
     }
 
@@ -475,6 +531,31 @@ impl Workspace {
         let session = &self.profile()?.session;
         let tab = session.objects.iter().find(|tab| tab.id == id)?;
         session.filter_completions(self.engine(), &tab.schema, &tab.name)
+    }
+
+    /// What [`ValueCompletions`] reads for the bar of object tab `id` whose
+    /// value box is `input`: its operator, and its column's values. `None` on
+    /// a raw bar, and until the structure loads.
+    pub(crate) fn filter_choices(&self, id: u64, input: EntityId) -> Option<(Operator, &[String])> {
+        let session = &self.profile()?.session;
+        let tab = session.objects.iter().find(|tab| tab.id == id)?;
+        let ObjectBody::Relation {
+            structure: StructureState::Loaded(structure),
+            filters,
+            ..
+        } = &tab.body
+        else {
+            return None;
+        };
+        let bar = filters
+            .iter()
+            .find(|bar| !bar.raw && bar.value.entity_id() == input)?;
+        let name = bar.column.as_deref()?;
+        let column = structure
+            .columns
+            .iter()
+            .find(|column| column.name == name)?;
+        Some((bar.operator, &column.choices))
     }
 
     pub(crate) fn active_object_id(&self) -> Option<u64> {

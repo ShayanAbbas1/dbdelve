@@ -22,13 +22,19 @@
 //! `ERROR` node for. The one job a scan genuinely cannot do is know it is
 //! inside a string literal, and [`suppressed`] does that job on its own.
 
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
-use gpui::{App, Result, Task, WeakEntity, Window};
+use gpui::{App, EntityId, Result, Task, WeakEntity, Window};
 use gpui_component::input::{CompletionProvider, Rope, RopeExt};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    Documentation, MarkupContent, MarkupKind, TextEdit,
+    CompletionTriggerKind, Documentation, MarkupContent, MarkupKind, TextEdit,
 };
 
 use crate::{
@@ -37,6 +43,7 @@ use crate::{
         Builtin, BuiltinKind, Catalog, Engine, ForeignKey, Reference, RelationKind, Structure,
         Syntax,
     },
+    filter::Operator,
     fuzzy::{Fuzzy, Query},
     mql::{self, Completing},
     redis_cmd, sql,
@@ -1078,6 +1085,202 @@ impl CompletionProvider for FilterCompletions {
         let (items, wanted) = self.items(&text.to_string(), offset);
         self.schema.respond(text, items, wanted, cx)
     }
+}
+
+/// The completion source for a column's filter bar: the values of an enum
+/// column, and nothing else, since the bar holds a value to compare against
+/// rather than SQL. Written unquoted, as the bar quotes what it holds itself.
+///
+/// The bar is looked up when it asks, never copied here: its structure lands
+/// after a restored bar is built, and a cancelled change puts back the column
+/// and operator it had.
+pub struct ValueCompletions {
+    workspace: WeakEntity<Workspace>,
+    tab: u64,
+    input: EntityId,
+    /// Whether the last edit only took text away, which the request that
+    /// follows it does not say.
+    deleted: Cell<bool>,
+}
+
+/// What a bar's values are being offered for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Invoked,
+    /// A column or an operator was picked over an empty box.
+    Picked,
+    Typed,
+    Deleted,
+}
+
+impl ValueCompletions {
+    /// For the bar of object tab `tab` whose value box is `input`.
+    pub fn new(workspace: WeakEntity<Workspace>, tab: u64, input: EntityId) -> Self {
+        Self {
+            workspace,
+            tab,
+            input,
+            deleted: Cell::new(false),
+        }
+    }
+}
+
+impl CompletionProvider for ValueCompletions {
+    /// For the reason [`SchemaCompletions`] gives.
+    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+        self.deleted.set(new_text.is_empty());
+        true
+    }
+
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        context: CompletionContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        let asked = match context.trigger_kind == CompletionTriggerKind::INVOKED {
+            true => Asked::Invoked,
+            false if self.deleted.get() => Asked::Deleted,
+            false => Asked::Typed,
+        };
+        let workspace = self.workspace.upgrade();
+        let held = text.to_string();
+        let items = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.read(cx).filter_choices(self.tab, self.input))
+            .and_then(|(operator, choices)| value_items(choices, operator, &held, offset, asked))
+            .map(|(span, values)| {
+                let typed = &held[span.clone()];
+                let range = lsp_types::Range {
+                    start: text.offset_to_position(span.start),
+                    end: text.offset_to_position(span.end),
+                };
+                values
+                    .into_iter()
+                    .map(|value| CompletionItem {
+                        // Explicit, for the reason `SchemaCompletions::respond` gives.
+                        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                            range,
+                            new_text: value.to_string(),
+                        })),
+                        // What the popup paints as matched. Left out, it is as
+                        // much of the label as was typed since it opened, the
+                        // list's earlier items included.
+                        filter_text: Some(typed_prefix(value, typed).to_string()),
+                        label: value.to_string(),
+                        kind: Some(CompletionItemKind::ENUM_MEMBER),
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Task::ready(Ok(CompletionResponse::Array(items)))
+    }
+}
+
+/// Whether an empty box shows its values as the user picks a column of
+/// `choices`, or `operator` over one.
+pub fn offers_on_pick(choices: &[String], operator: Operator) -> bool {
+    value_items(choices, operator, "", 0, Asked::Picked)
+        .is_some_and(|(_, offered)| !offered.is_empty())
+}
+
+/// The start of `value` that `typed` spells, in any case; empty where the
+/// match lies elsewhere.
+fn typed_prefix<'a>(value: &'a str, typed: &str) -> &'a str {
+    value
+        .get(..typed.len())
+        .filter(|start| start.eq_ignore_ascii_case(typed))
+        .unwrap_or_default()
+}
+
+/// The span of a bar's `text` a pick replaces and the `choices` offered for
+/// it, best first: the whole box, or under `IN` the item at `offset`, less the
+/// values the other items name. `None` where the operator compares against no
+/// one value of the column (an order, a range, a pattern).
+///
+/// Enter goes to an open popup before it applies the bar, so unless the user
+/// invoked it, none opens where Enter has something to apply already: an
+/// emptied box, which clears the filter, an item deleted from a list, which
+/// the popup would offer straight back, an item that is a value as it stands,
+/// and any text under a substring operator, where part of a value is the point.
+fn value_items<'a>(
+    choices: &'a [String],
+    operator: Operator,
+    text: &str,
+    offset: usize,
+    asked: Asked,
+) -> Option<(Range<usize>, Vec<&'a str>)> {
+    let list = match operator {
+        Operator::Equals | Operator::NotEquals => false,
+        Operator::Contains | Operator::NotContains | Operator::StartsWith | Operator::EndsWith => {
+            if asked != Asked::Invoked {
+                return None;
+            }
+            false
+        }
+        Operator::InList | Operator::NotInList => true,
+        Operator::Greater
+        | Operator::GreaterOrEqual
+        | Operator::Less
+        | Operator::LessOrEqual
+        | Operator::IsNull
+        | Operator::IsNotNull
+        | Operator::IsEmpty
+        | Operator::IsNotEmpty
+        | Operator::Between
+        | Operator::Regex => return None,
+    };
+    let (start, end) = match list {
+        true => (
+            text[..offset].rfind(',').map_or(0, |comma| comma + 1),
+            text[offset..]
+                .find(',')
+                .map_or(text.len(), |comma| offset + comma),
+        ),
+        false => (0, text.len()),
+    };
+    let item = text[start..end].trim();
+    let whole = !item.is_empty() && choices.iter().any(|choice| choice == item);
+    let emptied = text.trim().is_empty() || (asked == Asked::Deleted && item.is_empty());
+    if matches!(asked, Asked::Typed | Asked::Deleted) && (whole || emptied) {
+        return None;
+    }
+    let others: Vec<&str> = match list {
+        true => text[..start]
+            .split(',')
+            .chain(text[end..].split(','))
+            .map(str::trim)
+            .collect(),
+        false => Vec::new(),
+    };
+    // The bar trims what it holds, shows one line of it and, as a list,
+    // splits on commas, so a value any of those would change or hide cannot
+    // be written in it.
+    let writable = |choice: &str| {
+        !choice.is_empty()
+            && choice.trim() == choice
+            && !choice.contains(['\n', '\r'])
+            && !(list && choice.contains(','))
+    };
+    let offered = Fuzzy::new()
+        .rank(
+            &Query::literal(item),
+            choices
+                .iter()
+                .map(String::as_str)
+                .filter(|choice| writable(choice) && !others.contains(choice)),
+            |choice| choice,
+            |_| &[],
+        )
+        .into_iter()
+        .map(|(choice, _)| choice)
+        .collect();
+    // The space after a comma stays where the user typed it.
+    let start = end - text[start..end].trim_start().len();
+    Some((start..start + item.len(), offered))
 }
 
 fn relation_kind(kind: RelationKind) -> CompletionItemKind {
@@ -2501,6 +2704,119 @@ mod tests {
     fn a_redis_raw_filter_completes_nothing() {
         let scope = ("0".to_string(), "keys".to_string());
         assert!(FilterCompletions::new(Syntax::Redis, Rc::new(catalog()), scope).is_none());
+    }
+
+    /// What typing up to the `|` in `text` offers on a bar over a column whose
+    /// values are `choices`, as the text replaced and the values for it.
+    fn typed_values(
+        choices: &[&str],
+        operator: Operator,
+        text: &str,
+    ) -> Option<(String, Vec<String>)> {
+        let choices: Vec<String> = choices.iter().map(|choice| choice.to_string()).collect();
+        let offset = text.find('|').expect("a caret");
+        let text = text.replace('|', "");
+        let (span, offered) = value_items(&choices, operator, &text, offset, Asked::Typed)?;
+        let offered = offered.into_iter().map(String::from).collect();
+        Some((text[span].to_string(), offered))
+    }
+
+    fn offer(replaced: &str, values: &[&str]) -> Option<(String, Vec<String>)> {
+        let values = values.iter().map(|value| value.to_string()).collect();
+        Some((replaced.to_string(), values))
+    }
+
+    const MOODS: [&str; 7] = ["sad", "ok", "happy", "a, b", " odd", "", "two\nlines"];
+
+    #[test]
+    fn a_column_bar_offers_the_values_over_the_whole_box() {
+        for operator in [Operator::Equals, Operator::NotEquals] {
+            assert_eq!(
+                typed_values(&MOODS, operator, "h|a"),
+                offer("ha", &["happy"])
+            );
+            assert_eq!(
+                typed_values(&MOODS, operator, "a, |"),
+                offer("a,", &["a, b"])
+            );
+        }
+        // The bar trims what it holds, so " odd" would ask for another value,
+        // and its one row would hide the second line of "two\nlines".
+        for typed in ["od|", "tw|"] {
+            let replaced = typed.trim_end_matches('|');
+            assert_eq!(
+                typed_values(&MOODS, Operator::Equals, typed),
+                offer(replaced, &[])
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_bar_completes_the_item_under_the_caret_and_skips_the_ones_named() {
+        for operator in [Operator::InList, Operator::NotInList] {
+            let typed = |text| typed_values(&MOODS, operator, text);
+            assert_eq!(typed("sad, h|"), offer("h", &["happy"]));
+            assert_eq!(typed("sad,|"), offer("", &["ok", "happy"]));
+            assert_eq!(typed("sad, |, ok"), offer("", &["happy"]));
+            assert_eq!(typed("s|, ok"), offer("s", &["sad"]));
+            // One item of the list cannot hold a comma.
+            assert_eq!(typed("sad, b|"), offer("b", &[]));
+        }
+    }
+
+    #[test]
+    fn a_column_bar_opens_nothing_over_what_enter_should_apply() {
+        for operator in [Operator::Equals, Operator::InList] {
+            assert_eq!(typed_values(&MOODS, operator, "|"), None, "emptied");
+            assert_eq!(typed_values(&MOODS, operator, "sad|"), None, "a value");
+        }
+        for operator in [
+            Operator::Contains,
+            Operator::NotContains,
+            Operator::StartsWith,
+            Operator::EndsWith,
+        ] {
+            assert_eq!(typed_values(&MOODS, operator, "pp|"), None, "a fragment");
+        }
+        let choices = MOODS.map(String::from);
+        let picked = |operator: Operator| offers_on_pick(&choices, operator);
+        assert!(picked(Operator::Equals) && picked(Operator::NotInList));
+        assert!(!picked(Operator::Contains) && !picked(Operator::IsNull));
+        assert!(!offers_on_pick(&[], Operator::Equals), "no enum");
+        let fragment = value_items(&choices, Operator::Contains, "pp", 2, Asked::Invoked);
+        assert_eq!(fragment, Some((0..2, vec!["happy"])));
+        let asked = |text: &str| value_items(&choices, Operator::Equals, text, 0, Asked::Invoked);
+        assert_eq!(asked(""), Some((0..0, vec!["sad", "ok", "happy", "a, b"])));
+        assert_eq!(asked("sad"), Some((0..3, vec!["sad"])));
+        let deleted =
+            |text: &str| value_items(&choices, Operator::InList, text, text.len(), Asked::Deleted);
+        assert_eq!(deleted("sad, "), None, "an item deleted");
+        assert_eq!(deleted("sad, o"), Some((5..6, vec!["ok"])));
+    }
+
+    #[test]
+    fn a_column_bar_reads_fzfs_atoms_as_the_characters_they_are() {
+        let choices = ["new", "!new", "new$"];
+        let typed = |text| typed_values(&choices, Operator::Equals, text);
+        assert_eq!(typed("!n|"), offer("!n", &["!new"]));
+        assert_eq!(typed("w$|"), offer("w$", &["new$"]));
+        assert_eq!(typed("^n|"), offer("^n", &[]));
+    }
+
+    #[test]
+    fn a_value_is_marked_only_where_it_starts_with_what_was_typed() {
+        assert_eq!(typed_prefix("Happy", "ha"), "Ha");
+        for typed in ["", "ap", "happy!"] {
+            assert_eq!(typed_prefix("Happy", typed), "");
+        }
+        assert_eq!(typed_prefix("é", "e"), "");
+    }
+
+    #[test]
+    fn an_order_a_range_or_a_pattern_offers_no_values() {
+        for operator in [Operator::Greater, Operator::Between, Operator::Regex] {
+            assert_eq!(typed_values(&MOODS, operator, "s|"), None);
+        }
     }
 
     #[test]
