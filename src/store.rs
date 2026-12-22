@@ -264,7 +264,8 @@ pub struct StoredProfile {
     /// The SSH tunnel this profile dials through, or absent for a direct
     /// connection -- which is every profile written before tunnels existed. A
     /// table, so it has to come after every scalar above. Nothing secret is in
-    /// it: the key's passphrase is skipped here and kept in the Keychain.
+    /// it: the key's passphrase and the SSH password are skipped here and kept
+    /// in the Keychain.
     #[serde(default)]
     pub ssh: Option<SshTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +276,8 @@ pub struct StoredProfile {
     pub proxy: Option<crate::db::proxy::Proxy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<crate::db::K8sTunnel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_sql: Option<crate::db::CloudSqlTunnel>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -315,6 +318,7 @@ pub enum StoredEngine {
     Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
     Kubernetes { kubernetes: GuardedEngine },
+    CloudSql { cloud_sql: GuardedEngine },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -333,7 +337,10 @@ impl std::ops::Deref for StoredEngine {
             | Self::Proxy { proxy: guarded }
             | Self::Kubernetes {
                 kubernetes: guarded,
-            } => guarded.engine.as_deref().unwrap_or("postgres"),
+            }
+            | Self::CloudSql { cloud_sql: guarded } => {
+                guarded.engine.as_deref().unwrap_or("postgres")
+            }
         }
     }
 }
@@ -353,11 +360,19 @@ impl From<&str> for StoredEngine {
 impl StoredEngine {
     /// `engine` behind the guard a profile with these transports is written
     /// with, or `None` for one that needs none.
-    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool, kubernetes: bool) -> Option<Self> {
+    fn guarded(
+        engine: Option<&str>,
+        ssm: bool,
+        proxy: bool,
+        kubernetes: bool,
+        cloud_sql: bool,
+    ) -> Option<Self> {
         let guarded = GuardedEngine {
             engine: engine.map(str::to_owned),
         };
-        if kubernetes {
+        if cloud_sql {
+            Some(Self::CloudSql { cloud_sql: guarded })
+        } else if kubernetes {
             Some(Self::Kubernetes {
                 kubernetes: guarded,
             })
@@ -378,6 +393,7 @@ impl StoredProfile {
             self.ssm.is_some(),
             self.proxy.is_some(),
             self.kubernetes.is_some(),
+            self.cloud_sql.is_some(),
         )
         .or_else(|| self.engine.clone())
     }
@@ -404,12 +420,16 @@ impl<'de> Deserialize<'de> for StoredProfile {
             Some(StoredEngine::Kubernetes { .. }) if profile.kubernetes.is_none() => Err(
                 serde::de::Error::custom("Kubernetes engine requires a Kubernetes tunnel"),
             ),
+            Some(StoredEngine::CloudSql { .. }) if profile.cloud_sql.is_none() => Err(
+                serde::de::Error::custom("Cloud SQL engine requires a Cloud SQL tunnel"),
+            ),
             Some(
                 StoredEngine::Ssm { ssm: guarded }
                 | StoredEngine::Proxy { proxy: guarded }
                 | StoredEngine::Kubernetes {
                     kubernetes: guarded,
-                },
+                }
+                | StoredEngine::CloudSql { cloud_sql: guarded },
             ) => {
                 profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
                 Ok(profile)
@@ -481,6 +501,27 @@ where
         Value::Read(value) => Some(value),
         Value::Unread(_) => None,
     })
+}
+
+/// [`readable_or_none`] for `[settings.csv_export]` as a whole, which says in
+/// the log that it was dropped. Called only for a key that is there, so none
+/// is always a value this build cannot read, and `workspace` then has nothing
+/// to say about it. Only a table reads: serde's derive would take an array's
+/// elements as the fields in order. The value is never logged.
+fn csv_export_or_none<'de, D>(deserializer: D) -> Result<Option<StoredCsvExport>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = readable_or_none::<_, toml::Table>(deserializer)?
+        .and_then(|table| toml::Value::Table(table).try_into().ok());
+    if value.is_none() {
+        // Once: the file is read again at every save and export.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("csv export options in profiles.toml could not be read; using defaults");
+        });
+    }
+    Ok(value)
 }
 
 /// One entry in a folder or the pins: a saved query by `query`, a folder by
@@ -957,11 +998,91 @@ pub struct StoredSettings {
     /// below the scalars.
     #[serde(default)]
     pub theme_opacity: Option<HashMap<String, f32>>,
+    /// The CSV Options a file export is written with. Absent while every
+    /// option is its default, and then only the options that differ: an
+    /// older build ignores the table, and a default set writes nothing. One
+    /// this build cannot read costs the CSV Options, not the file.
+    #[serde(
+        default,
+        deserialize_with = "csv_export_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub csv_export: Option<StoredCsvExport>,
     /// Per-tool and per-class AI Features policy overrides, keyed by
     /// `PolicyRow::slug()` and valued by `PolicyLevel::slug()`. A table, so it
     /// stays below the scalars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_policy: Option<BTreeMap<String, String>>,
+}
+
+/// `[settings.csv_export]`: strings and bools only. A value of the wrong type
+/// reads as absent and sets `unread`, and one of the right type that is no
+/// option is dropped field by field in `workspace`, so either costs that
+/// option alone, and `workspace` says once that one was dropped.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ReadCsvExport")]
+pub struct StoredCsvExport {
+    /// Exactly one character. TOML has no character type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub null: Option<String>,
+    /// `as-needed` or `all`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// `lf` or `crlf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<String>,
+    /// Whether the table held a value of the wrong type. Never written.
+    #[serde(skip)]
+    pub unread: bool,
+}
+
+/// [`StoredCsvExport`] as the file holds it, each value read or not.
+#[derive(Deserialize)]
+struct ReadCsvExport {
+    #[serde(default)]
+    delimiter: Option<Readable<String>>,
+    #[serde(default)]
+    header: Option<Readable<bool>>,
+    #[serde(default)]
+    null: Option<Readable<String>>,
+    #[serde(default)]
+    quote: Option<Readable<String>>,
+    #[serde(default)]
+    line_end: Option<Readable<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Readable<T> {
+    Read(T),
+    Unread(IgnoredAny),
+}
+
+impl From<ReadCsvExport> for StoredCsvExport {
+    fn from(read: ReadCsvExport) -> Self {
+        fn take<T>(value: Option<Readable<T>>, unread: &mut bool) -> Option<T> {
+            match value? {
+                Readable::Read(value) => Some(value),
+                Readable::Unread(_) => {
+                    *unread = true;
+                    None
+                }
+            }
+        }
+        let mut unread = false;
+        Self {
+            delimiter: take(read.delimiter, &mut unread),
+            header: take(read.header, &mut unread),
+            null: take(read.null, &mut unread),
+            quote: take(read.quote, &mut unread),
+            line_end: take(read.line_end, &mut unread),
+            unread,
+        }
+    }
 }
 
 impl StoredSettings {
@@ -1099,6 +1220,7 @@ impl Serialize for UnavailableProfile {
                 self.table.contains_key("ssm"),
                 self.table.contains_key("proxy"),
                 self.table.contains_key("kubernetes"),
+                self.table.contains_key("cloud_sql"),
             )
         {
             let mut table = self.table.clone();
@@ -1745,6 +1867,68 @@ pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
+/// An SSH password as its Keychain item holds it: with the SSH host, port
+/// and user it was typed for. No `Debug`, so it reaches no log line.
+#[derive(Serialize, Deserialize)]
+struct SshPasswordItem {
+    host: String,
+    port: Option<u16>,
+    user: String,
+    password: String,
+}
+
+/// The password `ssh`'s login was saved with, read as [`password`] is. None
+/// when the saved one was typed for another SSH host, port or user, so a
+/// delete that was skipped or failed, or a hand-edited `profiles.toml`, never
+/// hands it to a login it was not for; and none for an item this build did
+/// not write.
+pub fn ssh_password(profile_id: &str, ssh: &SshTunnel) -> Result<Option<String>, String> {
+    Ok(secret(Secret::SshPassword, profile_id)?.and_then(|item| bound_password(&item, ssh)))
+}
+
+fn bound_password(item: &str, ssh: &SshTunnel) -> Option<String> {
+    let item: SshPasswordItem = serde_json::from_str(item).ok()?;
+    let saved_for = SshTunnel {
+        host: item.host,
+        port: item.port,
+        user: item.user,
+        ..SshTunnel::default()
+    };
+    saved_for.same_login(ssh).then_some(item.password)
+}
+
+/// `ssh`'s password, kept with its login. Queued as [`set_password`] is.
+pub fn set_ssh_password(profile_id: &str, ssh: &SshTunnel) -> Pending<()> {
+    set_secret(Secret::SshPassword, profile_id, &ssh_password_item(ssh))
+}
+
+fn ssh_password_item(ssh: &SshTunnel) -> String {
+    serde_json::to_string(&SshPasswordItem {
+        host: ssh.host.clone(),
+        port: ssh.port,
+        user: ssh.user.clone(),
+        password: ssh.password.clone(),
+    })
+    .expect("strings and a port serialize")
+}
+
+/// The saved password, removed from an edit by asking. Queued as
+/// [`set_password`] is.
+pub fn delete_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::Password, profile_id)
+}
+
+/// The same, for the key passphrase.
+pub fn delete_ssh_passphrase(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::SshPassphrase, profile_id)
+}
+
+/// A profile that no longer has an SSH tunnel keeps no SSH password, for the
+/// reason [`delete_proxy_password`] gives. Queued as [`set_password`] is.
+pub fn delete_ssh_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::SshPassword, profile_id)
+}
+
 /// The password a profile's proxy is logged in to with, read as [`password`]
 /// is.
 pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
@@ -1759,21 +1943,20 @@ pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending<()> {
 /// macOS vault one left behind holds the vault at a version older builds
 /// cannot read. Queued as [`set_password`] is.
 pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::ProxyPassword, profile_id)
+}
+
+fn delete_secret(kind: Secret, profile_id: &str) -> Pending<()> {
     let profile_id = profile_id.to_string();
     queued(move || {
         let variant = variant_name()?;
-        let failed = |error: String| format!("Could not delete the proxy password: {error}");
+        let failed = |error: String| format!("Could not delete the {}: {error}", kind.what());
         if secrets::ONE_ITEM {
             return secrets::VAULTS
-                .delete(
-                    &SystemKeychain,
-                    &variant,
-                    Secret::ProxyPassword,
-                    &profile_id,
-                )
+                .delete(&SystemKeychain, &variant, kind, &profile_id)
                 .map_err(failed);
         }
-        match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
+        match keychain_entry(kind, &variant, &profile_id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(failed(error.to_string())),
         }
@@ -1830,6 +2013,11 @@ fn passphrase_service(variant: &str) -> String {
 /// Apart from the others for the reason [`passphrase_service`] is.
 fn proxy_password_service(variant: &str) -> String {
     format!("{variant}/proxy-password")
+}
+
+/// Apart from the others for the reason [`passphrase_service`] is.
+fn ssh_password_service(variant: &str) -> String {
+    format!("{variant}/ssh-password")
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
@@ -1956,7 +2144,7 @@ pub fn rename_saved_query(profile_id: &str, previous: &str, name: &str) -> Resul
     }
     let from = query_path(profile_id, previous)?;
     let to = query_path(profile_id, name)?;
-    rename_query(&from, &to).map_err(|error| match error.kind() {
+    rename_no_replace(&from, &to).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => format!("{previous} no longer exists."),
         _ => format!(
             "Could not rename {} to {}: {error}",
@@ -2790,7 +2978,7 @@ fn write_file_with(
 
 /// The filesystem, not a preceding existence check, decides whether the
 /// destination is free or is the source entry under different casing.
-fn rename_query(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::ffi::CString;
@@ -4411,6 +4599,7 @@ user = "shayan"
                 ssm: None,
                 proxy: None,
                 kubernetes: None,
+                cloud_sql: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
                 recent_added: Vec::new(),
@@ -4490,6 +4679,7 @@ user = "shayan"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4571,6 +4761,99 @@ user = "shayan"
         assert_eq!(limit("preview_rows = 500"), Some(500));
         assert_eq!(limit(""), Some(crate::explorer::PREVIEW_ROW_LIMIT));
         assert_eq!(limit("preview_rows = 0"), None);
+    }
+
+    #[test]
+    fn settings_without_csv_options_read_as_none() {
+        let settings = toml::from_str::<ProfileFile>("[settings]\ntheme = \"Dark\"\n")
+            .expect("settings must decode")
+            .settings
+            .expect("settings were written");
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn csv_options_read_back_field_by_field() {
+        let settings = toml::from_str::<ProfileFile>(
+            "[settings]\n[settings.csv_export]\ndelimiter = \";\"\nline_end = \"crlf\"\n",
+        )
+        .expect("settings must decode")
+        .settings
+        .expect("settings were written");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                delimiter: Some(";".into()),
+                line_end: Some("crlf".into()),
+                ..StoredCsvExport::default()
+            })
+        );
+    }
+
+    #[test]
+    fn csv_options_of_the_wrong_type_cost_only_themselves() {
+        let read = |table: &str| {
+            decode_profiles(&format!("[settings]\ntheme = \"Dark\"\n{table}"), &[])
+                .expect("a bad csv_export must not fail the file")
+                .settings
+                .expect("settings were written")
+        };
+        let settings = read(
+            "[settings.csv_export]\ndelimiter = 1\nheader = \"yes\"\nnull = [1]\n\
+             quote = \"all\"\nline_end = false\n",
+        );
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                quote: Some("all".into()),
+                unread: true,
+                ..StoredCsvExport::default()
+            })
+        );
+        let settings = read("[settings.csv_export]\nheader = false\nquote = 3\n");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                header: Some(false),
+                unread: true,
+                ..StoredCsvExport::default()
+            })
+        );
+        // Not a table at all, and an array is not read by position.
+        for value in ["5", "[\";\", false]"] {
+            let settings = read(&format!("csv_export = {value}\n"));
+            assert_eq!(settings.theme.as_deref(), Some("Dark"), "{value}");
+            assert_eq!(settings.csv_export, None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_settings_table_this_build_does_not_know_still_decodes() {
+        // What v0.8.2 meets in a file a later build wrote: `[settings]` has no
+        // `deny_unknown_fields`, so `csv_export` is skipped like this one.
+        let list = decode_profiles(
+            "[settings]\ntheme = \"Dark\"\n[settings.future]\nanything = 1\n",
+            &[],
+        )
+        .expect("an unknown settings table must not fail the file");
+        let settings = list.settings.expect("settings were written");
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn default_settings_write_no_csv_options_table() {
+        let text = encode_profiles(&ProfileList {
+            profiles: Vec::new(),
+            active: None,
+            fonts: None,
+            settings: Some(StoredSettings::default()),
+            projects: Vec::new(),
+            unavailable: Vec::new(),
+        })
+        .expect("settings must encode");
+        assert!(!text.contains("csv_export"), "{text}");
     }
 
     #[test]
@@ -4657,6 +4940,7 @@ open_objects = []
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5583,6 +5867,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             open_objects: vec![StoredObject {
                 schema: "public".into(),
@@ -5607,6 +5892,66 @@ folder = "Hot"
         let first_table = text.find("\n[profiles.").expect(&text);
         assert!(flag < first_table, "{text}");
         assert_eq!(decode_profiles(&text, &[]).unwrap().profiles, vec![profile]);
+    }
+
+    #[test]
+    fn cloud_sql_profiles_are_unreadable_by_readers_without_cloud_sql() {
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum KubernetesAwareEngine {
+            Plain(String),
+            Ssm { ssm: KubernetesAwareGuard },
+            Proxy { proxy: KubernetesAwareGuard },
+            Kubernetes { kubernetes: KubernetesAwareGuard },
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct KubernetesAwareGuard {
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct KubernetesAwareProfile {
+            #[serde(default)]
+            engine: Option<KubernetesAwareEngine>,
+        }
+
+        let cloud_sql = crate::db::CloudSqlTunnel {
+            ip: "private".into(),
+            credentials_file: Some("/keys/sa.json".into()),
+            ..crate::db::cloudsql::test_tunnel()
+        };
+        for engine in [None, Some("postgres"), Some("mysql"), Some("sqlserver")] {
+            let mut profile = a_stored_profile();
+            profile.engine = engine.map(Into::into);
+            profile.cloud_sql = Some(cloud_sql.clone());
+            let text = toml::to_string(&profile).unwrap();
+            assert!(
+                toml::from_str::<KubernetesAwareProfile>(&text).is_err(),
+                "{text}"
+            );
+            assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
+        }
+
+        let missing_table = stub("csql", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { cloud_sql = { engine = 'postgres' } }",
+        );
+        assert!(decode_profiles(&missing_table, &[]).is_err());
+    }
+
+    #[test]
+    fn a_cloud_sql_ip_type_from_a_newer_build_still_loads_the_file() {
+        let text = stub("csql", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { cloud_sql = { engine = 'postgres' } }\n\n[profiles.cloud_sql]\ninstance = 'p:r:i'\nip = 'auto'",
+        );
+        let decoded = decode_profiles(&text, &[]).unwrap();
+        let profile = &decoded.profiles[0];
+        assert_eq!(profile.cloud_sql.as_ref().unwrap().ip, "auto");
+        assert!(profile.cloud_sql.as_ref().unwrap().validate().is_err());
     }
 
     #[test]
@@ -5672,6 +6017,7 @@ folder = "Hot"
                 identity_file: Some("/home/dbdelve/.ssh/id_ed25519".into()),
                 run_as: Some("postgres".into()),
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -5704,6 +6050,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -5724,11 +6071,56 @@ folder = "Hot"
     }
 
     #[test]
-    fn a_key_passphrase_is_never_written() {
+    fn a_saved_ssh_password_is_handed_only_to_the_login_it_was_typed_for() {
+        let saved_for = SshTunnel {
+            host: "bastion-a".into(),
+            port: Some(2222),
+            user: "dev@corp".into(),
+            password: "hunter2\nwith a newline".into(),
+            ..SshTunnel::default()
+        };
+        let item = ssh_password_item(&saved_for);
+        assert_eq!(
+            bound_password(&item, &saved_for).as_deref(),
+            Some("hunter2\nwith a newline")
+        );
+        // The password the form carries does not decide it, only the login.
+        let reopened = SshTunnel {
+            password: String::new(),
+            identity_file: Some("~/.ssh/k".into()),
+            ..saved_for.clone()
+        };
+        assert!(bound_password(&item, &reopened).is_some());
+        for moved in [
+            SshTunnel {
+                host: "bastion-b".into(),
+                ..saved_for.clone()
+            },
+            SshTunnel {
+                port: None,
+                ..saved_for.clone()
+            },
+            SshTunnel {
+                user: "root".into(),
+                ..saved_for.clone()
+            },
+        ] {
+            assert_eq!(bound_password(&item, &moved), None, "{moved:?}");
+        }
+        assert_eq!(
+            bound_password("hunter2", &saved_for),
+            None,
+            "not an item of ours"
+        );
+    }
+
+    #[test]
+    fn a_key_passphrase_and_an_ssh_password_are_never_written() {
         let tunnel = SshTunnel {
             host: "dbdelve-bastion".into(),
             identity_file: Some("/home/dbdelve/.ssh/id_ed25519".into()),
             passphrase: "correct horse".into(),
+            password: "hunter2".into(),
             ..SshTunnel::default()
         };
         let file = ProfileFile {
@@ -5746,12 +6138,15 @@ folder = "Hot"
         let text = toml::to_string_pretty(&file).expect("profiles must encode");
         assert!(!text.contains("correct horse"), "{text}");
         assert!(!text.contains("passphrase"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("password"), "{text}");
 
         let decoded: ProfileFile = toml::from_str(&text).expect("profiles must decode");
         assert_eq!(
             decoded.profiles[0].ssh,
             Some(SshTunnel {
                 passphrase: String::new(),
+                password: String::new(),
                 ..tunnel
             })
         );
@@ -5823,6 +6218,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -5898,6 +6294,7 @@ folder = "Hot"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6004,6 +6401,7 @@ folder = "Hot"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6096,6 +6494,7 @@ folder = "Hot"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6234,6 +6633,7 @@ open_objects = []
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -6353,6 +6753,14 @@ open_objects = []
                     "cmd-shift-s".to_string(),
                 )])),
                 theme_opacity: Some(HashMap::from([("Dark".to_string(), 0.6)])),
+                csv_export: Some(StoredCsvExport {
+                    delimiter: Some(";".into()),
+                    header: Some(false),
+                    null: Some("\\N".into()),
+                    quote: Some("all".into()),
+                    line_end: Some("crlf".into()),
+                    unread: false,
+                }),
                 agent_policy: Some(BTreeMap::from([(
                     "list_tables".to_string(),
                     "deny".to_string(),
@@ -6412,6 +6820,7 @@ open_objects = []
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -6471,6 +6880,7 @@ open_objects = []
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -6762,18 +7172,27 @@ open_objects = []
             "dbdelve",
             "dbdelve-dev",
             "dbdelve-x.ssh-passphrase",
+            "dbdelve-x.ssh-password",
             "dbdelve-x.proxy-password",
         ] {
-            for service in [passphrase_service(variant), proxy_password_service(variant)] {
+            for service in [
+                passphrase_service(variant),
+                ssh_password_service(variant),
+                proxy_password_service(variant),
+            ] {
                 assert_ne!(service, variant);
                 let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
                 assert!(unsafe_component(suffix).is_some(), "{service}");
             }
         }
-        assert_ne!(
+        let services = [
             passphrase_service("dbdelve"),
-            proxy_password_service("dbdelve")
-        );
+            ssh_password_service("dbdelve"),
+            proxy_password_service("dbdelve"),
+        ];
+        for (at, service) in services.iter().enumerate() {
+            assert!(!services[at + 1..].contains(service), "{service}");
+        }
     }
 
     #[test]
@@ -7277,7 +7696,7 @@ open_objects = []
                         scope.spawn(move || {
                             let result = write_file_with(path, sql, |from, to| {
                                 ready.wait();
-                                rename_query(from, to)
+                                rename_no_replace(from, to)
                             });
                             (sql, result)
                         })
@@ -7454,6 +7873,7 @@ active = true
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -8118,6 +8538,7 @@ name = \"accounts\"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -8266,6 +8687,7 @@ name = \"accounts\"
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),

@@ -246,9 +246,16 @@ impl Scene {
         })
     }
 
+    pub fn refit_group(&mut self, group: usize) {
+        self.layout.groups[group].rect = self.layout.frame_around(&self.layout.groups[group].cards);
+    }
+
+    /// Changes one card and what follows it: its edges' envelopes, and its
+    /// frame, which is not filed as nothing under the pointer is a frame.
     fn reshape(&mut self, card: u32, change: impl FnOnce(&mut Layout)) -> &[u32] {
         if !self.filed {
             change(&mut self.layout);
+            self.layout.grow_group(card);
             return &self.layout.cards[card as usize].edges;
         }
         self.unfile(Entry::Card(card));
@@ -257,6 +264,7 @@ impl Scene {
             self.unfile(Entry::Edge(edge));
         }
         change(&mut self.layout);
+        self.layout.grow_group(card);
         self.file(Entry::Card(card));
         for edge in edges {
             self.envelopes[edge as usize] = self.layout.edge_envelopes(edge);
@@ -357,7 +365,7 @@ mod tests {
     use super::*;
     use crate::diagram::geometry::{CARD_WIDTH, Detail, Handle};
     use crate::diagram::layout::{LAYER_GAP, schema};
-    use crate::diagram::tests::graph;
+    use crate::diagram::tests::{graph, three_schemas};
 
     /// Table 1 references table 0: 0 in the first layer, 1 in the second.
     fn scene() -> Scene {
@@ -556,5 +564,54 @@ mod tests {
         let nearer_a = Point::new(a.x + (b.x - a.x) * 0.3, a.y + (b.y - a.y) * 0.3);
         let reach = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
         assert_eq!(scene.edge_at(nearer_a, reach, 1.0), Some(0));
+    }
+
+    #[test]
+    fn a_drag_only_grows_the_frame_until_release() {
+        let mut scene = Scene::new(schema(&three_schemas(), false));
+        let origin = scene.layout().cards[0].origin;
+        let group = scene.layout().group_of(0).unwrap();
+        let packed = scene.layout().groups[group].rect;
+        scene.move_card(0, Point::new(packed.x - 600.0, origin.y));
+        let extended = scene.layout().groups[group].rect;
+        assert!(extended.x < packed.x);
+        scene.move_card(0, origin);
+        assert_eq!(scene.layout().groups[group].rect.x, extended.x);
+        scene.refit_group(group);
+        assert_eq!(scene.layout().groups[group].rect, packed);
+    }
+
+    /// Moving, sizing or putting back a card takes its frame along, filed or
+    /// released, and the layout's bounds hold the frame. The other frames
+    /// stay as packed: a frame dragged into another is the user's to part.
+    #[test]
+    fn a_frame_follows_its_cards() {
+        let mut scene = Scene::new(schema(&three_schemas(), false));
+        let packed = scene.layout().groups.clone();
+        let within = |scene: &Scene, card: u32| {
+            let layout = scene.layout();
+            let frame = layout.groups[layout.group_of(card).expect("framed")].rect;
+            let rect = layout.card_rect(card, Detail::Columns, 1.0);
+            frame.union(&rect) == frame
+        };
+        let far = Point::new(packed[0].rect.x - 600.0, packed[0].rect.y + 900.0);
+        scene.move_card(0, far);
+        assert!(within(&scene, 0));
+        assert_ne!(scene.layout().groups[0].rect, packed[0].rect);
+        scene.resize_card(1, Some(CARD_WIDTH * 3.0), Some(400.0));
+        assert!(within(&scene, 1));
+        scene.release();
+        let placement = Placement {
+            origin: Some(Point::new(packed[0].rect.right() + 500.0, far.y)),
+            ..Placement::default()
+        };
+        scene.place(2, &placement);
+        assert!(within(&scene, 2));
+        let layout = scene.layout();
+        assert_eq!(
+            layout.bounds().union(&layout.groups[0].rect),
+            layout.bounds()
+        );
+        assert_eq!(layout.groups[1..], packed[1..]);
     }
 }

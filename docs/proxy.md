@@ -34,7 +34,8 @@ have no tunnel selector.
 
 ## Limits
 
-- **One way in.** A connection uses SSH, AWS SSM or a proxy, never two. To
+- **One way in.** A connection uses SSH, AWS SSM, a proxy, Kubernetes or
+  Cloud SQL, never two. To
   reach an SSH host through a proxy, choose SSH and give that host a
   `ProxyCommand` in `~/.ssh/config`, for example
   `ProxyCommand nc -X 5 -x proxy.example.com:1080 %h %p`.
@@ -80,7 +81,8 @@ error, starting with "The SOCKS5 proxy" or "The HTTP proxy" and its address:
 - **refused to connect to *host:port*: HTTP 403** (or another status): the
   proxy's policy forbids that destination. Many HTTP proxies allow `CONNECT`
   to port 443 only, so the database's port has to be allowed.
-- **Choose one of SSH, AWS SSM or a proxy, not more than one.**: a profile
+- **Choose one of SSH, AWS SSM, a proxy, Kubernetes or Cloud SQL, not more
+  than one.**: a profile
   edited by hand names more than one way in.
 
 ## Downgrading

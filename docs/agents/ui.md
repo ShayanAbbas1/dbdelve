@@ -59,8 +59,8 @@ the palette and its pickers (the connection form's engine among them), completio
 each draws the matched characters with `ui::highlighted`. The connections tree's `Loading…` row is static text, not a spinner: nothing new moves. A palette row carries a `Command`; `Workspace::run_command` routes every one into
 the method its button or keystroke already calls, so the palette is never a
 second implementation of anything. What a sidebar node offers is one list, `sidebar::node_actions` (New Query Here, Copy Name, Show DDL, Refresh, Filter Databases on a connection whose target is not `Flat`, and Filter Tables on the row that directly holds the relation categories -- a schema row on every shape, and on a target whose database is its one schema the database row -- as its kind and target allow; the gates sit with the callers, `Workspace::table_scope_of`, so a row whose catalog is not loaded or has no relations offers none): both trees' menus and the Commands scope's rows for the selected node read it, as `explorer::relation_copies` is the one list of a relation's copies. A node row carries the node it was built for, and `run_node_action` brings that connection forward before it acts. Show DDL is a read-only dialog, never a buffer, and no node action sends a statement dbdelve writes. The connections tree (complex mode only; simple mode keeps one selected row) also keeps a selection of several rows: a Cmd-click (Ctrl elsewhere) adds or removes a row and a Shift-click selects every showing row from the last one clicked, while a plain click is the one row again. The set is DBDelve's (`ConnectionsSidebar.selection`, by row id, kept across rebuilds and dropping rows that no longer exist): `TreeState` selects one row, which is the anchor. With several selected, the menu and the Commands scope offer what `sidebar::selection_actions` says applies to every row (Open All, Copy Names, Copy DDL, Show DDL, Pin, Refresh), under `N tables selected`; Show DDL lists each definition in the one dialog and no selection action sends a statement dbdelve writes. `cmd+p` (`FuzzyOpen`, "Go to Object")
-opens it on Objects, `cmd+shift+p` on Commands, `SearchEverything` (no default chord) on All and the titlebar's project or
-connection on Connections; the stroke that opened it, or the one for the scope it
+opens it on Objects, `cmd+shift+p` on Commands, `SearchEverything` (no default chord) on All and the titlebar's All
+connections button on Connections. The stroke that opened it, or the one for the scope it
 shows, closes it, and another scope's stroke moves it there (`palette::stroke`).
 `tab` and `shift-tab` step through the scopes, and so do `right` and `left`
 once the caret sits bare at the end or the start of the field, an empty one
@@ -199,6 +199,12 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   worn or a theme list is open. Linux subscribes to the portal and asks again
   when the portal stops or starts. Windows and macOS poll once a second
   (`THEME_RECHECK`), as the user themes' reload does.
+- **TOML palettes** take their name from the file in the themes directory.
+  Keep that path when reading a symlink so replacing its target preserves
+  the user's choice. Link only a file the user chose. Never look for a
+  desktop's private files. The palette follows the same reload and preview
+  rules as JSON themes. Unlinking removes only the directory entry so the
+  program that supplies the palette keeps its file.
 - **User themes reload**: `Workspace::reload_themes` polls
   `store::theme_directory` every second (`theme::user::reload`): a read and a
   hash per file, and a parse only for a file whose bytes moved; metadata is
@@ -228,7 +234,7 @@ A thousand cards as divs would be a thousand layouts a frame, so the diagram
 the model for any other that must.
 
 - **One `canvas()`**, whose paint closure draws everything in the pane: dots,
-  edges, cards, rows, text. Cards and rows are quads, edges are tessellated
+  schema frames, edges, cards, rows, text. Cards and rows are quads, edges are tessellated
   meshes cached per edge and look, and zoom is our own transform over world
   coordinates, never a scaled element.
 - **Few paths, few draw orders.** gpui batches primitives of one kind only
@@ -243,6 +249,15 @@ the model for any other that must.
   edge segment in a uniform grid in world space; a frame asks it for
   `visible(world, zoom)` and paints only that, and a mouse move looks in one or
   two cells rather than scanning. Dragging or resizing refiles the one card.
+  Schema frames (`Layout::groups`, a graph of several schemas only) are few
+  and never hit-tested, so they are not filed. During a drag or resize,
+  `Scene::reshape` grows the frame around just the changed card and its edges.
+  Refit the frame on release and each frame once after restoring placements
+  so a mouse move never scans every table in a schema. The paint skips
+  frames off screen. Schema frames
+  and table headers share an accent in multi-schema diagrams, including the
+  tables in Across schemas. The mixed frame and external stubs keep their
+  neutral tones. SVG and PNG use the same swatches.
 - **Shape text once.** `ShapedLine`s are cached by text, size step and ink
   role, and the whole cache is dropped when the theme, opacity or font
   changes (`Stamp`), since each line holds its colour and family. Sizes are
@@ -282,7 +297,8 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
 The result pane's Map view (`workspace/result_map.rs`) is the same `MapView`
 over every fetched row of one spatial column, in the grid's place beside the
 row panel. The switch offers Map only while the result has a spatial column;
-with several, the switch row picks one by place and name: the place tells
+with several, the picker beside the switch on the bar above the pane picks
+one by place and name: the place tells
 apart two of one name (`select a.geom, b.geom`), the name finds it after a run
 moves it.
 
@@ -405,7 +421,7 @@ curves, and hover states are instant. These things move:
   same contours, which fade in only when the welcome surface was not already
   showing them (`ConnectionForm::backdrop_shown`). It stops asking for frames
   at `form_entrance_ms`, and `reduce_motion` skips it. Its tunnel rows (SSH,
-  AWS SSM, Proxy, Kubernetes) settle in once over 220ms when a transport is picked
+  AWS SSM, Proxy, Kubernetes, Cloud SQL) settle in once over 220ms when a transport is picked
   (`revealed`, keyed by transport and row, so switching transports replays
   the entrance). Neither repeats.
 

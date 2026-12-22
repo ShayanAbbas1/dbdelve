@@ -16,9 +16,10 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use crate::{
     Workspace,
     db::{
-        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, K8sResourceKind, K8sTunnel,
-        MongoConfig, PasswordCommand, Plugin, PostgresConfig, Properties, ServerConfig,
-        SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target, check_time_zone, k8s, odbc_string,
+        CloudSqlIp, CloudSqlTunnel, ConnectionConfig, Driver, Engine, ExternalConfig, Fields,
+        K8sResourceKind, K8sTunnel, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
+        Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target,
+        check_time_zone, cloudsql, k8s, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -47,6 +48,7 @@ pub(crate) struct K8sCache<K, T> {
 }
 
 pub(crate) struct ConnectionForm {
+    pub(crate) return_palette: Option<Entity<crate::palette::Palette>>,
     pub(crate) url: Entity<InputState>,
     /// Which set of fields below is the connection. Every input is built once
     /// and kept; the engine decides which are drawn and which are read, so
@@ -101,6 +103,9 @@ pub(crate) struct ConnectionForm {
     pub(crate) ssh_host: Entity<InputState>,
     pub(crate) ssh_port: Entity<InputState>,
     pub(crate) ssh_user: Entity<InputState>,
+    /// Kept in the Keychain and never read back onto an edited profile's
+    /// screen, as the key passphrase is.
+    pub(crate) ssh_password: Entity<InputState>,
     pub(crate) ssh_identity_file: Entity<InputState>,
     /// A secret, kept in the Keychain like the password and, like it, never
     /// read back onto the screen of an edited profile.
@@ -125,6 +130,20 @@ pub(crate) struct ConnectionForm {
     pub(crate) k8s_contexts: Option<K8sCache<K8sToolsKey, k8s::KubeConfigSummary>>,
     pub(crate) k8s_namespaces: Option<K8sCache<K8sNamespaceKey, Vec<String>>>,
     pub(crate) k8s_resources: Option<K8sCache<K8sResourceKey, Vec<k8s::K8sResource>>>,
+    /// Only feeds the instance list; not saved.
+    pub(crate) cloud_sql_project: Entity<InputState>,
+    pub(crate) cloud_sql_instance: Entity<InputState>,
+    pub(crate) cloud_sql_ip: CloudSqlIp,
+    /// An IP type saved by a newer build, kept as written until one is picked
+    /// here, so editing anything else does not turn it into Public.
+    pub(crate) cloud_sql_unknown_ip: Option<String>,
+    pub(crate) cloud_sql_proxy: Entity<InputState>,
+    pub(crate) cloud_sql_gcloud: Entity<InputState>,
+    pub(crate) cloud_sql_credentials: Entity<InputState>,
+    pub(crate) cloud_sql_impersonate: Entity<InputState>,
+    pub(crate) cloud_sql_advanced: bool,
+    /// Keyed by the gcloud path and the project they were listed for.
+    pub(crate) cloud_sql_instances: Option<K8sCache<(String, String), Vec<cloudsql::SqlInstance>>>,
     /// What an account has that a server does not. `host`, `database` and
     /// `user` are shared with the server fields: they mean the same thing, and
     /// sharing them is what keeps a value typed under one engine there under the
@@ -198,6 +217,13 @@ pub(crate) struct ConnectionForm {
     pub(crate) notice: Option<(Status, String)>,
     /// The id of the profile being edited, or `None` for a new connection.
     pub(crate) editing: Option<String>,
+    /// Whether the Keychain holds each secret for the profile being edited,
+    /// in [`SecretField::ALL`]'s order, never what it is. None where it has
+    /// not said: until it answers, for one not asked after or that failed to
+    /// read, and on a new form.
+    pub(crate) saved: [Option<bool>; 4],
+    /// The saved secrets marked to be removed on save.
+    pub(crate) removing: [bool; 4],
     /// The project the connection is saved into, or `None` for No project.
     pub(crate) project: Option<String>,
     /// Whether the project control is the name field for a new project, made
@@ -210,9 +236,9 @@ pub(crate) struct ConnectionForm {
     /// the same ones, are there from the start rather than fading in again.
     pub(crate) backdrop_shown: bool,
     /// The target the target-dependent placeholders were last written for,
-    /// whether a service was typed then, the root certificate's, the
-    /// password's, and whether the host is an SRV name.
-    pub(crate) placeholders_for: Option<(Target, bool, &'static str, &'static str, bool)>,
+    /// whether a service was typed then, the root certificate's, the secret
+    /// fields', and whether the host is an SRV name.
+    pub(crate) placeholders_for: Option<(Target, bool, &'static str, [&'static str; 4], bool)>,
     /// The URL field as of its last change, to tell a URL pasted whole from
     /// one being typed.
     pub(crate) last_url: SharedString,
@@ -240,16 +266,18 @@ pub(crate) enum Transport {
     Ssm,
     Proxy,
     Kubernetes,
+    CloudSql,
 }
 
 impl Transport {
     /// In the selector's order, which its segments' ids are numbered by.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Direct,
         Self::Ssh,
         Self::Ssm,
         Self::Proxy,
         Self::Kubernetes,
+        Self::CloudSql,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -259,6 +287,7 @@ impl Transport {
             Self::Ssm => "AWS SSM",
             Self::Proxy => "Proxy",
             Self::Kubernetes => "Kubernetes",
+            Self::CloudSql => "Cloud SQL",
         }
     }
 
@@ -268,6 +297,7 @@ impl Transport {
             Self::Ssm => target.takes_ssm_tunnel(),
             Self::Proxy => target.takes_proxy(),
             Self::Kubernetes => target.takes_k8s_tunnel(),
+            Self::CloudSql => target.takes_cloud_sql(),
         }
     }
 
@@ -280,6 +310,8 @@ impl Transport {
             Self::Proxy
         } else if config.kubernetes().is_some() {
             Self::Kubernetes
+        } else if config.cloud_sql().is_some() {
+            Self::CloudSql
         } else {
             Self::Direct
         }
@@ -594,10 +626,36 @@ impl ConnectionForm {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         );
+        let cloud_sql = config
+            .and_then(ConnectionConfig::cloud_sql)
+            .cloned()
+            .unwrap_or_default();
+        let path_text = |path: &Option<std::path::PathBuf>| {
+            path.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        };
+        let cloud_sql_project = input("For the instance list", String::new());
+        let cloud_sql_instance = input("project:region:instance", cloud_sql.instance.clone());
+        let cloud_sql_ip = cloud_sql.ip_kind().unwrap_or_default();
+        let cloud_sql_unknown_ip = cloud_sql.ip_kind().is_err().then(|| cloud_sql.ip.clone());
+        let cloud_sql_proxy = input("From PATH", path_text(&cloud_sql.proxy));
+        let cloud_sql_gcloud = input("From PATH", path_text(&cloud_sql.gcloud));
+        let cloud_sql_credentials = input(
+            "Application Default Credentials",
+            path_text(&cloud_sql.credentials_file),
+        );
+        let cloud_sql_impersonate = input("Optional", cloud_sql.impersonate.clone());
         let ssh_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
                 .default_value(value(ssh.map(|ssh| ssh.passphrase.as_str())))
+                .masked(true)
+        });
+        let ssh_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .default_value(value(ssh.map(|ssh| ssh.password.as_str())))
                 .masked(true)
         });
         let proxy_password = cx.new(|cx| {
@@ -713,6 +771,7 @@ impl ConnectionForm {
             &ssh_host,
             &ssh_port,
             &ssh_user,
+            &ssh_password,
             &ssh_identity_file,
             &ssh_passphrase,
             &ssh_run_as,
@@ -726,6 +785,10 @@ impl ConnectionForm {
             &k8s_port,
             &k8s_kubeconfig,
             &k8s_kubectl,
+            &cloud_sql_instance,
+            &cloud_sql_proxy,
+            &cloud_sql_credentials,
+            &cloud_sql_impersonate,
             &account_name,
             &private_key,
             &warehouse,
@@ -778,6 +841,7 @@ impl ConnectionForm {
             }));
         }
         let mut form = Self {
+            return_palette: None,
             needs_focus: None,
             url,
             engine,
@@ -810,6 +874,7 @@ impl ConnectionForm {
             ssh_host,
             ssh_port,
             ssh_user,
+            ssh_password,
             ssh_identity_file,
             ssh_passphrase,
             ssh_run_as,
@@ -830,6 +895,16 @@ impl ConnectionForm {
             k8s_contexts: None,
             k8s_namespaces: None,
             k8s_resources: None,
+            cloud_sql_project,
+            cloud_sql_instance,
+            cloud_sql_ip,
+            cloud_sql_unknown_ip,
+            cloud_sql_proxy,
+            cloud_sql_gcloud,
+            cloud_sql_credentials,
+            cloud_sql_impersonate,
+            cloud_sql_advanced: false,
+            cloud_sql_instances: None,
             account: account_name,
             private_key,
             warehouse,
@@ -857,6 +932,8 @@ impl ConnectionForm {
             test: None,
             notice: None,
             editing: None,
+            saved: [None; 4],
+            removing: [false; 4],
             project: None,
             naming_project: false,
             project_name,
@@ -881,8 +958,9 @@ impl ConnectionForm {
     /// The same form, pointed at a profile that already exists.
     ///
     /// Its name is the profile's own rather than the database name a fresh form
-    /// falls back to, and the password starts blank: what the Keychain holds is
-    /// never read back onto the screen, so leaving it alone keeps it.
+    /// falls back to, and the secrets start blank: what the Keychain holds is
+    /// never read back onto the screen, so leaving one alone keeps it. Which
+    /// are saved arrives later, by [`Self::show_saved`].
     pub(crate) fn editing(
         profile: &Profile,
         window: &mut Window,
@@ -925,7 +1003,12 @@ impl ConnectionForm {
             name.set_value(profile.name.clone(), window, cx);
         });
         form.auto_name = default_profile_name(&profile.config);
-        for secret in [&form.password, &form.ssh_passphrase, &form.proxy_password] {
+        for secret in [
+            &form.password,
+            &form.ssh_password,
+            &form.ssh_passphrase,
+            &form.proxy_password,
+        ] {
             secret.update(cx, |secret, cx| {
                 secret.set_value("", window, cx);
             });
@@ -933,10 +1016,68 @@ impl ConnectionForm {
         form
     }
 
+    pub(crate) fn secret_input(&self, field: SecretField) -> &Entity<InputState> {
+        match field {
+            SecretField::Password => &self.password,
+            SecretField::SshPassphrase => &self.ssh_passphrase,
+            SecretField::SshPassword => &self.ssh_password,
+            SecretField::ProxyPassword => &self.proxy_password,
+        }
+    }
+
+    /// Takes in which secrets the Keychain holds for the profile being
+    /// edited, as `saved_secrets` read it: whether each is saved, never what
+    /// it is, so nothing saved can be revealed from the form.
+    pub(crate) fn show_saved(
+        &mut self,
+        saved: [Option<bool>; 4],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.saved = saved;
+        self.sync_placeholders(window, cx);
+    }
+
+    /// Whether `field` offers to remove its saved secret: one is saved and
+    /// nothing is typed over it, which would replace it anyway.
+    pub(crate) fn offers_removal(&self, field: SecretField, cx: &App) -> bool {
+        self.saved[field as usize] == Some(true)
+            && self.secret_input(field).read(cx).unmask_value().is_empty()
+    }
+
+    pub(crate) fn is_removing(&self, field: SecretField) -> bool {
+        self.removing[field as usize]
+    }
+
+    pub(crate) fn toggle_removing(
+        &mut self,
+        field: SecretField,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.removing[field as usize] ^= true;
+        // A Test passed or running with the saved secret no longer says
+        // anything about the credentials a save would keep.
+        self.error = None;
+        self.test = None;
+        self.sync_placeholders(window, cx);
+    }
+
+    /// The saved secrets saving the form removes: marked, and not typed
+    /// over, which saves the typed one instead.
+    pub(crate) fn removed(&self, cx: &App) -> Vec<SecretField> {
+        SecretField::ALL
+            .into_iter()
+            .filter(|field| self.is_removing(*field) && self.offers_removal(*field, cx))
+            .collect()
+    }
+
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
     /// creates a new profile. Unlike `editing`, the password, the key
     /// passphrase and the proxy password are prefilled, because a duplicate
-    /// has no Keychain entry of its own to fall back to.
+    /// has no Keychain entry of its own to fall back to. The SSH password is
+    /// not: a duplicate is usually made to point elsewhere, and a prefilled
+    /// one would follow the copy to whatever SSH host it is given.
     pub(crate) fn duplicating(
         profile: &Profile,
         name: String,
@@ -950,10 +1091,12 @@ impl ConnectionForm {
         {
             *slot = password;
         }
-        if let Some(passphrase) = passphrase
-            && let Some(ssh) = config.ssh_mut()
-        {
-            ssh.passphrase = passphrase;
+        if let Some(ssh) = config.ssh_mut() {
+            if let Some(passphrase) = passphrase {
+                ssh.passphrase = passphrase;
+            }
+            // A connected profile's config may hold it, filled in at connect.
+            ssh.password.clear();
         }
         if let Some(password) = proxy_password
             && let Some(proxy) = config.proxy_mut()
@@ -1048,8 +1191,9 @@ impl ConnectionForm {
                 },
                 statement_timeout,
             ),
+            // A blank username signs in as the system login, as psql does.
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
-                server: self.server(cx)?,
+                server: self.server_requiring(&[], cx)?,
                 service: self.typed_service(cx),
             }),
             Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
@@ -1167,9 +1311,10 @@ impl ConnectionForm {
                 read(&self.ssh_run_as),
             ],
         )?;
-        // Untrimmed, as the password is: a space can be part of either.
+        // Untrimmed, as the password is: a space can be part of any of them.
         Ok(tunnel.map(|ssh| SshTunnel {
             passphrase: self.ssh_passphrase.read(cx).unmask_value().to_string(),
+            password: self.ssh_password.read(cx).unmask_value().to_string(),
             ..ssh
         }))
     }
@@ -1285,6 +1430,39 @@ impl ConnectionForm {
             .unwrap_or_default()
     }
 
+    fn cloud_sql_tunnel(&self, cx: &App) -> Result<Option<CloudSqlTunnel>, String> {
+        if self.active_transport() != Transport::CloudSql {
+            return Ok(None);
+        }
+        let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
+        let optional = |field: &Entity<InputState>| {
+            let value = read(field);
+            (!value.is_empty()).then_some(value.into())
+        };
+        let config = CloudSqlTunnel {
+            instance: read(&self.cloud_sql_instance),
+            ip: match (&self.cloud_sql_unknown_ip, self.cloud_sql_ip) {
+                (Some(unknown), _) => unknown.clone(),
+                (None, CloudSqlIp::Public) => String::new(),
+                (None, ip) => ip.slug().to_string(),
+            },
+            proxy: optional(&self.cloud_sql_proxy),
+            gcloud: optional(&self.cloud_sql_gcloud),
+            credentials_file: optional(&self.cloud_sql_credentials),
+            impersonate: read(&self.cloud_sql_impersonate),
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
+
+    /// The gcloud path and project an instance list would be fetched for.
+    pub(crate) fn cloud_sql_list_key(&self, cx: &App) -> (String, String) {
+        (
+            self.cloud_sql_gcloud.read(cx).value().trim().to_string(),
+            self.cloud_sql_project.read(cx).value().trim().to_string(),
+        )
+    }
+
     fn k8s_tunnel(&self, cx: &App) -> Result<Option<K8sTunnel>, String> {
         if self.active_transport() != Transport::Kubernetes {
             return Ok(None);
@@ -1357,16 +1535,26 @@ impl ConnectionForm {
         }
         let beside_a_service = self.typed_service(cx).is_some();
         let root_certificate = root_certificate_placeholder(self.sslmode, beside_a_service);
-        let password = password_placeholder(
-            self.typed_password_command(cx).is_some(),
-            self.editing.is_some(),
-        );
+        let from_command = self.typed_password_command(cx).is_some();
+        let secrets = SecretField::ALL.map(|field| {
+            let at = field as usize;
+            match self.saved[at] {
+                _ if field == SecretField::Password && from_command => {
+                    password_placeholder(true, true)
+                }
+                Some(true) if self.removing[at] => "Removed on save",
+                Some(true) => "Saved",
+                // Nothing saved, so a blank keeps nothing.
+                Some(false) => password_placeholder(false, false),
+                None => password_placeholder(false, self.editing.is_some()),
+            }
+        });
         let srv_name = self.host_is_srv_name();
         let written = (
             self.target(),
             beside_a_service,
             root_certificate,
-            password,
+            secrets,
             srv_name,
         );
         let host = prefilled_host(self.target(), beside_a_service, srv_name);
@@ -1392,7 +1580,6 @@ impl ConnectionForm {
         } else {
             placeholders(self.target())
         };
-        let passphrase = password_placeholder(false, self.editing.is_some());
         let client = if beside_a_service {
             FROM_THE_SERVICE
         } else {
@@ -1402,9 +1589,10 @@ impl ConnectionForm {
             (&self.root_certificate, SharedString::from(root_certificate)),
             (&self.client_certificate, client.into()),
             (&self.client_key, client.into()),
-            (&self.password, password.into()),
-            (&self.ssh_passphrase, passphrase.into()),
-            (&self.proxy_password, passphrase.into()),
+            (&self.password, secrets[0].into()),
+            (&self.ssh_passphrase, secrets[1].into()),
+            (&self.ssh_password, secrets[2].into()),
+            (&self.proxy_password, secrets[3].into()),
             (&self.name, SharedString::from(blank.name)),
             (&self.host, blank.host.into()),
             (&self.port, blank.port.into()),
@@ -1472,17 +1660,19 @@ impl ConnectionForm {
             Transport::Ssh => Some(read(&self.ssh_host)),
             Transport::Proxy => Some(read(&self.proxy_host)),
             Transport::Kubernetes => Some(read(&self.k8s_context)),
-            Transport::Direct | Transport::Ssm => None,
+            Transport::Direct | Transport::Ssm | Transport::CloudSql => None,
         };
-        let k8s_place = (transport == Transport::Kubernetes).then(|| {
-            k8s::format_endpoint(
+        let k8s_place = match transport {
+            Transport::Kubernetes => Some(k8s::format_endpoint(
                 self.effective_k8s_namespace(cx)
                     .as_deref()
                     .unwrap_or_default(),
                 &read(&self.k8s_resource),
                 &read(&self.k8s_port),
-            )
-        });
+            )),
+            Transport::CloudSql => Some(read(&self.cloud_sql_instance)),
+            _ => None,
+        };
         let service = self.typed_service(cx);
         summary(
             self.target(),
@@ -1628,6 +1818,7 @@ impl ConnectionForm {
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
             kubernetes,
+            cloud_sql: self.cloud_sql_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
             time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
@@ -1991,6 +2182,7 @@ fn ssh_tunnel(
         identity_file,
         run_as: Some(run_as).filter(|user| takes_run_as && !user.is_empty()),
         passphrase: String::new(),
+        password: String::new(),
     }))
 }
 
@@ -2243,6 +2435,25 @@ pub(crate) fn file_stem(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// The secrets a connection form holds, in the order the arrays over them
+/// keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretField {
+    Password,
+    SshPassphrase,
+    SshPassword,
+    ProxyPassword,
+}
+
+impl SecretField {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Password,
+        Self::SshPassphrase,
+        Self::SshPassword,
+        Self::ProxyPassword,
+    ];
+}
+
 /// Where a profile's connection details came from, which is what decides
 /// whether its password is a saved credential.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2258,6 +2469,23 @@ pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
         .ssh()
         .map(|ssh| ssh.passphrase.as_str())
         .filter(|passphrase| !passphrase.is_empty())
+}
+
+/// The tunnel whose SSH password earns a Keychain entry, if any: one typed,
+/// since blank is none. The tunnel rather than the password alone, as the
+/// entry keeps the login it was typed for.
+pub(crate) fn ssh_password_to_persist(config: &ConnectionConfig) -> Option<&SshTunnel> {
+    config.ssh().filter(|ssh| !ssh.password.is_empty())
+}
+
+/// Whether an edit from `old` to `new` leaves a saved SSH password no login to
+/// belong to: the tunnel gone, or its SSH host, port or user changed, so the
+/// password is never carried to a host it was not typed for. Only a tunnel
+/// can have had one saved, so every other edit stays clear of the Keychain,
+/// as [`drops_saved_proxy_password`] does.
+pub(crate) fn drops_saved_ssh_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.ssh()
+        .is_some_and(|old| new.ssh().is_none_or(|new| !old.same_login(new)))
 }
 
 /// The proxy password that earns a Keychain entry, if any: one typed, since
@@ -2587,6 +2815,7 @@ mod tests {
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }))
         );
         assert_eq!(
@@ -2628,6 +2857,7 @@ mod tests {
             identity_file: Some("~/.ssh/id_ed25519".into()),
             run_as: Some("postgres".into()),
             passphrase: String::new(),
+            password: String::new(),
         };
         assert_eq!(
             ssh_tunnel(true, true, ssh_fields(Some(&saved))),
@@ -2824,8 +3054,7 @@ mod tests {
         let postgres = placeholders(Target::built_in(Engine::Postgres));
         assert_eq!(postgres.port, "5432");
         assert_eq!(postgres.database, "postgres");
-        // `server` asks for a user here, and `server_requiring(&[])` there.
-        assert_eq!(postgres.user, "Required");
+        assert_eq!(postgres.user, "System login name");
         let beside_a_service = from_the_service(postgres);
         assert_eq!(beside_a_service.host, "From the service");
         assert_eq!(beside_a_service.user, "From the service");
@@ -2964,6 +3193,7 @@ mod tests {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -3023,6 +3253,52 @@ mod tests {
             passphrase_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
             None
         );
+    }
+
+    #[test]
+    fn a_typed_ssh_password_goes_to_the_keychain_and_dropping_the_tunnel_drops_it() {
+        let tunnelled = |password: &str| {
+            ConnectionConfig::MySql(ServerConfig {
+                ssm: None,
+                ssh: Some(SshTunnel {
+                    host: "bastion".into(),
+                    password: password.into(),
+                    ..SshTunnel::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let direct = ConnectionConfig::MySql(ServerConfig::default());
+        assert_eq!(
+            ssh_password_to_persist(&tunnelled("hunter2")).map(|ssh| ssh.password.as_str()),
+            Some("hunter2")
+        );
+        assert_eq!(ssh_password_to_persist(&tunnelled("")), None);
+        assert_eq!(ssh_password_to_persist(&direct), None);
+
+        assert!(drops_saved_ssh_password(&tunnelled(""), &direct));
+        let elsewhere = |field: fn(&mut SshTunnel)| {
+            let mut config = tunnelled("");
+            field(config.ssh_mut().unwrap());
+            config
+        };
+        for moved in [
+            elsewhere(|ssh| ssh.host = "other".into()),
+            elsewhere(|ssh| ssh.port = Some(2222)),
+            elsewhere(|ssh| ssh.user = "root".into()),
+        ] {
+            assert!(drops_saved_ssh_password(&tunnelled(""), &moved));
+        }
+        assert!(!drops_saved_ssh_password(
+            &tunnelled(""),
+            &elsewhere(|ssh| ssh.identity_file = Some("~/.ssh/k".into()))
+        ));
+        // Blank on the form keeps the saved one.
+        assert!(!drops_saved_ssh_password(
+            &tunnelled("hunter2"),
+            &tunnelled("")
+        ));
+        assert!(!drops_saved_ssh_password(&direct, &tunnelled("hunter2")));
     }
 
     #[test]

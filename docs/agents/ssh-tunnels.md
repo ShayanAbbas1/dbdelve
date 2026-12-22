@@ -64,8 +64,8 @@ already set up on the machine.
   background past `Drop` and the watchdog, and an existing control master
   would take the forward over from a process DBDelve never held a handle to
   — either way the tunnel would outlive the connection.
-- **An effective `ask` becomes `accept-new`.** `host_key_checking_is_ask`
-  runs `ssh -G` over the same arguments. Its output does not distinguish
+- **An effective `ask` becomes `accept-new`.** `host_key_options` reads
+  `ssh -G` over the same arguments. Its output does not distinguish
   default `ask` from explicit `ask`, so both receive the override. Other
   values are preserved; if `ssh -G` fails, no override is added.
 - **`Tunnel::dial` re-checks the process before every use** — every fresh
@@ -76,56 +76,136 @@ already set up on the machine.
   dead tunnel fails the dial with what ssh last said on its stderr, rather
   than reaching whatever is now listening on that port.
 
-- **A key passphrase is answered through ssh's askpass, never a prompt or a
-  terminal** (`ssh/askpass.rs`). It is a secret, so it lives where the
-  password does: a second Keychain item per profile, under the profile id
-  like the password but in a service of its own (`<variant>/ssh-passphrase`,
-  `store::Secret`), so no hand-edited profile id can name another profile's
-  passphrase as its password, and no variant's name, which may not hold a
-  `/`, can spell the service. It sits on `SshTunnel` with
-  `#[serde(skip)]`, is filled in at connect and Test, carried by Duplicate
-  and removed with the profile (`store::delete_secrets`). Blank is none, and then
-  ssh runs exactly as without the field, `BatchMode=yes` and all.
-  - **A passphrase drops `BatchMode`, because `BatchMode` blocks askpass**
-    even under `SSH_ASKPASS_REQUIRE=force`. In its place go `BatchMode=no`
-    (a config's `BatchMode yes` would block it too, and the command line
-    wins), `PasswordAuthentication=no` and `KbdInteractiveAuthentication=no`,
-    so the only prompt left is the key's own. ssh runs with `SSH_ASKPASS` set to
+- **A key passphrase and an SSH password are answered through ssh's askpass,
+  never a prompt or a terminal** (`ssh/askpass.rs`). Each is a secret, so it
+  lives where the password does: a Keychain item per profile, under the
+  profile id like the password but in a service of its own
+  (`<variant>/ssh-passphrase`, `<variant>/ssh-password`, `store::Secret`), so
+  no hand-edited profile id can name another profile's secret as its
+  password, and no variant's name, which may not hold a `/`, can spell the
+  service. Each sits on `SshTunnel` with `#[serde(skip)]`, is filled in at
+  connect and Test and removed with the profile (`store::delete_secrets`);
+  Duplicate carries the passphrase but not the password. Blank is none, and with both blank ssh runs
+  exactly as without the fields, `BatchMode=yes` and all.
+  - **A secret drops `BatchMode`, because `BatchMode` blocks askpass** even
+    under `SSH_ASKPASS_REQUIRE=force`. In its place goes `BatchMode=no` (a
+    config's `BatchMode yes` would block it too, and the command line wins).
+    With a passphrase alone, `PasswordAuthentication=no` and
+    `KbdInteractiveAuthentication=no` follow, so the only prompt left is the
+    key's own; with a password, both are `yes`, `NumberOfPasswordPrompts=1`,
+    since the answer never changes and every wrong one counts against the
+    login, and `PreferredAuthentications` is ssh's own default order said
+    outright, so a config that puts `password` first cannot send it before a
+    key is tried. ssh counts password and keyboard-interactive attempts apart,
+    so the askpass itself gives the password at most once per session
+    (`answer`'s `password_given`); the passphrase as often as asked. ssh runs with `SSH_ASKPASS` set to
     DBDelve's own executable and `SSH_ASKPASS_REQUIRE=force`; `main` answers
     as askpass before anything else starts when `DBDELVE_ASKPASS` is set.
-  - **The passphrase never enters ssh's environment or arguments**, which
-    last as long as ssh runs. While a session opens, DBDelve serves it on a
-    loopback port to whoever shows a 128-bit one-time token
-    (`DBDELVE_ASKPASS`, `DBDELVE_ASKPASS_TOKEN`), compared in constant time;
-    a wrong token is closed on without an answer. TCP rather than a Unix
-    socket, so one path serves Windows. The listener lives until the session
-    is ready or ssh exits, since ssh asks again after a wrong passphrase, and
-    the token is useless after that. Each exchange gets one deadline for the
-    whole of it, so a client trickling bytes cannot hold up the next, and
-    dropping the listener never waits on one. A `SocketBridge` holds the
-    passphrase and serves it again for every login.
+  - **No secret enters ssh's environment or arguments**, which last as long
+    as ssh runs. While a session opens, DBDelve serves them on a loopback port
+    to whoever shows a 128-bit one-time token (`DBDELVE_ASKPASS`,
+    `DBDELVE_ASKPASS_TOKEN`), compared in constant time, followed by a
+    newline and ssh's prompt; anything else is closed on without an answer.
+    The prompt is judged by the DBDelve that holds the secrets, never by the
+    askpass process. TCP rather than a Unix socket, so one path serves
+    Windows. The listener lives until the session is ready or ssh exits, since
+    ssh asks again after a wrong passphrase, and the token is useless after
+    that. Each exchange gets one deadline for the whole of it, so a client
+    trickling bytes cannot hold up the next, and dropping the listener never
+    waits on one. A `SocketBridge` holds the secrets and serves them again for
+    every login.
   - **The token is in ssh's environment, and that is accepted.** A process of
-    the same user that reads it while the session opens can fetch the
-    passphrase: the same-user boundary ssh-agent's socket has, not one this
-    defends.
-  - **Only a prompt starting with `Enter passphrase for key` and a space is
-    answered.** A host key question, a server's password or
-    keyboard-interactive prompt and a hardware key's PIN exit non-zero
-    without connecting, so the passphrase is never sent as a password. A `ProxyJump` hop is its own ssh without our `-o` options, so it
-    is this filter, not the options, that keeps the passphrase from it, and
-    it holds because OpenSSH 8.5 begins a server's keyboard-interactive
-    prompt with `(user@host)`, so no server can spell the prefix.
-  - **A passphrase is refused on an ssh older than OpenSSH 8.5**, naming it,
-    from `ssh -V` (read once per process, and only when a passphrase is set;
+    the same user that reads it while the session opens can fetch a secret:
+    the same-user boundary ssh-agent's socket has, not one this defends.
+  - **Each secret answers its own prompt and nothing else** (`askpass::reply`).
+    The passphrase answers only a prompt starting with `Enter passphrase for
+    key` and a space. The password answers only the SSH login's own:
+    `user@host's password: `, which ssh writes whole, or a
+    keyboard-interactive prompt behind `(user@host) ` that reads as the
+    login's password: `password:` after nothing but a short allowlist of
+    words (`asks_for_a_password`), so a one-time password, a new password and
+    a code are refused. `user@host` is what `ssh -G` resolves over the
+    session's own arguments, `-N`, the forward and a bridge's command
+    included, since a `Match` can turn on them (`configured` returns the
+    resolution; `login_of`: `user`, and `hostkeyalias` in the host's place
+    where set, else `hostname`), because that is what ssh's prompts print;
+    one ssh could not resolve is refused at connect rather than guessed from
+    the form. A
+    host key question, another login's prompt and a hardware key's PIN exit
+    non-zero without connecting. A `ProxyJump` hop is its own ssh without our
+    `-o` options, so it is this filter, not the options, that keeps both
+    secrets from it, and it holds because OpenSSH 8.5 begins a server's
+    keyboard-interactive prompt with `(user@host)`, so no hop's server can
+    spell either prompt.
+  - **A hop that logs in as the SSH login's `user@host` is refused before any
+    password is served** (`hop_refusal`). The prompts carry no port, so a hop
+    on another port of the same machine would pass the filter. The hop ssh
+    dials is resolved with `ssh -G` over the arguments ssh runs it with
+    (`jump_args`: its `-l`/`-p`, `-J` for the hops before it, and `-W` to the
+    host it leads to, which a `Match sessiontype` reads), under the session's
+    `-F`, which ssh hands its hops; then each hop behind it the same way. One
+    that cannot be resolved, and a chain deeper than `DEEPEST_HOP`, are
+    refused too. The refusal names `HostKeyAlias`, which changes the identity
+    compared, as the way to tell them apart.
+  - **Any `ProxyCommand` is refused with a password.** It inherits the
+    askpass, and whatever it runs (`autossh`, a script) may run an ssh whose
+    prompts cannot be told from the SSH host's; no reading of the command
+    text can settle that, so none is attempted. `ProxyJump` is the way
+    through.
+  - **With a password, host keys are always checked** (`host_key_options`):
+    `StrictHostKeyChecking=yes` whatever the configuration resolves to, since
+    `no`, `accept-new` and a known-hosts file of `/dev/null` would each hand
+    the password to a host never checked; and
+    `NoHostAuthenticationForLocalhost=no`, because OpenSSH accepts any key
+    from a loopback address under that setting before it reads
+    `StrictHostKeyChecking`, so anything bound to the forwarded port would
+    get the password; and, where `ssh -G` names it (Apple's ssh),
+    `NoHostAuthenticationForProxyCommand=no`, which otherwise skips the check
+    for any host reached through a proxy, the implicit one a `ProxyJump`
+    becomes included. It is added only where named because an ssh that does
+    not know an option refuses it, and an `IgnoreUnknown` on the command line
+    would win over the user's own, so a config's `IgnoreUnknown UseKeychain`
+    would fail on every ssh but Apple's. `login_hint` says to connect once
+    with ssh in a terminal, into the same known-hosts files.
+  - **The configuration is read again for every session**, the socket
+    bridge's included (`SocketBridge` keeps its arguments before
+    `configured`), so the login, the hops and the host-key checking are the
+    session's own after a change to `~/.ssh/config`.
+  - **A saved SSH password belongs to the login it was typed for.** Its
+    Keychain item holds the SSH host, port and user beside it
+    (`store::SshPasswordItem`), and `store::ssh_password` hands it out only
+    to a tunnel whose login matches (`SshTunnel::same_login`), at connect and
+    at Test alike, so a delete that was skipped or failed, or a hand-edited
+    `profiles.toml`, can never carry it to another host; an item that is not
+    one of ours is withheld too. The binding is the form's login, not the one
+    `ssh -G` resolves: an alias that `~/.ssh/config` points elsewhere keeps
+    it, and the host-key check above is what stands between the password and
+    that host. An edit that changes the login, like one
+    that drops the tunnel, still deletes it unless a new one was typed
+    (`drops_saved_ssh_password`), skipped while another profile of the same
+    id still tunnels. Duplicate does not copy it: a copy is usually pointed
+    elsewhere, and a prefilled password would follow it there.
+  - **A secret is refused on an ssh older than OpenSSH 8.5**, naming it, from
+    `ssh -V` (read once per process, and only when a secret is set;
     `OpenSSH_for_Windows_` counts). Before 8.4 ssh ignores
     `SSH_ASKPASS_REQUIRE`; 8.4 honours it but still leaves a server's
     keyboard-interactive prompt unprefixed (the `(user@host)` prefix is
-    8.5's), so a hop's server could ask for the passphrase as if it were ssh.
-    An unreadable version is refused too: never a quiet fallback.
-  - **A refused login says what a passphrase has to do with it.** With none
-    given, after a key the SSH host accepted (`-v`'s `Server accepts key:`)
-    or with Identity file set, the error suggests entering it or ssh-agent;
-    with one given that ssh was handed, that it may be wrong.
+    8.5's), so a hop's server could ask for a secret as if it were ssh. An
+    unreadable version is refused too: never a quiet fallback.
+  - **A refused login says what a secret has to do with it** (`login_hint`).
+    With no passphrase given, after a key the SSH host accepted (`-v`'s
+    `Server accepts key:`) or with Identity file set, the error suggests
+    entering it or ssh-agent; with a password or passphrase that ssh was
+    handed, that it may be wrong; with a password ssh never asked for, that
+    the host may not take password logins.
+  - **The SSH password holds the macOS vault at version 3** while any profile
+    has one (`Vault::encode`), so a build that cannot read the field says the
+    vault is newer rather than refusing it as unreadable. An edit that drops
+    the tunnel deletes it once `profiles.toml` is written
+    (`drops_saved_ssh_password`), as a proxy password's is, so the vault can
+    go back to an older version. Blank on an edit keeps the saved one, so
+    switching a profile from password to key leaves it saved; keys are tried
+    first, so it is only offered when no key gets in.
   - In the tests `current_exe()` is the test binary, whose arguments libtest
     would read as a filter, so a `cfg(test)` loader hook (`.init_array`,
     `__mod_init_func`) answers as askpass before libtest's main. It needs the
@@ -410,8 +490,9 @@ and SSM (`TunnelConfig::Proxy`, `src/db/proxy.rs`), offered wherever
 ## Kubernetes
 
 `TunnelConfig::Kubernetes` (`src/db/k8s.rs`) forwards to an ephemeral local port
-(`0:<remote_port>`) and connects through `localhost`, so no static host port is
-configured or persisted on the form (`Fields::Server` hides `Host` and `Port`).
+(`0:<remote_port>`) and connects through `localhost`, so no static local port is
+configured or persisted. `Host` and `Port` stay on the form: they name the
+database for the login and for TLS, as for every tunnel.
 It shares `Target::takes_k8s_tunnel` with `takes_ssm_tunnel`, refusing MongoDB for
 the same reason (its driver opens sockets directly without dialing the tunnel).
 
@@ -424,3 +505,53 @@ the same reason (its driver opens sockets directly without dialing the tunnel).
   `dial` re-checks `try_wait`. Discovery runs via `spawn_blocking` keyed to tool
   paths, context, namespace, and resource kind, with `StoredEngine::Kubernetes`
   preventing older builds from dialing `localhost` unguarded.
+
+## Cloud SQL
+
+`TunnelConfig::CloudSql` (`src/db/cloudsql.rs`) runs the user's
+`cloud-sql-proxy` v2 for one instance and dials it on loopback, offered on the
+built-in Postgres, MySQL and SQL Server targets (`Target::takes_cloud_sql`).
+The process code is k8s's: `Said`, `drain_pipe`, `drained_stderr` and
+`run_capture` are shared, not copied, and the watchdog and Job Object are
+ssh's.
+
+- **The instance name is an allowlist** (`validate_instance`): lower-case
+  letters, digits and hyphens in `project:region:instance`, a dotted domain
+  allowed in front. The proxy reads `instance?key=value` as per-instance
+  flags, and `?address=0.0.0.0` opens its listener to the network whatever
+  `--address` says. The same check guards the project passed to `gcloud`.
+- **No `CSQL_PROXY_*` variable reaches the proxy**, matched without regard to
+  case because Go reads them that way on Windows. Each is a flag: an extra
+  instance, a private IP, a config file.
+- **DBDelve picks the port.** The proxy's `--port 0` means the engine's
+  default port, not an ephemeral one, and a taken port is fatal. A port free
+  when DBDelve looks can be taken a moment later; the proxy then fails saying
+  so (`ponytail:` in the code).
+- **Ready is `Connection test passed` after our port's `Listening` line.**
+  `--run-connection-test` makes the proxy reach the Admin API and the instance
+  before it is used, so a missing role or API surfaces at connect. The proxy
+  prints Listening and "ready for new connections" before that test runs,
+  so neither alone is ready (`heard`).
+- **Errors are the proxy's terminal-error line, with a hint in front** where
+  the cause is known (`reason`): the last line holding `terminal error:`, or
+  the last non-blank line when none does. The proxy follows that line with a
+  multi-line `Details:` block, so every kept stderr line is searched for it;
+  the block itself is not read. Raw
+  text goes to the log at debug only: it names the project, the instance and
+  the signed-in identity.
+- **IAM goes through Password command** (`gcloud sql generate-login-token`),
+  never `--auto-iam-authn`. The proxy would then log in for whoever dials the
+  loopback port, the boundary the Unix socket bridge exists to avoid. With a
+  password, the boundary is `ssh -L`'s.
+- **TLS is the driver's, end to end.** The proxy wraps the bytes, so a
+  driver's own TLS still reaches the server, and on Postgres and SQL Server
+  its name check reads Host. MySQL refuses `verify-full` through any tunnel,
+  as above. Picking Cloud SQL never changes the mode: the proxy's encryption
+  to Google does not stand in for the driver's.
+- **Stored behind a guard**, `engine = { cloud_sql = { engine = … } }`
+  (`StoredEngine::CloudSql`), so every older build holds the profile back.
+  The IP type is a slug string, not a serde enum: a value from a newer build
+  fails that profile's connect, not the whole file's load.
+- **Explore…** lists instances with `gcloud sql instances list` as chips under
+  the Instance row, as Kubernetes lists ports; a blank Project takes
+  `gcloud config get-value project`.

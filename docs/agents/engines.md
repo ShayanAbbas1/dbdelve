@@ -296,7 +296,9 @@ Decided, and not to be re-litigated:
   the tunnel, TLS and `.pgpass`, so a password in it never reaches the profile or
   the Keychain, and that connection's side sessions keep what it read.
   What the profile states wins, then the service, then the `PG*` variables, and a
-  setting DBDelve cannot carry is refused by name rather than dropped.
+  setting DBDelve cannot carry is refused by name rather than dropped. A user
+  none of them names is the system login, libpq's default, resolved there too so
+  `.pgpass` and a password command look up the name the server is sent.
   An endpoint with no host still retains an explicit port beside its service:
   startup matching must not replace a service's port with a saved override.
   `ServerConfig::sslmode` has no "unset", so the default `prefer` means the
@@ -669,6 +671,23 @@ Decided, and not to be re-litigated:
   Postgres sends it as hex bytes, read with `�` for a byte that is not UTF-8:
   a SQL_ASCII database stores whatever bytes it is given, and one such comment
   would otherwise fail the whole tab.
+- **An enum column's values (`ColumnDefinition::choices`) come from the
+  catalog, never from the rows**, in the server's own order. Postgres reads
+  `pg_enum` in the structure query, through every domain the column's type is
+  built on (a domain names its own base, which may be another domain), as
+  hex bytes for the comment's reason, but strictly: a label that is not UTF-8
+  offers the column nothing, since a `�` would be a value it does not hold.
+  A domain's `CHECK` is not applied, so the values it refuses are listed too.
+  MySQL, MariaDB, DuckDB and ClickHouse spell the values in the type itself,
+  read by one parser (`db::enum_labels`) that gives nothing rather than part
+  of a list it cannot read whole, an escape it does not know included:
+  `COLUMN_TYPE` doubles a quote and a backslash under every `sql_mode`, and
+  is built in `utf8mb3`, so an emoji reads as `?` there and in `SHOW CREATE
+  TABLE` alike, and a column with a `?` in any value is offered none;
+  DuckDB's lowercased `data_type` would lowercase the values, so its declared
+  type is read beside it; ClickHouse numbers each value, escapes with
+  backslashes, wraps a nullable one in `Nullable(…)` and lists by number.
+  An array of enums and a MySQL `SET` hold several values, and offer none.
 - **A SQLite generated column's expression is parsed out of the `CREATE
   TABLE`**, the only place SQLite keeps it. `pragma_table_xinfo` says which
   columns are generated (`table_info` leaves them out); one whose `CREATE`

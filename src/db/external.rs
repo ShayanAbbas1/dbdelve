@@ -168,6 +168,7 @@ impl Connection {
             config.ssm.as_ref(),
             config.proxy.as_ref(),
             config.kubernetes.as_ref(),
+            None,
         )? {
             Some(transport) => Some((
                 transport,
@@ -976,6 +977,7 @@ fn structure_from(wire: WireStructure) -> Structure {
             .columns
             .into_iter()
             .map(|column| ColumnDefinition {
+                choices: Vec::new(),
                 name: column.name,
                 data_type: column.data_type,
                 nullable: column.nullable,

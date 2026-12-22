@@ -2648,6 +2648,7 @@ mod tests {
             client_key: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             statement_timeout: 0,
             ssh: None,
             ssm: None,
@@ -2795,6 +2796,7 @@ mod tests {
         default: Option<&str>,
     ) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.to_string(),
             data_type: data_type.to_string(),
             nullable,
@@ -3508,6 +3510,7 @@ mod tests {
         let structure = Structure {
             columns: (0..100)
                 .map(|at| ColumnDefinition {
+                    choices: Vec::new(),
                     name: format!("{name}{at}"),
                     data_type: "text".to_string(),
                     nullable: true,

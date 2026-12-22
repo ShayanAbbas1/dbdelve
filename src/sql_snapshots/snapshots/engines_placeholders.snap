@@ -5,7 +5,7 @@ source: src/sql_snapshots.rs
 [postgres] host => |localhost|
 [postgres] port => |5432|
 [postgres] database => |postgres|
-[postgres] user => |Required|
+[postgres] user => |System login name|
 [postgres] path => |/path/to/app.sqlite|
 [mysql] name => |Named after the database|
 [mysql] host => |localhost|

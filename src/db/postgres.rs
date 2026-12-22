@@ -246,7 +246,29 @@ SELECT
     COALESCE(pg_catalog.encode(pg_catalog.convert_to(
         pg_catalog.col_description(attribute.attrelid, attribute.attnum),
         CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
-    ), 'hex'), '') AS column_comment_hex
+    ), 'hex'), '') AS column_comment_hex,
+    -- An enum's labels as a JSON array, through every domain a column's type
+    -- is built on: a domain names its own base, which may be another domain.
+    -- An array of enums has a type of its own and lists nothing. As bytes,
+    -- for the reason the comment is.
+    COALESCE(pg_catalog.encode(pg_catalog.convert_to(
+        (
+            SELECT pg_catalog.json_agg(enum_entry.enumlabel ORDER BY enum_entry.enumsortorder)::text
+            FROM pg_catalog.pg_enum AS enum_entry
+            WHERE enum_entry.enumtypid IN (
+                WITH RECURSIVE base (type_oid) AS (
+                    SELECT attribute.atttypid
+                    UNION ALL
+                    SELECT domain_type.typbasetype
+                    FROM pg_catalog.pg_type AS domain_type
+                    JOIN base ON domain_type.oid = base.type_oid
+                    WHERE domain_type.typtype = 'd'
+                )
+                SELECT type_oid FROM base
+            )
+        ),
+        CASE pg_catalog.getdatabaseencoding() WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END
+    ), 'hex'), '') AS column_choices_hex
 FROM pg_catalog.pg_attribute AS attribute
 JOIN pg_catalog.pg_class AS class
     ON class.oid = attribute.attrelid
@@ -565,7 +587,8 @@ const TYPES_PATIENCE: Duration = Duration::from_secs(1);
 /// connection service that fills in what they leave blank.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PostgresConfig {
-    /// `host` and `user` may be blank beside a `service`, which answers for them.
+    /// `host` may be blank beside a `service`, which answers for it. `user` may
+    /// be blank anywhere: the service answers, else the system login.
     pub server: ServerConfig,
     /// libpq's `service`: a section of a connection service file.
     pub service: Option<String>,
@@ -585,7 +608,18 @@ impl PostgresConfig {
     /// The server to reach, read as a connection opens: before the tunnel, TLS
     /// and the password file, which all use what a service can supply.
     pub fn resolved(&self) -> Result<ServerConfig, DbError> {
-        service::resolved(self).map_err(plain_error)
+        let mut server = service::resolved(self).map_err(plain_error)?;
+        // libpq's last word on a user nothing else names: the system login, as
+        // psql signs in. Filled here rather than left to the driver so
+        // `.pgpass` and a password command look up the name the server is sent.
+        if server.user.is_empty() {
+            server.user = whoami::username().map_err(|error| {
+                plain_error(format!(
+                    "No username was given, and the system login name could not be read: {error}"
+                ))
+            })?;
+        }
+        Ok(server)
     }
 }
 
@@ -656,11 +690,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
         _ => return Err("Connection URL contains more than one host.".into()),
     };
     let database = parsed.get_dbname().unwrap_or_default().to_string();
-    let user = match parsed.get_user().filter(|value| !value.is_empty()) {
-        Some(user) => user.to_string(),
-        None if service.is_some() => String::new(),
-        None => return Err("Connection URL does not contain a username.".into()),
-    };
+    let user = parsed.get_user().unwrap_or_default().to_string();
     let password = parsed
         .get_password()
         .map(|password| {
@@ -693,6 +723,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -982,6 +1013,13 @@ pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
         return Some(
             "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
              proxy."
+                .into(),
+        );
+    }
+    if server.cloud_sql.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through the \
+             Cloud SQL proxy."
                 .into(),
         );
     }
@@ -2258,12 +2296,15 @@ impl Connection {
         };
         let columns = run(STRUCTURE_COLUMNS_SQL)?;
         let comments = comments(&columns);
+        let choices = choices(&columns);
         let indexes = run(STRUCTURE_INDEXES_SQL)?;
         let constraints = run(STRUCTURE_CONSTRAINTS_SQL)?;
         let keys = run(STRUCTURE_FOREIGN_KEYS_SQL)?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
-        for (column, comment) in structure.columns.iter_mut().zip(comments) {
+        for ((column, comment), choices) in structure.columns.iter_mut().zip(comments).zip(choices)
+        {
             column.comment = comment;
+            column.choices = choices;
         }
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
@@ -3154,6 +3195,23 @@ fn comments(columns: &QueryResult) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Each column's enum labels, empty where it has none. Unlike a comment's, a
+/// label is a value to write back, so one that is not UTF-8 offers the column
+/// nothing: a `�` in its place would be a value the column does not hold.
+fn choices(columns: &QueryResult) -> Vec<Vec<String>> {
+    columns
+        .rows
+        .iter()
+        .map(|row| {
+            optional_cell(columns, row, "column_choices_hex")
+                .and_then(|hex| hex::decode(hex).ok())
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Under either `standard_conforming_strings` ([`super::postgres_literal`]).
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
     super::structure_sql_quoted(template, schema, relation, super::postgres_literal)
@@ -3629,6 +3687,7 @@ mod tests {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -3679,6 +3738,7 @@ mod tests {
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -5338,6 +5398,7 @@ mod tests {
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     ssh: None,
                     schema: None,
                     time_zone: None,
@@ -5416,6 +5477,15 @@ mod tests {
                 .unwrap_err()
                 .contains("allow")
         );
+    }
+
+    #[test]
+    fn a_url_naming_no_user_signs_in_as_the_system_login() {
+        let config = config_from_url("postgresql://db.example.test/orders").unwrap();
+        assert_eq!(config.server.user, "", "the profile keeps its blank");
+        let resolved = config.resolved().unwrap();
+        assert_eq!(resolved.user, whoami::username().unwrap());
+        assert!(connection_string(&resolved).contains(&format!("user={}", quote(&resolved.user))));
     }
 
     #[test]
@@ -7237,6 +7307,88 @@ mod tests {
             .expect_err("the statement should be cancelled");
         assert!(error.message.contains("cancel"), "{}", error.message);
         assert!(connection.query("SELECT 1", Fetch::default()).is_ok());
+    }
+
+    /// A stand-in for `cloud-sql-proxy`: the real one's log lines, then a
+    /// relay from the port DBDelve chose to the compose database. It writes
+    /// that port beside itself, so the test can check the relay is gone.
+    #[cfg(unix)]
+    fn stand_in_cloud_sql_proxy(
+        dir: &std::path::Path,
+        target: &ServerConfig,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("cloud-sql-proxy");
+        let port_file = dir.join("port");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+for arg; do case "$arg" in --port=*) port="${{arg#--port=}}";; esac; done
+for arg; do instance="$arg"; done
+echo "$port" > '{port_file}'
+socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "TCP:{host}:{db_port}" &
+relay=$!
+trap 'kill $relay' EXIT TERM
+until (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do sleep 0.05; done
+echo "2026/12/18 20:06:21 [$instance] Listening on 127.0.0.1:$port"
+echo "2026/12/18 20:06:21 Connection test started"
+echo "2026/12/18 20:06:21 Connection test passed"
+wait $relay
+"#,
+                port_file = port_file.display(),
+                host = target.host,
+                db_port = target.port.unwrap_or(DEFAULT_PORT),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Postgres configured through PG* and socat on PATH"]
+    fn live_cloud_sql_reaches_the_server_through_the_proxy_and_ends_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = live_config();
+        let server = ServerConfig {
+            // What Host says is the login and TLS name; the proxy is the way there.
+            host: "localhost".into(),
+            port: Some(5432),
+            cloud_sql: Some(crate::db::CloudSqlTunnel {
+                proxy: Some(stand_in_cloud_sql_proxy(dir.path(), &target)),
+                ..crate::db::cloudsql::test_tunnel()
+            }),
+            ..target.clone()
+        };
+        // The port the server sees, read directly: a container's mapped port
+        // is not the one the server listens on.
+        let port_query = "SELECT inet_server_port()::text";
+        let direct = Connection::open(&target)
+            .expect("the direct connection should open")
+            .query(port_query, Fetch::default())
+            .expect("the direct query should run");
+        let connection = Connection::open(&server).expect("connection should open");
+        let result = connection
+            .query(port_query, Fetch::default())
+            .expect("the query should run through the proxy");
+        assert_eq!(result.rows, direct.rows);
+
+        let port: u16 = std::fs::read_to_string(dir.path().join("port"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(connection);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the proxy outlived its connection"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The compose database as a proxy beyond this machine reaches it, by its
@@ -9274,6 +9426,55 @@ mod tests {
             [
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_an_enum_reads_its_values_in_order_through_every_domain_and_an_array_offers_none() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        let drop = "DROP TABLE IF EXISTS dbdelve_test_enums; \
+                    DROP DOMAIN IF EXISTS dbdelve_test_mood_outer; \
+                    DROP DOMAIN IF EXISTS dbdelve_test_mood_inner; \
+                    DROP TYPE IF EXISTS \"dbdelve_test_Mood\"";
+        connection
+            .query(drop, Fetch::default())
+            .expect("an earlier run's fixture should be dropped");
+        connection
+            .query(
+                "CREATE TYPE \"dbdelve_test_Mood\" AS ENUM ('Sad', 'it''s ok', 'a, b'); \
+                 ALTER TYPE \"dbdelve_test_Mood\" ADD VALUE 'first' BEFORE 'Sad'; \
+                 CREATE DOMAIN dbdelve_test_mood_inner AS \"dbdelve_test_Mood\"; \
+                 CREATE DOMAIN dbdelve_test_mood_outer AS dbdelve_test_mood_inner; \
+                 CREATE TABLE dbdelve_test_enums (id bigint, mood \"dbdelve_test_Mood\", \
+                     inner_mood dbdelve_test_mood_inner, outer_mood dbdelve_test_mood_outer, \
+                     moods \"dbdelve_test_Mood\"[], note text)",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("public", "dbdelve_test_enums");
+        connection
+            .query(drop, Fetch::default())
+            .expect("the fixture should be cleaned up");
+        let values: Vec<String> = ["first", "Sad", "it's ok", "a, b"]
+            .map(str::to_string)
+            .into();
+        let choices: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.choices))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("id".to_string(), vec![]),
+                ("mood".to_string(), values.clone()),
+                ("inner_mood".to_string(), values.clone()),
+                ("outer_mood".to_string(), values),
+                ("moods".to_string(), vec![]),
+                ("note".to_string(), vec![]),
             ]
         );
     }

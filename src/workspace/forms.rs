@@ -23,16 +23,17 @@ use super::*;
 use crate::actions::{ConfirmDialog, NextDialogButton, PreviousDialogButton, TickDialogBox};
 use crate::agent::result::Total;
 use crate::connection_form::{
-    ConnectionTest, K8sCache, K8sDiscovery, Reported, Transport, dialects, suggested_dialect,
+    ConnectionTest, K8sCache, K8sDiscovery, Reported, SecretField, Transport, dialects,
+    suggested_dialect,
 };
-use crate::db::K8sResourceKind;
 use crate::db::proxy::ProxyKind;
+use crate::db::{CloudSqlIp, K8sResourceKind, SslMode};
 use crate::explorer::{
     ExplorerLeaf, FILES_GROUP, FilesOrder, Landing, Member, PINNED_GROUP, Pin, Shortcut,
     ShortcutDatabase, Shortcuts, is_schema_row, landing, relation_copies, saved_query,
 };
 use crate::icons::{queries_group_icon, saved_query_icon};
-use crate::palette::K8sPicker;
+use crate::palette::{Crumb, K8sPicker};
 use crate::scroller::{SmoothScrollable, smooth_scoped};
 use crate::session::{Depth, PendingDelete};
 use crate::sidebar::{NodeAction, NodeKind, SelectedNode, SelectionAction, node_actions};
@@ -236,6 +237,7 @@ impl Workspace {
             )
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "close-connection".into())
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -359,7 +361,7 @@ impl Workspace {
                 let password_input = if from_command {
                     bare(&form.password).disabled(true)
                 } else {
-                    bare(&form.password).mask_toggle()
+                    secret_field(form, SecretField::Password, t, cx)
                 };
                 connection.push(
                     field_row(
@@ -514,7 +516,7 @@ impl Workspace {
                             "password",
                             "Password",
                             &form.password,
-                            bare(&form.password).mask_toggle(),
+                            secret_field(form, SecretField::Password, t, cx),
                             t,
                         ),
                     ]
@@ -619,6 +621,12 @@ impl Workspace {
                     "Forward a local ephemeral port to a Kubernetes resource through kubectl. \
                      Host and Port identify the database for login and TLS."
                 }
+                Transport::CloudSql => {
+                    "Connect through Google's Cloud SQL Auth Proxy on a local port. The proxy \
+                     signs in with gcloud auth application-default login or a credentials file; \
+                     Explore uses gcloud auth login. Host and Port identify the database for \
+                     login and TLS."
+                }
                 Transport::Direct => "Connect directly to the database.",
             };
             let help = |text: &'static str| {
@@ -655,9 +663,13 @@ impl Workspace {
                                     Transport::Ssm => form.ssm_target.clone(),
                                     Transport::Proxy => form.proxy_host.clone(),
                                     Transport::Kubernetes => form.k8s_context.clone(),
+                                    Transport::CloudSql => form.cloud_sql_instance.clone(),
                                     Transport::Direct => {
                                         if form.target().fields() == Fields::Server {
-                                            if prev == Transport::Kubernetes {
+                                            if matches!(
+                                                prev,
+                                                Transport::Kubernetes | Transport::CloudSql
+                                            ) {
                                                 form.host.clone()
                                             } else {
                                                 form.password.clone()
@@ -809,6 +821,12 @@ impl Workspace {
                         .child(port_field(&form.ssh_port, t)),
                     nested("ssh-user", "SSH user", &form.ssh_user, bare(&form.ssh_user)),
                     nested(
+                        "ssh-password",
+                        "SSH password",
+                        &form.ssh_password,
+                        secret_field(form, SecretField::SshPassword, t, cx),
+                    ),
+                    nested(
                         "identity-file",
                         "Identity file",
                         &form.ssh_identity_file,
@@ -824,7 +842,7 @@ impl Workspace {
                         "ssh-passphrase",
                         "Key passphrase",
                         &form.ssh_passphrase,
-                        bare(&form.ssh_passphrase).mask_toggle(),
+                        secret_field(form, SecretField::SshPassphrase, t, cx),
                     ),
                 ];
                 if socket {
@@ -914,7 +932,7 @@ impl Workspace {
                         "proxy-password",
                         "Proxy password",
                         &form.proxy_password,
-                        bare(&form.proxy_password).mask_toggle(),
+                        secret_field(form, SecretField::ProxyPassword, t, cx),
                     ),
                 ];
                 let reveal = !cx.reduce_motion();
@@ -1234,6 +1252,9 @@ impl Workspace {
                         .map(|(index, row)| revealed(row, "k8s-reveal", index, reveal)),
                 );
             }
+            if form.active_transport() == Transport::CloudSql {
+                security.extend(self.render_cloud_sql_rows(t, mono.clone(), cx));
+            }
         }
 
         let mut session = Vec::new();
@@ -1525,6 +1546,7 @@ impl Workspace {
             )
             .child(
                 button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "cancel-connection".into())
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
@@ -1932,6 +1954,338 @@ impl Workspace {
         .detach();
     }
 
+    fn render_cloud_sql_rows(
+        &self,
+        t: Theme,
+        mono: gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mono_field = |input: &Entity<InputState>| bare(input).font_family(mono.clone());
+        let Some(form) = &self.form else {
+            return Vec::new();
+        };
+        let reveal = !cx.reduce_motion();
+        let nested =
+            |id: &'static str, label: &'static str, input: &Entity<InputState>, control: Input| {
+                nested_field_row(layout::SPACE_MD, id, label, input, control, t)
+            };
+        let help = |text: String| {
+            div()
+                .px(px(layout::SPACE_LG))
+                .py(px(layout::SPACE_SM))
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_muted)
+                .child(text)
+        };
+
+        let project_row = nested(
+            "cloud-sql-project",
+            "Project",
+            &form.cloud_sql_project,
+            bare(&form.cloud_sql_project),
+        );
+        let instance_row = nested(
+            "cloud-sql-instance",
+            "Instance",
+            &form.cloud_sql_instance,
+            mono_field(&form.cloud_sql_instance),
+        )
+        .child(
+            div()
+                .ml(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    button(
+                        "cloud-sql-explore",
+                        "Explore…",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "cloud-sql-explore".into())
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.explore_cloud_sql(window, cx);
+                    })),
+                ),
+        );
+        let mut instance_block = div().flex().flex_col().child(instance_row);
+        let family = form.target().cloud_sql_family();
+        let typed = form.cloud_sql_instance.read(cx).value().trim().to_string();
+        // A list fetched for another project or gcloud is not this one's.
+        let list_key = form.cloud_sql_list_key(cx);
+        let listed = form
+            .cloud_sql_instances
+            .as_ref()
+            .filter(|cache| cache.pending.is_some() || cache.key == list_key);
+        match listed.map(|cache| &cache.state) {
+            Some(K8sDiscovery::Loading) => {
+                instance_block = instance_block.child(help("Listing instances…".into()));
+            }
+            Some(K8sDiscovery::Failed(error)) => {
+                instance_block = instance_block.child(help(error.clone()));
+            }
+            Some(K8sDiscovery::Loaded(instances)) if instances.is_empty() => {
+                instance_block =
+                    instance_block.child(help("No Cloud SQL instances in this project.".into()));
+            }
+            Some(K8sDiscovery::Loaded(instances)) => {
+                let mut sorted = instances.clone();
+                sorted.sort_by_key(|instance| !family.is_some_and(|family| instance.runs(family)));
+                let chips = sorted.into_iter().enumerate().map(|(index, instance)| {
+                    let fits = family.is_some_and(|family| instance.runs(family));
+                    let selected = typed == instance.connection_name;
+                    let state = if instance.state == "RUNNABLE" {
+                        String::new()
+                    } else {
+                        format!(", {}", instance.state.to_lowercase())
+                    };
+                    let label = format!(
+                        "{} ({}{state})",
+                        instance.connection_name,
+                        instance.version_label()
+                    );
+                    div()
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(if selected {
+                            t.accent.opaque()
+                        } else {
+                            t.border
+                        })
+                        .when(selected, |chip| chip.bg(t.element_active))
+                        .when(!fits, |chip| chip.opacity(0.5))
+                        .child(
+                            button(
+                                ("cloud-sql-instance-chip", index),
+                                label,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || format!("cloud-sql-instance-chip-{index}"))
+                            .on_click(cx.listener(
+                                move |workspace, _, window, cx| {
+                                    if let Some(form) = &mut workspace.form {
+                                        let name = instance.connection_name.clone();
+                                        form.cloud_sql_instance.update(cx, |input, cx| {
+                                            input.set_value(name, window, cx)
+                                        });
+                                        // An IP type from a newer build stays until one is picked.
+                                        if form.cloud_sql_unknown_ip.is_none()
+                                            && !instance.ips.contains(&form.cloud_sql_ip)
+                                            && let Some(ip) = instance.ips.first()
+                                        {
+                                            form.cloud_sql_ip = *ip;
+                                        }
+                                        form.needs_focus = Some(form.cloud_sql_instance.clone());
+                                        form.error = None;
+                                        form.test = None;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                });
+                instance_block = instance_block.child(
+                    div()
+                        .px(px(layout::SPACE_LG))
+                        .pl(px(layout::SPACE_LG + layout::FORM_LABEL_WIDTH))
+                        .pb(px(layout::SPACE_SM))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(layout::SPACE_XS))
+                        .children(chips),
+                );
+            }
+            None => {}
+        }
+
+        let ips = CloudSqlIp::ALL.into_iter().enumerate().map(|(index, ip)| {
+            ui::segmented_choice(
+                ("cloud-sql-ip", index),
+                ip.label(),
+                form.cloud_sql_unknown_ip.is_none() && form.cloud_sql_ip == ip,
+                true,
+                t,
+            )
+            .debug_selector(move || format!("cloud-sql-ip-{index}"))
+            .on_click(cx.listener(move |workspace, _, _, cx| {
+                if let Some(form) = &mut workspace.form {
+                    form.cloud_sql_ip = ip;
+                    form.cloud_sql_unknown_ip = None;
+                    form.error = None;
+                    form.test = None;
+                    cx.notify();
+                }
+            }))
+        });
+        let ip_row = div()
+            .flex()
+            .items_center()
+            .px(px(layout::SPACE_LG))
+            .py(px(layout::SPACE_SM))
+            .child(
+                div()
+                    .w(px(layout::FORM_LABEL_WIDTH))
+                    .pl(px(layout::SPACE_MD))
+                    .text_color(t.text_muted)
+                    .child("IP"),
+            )
+            .child(ui::segmented(t).children(ips));
+
+        let mut rows = vec![project_row, instance_block, ip_row];
+        rows.push(
+            div()
+                .flex()
+                .px(px(layout::SPACE_LG))
+                .py(px(layout::SPACE_SM))
+                .child(
+                    button(
+                        "cloud-sql-advanced",
+                        if form.cloud_sql_advanced {
+                            "▾ Advanced"
+                        } else {
+                            "▸ Advanced"
+                        },
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .px(px(layout::SPACE_XS))
+                    .debug_selector(|| "cloud-sql-advanced".into())
+                    .on_click(cx.listener(|workspace, _, _, cx| {
+                        if let Some(form) = &mut workspace.form {
+                            form.cloud_sql_advanced = !form.cloud_sql_advanced;
+                            if !form.cloud_sql_advanced {
+                                form.needs_focus = Some(form.cloud_sql_instance.clone());
+                            }
+                            cx.notify();
+                        }
+                    })),
+                ),
+        );
+        if form.cloud_sql_advanced {
+            for (id, browse, label, input) in [
+                (
+                    "cloud-sql-proxy-path",
+                    "browse-cloud-sql-proxy",
+                    "Auth Proxy path",
+                    &form.cloud_sql_proxy,
+                ),
+                (
+                    "cloud-sql-gcloud-path",
+                    "browse-cloud-sql-gcloud",
+                    "gcloud path",
+                    &form.cloud_sql_gcloud,
+                ),
+                (
+                    "cloud-sql-credentials",
+                    "browse-cloud-sql-credentials",
+                    "Credentials file",
+                    &form.cloud_sql_credentials,
+                ),
+            ] {
+                rows.push(
+                    nested(id, label, input, mono_field(input))
+                        .child(browse_button(browse, input, t, cx)),
+                );
+            }
+            rows.push(nested(
+                "cloud-sql-impersonate",
+                "Impersonate",
+                &form.cloud_sql_impersonate,
+                mono_field(&form.cloud_sql_impersonate),
+            ));
+            let paths = "Paths are optional. Leave blank to use cloud-sql-proxy and gcloud on \
+                 PATH and Application Default Credentials.";
+            rows.push(help(if form.target().takes_cloud_sql_iam_login() {
+                format!(
+                    "{paths} For IAM login, set Password command to gcloud sql generate-login-token."
+                )
+            } else {
+                paths.into()
+            }));
+        }
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, row)| revealed(row, "cloud-sql-reveal", index, reveal))
+            .collect()
+    }
+
+    /// Lists the typed project's instances, first filling the project from
+    /// gcloud's own configuration when it is blank.
+    pub(crate) fn explore_cloud_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        let (gcloud, project) = form.cloud_sql_list_key(cx);
+        let request = Rc::new(());
+        form.cloud_sql_instances = Some(K8sCache {
+            key: (gcloud.clone(), project.clone()),
+            state: K8sDiscovery::Loading,
+            pending: Some(request.clone()),
+        });
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let gcloud_path = (!gcloud.is_empty()).then(|| std::path::PathBuf::from(&gcloud));
+            let listed = spawn_blocking(&executor, move || {
+                let project = if project.is_empty() {
+                    crate::db::cloudsql::active_project(gcloud_path.as_deref())?.ok_or_else(
+                        || "Type a project, or set one with gcloud config set project.".to_string(),
+                    )?
+                } else {
+                    project
+                };
+                crate::db::cloudsql::list_instances(gcloud_path.as_deref(), &project)
+                    .map(|instances| (project, instances))
+            })
+            .await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                let Some(form) = &mut workspace.form else {
+                    return;
+                };
+                let gcloud_now = form.cloud_sql_list_key(cx).0;
+                let Some(cache) = &mut form.cloud_sql_instances else {
+                    return;
+                };
+                if !cache
+                    .pending
+                    .as_ref()
+                    .is_some_and(|id| Rc::ptr_eq(id, &request))
+                {
+                    return;
+                }
+                cache.pending = None;
+                // gcloud changed while it ran: its project is not the new one's.
+                if gcloud_now != cache.key.0 {
+                    form.cloud_sql_instances = None;
+                    cx.notify();
+                    return;
+                }
+                match listed {
+                    Ok((project, instances)) => {
+                        let started_blank = cache.key.1.is_empty();
+                        cache.key.1 = project.clone();
+                        cache.state = K8sDiscovery::Loaded(instances);
+                        if started_blank
+                            && form.cloud_sql_project.read(cx).value().trim().is_empty()
+                        {
+                            form.cloud_sql_project
+                                .update(cx, |input, cx| input.set_value(project, window, cx));
+                        }
+                    }
+                    Err(error) => cache.state = K8sDiscovery::Failed(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn sync_k8s_discovery(
         &mut self,
         debounce: bool,
@@ -2243,10 +2597,16 @@ impl Workspace {
         .detach();
     }
 
-    /// Closes the form without saving, from its × or its Cancel.
+    /// Closes the form without saving, from its ×, Cancel or Escape.
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
-        self.form = None;
-        self.refocus_front();
+        if !self
+            .form
+            .take()
+            .and_then(|form| form.return_palette)
+            .is_some_and(|list| self.resume_palette(list, cx))
+        {
+            self.refocus_front();
+        }
         cx.notify();
     }
 
@@ -2441,7 +2801,10 @@ impl Workspace {
             // Forms with fields and a list of their own, which Tab moves the
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
-            Some("import-rows" | "schema-export" | "filter-picker" | "role-form") | None => 0,
+            Some(
+                "import-rows" | "schema-export" | "csv-options" | "filter-picker" | "role-form",
+            )
+            | None => 0,
             Some("show-grants") => 1,
             // Deny alone: Approve is click-only and never a stop.
             Some("agent-approval") => 1,
@@ -2641,6 +3004,8 @@ impl Workspace {
             ("apply-review", 1) => _ = self.close_apply_review(cx),
             ("show-ddl", 0) => _ = self.close_ddl_view(cx),
             ("show-grants", _) => _ = self.close_grants_view(cx),
+            // Apply, which does nothing while the options are not valid.
+            ("csv-options", _) => self.apply_csv_options(cx),
             ("role-form", 0) => self.submit_role_form(window, cx),
             ("role-form", _) => _ = self.close_role_form(cx),
             ("show-ddl", _) => self.copy_shown_ddl(cx),
@@ -5474,10 +5839,8 @@ impl Workspace {
         )
     }
 
-    /// The titlebar's project and connection, the first steps of its path,
-    /// each of which opens the palette over every connection. It is the one
-    /// place the connection is named, so it stays reachable with the sidebar
-    /// folded.
+    /// The one place that always names the connection, so it stays reachable
+    /// even with the sidebar folded.
     pub(crate) fn render_connection_name(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *theme(cx);
         let active_name = self
@@ -5512,13 +5875,6 @@ impl Workspace {
             _ => active_logo,
         };
         let project_name = self.current_group().map(str::to_string);
-        let open_from_project = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-        let open_from_connection = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-
         div()
             .flex_shrink_0()
             .flex()
@@ -5536,7 +5892,7 @@ impl Workspace {
                         false,
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
-                    .on_click(open_from_project),
+                    .map(|button| Crumb::Project.picker(button, self, cx)),
                 )
                 .child(crumb_separator(t))
             })
@@ -5555,7 +5911,7 @@ impl Workspace {
                     active_color.filter(|_| !self.settings.color_titlebar),
                     |pill, color| pill.bg(color.chip(t)),
                 )
-                .on_click(open_from_connection),
+                .map(|button| Crumb::Connection.picker(button, self, cx)),
             )
             .into_any_element()
     }
@@ -5587,9 +5943,7 @@ impl Workspace {
             steps.push(separator());
             steps.push(
                 segment("database-switcher", database, false)
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.select_database(&SelectDatabase, window, cx);
-                    }))
+                    .map(|button| Crumb::Database.picker(button, self, cx))
                     .into_any_element(),
             );
         }
@@ -5602,9 +5956,7 @@ impl Workspace {
                     schema.unwrap_or("Schema").to_string(),
                     schema.is_none(),
                 )
-                .on_click(cx.listener(|workspace, _, window, cx| {
-                    workspace.select_schema(window, cx);
-                }))
+                .map(|button| Crumb::Schema.picker(button, self, cx))
                 .into_any_element(),
             );
         }
@@ -7140,10 +7492,11 @@ fn crumb(
     label: impl Into<gpui::SharedString>,
     placeholder: bool,
     max_width: f32,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
+) -> Button {
+    let label = label.into();
+    ui::control(id, Tone::Quiet, Control::Compact)
+        .debug_selector(move || id.into())
+        .accessibility_label(label.clone())
         .flex_shrink_0()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -7153,7 +7506,6 @@ fn crumb(
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .text_color(t.text)
         .font_weight(FontWeight::MEDIUM)
-        .hover(|style| style.bg(t.element_hover))
         .children(marker)
         .child(
             div()
@@ -7162,7 +7514,7 @@ fn crumb(
                 .text_ellipsis()
                 .whitespace_nowrap()
                 .when(placeholder, |label| label.italic())
-                .child(label.into()),
+                .child(label),
         )
         .child(row_icon(t, icon::CHEVRON_DOWN))
 }
@@ -7285,9 +7637,53 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             if form.active_transport() == Transport::Kubernetes && form.k8s_advanced {
                 shown.extend([&form.k8s_kubeconfig, &form.k8s_kubectl]);
             }
+            if form.active_transport() == Transport::CloudSql && form.cloud_sql_advanced {
+                shown.extend([
+                    &form.cloud_sql_proxy,
+                    &form.cloud_sql_gcloud,
+                    &form.cloud_sql_credentials,
+                ]);
+            }
             shown
         }
     }
+}
+
+/// A secret's field, masked. On an edit whose profile has one saved and
+/// nothing typed over it, it ends in a button that marks the saved one to be
+/// removed on save, and back: the way to remove a secret the field never
+/// shows.
+fn secret_field(
+    form: &crate::connection_form::ConnectionForm,
+    field: SecretField,
+    t: Theme,
+    cx: &Context<Workspace>,
+) -> Input {
+    let input = bare(form.secret_input(field)).mask_toggle();
+    if !form.offers_removal(field, cx) {
+        return input;
+    }
+    let id = match field {
+        SecretField::Password => "remove-password",
+        SecretField::SshPassphrase => "remove-ssh-passphrase",
+        SecretField::SshPassword => "remove-ssh-password",
+        SecretField::ProxyPassword => "remove-proxy-password",
+    };
+    let (icon, tooltip) = if form.is_removing(field) {
+        (icon::RESET, "Keep the saved one")
+    } else {
+        (icon::DELETE, "Remove the saved one")
+    };
+    input.suffix(
+        icon_button(id, icon, Tone::Quiet, Control::Compact, t)
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |workspace, _, window, cx| {
+                if let Some(form) = &mut workspace.form {
+                    form.toggle_removing(field, window, cx);
+                }
+                cx.notify();
+            })),
+    )
 }
 
 fn browse_button(

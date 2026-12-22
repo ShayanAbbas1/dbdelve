@@ -30,6 +30,7 @@ mod duckdb;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
+pub(crate) mod cloudsql;
 mod include;
 pub(crate) mod k8s;
 mod mongo;
@@ -52,9 +53,11 @@ mod sqlite;
 mod ssh;
 pub(crate) mod ssm;
 mod tunnel;
+pub use cloudsql::{CloudSqlIp, CloudSqlTunnel};
 pub use k8s::{K8sResourceKind, K8sTunnel};
 pub use ssm::helper as ssm_helper;
 pub use ssm::{ConnectAttempt, ConnectGuard, SsmTunnel};
+pub(crate) use tunnel::ONE_WAY_IN;
 mod target;
 mod turso;
 mod xlsx;
@@ -1523,6 +1526,7 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         ssh: None,
         schema: None,
         time_zone: None,
@@ -1532,8 +1536,9 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
 }
 
 /// A local port forward opened over the system `ssh` binary before the engine
-/// dials in. The one secret is the key's passphrase, which the Keychain holds,
-/// never `profiles.toml`; the private key stays on disk or with ssh-agent.
+/// dials in. Its secrets are the key's passphrase and the SSH password, which
+/// the Keychain holds, never `profiles.toml`; the private key stays on disk or
+/// with ssh-agent.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnel {
     /// A hostname, or an alias `~/.ssh/config` resolves.
@@ -1544,8 +1549,7 @@ pub struct SshTunnel {
     /// Blank defers to `~/.ssh/config`, or the local user.
     #[serde(default)]
     pub user: String,
-    /// None defers to `~/.ssh/config`, or ssh-agent. No password field: a
-    /// host is reached by key, never by password.
+    /// None defers to `~/.ssh/config`, or ssh-agent.
     #[serde(default)]
     pub identity_file: Option<String>,
     /// The OS user `sudo` opens a Unix socket as on the SSH host, for peer
@@ -1556,9 +1560,14 @@ pub struct SshTunnel {
     /// password is. Blank is none, and ssh runs exactly as it does without one.
     #[serde(skip)]
     pub passphrase: String,
+    /// What the SSH host's own password prompt is answered with, filled in
+    /// from the Keychain at connect as the passphrase is. Blank is none, and
+    /// the host is reached by key alone.
+    #[serde(skip)]
+    pub password: String,
 }
 
-/// By hand, so the passphrase reaches no log line or panic message.
+/// By hand, so neither secret reaches a log line or panic message.
 impl std::fmt::Debug for SshTunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SshTunnel")
@@ -1572,6 +1581,13 @@ impl std::fmt::Debug for SshTunnel {
 }
 
 impl SshTunnel {
+    /// Whether `other` logs in to the same SSH host as the same user: the
+    /// login a saved SSH password belongs to, which an edit to any of these
+    /// leaves it no longer for.
+    pub fn same_login(&self, other: &SshTunnel) -> bool {
+        (&self.host, self.port, &self.user) == (&other.host, other.port, &other.user)
+    }
+
     /// Absolute or under `~/`, which ssh expands itself: a relative path
     /// resolves against wherever the app was launched from, `/` for one
     /// opened from Finder.
@@ -1636,6 +1652,7 @@ pub struct ServerConfig {
     pub ssm: Option<SsmTunnel>,
     pub proxy: Option<proxy::Proxy>,
     pub kubernetes: Option<K8sTunnel>,
+    pub cloud_sql: Option<CloudSqlTunnel>,
     /// The schema unqualified names resolve in first, where
     /// [`Target::picks_schema`]. None leaves the server's
     /// `search_path` alone.
@@ -1689,6 +1706,7 @@ impl ServerConfig {
             || self.ssm.is_some()
             || self.proxy.is_some()
             || self.kubernetes.is_some()
+            || self.cloud_sql.is_some()
     }
 
     /// What a refusal calls the way in, where [`Self::has_tunnel`].
@@ -1697,6 +1715,8 @@ impl ServerConfig {
             "a proxy"
         } else if self.kubernetes.is_some() {
             "a Kubernetes port forward"
+        } else if self.cloud_sql.is_some() {
+            "the Cloud SQL proxy"
         } else if self.ssm.is_some() {
             "an SSM tunnel"
         } else {
@@ -1707,6 +1727,9 @@ impl ServerConfig {
     pub fn endpoint(&self) -> String {
         if let Some(kubernetes) = &self.kubernetes {
             return kubernetes.endpoint();
+        }
+        if let Some(cloud_sql) = &self.cloud_sql {
+            return cloud_sql.endpoint();
         }
         match self.port {
             Some(port) => format!("{}:{port}", self.host),
@@ -1953,6 +1976,13 @@ impl ConnectionConfig {
         match self {
             Self::External(external) => external.kubernetes.as_ref(),
             _ => self.server()?.kubernetes.as_ref(),
+        }
+    }
+
+    pub fn cloud_sql(&self) -> Option<&CloudSqlTunnel> {
+        match self {
+            Self::External(_) => None,
+            _ => self.server()?.cloud_sql.as_ref(),
         }
     }
 
@@ -2282,6 +2312,28 @@ impl ConnectionConfig {
                 found.path(identity);
             }
         }
+        if let Some(cloud_sql) = self.cloud_sql() {
+            // The proxy names the instance whole and in parts (`instances/db-1`,
+            // the project in a 403), and the identity it signs in as.
+            let instance = cloud_sql.instance.trim();
+            found.name(instance);
+            for part in instance.split(':') {
+                found.name(part);
+            }
+            for path in [
+                &cloud_sql.proxy,
+                &cloud_sql.gcloud,
+                &cloud_sql.credentials_file,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                found.path(&path.to_string_lossy());
+            }
+            for account in cloud_sql.impersonate.split(',') {
+                found.name(account.trim());
+            }
+        }
         found.0
     }
 
@@ -2291,8 +2343,8 @@ impl ConnectionConfig {
     /// what the Keychain holds, so blank there means "leave it alone" -- taken
     /// literally it would drop and reopen the connection every time a colour
     /// was saved. A password that was typed does count, since applying it is
-    /// the only reason to type one. The same goes for the key passphrase and
-    /// the proxy's password.
+    /// the only reason to type one. The same goes for the key passphrase, the
+    /// SSH password and the proxy's password.
     pub fn needs_reconnect(&self, edited: &Self) -> bool {
         let mut current = self.clone();
         if let Some(password) = current.password_mut()
@@ -2301,9 +2353,14 @@ impl ConnectionConfig {
             password.clear();
         }
         if let Some(ssh) = current.ssh_mut()
-            && edited.ssh().is_some_and(|ssh| ssh.passphrase.is_empty())
+            && let Some(edited) = edited.ssh()
         {
-            ssh.passphrase.clear();
+            if edited.passphrase.is_empty() {
+                ssh.passphrase.clear();
+            }
+            if edited.password.is_empty() {
+                ssh.password.clear();
+            }
         }
         if let Some(proxy) = current.proxy_mut()
             && let Some(edited) = edited.proxy()
@@ -2349,6 +2406,8 @@ impl ConnectionConfig {
                     k8s.remote_port
                 )
             }),
+            self.cloud_sql()
+                .map(|cloud_sql| format!("cloud sql {}", cloud_sql.instance.trim())),
         ];
         let place: Vec<String> = match self {
             Self::Postgres(PostgresConfig { server, service }) => vec![
@@ -2577,6 +2636,7 @@ impl Connection {
             config.ssm(),
             config.proxy(),
             config.kubernetes(),
+            config.cloud_sql(),
         )?;
         match config {
             ConnectionConfig::Postgres(postgres) => postgres
@@ -4886,6 +4946,11 @@ pub struct ColumnDefinition {
     /// As the server stores it; `None` where there is none or the engine keeps
     /// none, never an empty string.
     pub comment: Option<String>,
+    /// The values an enum column holds, in the server's own order. Empty for
+    /// every other column, and for an array of enums: its value is a list,
+    /// not one of these. A Postgres domain's `CHECK` is not applied, so one
+    /// over an enum lists the values it refuses too, and the server says so.
+    pub choices: Vec<String>,
 }
 
 /// A constraint, as the name plus the server's own rendering of it. Postgres
@@ -6097,6 +6162,7 @@ pub(super) fn assemble_structure(
             // Optional, so an engine whose catalog keeps no comment need not
             // invent the column.
             comment: optional_cell(&columns, row, "column_comment").map(str::to_string),
+            choices: Vec::new(),
         });
     }
 
@@ -6400,6 +6466,78 @@ fn optional_cell<'a>(result: &'a QueryResult, row: &'a Row, column_name: &str) -
 
 pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
     plain_error(format!("Catalog query returned unknown {label} {value}."))
+}
+
+/// How an engine spells an enum in the type text its catalog gives,
+/// `head('a', 'b')`, for [`enum_labels`].
+#[derive(Clone, Copy)]
+pub(super) struct EnumSpelling {
+    /// The type's name, matched in any case: `enum`, `Enum8`.
+    pub heads: &'static [&'static str],
+    /// A backslash escapes the character after it inside a label, as well as
+    /// a doubled quote standing for one.
+    pub backslash: bool,
+    /// Each label is followed by `= n`, its number.
+    pub numbered: bool,
+}
+
+/// The labels an enum's type text lists, in its order. `None` for any other
+/// type, and for text that does not read back whole: a list cut short or
+/// spelled some way this does not know offers no values rather than wrong ones.
+pub(super) fn enum_labels(data_type: &str, spelling: EnumSpelling) -> Option<Vec<String>> {
+    let open = data_type.find('(')?;
+    let head = &data_type[..open];
+    if !spelling
+        .heads
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(head))
+    {
+        return None;
+    }
+    let list = data_type[open + 1..].strip_suffix(')')?;
+    let mut chars = list.chars().peekable();
+    let mut labels = Vec::new();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.next()? != '\'' {
+            return None;
+        }
+        let mut label = String::new();
+        loop {
+            match chars.next()? {
+                '\'' if chars.next_if_eq(&'\'').is_some() => label.push('\''),
+                '\'' => break,
+                '\\' if spelling.backslash => label.push(match chars.next()? {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '0' => '\0',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    c @ ('\\' | '\'') => c,
+                    _ => return None,
+                }),
+                c => label.push(c),
+            }
+        }
+        labels.push(label);
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if spelling.numbered {
+            if chars.next()? != '=' {
+                return None;
+            }
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            chars.next_if_eq(&'-');
+            chars.next_if(char::is_ascii_digit)?;
+            while chars.next_if(char::is_ascii_digit).is_some() {}
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        }
+        match chars.next() {
+            None => return Some(labels),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
 }
 
 /// `row` counts from 1 in the order the rows arrived, kept or not: a table's
@@ -6909,6 +7047,91 @@ pub(super) fn fill_placeholders(template: &str, schema: &str, relation: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const QUOTED: EnumSpelling = EnumSpelling {
+        heads: &["enum"],
+        backslash: false,
+        numbered: false,
+    };
+
+    #[test]
+    fn an_enums_labels_read_back_through_quotes_commas_and_case() {
+        assert_eq!(
+            enum_labels("ENUM('Sad', 'it''s ok', 'a, b', '')", QUOTED),
+            Some(vec![
+                "Sad".to_string(),
+                "it's ok".to_string(),
+                "a, b".to_string(),
+                String::new(),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_backslash_escapes_only_where_the_engine_writes_one() {
+        let text = r"enum('back\\slash','new\nline')";
+        assert_eq!(
+            enum_labels(
+                text,
+                EnumSpelling {
+                    backslash: true,
+                    ..QUOTED
+                }
+            ),
+            Some(vec!["back\\slash".to_string(), "new\nline".to_string()])
+        );
+        assert_eq!(
+            enum_labels(text, QUOTED),
+            Some(vec![r"back\\slash".to_string(), r"new\nline".to_string()])
+        );
+        // An escape nothing here knows offers no values, never a guess.
+        assert_eq!(
+            enum_labels(
+                r"enum('ok','x\ay')",
+                EnumSpelling {
+                    backslash: true,
+                    ..QUOTED
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn numbered_labels_read_back_with_their_numbers_dropped() {
+        let numbered = EnumSpelling {
+            heads: &["Enum8"],
+            backslash: true,
+            numbered: true,
+        };
+        assert_eq!(
+            enum_labels(r"Enum8('a, b' = -3, 'it\'s' = 2, 'x=y' = 10)", numbered),
+            Some(vec![
+                "a, b".to_string(),
+                "it's".to_string(),
+                "x=y".to_string()
+            ])
+        );
+        assert_eq!(enum_labels("Enum8('a', 'b')", numbered), None);
+    }
+
+    /// A list that does not read back whole offers nothing rather than the
+    /// part it could read.
+    #[test]
+    fn another_type_or_a_list_cut_short_offers_no_labels() {
+        for text in [
+            "varchar(10)",
+            "set('x','y')",
+            "enum",
+            "enum('a','b'",
+            "enum('a','b",
+            "enum('a' 'b')",
+            "enum('a',)",
+            "ENUM('a')[]",
+        ] {
+            assert_eq!(enum_labels(text, QUOTED), None, "{text}");
+        }
+    }
 
     #[test]
     fn only_mysql_and_mariadb_commit_an_open_transaction_at_a_begin() {
@@ -7696,6 +7919,32 @@ mod tests {
     }
 
     #[test]
+    fn identifying_text_names_the_cloud_sql_instance_its_parts_paths_and_accounts() {
+        let config = ConnectionConfig::postgres(ServerConfig {
+            host: "localhost".into(),
+            cloud_sql: Some(CloudSqlTunnel {
+                proxy: Some("/opt/csql/cloud-sql-proxy".into()),
+                credentials_file: Some("/keys/sa.json".into()),
+                impersonate: "a@p.iam.gserviceaccount.com, b@p.iam.gserviceaccount.com".into(),
+                ..cloudsql::test_tunnel()
+            }),
+            ..ServerConfig::default()
+        });
+        let found = config.identifying_text();
+        for text in [
+            "my-proj:europe-west6:db-1",
+            "my-proj",
+            "db-1",
+            "/opt/csql/cloud-sql-proxy",
+            "/keys/sa.json",
+            "a@p.iam.gserviceaccount.com",
+            "b@p.iam.gserviceaccount.com",
+        ] {
+            assert!(found.iter().any(|found| found == text), "{text}: {found:?}");
+        }
+    }
+
+    #[test]
     fn identifying_text_of_a_connection_string_holds_where_and_who_but_not_the_switches() {
         let config = ConnectionConfig::External(ExternalConfig {
             plugin: crate::store::tests::odbc_plugin(),
@@ -8382,10 +8631,11 @@ mod tests {
     }
 
     #[test]
-    fn a_key_passphrase_is_left_out_of_debug_output() {
+    fn a_key_passphrase_and_an_ssh_password_are_left_out_of_debug_output() {
         let tunnel = SshTunnel {
             host: "bastion".into(),
             passphrase: "correct horse".into(),
+            password: "hunter2".into(),
             ..SshTunnel::default()
         };
         let config = ConnectionConfig::MySql(ServerConfig {
@@ -8396,27 +8646,30 @@ mod tests {
         for printed in [format!("{config:?}"), format!("{config:#?}")] {
             assert!(printed.contains("bastion"), "{printed}");
             assert!(!printed.contains("correct horse"), "{printed}");
+            assert!(!printed.contains("hunter2"), "{printed}");
         }
     }
 
     #[test]
-    fn an_edit_reconnects_for_a_typed_key_passphrase_but_not_a_blank_one() {
-        let tunnelled = |passphrase: &str| {
+    fn an_edit_reconnects_for_a_typed_ssh_secret_but_not_a_blank_one() {
+        let tunnelled = |passphrase: &str, password: &str| {
             ConnectionConfig::MySql(ServerConfig {
                 host: "db.internal".into(),
                 ssm: None,
                 ssh: Some(SshTunnel {
                     host: "bastion".into(),
                     passphrase: passphrase.into(),
+                    password: password.into(),
                     ..SshTunnel::default()
                 }),
                 ..ServerConfig::default()
             })
         };
-        let stored = tunnelled("secret");
+        let stored = tunnelled("secret", "hunter2");
 
-        assert!(!stored.needs_reconnect(&tunnelled("")));
-        assert!(stored.needs_reconnect(&tunnelled("typed")));
+        assert!(!stored.needs_reconnect(&tunnelled("", "")));
+        assert!(stored.needs_reconnect(&tunnelled("typed", "")));
+        assert!(stored.needs_reconnect(&tunnelled("", "typed")));
     }
 
     #[test]
@@ -9522,6 +9775,7 @@ mod tests {
             structure.columns,
             vec![
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "id".into(),
                     data_type: "bigint".into(),
                     nullable: false,
@@ -9529,6 +9783,7 @@ mod tests {
                     comment: Some("Surrogate key".into()),
                 },
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "label".into(),
                     data_type: "text".into(),
                     nullable: true,
@@ -9608,6 +9863,7 @@ mod tests {
         let structure = |constraints: &[&str]| Structure {
             columns: ["id", "line, no", "code"]
                 .map(|name| ColumnDefinition {
+                    choices: Vec::new(),
                     name: name.into(),
                     data_type: "int".into(),
                     nullable: false,
@@ -10014,6 +10270,7 @@ mod tests {
     fn a_table_is_written_back_with_its_constraints_and_only_its_own_indexes() {
         let column =
             |name: &str, data_type: &str, nullable, default: Option<&str>| ColumnDefinition {
+                choices: Vec::new(),
                 name: name.into(),
                 data_type: data_type.into(),
                 nullable,

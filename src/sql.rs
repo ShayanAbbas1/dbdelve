@@ -2762,15 +2762,20 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     let mut masked: Option<Vec<u8>> = None;
     for (token, range) in tokens {
         let text = &sql[range.clone()];
+        let dollar_quote = matches!(token, Token::DollarQuotedString(_))
+            && engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+            && text.starts_with('$')
+            && text.ends_with('$');
         // A token's span is trusted only where the text under it is that
         // token: inside a MySQL `/*! … */` the tokenizer places what it
         // expands at the comment's own start, and blanking there would open
         // the comment up instead.
         let blank = match token {
+            Token::DollarQuotedString(_) if dollar_quote => range.clone(),
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
-                range
+                range.clone()
             }
             Token::Whitespace(_) => continue,
             _ if text.contains('\\') => match quoted_interior(text) {
@@ -2784,6 +2789,11 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
             if *byte != b'\n' {
                 *byte = b' ';
             }
+        }
+        if dollar_quote {
+            // Tree-sitter must see one string while its byte ranges still point into the buffer.
+            bytes[range.start] = b'\'';
+            bytes[range.end - 1] = b'\'';
         }
     }
     // Every byte of a span is overwritten, continuation bytes included, and
@@ -8566,6 +8576,29 @@ mod tests {
     }
 
     #[test]
+    fn postgres_do_dollar_quoted_body_is_one_statement() {
+        let sql = "DO $$\nBEGIN\n    RAISE NOTICE 'Test successful';\nEND;\n$$;";
+        let buffer = Buffer::for_engine(Engine::Postgres, sql);
+        assert_eq!(buffer.statements().len(), 1);
+        let cursor = sql.find("END;").unwrap();
+        assert_eq!(
+            &sql[buffer.statement_at(cursor).unwrap()],
+            sql.trim_end_matches(';')
+        );
+
+        let script = "SELECT 1;\nDO $body$ BEGIN RAISE NOTICE '%', $inner$a;b$inner$; END; $body$;\nSELECT 2;";
+        let statements = queued_statements(Engine::Postgres, script, Some(0..script.len()));
+        assert_eq!(
+            queued_texts(script, &statements),
+            vec![
+                "SELECT 1",
+                "DO $body$ BEGIN RAISE NOTICE '%', $inner$a;b$inner$; END; $body$",
+                "SELECT 2"
+            ]
+        );
+    }
+
+    #[test]
     fn cursor_inside_a_statement_selects_it() {
         let sql = "SELECT 1;\nSELECT 2;";
         let buffer = Buffer::parse(sql);
@@ -8951,6 +8984,7 @@ mod tests {
 
     fn column(name: &str, default: Option<&str>) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: "integer".into(),
             nullable: true,

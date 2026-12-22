@@ -620,6 +620,7 @@ mod tests {
     #[test]
     fn the_comment_column_shows_only_when_a_column_has_a_comment() {
         let column = |name: &str, comment: Option<&str>| ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: "text".into(),
             nullable: true,

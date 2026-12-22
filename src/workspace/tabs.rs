@@ -1010,7 +1010,9 @@ impl Workspace {
         let system = theme::Appearance::of_system(window.appearance());
         let (slot, shows) = self.settings.pick_target(side, system);
         let unchanged = slot.is_none_or(|slot| self.settings.theme_for(slot) == theme.name)
-            && (!shows || !self.matches_system_colors() && theme::theme(cx).name == theme.name);
+            && (!shows
+                || !self.matches_system_colors()
+                    && self.theme_before_preview.unwrap_or(*theme::theme(cx)).name == theme.name);
         if unchanged {
             self.retry_theme_choice(cx);
             return;
@@ -1050,6 +1052,9 @@ impl Workspace {
 
     fn switch_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
         let theme = theme.with_opacity(self.settings.opacity_for(&theme));
+        if self.update_theme_previews(theme, window, cx) {
+            return;
+        }
         install_theme(theme, window, cx);
         let percent = opacity_percent(theme.opacity).to_string();
         self.opacity_input
@@ -1227,6 +1232,209 @@ impl Workspace {
         }
     }
 
+    fn can_change_theme_files(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.store_unreadable {
+            self.note(
+                "Cannot change theme files while settings are protected.".into(),
+                cx,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn remember_theme_file_change(&mut self, cx: &mut Context<Self>) {
+        if self.store_unreadable {
+            self.note(
+                "The theme file changed, but settings are protected and could not be saved.".into(),
+                cx,
+            );
+        } else if let Err(error) = self.remember_profiles_or_fail(cx) {
+            self.remember_profiles_soon(cx);
+            self.note(
+                format!("The theme file changed, but settings could not be saved. {error}"),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn add_theme(
+        &mut self,
+        how: theme::user::Add,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_change_theme_files(cx) {
+            return;
+        }
+        let action = if matches!(how, theme::user::Add::Import) {
+            "Import"
+        } else {
+            "Link"
+        };
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(action.into()),
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = match picked.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    spawn_blocking(cx.background_executor(), move || {
+                        theme::user::add(&path, how)
+                    })
+                    .await
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                _ => return,
+            };
+            _ = workspace.update_in(cx, |workspace, window, cx| match result {
+                Ok(theme) => {
+                    let side = workspace
+                        .settings
+                        .match_system_appearance
+                        .then_some(theme.appearance);
+                    workspace.set_theme(side, theme, window, cx);
+                }
+                Err(message) => workspace.note(message, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn rename_theme(
+        &mut self,
+        file: theme::user::ThemeFile,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_change_theme_files(cx) {
+            return;
+        }
+        let old = file.name;
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = spawn_blocking(cx.background_executor(), move || file.rename(&name)).await;
+            _ = workspace.update_in(cx, |workspace, window, cx| match result {
+                Ok(theme) => workspace.keep_renamed_theme(old, theme, window, cx),
+                Err(message) => workspace.note(message, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn keep_renamed_theme(
+        &mut self,
+        old: &str,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for side in [theme::Appearance::Light, theme::Appearance::Dark] {
+            if self.settings.theme_for(side).eq_ignore_ascii_case(old) {
+                self.settings.set_theme_for(side, theme.name);
+            }
+        }
+        let mut opacity = None;
+        self.settings.theme_opacity.retain(|key, value| {
+            if key.eq_ignore_ascii_case(old) {
+                opacity = Some(*value);
+                return false;
+            }
+            true
+        });
+        if let Some(opacity) = opacity {
+            self.settings.set_opacity_for(&theme, opacity);
+        }
+        if self
+            .theme_before_preview
+            .unwrap_or(*theme::theme(cx))
+            .name
+            .eq_ignore_ascii_case(old)
+        {
+            let mut renamed = theme;
+            if self.matches_system_colors() {
+                self.system_color_base = Some(theme);
+                renamed = self.system_colors_preview(theme);
+            }
+            self.switch_theme(renamed, window, cx);
+            cx.refresh_windows();
+        }
+        self.remember_theme_file_change(cx);
+    }
+
+    pub(super) fn remove_theme(
+        &mut self,
+        file: theme::user::ThemeFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::PromptButton;
+        let filename = file.path.file_name().unwrap_or_default().to_string_lossy();
+        let (action, message) = if file.linked() {
+            (
+                "Unlink",
+                format!("Unlink {filename}? The original file will stay in place."),
+            )
+        } else {
+            (
+                "Remove",
+                format!("Permanently delete {filename} from the themes folder?"),
+            )
+        };
+        self.ask(
+            &message,
+            &[PromptButton::ok(action), PromptButton::cancel("Cancel")],
+            window,
+            cx,
+            move |workspace, answer, window, cx| {
+                if answer != 0 || !workspace.can_change_theme_files(cx) {
+                    return;
+                }
+                let name = file.name;
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let removed =
+                        spawn_blocking(cx.background_executor(), move || file.remove()).await;
+                    _ = workspace.update_in(cx, |workspace, window, cx| match removed {
+                        Ok(()) => workspace.forget_theme(name, window, cx),
+                        Err(message) => workspace.note(message, cx),
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    fn forget_theme(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if Theme::all()
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        for side in [theme::Appearance::Light, theme::Appearance::Dark] {
+            if self.settings.theme_for(side).eq_ignore_ascii_case(name) {
+                self.settings
+                    .set_theme_for(side, theme::starting_theme(side).name);
+            }
+        }
+        let shown = self.theme_before_preview.unwrap_or(*theme::theme(cx));
+        if shown.name.eq_ignore_ascii_case(name) {
+            let mut base = theme::starting_theme(shown.appearance);
+            if self.matches_system_colors() {
+                self.system_color_base = Some(base);
+                base = self.system_colors_preview(base);
+            }
+            self.switch_theme(base, window, cx);
+            cx.refresh_windows();
+        }
+        self.remember_theme_file_change(cx);
+    }
+
     /// The theme is written into dbdelve's own directory first, so picking it
     /// is the same pick a theme already listed would be.
     pub(crate) fn import_theme(
@@ -1332,6 +1540,11 @@ impl Workspace {
             cx.propagate();
             return;
         }
+        if self.crumb_picker.take().is_some() {
+            self.refocus_front();
+            cx.notify();
+            return;
+        }
         if self.back_from_picker(window, cx) || self.close_palette(window, cx) {
             return;
         }
@@ -1356,6 +1569,11 @@ impl Workspace {
         // Only while in front: the quit question and the run prompts go up
         // over it, and are backed out of first.
         if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
+            return;
+        }
+        // Only while in front, as with About: the CSV options go up over the
+        // welcome surface's name field, which is not put away under them.
+        if self.dialog_in_front.get() == Some("csv-options") && self.close_csv_options(cx) {
             return;
         }
         if self.project_name.is_some() {
@@ -1389,9 +1607,7 @@ impl Workspace {
             return;
         }
         if self.form.is_some() {
-            self.form = None;
-            self.refocus_front();
-            cx.notify();
+            self.close_form(cx);
             return;
         }
         // Whatever is in front, in the order it is stacked: the palette paints
@@ -1440,6 +1656,18 @@ impl Workspace {
             self.cancel_quit(cx);
             return;
         }
+        // The agent's confirmations are drawn over the CSV options, the
+        // Writes-Auto one on top.
+        if self.cancel_agent_writes_auto(cx) {
+            return;
+        }
+        if self.cancel_agent_visibility(cx) {
+            return;
+        }
+        // Drawn over the schema export and the missing-file question.
+        if self.close_csv_options(cx) {
+            return;
+        }
         if self.cancel_forget_file(cx) {
             return;
         }
@@ -1450,12 +1678,6 @@ impl Workspace {
             return;
         }
         if self.cancel_discard_close(cx) {
-            return;
-        }
-        if self.cancel_agent_visibility(cx) {
-            return;
-        }
-        if self.cancel_agent_writes_auto(cx) {
             return;
         }
         if self.cancel_delete_query(cx) {

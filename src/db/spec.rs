@@ -1130,6 +1130,7 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
     type_wrappers: &[],
     hints: Hints {
         database: "postgres",
+        user: "System login name",
         startup_script: "SET search_path TO app, public;",
         ..Hints::DEFAULT
     },

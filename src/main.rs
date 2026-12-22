@@ -165,18 +165,14 @@ fn connection_config_from(
         return Ok(None);
     }
 
-    let missing = [
-        ("PGHOST", &host),
-        ("PGDATABASE", &database),
-        ("PGUSER", &user),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.is_none().then_some(name))
-    .collect::<Vec<_>>();
+    let missing = [("PGHOST", &host), ("PGDATABASE", &database)]
+        .into_iter()
+        .filter_map(|(name, value)| value.is_none().then_some(name))
+        .collect::<Vec<_>>();
 
     // Destructured rather than unwrapped, so the compiler -- not a list of
     // names twenty lines up -- is what guarantees these are present.
-    let (Some(host), Some(database), Some(user)) = (host, database, user) else {
+    let (Some(host), Some(database)) = (host, database) else {
         return Err(format!(
             "Connection configuration is missing {}.",
             missing.join(", ")
@@ -207,7 +203,8 @@ fn connection_config_from(
         host,
         port,
         database,
-        user,
+        // Blank signs in as the system login, as psql does without `PGUSER`.
+        user: user.unwrap_or_default(),
         password: variable("PGPASSWORD").unwrap_or_default(),
         password_command: None,
         sslmode,
@@ -219,6 +216,7 @@ fn connection_config_from(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         ssh: None,
         schema: None,
         time_zone: None,
@@ -370,6 +368,9 @@ fn main() {
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| channel::Channel::current().slug().into()),
             ),
+            // Wayland reads the icon from the desktop entry; only X11 takes it here.
+            #[cfg(target_os = "linux")]
+            icon: window_icon(),
             ..Default::default()
         };
 
@@ -560,6 +561,19 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
     .collect()
 }
 
+/// A failed decode leaves the window without an icon rather than failing to open.
+#[cfg(target_os = "linux")]
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png: &[u8] = match channel::Channel::current() {
+        channel::Channel::Stable => include_bytes!("../assets/linux/icons/dbdelve-128.png"),
+        channel::Channel::Nightly => {
+            include_bytes!("../assets/linux/icons/dbdelve-nightly-128.png")
+        }
+    };
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    Some(std::sync::Arc::new(image.into_rgba8()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -632,9 +646,30 @@ mod tests {
     }
 
     #[test]
+    fn the_variables_need_no_pguser() {
+        let config = connection_config_from(&|name| match name {
+            "PGHOST" => Some("db.example.test".to_string()),
+            "PGDATABASE" => Some("orders".to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.server().unwrap().user, "");
+    }
+
+    #[test]
     fn an_empty_pgservice_names_nothing() {
         let config =
             connection_config_from(&|name| (name == "PGSERVICE").then(String::new)).unwrap();
         assert_eq!(config, None);
+    }
+
+    /// X11's core request is capped at 65535 words unless BIG-REQUESTS is on, and
+    /// `_NET_WM_ICON` is the size pair plus one word per pixel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_window_icon_fits_a_core_x11_request() {
+        let icon = super::window_icon().expect("the bundled icon decodes");
+        assert!(2 + icon.width() * icon.height() < 65_535 - 8);
     }
 }

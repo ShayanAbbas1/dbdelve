@@ -528,6 +528,7 @@ fn ssh(row: &Row, notes: &mut Vec<String>) -> Option<SshTunnel> {
         identity_file,
         run_as: None,
         passphrase: String::new(),
+        password: String::new(),
     })
 }
 
@@ -1133,6 +1134,7 @@ mod tests {
                 identity_file: identity_file.map(str::to_string),
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             })
         };
         let unlocated = vec![
