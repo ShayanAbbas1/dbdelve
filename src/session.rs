@@ -4868,6 +4868,7 @@ impl QueryTab {
             }
         })
         .detach();
+        completion::close_past_literal(&editor, cx);
         Self {
             id,
             editor,

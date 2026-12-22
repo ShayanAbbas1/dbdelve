@@ -4749,6 +4749,169 @@ fn completion_labels(
     labels
 }
 
+const ENUM_SEED: &str = "CREATE TABLE tickets (id INTEGER, status ENUM('draft', 'it''s live'));
+     CREATE TABLE other (id INTEGER);";
+
+/// The labels of the completion menu `editor` has open, none when it has not.
+fn open_menu(
+    editor: &Entity<gpui_component::input::EditorState>,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
+    editor.read_with(cx, |editor, _| {
+        let menu = editor.completion_menu_state();
+        let items = menu.items.iter().filter(|_| menu.open);
+        items.map(|item| item.label.clone()).collect()
+    })
+}
+
+#[gpui::test]
+fn the_editor_offers_an_enum_columns_values_and_tab_writes_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        new_query_here(&workspace, cx, None, None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        // The first word of the `WHERE` asks for the columns; the values are
+        // held by the time the operator is typed.
+        cx.simulate_input("SELECT * FROM tickets WHERE status");
+        settle(cx);
+        cx.simulate_input(" =");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+        cx.simulate_input(" ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+        cx.simulate_keystrokes("down tab");
+        settle(cx);
+        let written = "SELECT * FROM tickets WHERE status = 'it''s live'";
+        assert_eq!(buffer(&workspace, cx), written);
+        assert!(open_menu(&editor, cx).is_empty());
+
+        // Behind an opened quote, whose other half the editor has closed.
+        cx.simulate_input(" OR status IN ('dr");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx), ["'draft'"]);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            format!("{written} OR status IN ('draft')")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn enter_behind_an_enum_lists_parenthesis_or_comma_breaks_the_line(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        new_query_here(&workspace, cx, None, None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        cx.simulate_input("SELECT * FROM tickets WHERE status");
+        settle(cx);
+        for typed in [" IN (", "'draft',"] {
+            cx.simulate_input(typed);
+            settle(cx);
+            assert!(open_menu(&editor, cx).is_empty(), "{typed}");
+            // Asked for, they are offered there all the same.
+            cx.simulate_keystrokes("ctrl-space");
+            settle(cx);
+            assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            let lines = buffer(&workspace, cx).lines().count();
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            let text = buffer(&workspace, cx);
+            assert!(text.lines().count() > lines, "{text}");
+        }
+        // The new line still offers them.
+        cx.simulate_input("'it");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx), ["'it''s live'"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn typing_an_enum_literal_to_its_closing_quote_closes_the_menu(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        new_query_here(&workspace, cx, None, None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        cx.simulate_input("SELECT * FROM tickets WHERE status");
+        settle(cx);
+        cx.simulate_input(" = 'dr");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx), ["'draft'"]);
+        // Typed over the quote the editor closed by itself, which edits nothing.
+        cx.simulate_input("'");
+        settle(cx);
+        assert!(open_menu(&editor, cx).is_empty());
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM tickets WHERE status = 'dr'\n"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_raw_filter_offers_an_enum_columns_values_and_tab_writes_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        let id = open_own_table(&workspace, cx, "tickets");
+        let input = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.push_filter_row(id, window, cx);
+            let input = workspace.filter_rows_mut(id).unwrap()[0].value.clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+            input
+        });
+        settle(cx);
+        cx.simulate_input("status");
+        settle(cx);
+        cx.simulate_input(" = ");
+        settle(cx);
+        assert_eq!(open_menu(&input, cx)[..2], ["'draft'", "'it''s live'"]);
+        cx.simulate_input("'it");
+        settle(cx);
+        assert_eq!(open_menu(&input, cx), ["'it''s live'"]);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        let value = input.read_with(cx, |input, _| input.value().to_string());
+        assert_eq!(value, "status = 'it''s live'");
+
+        // Straight behind a parenthesis they wait to be asked for.
+        cx.simulate_input(" OR status IN (");
+        settle(cx);
+        assert!(open_menu(&input, cx).is_empty());
+        cx.simulate_keystrokes("ctrl-space");
+        settle(cx);
+        assert_eq!(open_menu(&input, cx)[..2], ["'draft'", "'it''s live'"]);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        let value = input.read_with(cx, |input, _| input.value().to_string());
+        assert_eq!(value, "status = 'it''s live' OR status IN ('draft')");
+        cx.simulate_input(")");
+
+        // A literal typed to its end closes the menu, so Enter applies it.
+        cx.simulate_input(" OR status = 'dr'");
+        settle(cx);
+        assert!(open_menu(&input, cx).is_empty());
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let applied = workspace.update(cx, |workspace, _| {
+            workspace.filter_rows_mut(id).unwrap()[0].applied.clone()
+        });
+        assert_eq!(
+            applied,
+            "status = 'it''s live' OR status IN ('draft') OR status = 'dr'"
+        );
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn everything_that_reads_the_catalog_follows_the_filter(cx: &mut TestAppContext) {
     store::tests::with_home(|| {

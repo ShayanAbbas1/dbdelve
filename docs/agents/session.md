@@ -1722,7 +1722,42 @@ parse error by definition, and `SELECT * FROM ` is both the text a user most
 wants completed and the text the grammar returns an `ERROR` node for. And **it
 must offer nothing inside a string literal or a comment**, which a token scan
 cannot do by itself and is the one place accepting a row rewrites data rather
-than a query.
+than a query. The one literal it does complete is an enum column's value.
+
+An enum column's values (`ColumnDefinition::choices`, carried in `Described`, so
+they cost no query) are offered after `<col> =`, `<>` or `!=`, a `SET`'s
+included, and in an `IN` list. They are offered before a quote is typed, and
+there alone nothing typed is a question, because the list is short and the user
+would otherwise have to know the column is an enum to ask for it. They lead the
+columns and keywords, which stay. Before a quote the edit ends at the caret, so
+they are offered only where nothing follows it directly. Straight behind a
+list's parenthesis or comma typing opens nothing until the next keystroke:
+Enter breaks the line there, and an open menu would take it. Show Completions
+(`ctrl-space`) asks outright and is offered them there too. The decisions behind
+them:
+
+- **The edit covers the whole literal**, quotes included, spelled by
+  `Engine::quote_literal`. So its end has to be right, and the next quote may be
+  the one that opens another literal (`status = 'dr AND name = 'x'`).
+  `literal_extent` says which it is, and where it cannot tell, nothing is
+  offered: a wrong end takes part of the statement with it.
+- **The column is found as the server finds it** (`scopes`): in the innermost
+  query around the caret that has one, and for a raw filter last in the tab's
+  relation. A relation not in the catalog, a CTE or one whose columns have not
+  landed may be the one that has it, and two that have it may not hold the same
+  values; each of those offers nothing. `sources` skips a comma's second
+  relation, a subquery and a quoted name with a space, which is harmless when it
+  only costs a column and not here, so `spelled_out` puts something in the place
+  of each first.
+- **Literals are read with the engine's backslash** (`literal_end`), or on MySQL
+  a `'it\'s'` earlier in the statement turns the rest of it inside out.
+- **What is typed inside a literal is matched as it stands** (`Query::literal`).
+  The palette's `$`, `!`, `^` and `'` are characters of a value there, and read
+  as operators they hide the value being typed.
+- **The menu is closed by hand once the caret is past the literal**
+  (`close_past_literal`). Typing over the quote the editor closed by itself
+  edits nothing, so the input asks no provider, and the next Enter would replace
+  the finished literal instead of breaking the line or applying the filter.
 
 A Redis buffer offers command names only, in the first word of a line, from
 `redis_cmd::names` (the classify tables, less the refused commands), tagged
