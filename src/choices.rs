@@ -149,8 +149,9 @@ impl Choices {
         // values are, `ul` would highlight `NULL` with no value to its name,
         // and Enter write that in the text's place. Last, or `n` would
         // highlight the shorter `NULL` over a value `neutral`; one typed in
-        // full is asked for.
-        let typed = text.trim();
+        // full is asked for. Spaces alone count as nothing typed, as the
+        // values take them, and any other space is part of the text.
+        let typed = if query.is_empty() { "" } else { text };
         for (i, label) in keywords {
             if label.eq_ignore_ascii_case(typed) {
                 self.shown.insert(0, i);
@@ -238,13 +239,14 @@ impl Choices {
 
 /// Whether a word of `label` starts with `typed`, whatever the case. A word
 /// starts at the label's own start and after anything that is no letter or
-/// digit, so `prog` starts one in `in_progress`.
+/// digit, so `prog` starts one in `in_progress`. A space starts none past the
+/// label's own start, or ` b` would ask for `a, b`.
 fn starts_a_word(label: &str, typed: &str) -> bool {
     let (label, typed) = (label.to_lowercase(), typed.to_lowercase());
     let mut inside = false;
     label.char_indices().any(|(at, c)| {
         let starts = !std::mem::replace(&mut inside, c.is_alphanumeric());
-        starts && label[at..].starts_with(&typed)
+        starts && (at == 0 || !c.is_whitespace()) && label[at..].starts_with(&typed)
     })
 }
 
@@ -510,6 +512,27 @@ mod tests {
             choices.narrow(typed);
             assert_eq!(choices.picked(), None, "{typed}");
         }
+    }
+
+    /// Enter would write the entry in the text's place, and the text is
+    /// another value.
+    #[test]
+    fn a_space_typed_around_a_match_keeps_it_from_being_highlighted() {
+        let values = ["ok", "happy", "not ok"].map(SharedString::from);
+        let mut choices = Choices::new(&values, true, true, "".into()).unwrap();
+        for typed in ["ha ", " ha", " nul", "nul ", " null", "null ", " def"] {
+            choices.narrow(typed);
+            assert!(!choices.is_shown(), "{typed:?}");
+            assert_eq!(choices.picked(), None, "{typed:?}");
+        }
+        choices.narrow("not o");
+        assert_eq!(choices.picked(), Some(&Choice::Value("not ok".into())));
+
+        let mut choices = Choices::new(&["a, b".into()], false, false, "".into()).unwrap();
+        choices.narrow(" b");
+        assert_eq!(choices.picked(), None);
+        choices.narrow("b");
+        assert_eq!(choices.picked(), Some(&Choice::Value("a, b".into())));
     }
 
     #[test]

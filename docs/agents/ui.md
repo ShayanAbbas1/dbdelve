@@ -140,7 +140,8 @@ otherwise the best match that has a word starting with it (`prog` finds
 `in_progress`). A looser match is listed for the arrows or a click and not
 highlighted, or `ay` and Enter would write `happy`. A cleared input highlights
 nothing, and the text is matched as `Query::literal`, since read as fzf's
-syntax `!x` would highlight whatever has no `x` in it. `NULL` and
+syntax `!x` would highlight whatever has no `x` in it. A space is part of the
+value too: ` nul` or `ha ` highlights nothing. `NULL` and
 `DEFAULT` come last, below every value typing matches unless typed in full, and
 are found by their start alone: matched as the values are, `ul` would highlight
 `NULL` and Enter write it in the text's place. They are offered only where the
@@ -149,6 +150,9 @@ default: `DEFAULT` there leaves the column out of the `INSERT`, which needs no
 `Engine::assigns_default`), and stage the way their actions and chips do,
 through the same gates. An enum's empty value is not listed; Set Empty
 writes it. Nor is one with a line break, which a single-line input drops.
+The values come with the structure, which can land after the rows, so an input
+already open asks for its list until it has one, and gets it narrowed to what
+was typed.
 
 It is our own card rather than the library's `Combobox` or `Select`, whose open
 state is private: a cell's input opens by key, and nothing outside those widgets

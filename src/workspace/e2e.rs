@@ -37656,6 +37656,66 @@ fn escape_in_an_enum_cell_closes_its_list_before_the_edit(cx: &mut TestAppContex
     });
 }
 
+/// The structure that names an enum's values can land after the rows, with an
+/// input already open and typed into. The list appears then, narrowed to what
+/// was typed, in the cell and in the row panel.
+#[gpui::test]
+fn an_open_inputs_list_appears_when_its_values_land_late(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_an_enum(cx);
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        let forget = |cx: &mut VisualTestContext| {
+            grid.update(cx, |table, cx| {
+                table.delegate_mut().mark_choices(&[]);
+                cx.notify();
+            });
+            settle(cx);
+        };
+        let land = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| workspace.mark_columns(id, cx));
+            settle(cx);
+        };
+        let type_ha = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-a");
+            cx.simulate_input("ha");
+            settle(cx);
+            assert!(cx.debug_bounds("choice-happy").is_none(), "not known yet");
+        };
+        let narrowed = |cx: &mut VisualTestContext| {
+            assert!(cx.debug_bounds("choice-happy").is_some());
+            assert!(cx.debug_bounds("choice-sad").is_none(), "narrowed");
+        };
+
+        forget(cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.dispatch_action(crate::actions::EditCell);
+        settle(cx);
+        type_ha(cx);
+        land(cx);
+        narrowed(cx);
+        cx.simulate_keystrokes("backspace backspace");
+        settle(cx);
+        assert!(cx.debug_bounds("choice-sad").is_some(), "follows the text");
+        press(cx, "escape");
+        press(cx, "escape");
+
+        // Before the panel's Edit, which focuses the field and gives it its list.
+        forget(cx);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let input = row_panel_input(&workspace, cx, 1);
+        cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        settle(cx);
+        type_ha(cx);
+        land(cx);
+        narrowed(cx);
+        quit(workspace, cx);
+    });
+}
+
 /// The list goes with the keyboard: it is painted over everything, so one left
 /// up would cover the palette opened over the cell.
 #[gpui::test]

@@ -4665,7 +4665,17 @@ impl ResultGrid {
             return None;
         }
         if let Some(open) = &editing.input {
-            return Some(open.input.clone());
+            let input = open.input.clone();
+            // Asked again while there is none, since the structure that names
+            // the values can land late. Opened on the seed, so `open_choices`
+            // narrows it to anything typed since.
+            if open.choices.is_none()
+                && let Some(choices) = self.choices_for(col, open.seed.clone())
+            {
+                follow_choices(&input, cx);
+                self.editing.as_mut()?.input.as_mut()?.choices = Some(choices);
+            }
+            return Some(input);
         }
 
         let seed = SharedString::from(self.edit_seed(row, col).into_owned());
@@ -4680,11 +4690,8 @@ impl ResultGrid {
         // effects flush, after the focus event it would have caught has fired.
         input.update(cx, |input, cx| input.focus(window, cx));
         let choices = self.choices_for(col, seed.clone());
-        // The list narrows as the text changes, and the text is the input's,
-        // whose own redraw does not reach the cell the list hangs from.
         if choices.is_some() {
-            cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
-                .detach();
+            follow_choices(&input, cx);
         }
         self.editing.as_mut()?.input = Some(OpenInput {
             input: input.clone(),
@@ -4815,6 +4822,13 @@ pub(crate) fn commit_from_input(
     }
     table.focus_handle(cx).focus(window, cx);
     true
+}
+
+/// Redraw the grid as `input`'s text changes: its list narrows to the text, and
+/// the input's own redraw does not reach the cell the list hangs from.
+fn follow_choices(input: &Entity<InputState>, cx: &mut Context<TableState<ResultGrid>>) {
+    cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
+        .detach();
 }
 
 /// Put the highlighted value of the open input's list into the input, where

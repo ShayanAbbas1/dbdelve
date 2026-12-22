@@ -669,7 +669,19 @@ impl Workspace {
             let text = field.input.read(cx).value();
             match &mut field.choices {
                 Some(choices) if was_typing == Some(col) => choices.narrow(&text),
-                choices => *choices = results.read(cx).delegate().choices_for(col, text),
+                choices => {
+                    // Landed late, under text already typed: opened on what
+                    // the field held before that, and narrowed to the text.
+                    let seed = if was_typing == Some(col) {
+                        field.seed.clone()
+                    } else {
+                        text.clone()
+                    };
+                    *choices = results.read(cx).delegate().choices_for(col, seed);
+                    if let Some(choices) = choices {
+                        choices.narrow(&text);
+                    }
+                }
             }
         }
         if std::mem::take(&mut self.row_panel.focus_input) {
