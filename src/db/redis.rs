@@ -755,6 +755,7 @@ impl Connection {
     /// them. A key names one value, so it is the key.
     pub fn structure(&self, _schema: &str, _relation: &str) -> Result<Structure, DbError> {
         let column = |name: &str, data_type: &str, nullable: bool| ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: data_type.into(),
             nullable,

@@ -1611,6 +1611,7 @@ mod tests {
 
     fn definition(name: &str, data_type: &str, default: &str) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: data_type.into(),
             nullable: true,

@@ -270,6 +270,7 @@ fn bars_fold_per_engine() {
         };
         let columns: Vec<ColumnDefinition> = [(name, "nvarchar(50)"), (number, "int")]
             .map(|(name, data_type)| ColumnDefinition {
+                choices: Vec::new(),
                 name: name.to_owned(),
                 data_type: data_type.to_owned(),
                 nullable: true,

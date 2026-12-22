@@ -977,6 +977,7 @@ fn structure_from(wire: WireStructure) -> Structure {
             .columns
             .into_iter()
             .map(|column| ColumnDefinition {
+                choices: Vec::new(),
                 name: column.name,
                 data_type: column.data_type,
                 nullable: column.nullable,

@@ -5353,6 +5353,7 @@ mod tests {
             .expect("structure should load");
 
         assert!(structure.columns.contains(&ColumnDefinition {
+            choices: Vec::new(),
             name: "id".into(),
             data_type: "bigint".into(),
             nullable: false,
