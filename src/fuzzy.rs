@@ -13,7 +13,7 @@ use std::{cmp::Reverse, ops::Range};
 
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
-    pattern::{AtomKind, CaseMatching, Normalization, Pattern},
+    pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -33,14 +33,18 @@ impl Query {
 
     /// `text` matched as it stands: fzf's atoms are only the characters they
     /// are written with, for a box whose text is a value rather than a search.
+    /// One atom, because `Pattern::new` splits on spaces and reads `\ ` as one.
     pub fn literal(text: &str) -> Self {
+        let mut pattern = Pattern::default();
+        pattern.atoms.push(Atom::new(
+            text,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+            false,
+        ));
         Self {
-            pattern: Pattern::new(
-                text,
-                CaseMatching::Ignore,
-                Normalization::Smart,
-                AtomKind::Fuzzy,
-            ),
+            pattern,
             empty: text.trim().is_empty(),
         }
     }
@@ -252,6 +256,9 @@ mod tests {
             assert!(Fuzzy::new().matches(&Query::literal(text), text));
             assert!(!Fuzzy::new().matches(&Query::literal(text), "new"));
         }
+        let escaped = Query::literal(r"a\ b");
+        assert!(Fuzzy::new().matches(&escaped, r"a\ b"));
+        assert!(!Fuzzy::new().matches(&escaped, "a b"));
     }
 
     #[test]
