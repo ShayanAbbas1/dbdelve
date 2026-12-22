@@ -1154,8 +1154,19 @@ fn render_object(
     let key_tree_controls = engine
         .groups_keys_as_tree()
         .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
-    let controls =
-        relation_controls(false, takes_inserts, key_tree_controls, cx).into_any_element();
+    let controls = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_SM))
+        .children(result_view_tabs(&profile.session, cx))
+        .child(relation_controls(
+            false,
+            takes_inserts,
+            key_tree_controls,
+            cx,
+        ))
+        .into_any_element();
     div()
         .size_full()
         .flex()
@@ -1754,58 +1765,43 @@ fn render_results(
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
     let shown = session.shown_view(cx);
-    let switch = session.offers_result_views(cx).then(|| {
-        control_row().border_b_1().border_color(t.border).children(
-            ResultView::ALL
-                .into_iter()
-                .filter(|view| session.offers(*view, cx))
-                .map(|view| {
-                    let blocked = session.view_blocked(view, cx);
-                    let selector = format!("{}-results", view.label().to_lowercase());
-                    choice_button(selector.clone(), view.label(), shown == view, t, cx)
-                        .accessibility_label(format!("Show results {}", view.phrase()))
-                        .debug_selector(move || selector)
-                        .disabled(blocked.is_some())
-                        .when_some(blocked, |button, why| button.tooltip(why))
-                        .on_click(cx.listener(move |workspace, _, window, cx| {
-                            workspace.set_result_view(view, window, cx);
-                        }))
-                }),
-        )
-    });
-    // The map takes no keys, so the switch over it holds the keyboard, as it
-    // does over the table; it stays mounted when a message takes the map's
-    // place. JSON has no switch of its own: its pane holds the keyboard.
-    let (switch, json, map) = match (shown, switch) {
-        (ResultView::Json, Some(switch)) if let Some(json) = session.json_results() => {
+    // The switch between the views sits on the bar above (`result_view_tabs`).
+    let (json, map) = match shown {
+        ResultView::Json if let Some(json) = session.json_results() => {
             // Explain leaves Data in the grid but takes over its status line.
             let result = grid.result();
             let capped =
                 result.capped_from.is_some() || result.stopped == Some(db::Stopped::AtLimit);
-            let controls = switch.child(div().flex_1()).when(
-                matches!(query, QueryState::Explained { .. }) && capped,
-                |bar| {
-                    bar.child(
-                        div()
-                            .text_color(t.text_faint)
-                            .debug_selector(|| "json-row-limit".into())
-                            .child("Row limit reached"),
-                    )
-                },
+            let controls = control_row()
+                .border_b_1()
+                .border_color(t.border)
+                .child(div().flex_1())
+                .when(
+                    matches!(query, QueryState::Explained { .. }) && capped,
+                    |bar| {
+                        bar.child(
+                            div()
+                                .text_color(t.text_faint)
+                                .debug_selector(|| "json-row-limit".into())
+                                .child("Row limit reached"),
+                        )
+                    },
+                );
+            let json = (
+                json.pane.clone(),
+                render_json_results(results, json, controls, window, cx),
             );
-            let json = render_json_results(results, json, controls, window, cx);
-            (None, Some(json), None)
+            (Some(json), None)
         }
-        (ResultView::Map, Some(switch)) => {
-            let (chrome, pane) = crate::workspace::render_result_map(session, results, t, cx);
-            let switch = switch.child(div().flex_1()).child(chrome);
-            (Some(switch), None, Some(pane.into_any_element()))
+        ResultView::Map => {
+            let (_, pane) = crate::workspace::render_result_map(session, results, t, cx);
+            (None, Some(pane.into_any_element()))
         }
-        (_, switch) => (switch, None, None),
+        _ => (None, None),
     };
     let pane = div().flex_1().min_h_0();
     let pane = match json {
-        Some(json) => pane.track_focus(&session.view_focus).child(json),
+        Some((focus, json)) => pane.track_focus(&focus).child(json),
         None => pane.child(render_result_body(
             engine,
             disconnected,
@@ -1833,13 +1829,62 @@ fn render_results(
         .flex()
         .flex_col()
         .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
-        .children(switch.map(|switch| switch.track_focus(&session.view_focus)))
         .child(pane)
         .into_any_element()
 }
 
+/// The Table / JSON / Map switch for the result in front, on the bar above
+/// the pane rather than over the rows, which it pushed down as it appeared.
+/// The map takes no keys, so the switch holds the keyboard for it, with the
+/// map's own controls beside it.
+fn result_view_tabs(session: &Session, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    if !session.offers_result_views(cx) {
+        return None;
+    }
+    let t = *theme(cx);
+    let shown = session.shown_view(cx);
+    let tabs = ResultView::ALL
+        .into_iter()
+        .filter(|view| session.offers(*view, cx))
+        .map(|view| {
+            let blocked = session.view_blocked(view, cx);
+            let selector = format!("{}-results", view.label().to_lowercase());
+            choice_button(selector.clone(), view.label(), shown == view, t, cx)
+                .accessibility_label(format!("Show results {}", view.phrase()))
+                .debug_selector(move || selector)
+                .disabled(blocked.is_some())
+                .when_some(blocked, |button, why| button.tooltip(why))
+                .on_click(cx.listener(move |workspace, _, window, cx| {
+                    workspace.set_result_view(view, window, cx);
+                }))
+        })
+        .collect::<Vec<_>>();
+    // ponytail: the map's column picker shares the bar, which neither wraps
+    // nor clips, so several long geometry column names in a narrow window
+    // push the bar's right end off screen. A menu in place of the buttons
+    // past two columns is the upgrade.
+    let chrome = (shown == ResultView::Map)
+        .then(|| session.active_results())
+        .flatten()
+        .map(|results| crate::workspace::render_result_map(session, results, t, cx).0);
+    Some(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_SM))
+            .track_focus(&session.view_focus)
+            .children(tabs)
+            .children(chrome)
+            .into_any_element(),
+    )
+}
+
 pub(crate) struct JsonResults {
     pub(crate) editor: Entity<EditorState>,
+    /// The pane around the editor and its bar, so a run that hides it can
+    /// tell the keyboard was in it.
+    pub(crate) pane: gpui::FocusHandle,
     /// The result the editor is being given, by its grid's fetched revision.
     revision: Rc<Cell<Option<(u64, u64)>>>,
     /// How many rows of how many the editor holds, once that result's
@@ -2046,6 +2091,7 @@ impl JsonResults {
         });
         Self {
             editor,
+            pane: cx.focus_handle(),
             revision: Rc::default(),
             shown: Rc::default(),
             writing: RefCell::default(),
@@ -4827,6 +4873,7 @@ fn render_query_toolbar(
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .children(results_toggle)
         .children(plan_toggle)
+        .children(result_view_tabs(session, cx))
         .child(div().flex_1())
         .children(new_row)
         .children(session.active_query_tab().map(|_| {

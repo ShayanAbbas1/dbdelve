@@ -8683,10 +8683,8 @@ fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppCont
                 let button = cx.update(|window, cx| {
                     let pane = results.focus_handle(cx);
                     pane.focus(window, cx);
-                    // The pane starts with Table, JSON, then Copy JSON.
-                    for _ in 0..3 {
-                        window.focus_next(cx);
-                    }
+                    // The pane starts with Copy JSON.
+                    window.focus_next(cx);
                     assert!(pane.contains_focused(window, cx));
                     assert!(!json.focus_handle(cx).is_focused(window));
                     window.focused(cx).unwrap()

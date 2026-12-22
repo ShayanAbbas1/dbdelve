@@ -272,8 +272,8 @@ impl Workspace {
     }
 }
 
-/// The Map view's end of the switch row, and the pane it draws in the
-/// grid's place.
+/// The Map view's controls, drawn beside the result view switch, and the
+/// pane it draws in the grid's place.
 pub(crate) fn render_result_map(
     session: &Session,
     results: &Entity<TableState<ResultGrid>>,

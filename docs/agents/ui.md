@@ -291,7 +291,8 @@ the grid's whole cell (`cell()`), never the clipped `Field::value`.
 The result pane's Map view (`workspace/result_map.rs`) is the same `MapView`
 over every fetched row of one spatial column, in the grid's place beside the
 row panel. The switch offers Map only while the result has a spatial column;
-with several, the switch row picks one by place and name: the place tells
+with several, the picker beside the switch on the bar above the pane picks
+one by place and name: the place tells
 apart two of one name (`select a.geom, b.geom`), the name finds it after a run
 moves it.
 
