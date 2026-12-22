@@ -6989,6 +6989,72 @@ fn palette_back_drops_stale_non_search_parent_and_import_blocked_parent(cx: &mut
 }
 
 #[gpui::test]
+fn palette_back_preserves_opening_chord_across_search_history(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "select 1");
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Commands)));
+        cx.simulate_input("query history");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::History)));
+        click_selector(cx, "palette-back");
+        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::Search(Scope::Commands)));
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx) != Some(PaletteMode::Search(Scope::Commands)));
+        // The chord that originally opened the palette closes it from any scope.
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_drops_search_after_unavailable_removal(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let unavailable = store::decode_profiles(
+            "[[profiles]]\nid = \"u1\"\nname = \"Alpha\"\nengine = \"future\"\n\
+             [[profiles]]\nid = \"u2\"\nname = \"Beta\"\nengine = \"future\"\n",
+            &[],
+        )
+        .unwrap()
+        .unavailable;
+        workspace.update(cx, |w, _| w.unavailable = unavailable);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new connection");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.form.is_some()));
+        // Remove an unavailable profile from a palette opened over the form.
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("Alpha");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(
+            palette_mode(&workspace, cx)
+                == Some(PaletteMode::Confirm(crate::palette::Target::Unavailable(0)))
+        );
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.unavailable.len()), 1);
+        // Cancelling the form must drop the suspended search whose unavailable indices shifted.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.form.is_none()));
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn tab_walks_the_import_dialog_and_its_buttons_answer_the_keyboard(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");

@@ -1279,6 +1279,7 @@ enum SelectionKey {
     Profile(usize),
     Project(usize),
     Unavailable(usize),
+    File(std::path::PathBuf),
     Object {
         routine: bool,
         schema: String,
@@ -1296,13 +1297,21 @@ impl Item {
                 name: name.clone(),
             };
         }
-        match self.command {
-            Command::SwitchProfile(index) => SelectionKey::Profile(index),
-            Command::ToggleProject(index) => SelectionKey::Project(index),
-            Command::Confirm(Target::Unavailable(at)) => SelectionKey::Unavailable(at),
+        match &self.command {
+            Command::SwitchProfile(index) => SelectionKey::Profile(*index),
+            Command::ToggleProject(index) => SelectionKey::Project(*index),
+            Command::Confirm(Target::Unavailable(at)) => SelectionKey::Unavailable(*at),
+            Command::OpenFile(path) => SelectionKey::File(path.clone()),
             _ => SelectionKey::Action(self.scope, std::mem::discriminant(&self.command)),
         }
     }
+}
+
+struct PaletteOrigin {
+    active: Option<usize>,
+    profiles: Vec<String>,
+    projects: Vec<String>,
+    unavailable: Vec<String>,
 }
 
 struct ScopeVisit {
@@ -1345,9 +1354,9 @@ pub struct Palette {
     /// Where each connection row reads its state from as it is drawn.
     workspace: WeakEntity<Workspace>,
     // Every mode can be retained as a parent while a child picker is open, and
-    // index-addressed modes go stale if the active profile, profile list, or
-    // project list changes underneath them.
-    origin: (Option<usize>, Vec<String>, Vec<String>),
+    // index-addressed modes go stale if the active profile, profile list,
+    // project list, or unavailable list changes underneath them.
+    origin: PaletteOrigin,
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
@@ -1499,11 +1508,12 @@ impl Palette {
             row_menu: None,
             opened: mode,
             workspace: handle,
-            origin: (
-                workspace.active,
-                workspace.profiles.iter().map(|p| p.id.clone()).collect(),
-                workspace.projects.iter().map(|p| p.name.clone()).collect(),
-            ),
+            origin: PaletteOrigin {
+                active: workspace.active,
+                profiles: workspace.profiles.iter().map(|p| p.id.clone()).collect(),
+                projects: workspace.projects.iter().map(|p| p.name.clone()).collect(),
+                unavailable: workspace.unavailable.iter().map(|p| p.id.clone()).collect(),
+            },
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
@@ -1543,12 +1553,22 @@ impl Palette {
         if workspace.pending_import.is_some() && self.mode.blocked_by_import() {
             return false;
         }
-        let (active, ids, projects) = &self.origin;
-        *active == workspace.active
-            && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
-            && projects
+        self.origin.active == workspace.active
+            && self
+                .origin
+                .profiles
+                .iter()
+                .eq(workspace.profiles.iter().map(|p| &p.id))
+            && self
+                .origin
+                .projects
                 .iter()
                 .eq(workspace.projects.iter().map(|p| &p.name))
+            && self
+                .origin
+                .unavailable
+                .iter()
+                .eq(workspace.unavailable.iter().map(|p| &p.id))
     }
 
     pub fn mode(&self) -> Mode {
@@ -1585,12 +1605,15 @@ impl Palette {
 
     pub(crate) fn opened_from(&mut self, parent: Entity<Palette>, cx: &mut Context<Self>) {
         // Commands like Query History open another search. Keep its history
-        // without retaining a second copy of every catalog and query row.
+        // and original opening mode without retaining a second copy of every
+        // catalog and query row.
         if let (Mode::Search(_), Mode::Search(scope)) = (self.mode, parent.read(cx).mode) {
-            self.visits = parent.update(cx, |previous, cx| {
+            let (opened, visits) = parent.update(cx, |previous, cx| {
                 previous.remember_scope(scope, cx);
-                std::mem::take(&mut previous.visits)
+                (previous.opened, std::mem::take(&mut previous.visits))
             });
+            self.opened = opened;
+            self.visits = visits;
         } else {
             self.parent = Some(parent);
         }
@@ -6457,6 +6480,14 @@ mod tests {
                 Command::Confirm(Target::Unavailable(index)),
             )
         };
+        let file = |path: &str| {
+            Item::new(
+                "q.sql — reports",
+                QUERY,
+                Command::OpenFile(std::path::PathBuf::from(path)),
+            )
+            .scope(Scope::Queries)
+        };
         assert!(
             relation("main", "birds", 1).selection_key()
                 == relation("main", "birds", 0).selection_key()
@@ -6465,6 +6496,9 @@ mod tests {
         assert!(
             relation("main", "birds", 0).selection_key()
                 != routine("main", "birds").selection_key()
+        );
+        assert!(
+            file("/a/reports/q.sql").selection_key() != file("/b/reports/q.sql").selection_key()
         );
         assert!(unavailable(1).selection_key() != unavailable(0).selection_key());
     }
