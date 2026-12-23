@@ -747,12 +747,18 @@ pub enum Paging {
     /// not stable without an `ORDER BY` (parallel reads, background merges), so
     /// the relation's key orders it and the first page waits for the structure.
     LimitOffsetByKey,
+    /// The standard's `OFFSET … ROWS FETCH …`, ordered by the relation's key
+    /// alone. Oracle has no `LIMIT`, and the `(SELECT NULL)` that pads
+    /// `OffsetFetch` needs a `FROM` there before 23, so a keyless page is left
+    /// unordered rather than padded.
+    OffsetFetchByKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectTop {
     Limit,
     Top,
+    FetchFirst,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2556,4 +2562,20 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
     },
     abilities: Abilities::NONE,
     hooks: Hooks::NONE,
+};
+
+/// Oracle through the ODBC bridge: Generic SQL with Oracle's paging, since
+/// Oracle has no `LIMIT` (ORA-00933). `OFFSET … FETCH` needs 12.1 or later.
+pub(crate) const ORACLE: EngineSpec = EngineSpec {
+    id: "oracle",
+    dbms_names: &["Oracle"],
+    label: "Oracle",
+    schemes: &["oracle"],
+    brand: 0xC74634,
+    sql: SqlSpec {
+        paging: Paging::OffsetFetchByKey,
+        select_top: SelectTop::FetchFirst,
+        ..GENERIC.sql
+    },
+    ..GENERIC
 };

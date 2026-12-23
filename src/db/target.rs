@@ -526,8 +526,8 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         Engine::MongoDb => message == "Cancelled.",
         Engine::Redis => message == redis::CANCELLED,
         Engine::ClickHouse => message == clickhouse::CANCELLED,
-        // Nothing built in reaches it.
-        Engine::Generic => false,
+        // Nothing built in reaches them.
+        Engine::Generic | Engine::Oracle => false,
     }
 }
 
@@ -600,7 +600,8 @@ pub fn cancel_cost(
         | Engine::MariaDb
         | Engine::Snowflake
         | Engine::MongoDb
-        | Engine::Generic => None,
+        | Engine::Generic
+        | Engine::Oracle => None,
     }
 }
 
@@ -970,7 +971,7 @@ mod tests {
                 }
                 Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
                 Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
-                Engine::Sqlite | Engine::Turso | Engine::Generic => Levels::Flat,
+                Engine::Sqlite | Engine::Turso | Engine::Generic | Engine::Oracle => Levels::Flat,
             };
             assert_eq!(Target::built_in(engine).levels(), levels, "{engine:?}");
             // A plugin has none of the abilities whatever dialect it speaks.

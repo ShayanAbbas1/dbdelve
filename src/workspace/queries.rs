@@ -2606,10 +2606,12 @@ impl Workspace {
         // generated in. A buffer's statement is read as typed.
         let keys = match tab {
             Tab::Object(object) => {
-                let before_paging = (engine.spec().sql.paging
-                    == crate::db::Paging::LimitOffsetByKey)
-                    .then(|| self.statement_before_paging(object, &sql))
-                    .flatten();
+                let before_paging = matches!(
+                    engine.spec().sql.paging,
+                    crate::db::Paging::LimitOffsetByKey | crate::db::Paging::OffsetFetchByKey
+                )
+                .then(|| self.statement_before_paging(object, &sql))
+                .flatten();
                 sql::order_by(engine, &before_paging.unwrap_or_else(|| sql::unpaged(&sql)))
             }
             Tab::Query(_) => sql::order_by(engine, &sql),

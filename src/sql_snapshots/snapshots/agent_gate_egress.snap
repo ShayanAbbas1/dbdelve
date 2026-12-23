@@ -215,3 +215,12 @@ source: src/sql_snapshots.rs
 [generic] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
 [generic] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
 [generic] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
+[oracle] (no egress list) => (none)
+[oracle] a quoted path: SELECT * FROM 'data.csv' => |ro=run rw=run full=run|
+[oracle] a double-quoted path: SELECT * FROM "data.csv" => |ro=run rw=run full=run|
+[oracle] a url: SELECT * FROM 'https://example.com/x.parquet' => |ro=run rw=run full=run|
+[oracle] a comma join: SELECT * FROM 'a.csv' a, 'b.csv' b => |ro=run rw=run full=run|
+[oracle] a join: SELECT * FROM t JOIN 'b.csv' b ON t.id = b.id => |ro=run rw=run full=run|
+[oracle] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
+[oracle] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
+[oracle] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|

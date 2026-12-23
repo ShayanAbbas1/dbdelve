@@ -406,6 +406,8 @@ pub enum Engine {
     /// SQL with no dialect of its own, reached through a plugin. No built-in
     /// driver: nothing in DBDelve opens a connection to it.
     Generic,
+    /// Generic SQL with Oracle's paging, reached the same way.
+    Oracle,
 }
 
 /// The words an engine's plans use for each kind of number they can carry:
@@ -519,9 +521,14 @@ impl ExplainMode {
     }
 }
 
-/// Why a profile cannot be made for `Engine::Generic` from anything but a plugin.
-pub(crate) const GENERIC_REFUSAL: &str =
-    "Generic SQL has no driver of its own; connect through ODBC.";
+/// Why a profile cannot be made for an engine with no built-in driver from
+/// anything but a plugin.
+pub(crate) fn no_driver_refusal(engine: Engine) -> String {
+    format!(
+        "{} has no driver of its own; connect through ODBC.",
+        engine.label()
+    )
+}
 
 impl Engine {
     /// Everything that sets this engine apart, as data.
@@ -539,6 +546,7 @@ impl Engine {
             Self::MongoDb => &spec::MONGODB,
             Self::Redis => &spec::REDIS,
             Self::Generic => &spec::GENERIC,
+            Self::Oracle => &spec::ORACLE,
         }
     }
 
@@ -568,7 +576,7 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Postgres,
         Self::MySql,
         Self::MariaDb,
@@ -581,6 +589,7 @@ impl Engine {
         Self::MongoDb,
         Self::Redis,
         Self::Generic,
+        Self::Oracle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -759,7 +768,7 @@ impl Engine {
             // timing (D-19): structure only.
             Self::ClickHouse => PlanBasis::NONE,
             // Its spec has no `explain_plan`: never asked for a plan.
-            Self::Generic => PlanBasis::NONE,
+            Self::Generic | Self::Oracle => PlanBasis::NONE,
         }
     }
 
@@ -790,7 +799,12 @@ impl Engine {
             | Self::MariaDb
             | Self::SqlServer
             | Self::MongoDb => true,
-            Self::Turso | Self::Snowflake | Self::ClickHouse | Self::Redis | Self::Generic => false,
+            Self::Turso
+            | Self::Snowflake
+            | Self::ClickHouse
+            | Self::Redis
+            | Self::Generic
+            | Self::Oracle => false,
         }
     }
 
@@ -830,7 +844,7 @@ impl Engine {
             Self::ClickHouse => None,
             // A plugin's server is not known to read `BEGIN` as opening a
             // transaction (Db2 has no such statement), so none is driven.
-            Self::Generic => None,
+            Self::Generic | Self::Oracle => None,
         }
     }
 
@@ -1077,7 +1091,8 @@ impl Engine {
             | Self::Snowflake
             | Self::ClickHouse
             | Self::SqlServer
-            | Self::Generic => false,
+            | Self::Generic
+            | Self::Oracle => false,
         }
     }
 
@@ -2170,7 +2185,7 @@ impl ConnectionConfig {
             Engine::Snowflake => {
                 Err("Snowflake has no connection URL. Fill the fields in instead.".to_string())
             }
-            Engine::Generic => Err(GENERIC_REFUSAL.to_string()),
+            engine @ (Engine::Generic | Engine::Oracle) => Err(no_driver_refusal(engine)),
         }
     }
 
@@ -9170,7 +9185,7 @@ mod tests {
         assert_eq!(Engine::parse("generic"), Ok(Engine::Generic));
         assert_eq!(
             ConnectionConfig::from_url("generic://x").unwrap_err(),
-            GENERIC_REFUSAL
+            "Generic SQL has no driver of its own; connect through ODBC."
         );
         assert!(!Target::tiles(&[]).any(|target| target.engine == Engine::Generic));
         assert_eq!(
@@ -10123,6 +10138,7 @@ mod tests {
                     | Engine::MongoDb
                     | Engine::Redis
                     | Engine::Generic
+                    | Engine::Oracle
             );
             assert_eq!(config.agent_reads_are_held(), expected, "{engine:?}");
         }

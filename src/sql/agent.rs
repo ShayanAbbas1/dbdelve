@@ -1245,7 +1245,7 @@ mod tests {
             ] {
                 // Generic's Read-only already reads the call as a write, so it
                 // is refused there rather than run.
-                if engine == Engine::Generic {
+                if engine.reads_only_listed_calls() {
                     for mode in Mode::ALL {
                         assert_ne!(agent_gate(engine, text, mode), AgentVerdict::Run);
                     }
