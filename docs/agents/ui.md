@@ -127,10 +127,12 @@ the agent's own catalog read is not part of it). A relation category header (Tab
 
 ### A column's values under an input
 
-An enum column's values are offered under every input that edits one: the
-grid's cell, the row panel's field and the New row form's (`choices.rs`, one
-list behind all three, so they cannot disagree about what is offered or what
-Enter takes). The input stays the value and the list only helps fill it in:
+On an object tab, an enum column's values are offered under every input that
+edits one: the grid's cell, the row panel's field and the New row form's
+(`choices.rs`, one list behind all three, so they cannot disagree about what is
+offered or what Enter takes). A query tab offers none, since the values come
+from the relation's structure, which only an object tab loads. The input
+stays the value and the list only helps fill it in:
 typing narrows it through the one fuzzy matcher, `up` and `down` move along it
 while it shows, and Enter (or Tab in the grid) takes the highlighted entry. With
 nothing highlighted the typed text is written, so a value the list does not
@@ -141,9 +143,9 @@ otherwise the best match that has a word starting with it (`prog` finds
 highlighted, or `ay` and Enter would write `happy`. A cleared input highlights
 nothing, and the text is matched as `Query::literal`, since read as fzf's
 syntax `!x` would highlight whatever has no `x` in it. A space is part of the
-value too: ` nul` or `ha ` highlights nothing, and a row draws each space at
-either end of its value as a muted dot, or `ready` and `ready ` would look the
-same. `NULL` and
+value too: ` nul` never finds `NULL`, nor `ha ` the value `happy`, and a row
+draws each space at either end of its value as a muted dot, or `ready` and
+`ready ` would look the same. `NULL` and
 `DEFAULT` come last, below every value typing matches unless typed in full, and
 are found by their start alone: matched as the values are, `ul` would highlight
 `NULL` and Enter write it in the text's place. They are offered only where the
