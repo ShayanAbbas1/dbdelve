@@ -437,17 +437,22 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     ))
 }
 
+/// The exact trailer `sql_paged` writes for SQL Server. Keep the order,
+/// including an implicit key, for a server that needs an older paging syntax.
+pub(crate) fn offset_fetch(statement: &str) -> Option<(&str, usize, usize)> {
+    let (head, tail) = statement.rsplit_once(" OFFSET ")?;
+    let (offset, tail) = tail.split_once(" ROWS FETCH NEXT ")?;
+    let rows = tail.strip_suffix(" ROWS ONLY")?;
+    Some((head, offset.parse().ok()?, rows.parse().ok()?))
+}
+
 /// [`paged`] undone: the `LIMIT … OFFSET …` spelling back from the
 /// `OFFSET … FETCH` one, so the preview that runs can be read by the same
 /// parse that wrote it. Anything not in exactly the shape `paged` writes
 /// comes back unchanged.
 pub fn unpaged(statement: &str) -> String {
     let unpage = || {
-        let (head, tail) = statement.rsplit_once(" OFFSET ")?;
-        let (offset, tail) = tail.split_once(" ROWS FETCH NEXT ")?;
-        let rows = tail.strip_suffix(" ROWS ONLY")?;
-        offset.parse::<usize>().ok()?;
-        rows.parse::<usize>().ok()?;
+        let (head, offset, rows) = offset_fetch(statement)?;
         // A sort the user asked for ends in its direction, never in a quoted
         // key column, so one inside a filter's string literal is left alone.
         let head = head

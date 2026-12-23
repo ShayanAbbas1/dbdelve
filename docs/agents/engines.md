@@ -749,9 +749,13 @@ Decided, and not to be re-litigated:
   the first page waits for the structure (`Engine::pages_by_key`), and the
   `(SELECT NULL)` is how `sql::unpaged` tells it from a user's sort. It
   replaces only the `limit` node the parse tree locates, with the two integers
-  read out of it; what runs, and what the tab shows, is the T-SQL. A user's own
-  `TOP` or `[bracketed]` statement cannot be sorted from a header, for the
-  grammar's reason.
+  read out of it. The tab shows that T-SQL. On SQL Server before 2012,
+  the driver rechecks the generated select without its paging trailer and
+  sends `TOP (m + n)` in place of `OFFSET … FETCH`. It drops the first
+  `m` rows as they arrive, before counting or streaming the page. This
+  costs extra traffic on deep pages but keeps the same ordering and columns.
+  A user's own `TOP` or `[bracketed]` statement cannot be sorted from a
+  header because the grammar cannot read it.
 - **A SQL Server buffer is split a batch at a time** (`Buffer::for_engine`):
   `GO` lines are separators never sent, `[names]` are quoted, a routine's body
   runs to the end of its batch and a `BEGIN … END` block is never cut. A

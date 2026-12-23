@@ -692,6 +692,8 @@ struct Session {
     /// The user's own `SET ROWCOUNT` is in force, which a capped read's reset
     /// would take with it, so reads are drained instead.
     rowcount: bool,
+    /// Asked once per login, only for a generated page.
+    legacy_paging: Option<bool>,
     /// The last statement failed in transit, not by the server's word: the
     /// socket broke, or the server went away. A verified apply's `COMMIT`
     /// that fails so may have landed.
@@ -714,10 +716,24 @@ enum Lost {
 }
 
 impl Session {
+    fn needs_top(&mut self) -> bool {
+        if let Some(legacy) = self.legacy_paging {
+            return legacy;
+        }
+        // ProductVersion is a sql_variant, which tiberius cannot read.
+        let version = first_value(
+            self,
+            &scoped("SELECT CONVERT(varchar(128), SERVERPROPERTY('ProductVersion'))"),
+        );
+        let legacy = version.ok().flatten().is_some_and(|v| before_2012(&v));
+        self.legacy_paging = Some(legacy);
+        legacy
+    }
+
     /// One round trip, under the statement timeout. `None` once a trip has
     /// lost the session, which `Connection::run` answers by reconnecting.
     fn trip(&mut self, sql: &str) -> Option<Result<Collected, tiberius::error::Error>> {
-        self.fetching(sql, Fetch::default(), false)
+        self.fetching(sql, Fetch::default(), false, 0)
     }
 
     /// [`Self::trip`], keeping what `fetch` asks for of the rows, and with
@@ -739,6 +755,7 @@ impl Session {
         sql: &str,
         fetch: Fetch,
         listening: bool,
+        skip: usize,
     ) -> Option<Result<Collected, tiberius::error::Error>> {
         if self.lost.is_some() {
             return None;
@@ -749,7 +766,7 @@ impl Session {
             runtime.block_on(async {
                 let past_limit = std::cell::Cell::new(false);
                 let collect = async {
-                    let drain = collect(client, sql, fetch, &past_limit);
+                    let drain = collect(client, sql, fetch, &past_limit, skip);
                     match &heard {
                         Some(heard) => drain.with_subscriber(Arc::clone(heard)).await,
                         None => drain.await,
@@ -1045,6 +1062,7 @@ impl Connection {
             timeout: self.server.statement_timeout,
             lost: None,
             rowcount: false,
+            legacy_paging: None,
             in_transit: false,
             repeatable_read: false,
         };
@@ -1545,6 +1563,11 @@ impl Connection {
             }
         }
 
+        let mut skip = 0;
+        if let Some((page, offset)) = legacy_page(&statement, origin, || session.needs_top()) {
+            statement = page;
+            skip = offset;
+        }
         let submitted = match origin {
             Origin::User => statement.clone(),
             // A transaction opened or closed inside `sp_executesql` changes
@@ -1583,7 +1606,7 @@ impl Connection {
         // not time the server spent on this statement.
         let started = Instant::now();
         session.in_transit = false;
-        let outcome = session.fetching(&submitted, fetch, origin != Origin::Internal)?;
+        let outcome = session.fetching(&submitted, fetch, origin != Origin::Internal, skip)?;
         let elapsed = started.elapsed();
         if origin == Origin::User
             && let Some(set) = sets_rowcount(sql)
@@ -2308,6 +2331,36 @@ fn readable_preview(sql: &str, described: &QueryResult) -> Option<String> {
     })
 }
 
+fn before_2012(version: &str) -> bool {
+    version
+        .split_once('.')
+        .and_then(|(major, _)| major.parse::<u32>().ok())
+        .is_some_and(|major| major < 11)
+}
+
+/// SQL Server 2008 R2 and earlier cannot parse OFFSET. Ask for at most the
+/// ordered prefix through this page and discard earlier rows as they arrive.
+/// This trades wire traffic on deep pages for keeping every column as is,
+/// without introducing a synthetic row number that can clash with a real one.
+/// Like `sql::paged`, only re-spell the limit after the SELECT gate: the
+/// grammar has neither TOP nor FETCH.
+fn legacy_page(
+    sql: &str,
+    origin: Origin,
+    needs_top: impl FnOnce() -> bool,
+) -> Option<(String, usize)> {
+    if origin != Origin::Generated {
+        return None;
+    }
+    let (head, offset, rows) = crate::sql::offset_fetch(sql)?;
+    let rest = head.strip_prefix("SELECT ")?;
+    let end = offset.checked_add(rows)?;
+    if !needs_top() || !crate::sql::is_generated_select(Engine::SqlServer, head) {
+        return None;
+    }
+    Some((format!("SELECT TOP ({end}) {rest}"), offset))
+}
+
 /// Every set of a submission, each kept to the limit and counted past it. The
 /// first set alone is fed, since it is the one the grid shows; the sets behind
 /// it are results of their own, kept here until the batch is done.
@@ -2318,6 +2371,7 @@ async fn collect(
     sql: &str,
     fetch: Fetch<'_>,
     past_limit: &std::cell::Cell<bool>,
+    mut skip: usize,
 ) -> Result<Collected, tiberius::error::Error> {
     let mut stream = client.simple_query(sql).await?;
     let mut collected: Vec<QueryResult> = Vec::new();
@@ -2350,6 +2404,12 @@ async fn collect(
                 open_set(&mut collected, columns);
             }
             QueryItem::Row(row) => {
+                // Earlier rows of a pre-2012 page never reach the grid or
+                // count against its cap, whether fed or collected here.
+                if skip != 0 {
+                    skip -= 1;
+                    continue;
+                }
                 let fed = collected.len() == 1;
                 let Some(result) = collected.last_mut() else {
                     continue;
@@ -3558,6 +3618,90 @@ mod tests {
     use crate::sql::{self, SortKey};
     use tiberius::numeric::Numeric;
     use tiberius::time::{Date, DateTime, DateTimeOffset, SmallDateTime};
+
+    #[test]
+    fn only_generated_pages_on_pre_2012_servers_need_top() {
+        assert!(before_2012("10.50.6000.34"));
+        assert!(!before_2012("11.0.2100.60"));
+        assert!(!before_2012("16.0.1000.6"));
+        assert!(!before_2012("unknown"));
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(engine, "dbo", "sales", "", &[], Some(10), 0);
+        let paged = sql::paged(engine, &raw, &["id".into()]).unwrap();
+        for origin in [Origin::User, Origin::Internal] {
+            assert!(legacy_page(&paged, origin, || unreachable!()).is_none());
+        }
+        assert!(legacy_page(&paged, Origin::Generated, || false).is_none());
+        assert_eq!(
+            legacy_page(&paged, Origin::Generated, || true),
+            Some((
+                r#"SELECT TOP (10) * FROM "dbo"."sales" ORDER BY (SELECT NULL), "id""#.into(),
+                0
+            ))
+        );
+        let probe = crate::explorer::probe_sql(engine, "dbo", "sales", "");
+        let probe = sql::paged(engine, &probe, &[]).unwrap();
+        assert_eq!(
+            legacy_page(&probe, Origin::Generated, || true),
+            Some((
+                r#"SELECT TOP (1) 1 FROM "dbo"."sales" ORDER BY (SELECT NULL)"#.into(),
+                0
+            ))
+        );
+    }
+
+    #[test]
+    fn legacy_page_preserves_filter_and_order_and_bounds_the_prefix() {
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(
+            engine,
+            "dbo",
+            "sales",
+            r#""name" = N' OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY'"#,
+            &[SortKey::new("\"id\"", false)],
+            Some(10),
+            20,
+        );
+        let paged = sql::paged(engine, &raw, &[]).unwrap();
+        assert_eq!(
+            legacy_page(&paged, Origin::Generated, || true),
+            Some((r#"SELECT TOP (30) * FROM "dbo"."sales" WHERE "name" = N' OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY' ORDER BY "id" DESC"#.into(), 20))
+        );
+        for invalid in [
+            "SELECT * FROM t",
+            "SELECT * FROM t; DELETE FROM t OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY",
+            "SELECT * FROM t OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY; DELETE FROM t",
+            &format!(
+                "SELECT * FROM t OFFSET {} ROWS FETCH NEXT 1 ROWS ONLY",
+                usize::MAX
+            ),
+        ] {
+            assert!(legacy_page(invalid, Origin::Generated, || true).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_legacy_page_skips_before_counting_the_cap() {
+        let connection = live();
+        // Exercise the older syntax on the current development server too.
+        connection
+            .session
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .legacy_paging = Some(true);
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(engine, "dbo", "measurements", "", &[], Some(10), 10);
+        assert!(sql::is_generated_select(engine, &raw));
+        let page = sql::paged(engine, &raw, &["id".into()]).unwrap();
+        let rows = connection.generated(&page, stoppable(2)).unwrap();
+        assert_eq!(rows.capped_from, Some(10));
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows[0].get(0), Some("11"));
+        assert_eq!(rows.rows[1].get(0), Some("12"));
+    }
 
     /// The server the `live_` tests talk to, from `dbdelve_MSSQL_URL`.
     fn live_config() -> ServerConfig {
