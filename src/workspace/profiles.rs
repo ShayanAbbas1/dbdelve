@@ -4085,11 +4085,24 @@ impl Workspace {
             .clone()
             .map(|provider| provider as Rc<dyn CompletionProvider>);
 
+        // Ctrl-click on a relation's name answers from the same catalog, so
+        // it comes and goes with completion.
+        let links = provider.as_ref().map(|_| {
+            let links = completion::RelationLinks::new(id.to_string(), cx.weak_entity());
+            Rc::new(links) as Rc<dyn gpui_component::input::DefinitionProvider>
+        });
+        let show = provider
+            .as_ref()
+            .map(|_| completion::show_relation(id.to_string(), cx.weak_entity()));
+
         // Every buffer, not just the one in front: a tab switch must not be a
         // moment where completion quietly stops working.
         for tab in &session.queries {
             tab.editor.update(cx, |editor, _| {
-                editor.lsp_mut().completion_provider = provider.clone();
+                let lsp = editor.lsp_mut();
+                lsp.completion_provider = provider.clone();
+                lsp.definition_provider = links.clone();
+                lsp.show_document = show.clone();
             });
         }
         // And every raw filter bar, which completes from the same catalog.

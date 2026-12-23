@@ -72,6 +72,39 @@ impl Workspace {
         }
     }
 
+    /// Open the relation `profile`'s catalog lists as `schema`.`name`, as the
+    /// explorer opens it: a query buffer's Ctrl-click on its name. Nothing
+    /// when that profile is no longer in front or the relation is gone.
+    pub(crate) fn open_relation_named(
+        &mut self,
+        profile: &str,
+        schema: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile().map(|front| front.id.as_str()) != Some(profile) {
+            return;
+        }
+        let target = self.catalog().and_then(|catalog| {
+            let schema_index = catalog
+                .schemas
+                .iter()
+                .position(|listed| listed.name == schema)?;
+            let relation_index = catalog.schemas[schema_index]
+                .relations
+                .iter()
+                .position(|found| found.name == name)?;
+            Some(ExplorerTarget::Relation {
+                schema_index,
+                relation_index,
+            })
+        });
+        if let Some(target) = target {
+            self.open_explorer_target(target, window, cx);
+        }
+    }
+
     /// Open the object `target` names in the catalog read for `database`,
     /// another database of `profile`'s server, as a tab bound to it: the
     /// profile comes to the front first, and a database whose catalog has not
