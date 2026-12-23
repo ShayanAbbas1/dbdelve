@@ -4091,18 +4091,18 @@ impl Workspace {
             let links = completion::RelationLinks::new(id.to_string(), cx.weak_entity());
             Rc::new(links) as Rc<dyn gpui_component::input::DefinitionProvider>
         });
-        let show = provider
-            .as_ref()
-            .map(|_| completion::show_relation(id.to_string(), cx.weak_entity()));
 
         // Every buffer, not just the one in front: a tab switch must not be a
         // moment where completion quietly stops working.
         for tab in &session.queries {
+            let show = provider
+                .as_ref()
+                .map(|_| completion::show_relation(id.to_string(), tab.id, cx.weak_entity()));
             tab.editor.update(cx, |editor, _| {
                 let lsp = editor.lsp_mut();
                 lsp.completion_provider = provider.clone();
                 lsp.definition_provider = links.clone();
-                lsp.show_document = show.clone();
+                lsp.show_document = show;
             });
         }
         // And every raw filter bar, which completes from the same catalog.

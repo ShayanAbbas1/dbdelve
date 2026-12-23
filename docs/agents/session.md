@@ -1708,7 +1708,9 @@ one waiting on a column ignores whatever is typed into it.
   a name the catalog lists, and the click opens it through
   `open_explorer_target`, as the explorer and Go to Object do, so it runs
   nothing but that tab's preview and never touches the buffer. The name is
-  read with the dialect's tokenizer (`sql::name_at`); a bare one matches in any
+  read from the dialect's parsed statement (`sql::name_at`) so a column or
+  CTE with the same spelling does not open a table. A bound tab links only
+  inside its database's loaded catalog. A bare name matches in any
   case and a quoted one exactly, and one listed in several schemas resolves to
   the session's schema (`Profile::schema_in`) or to nothing, never a guess.
   Anything else is an ordinary click. The link carries the names hex-encoded

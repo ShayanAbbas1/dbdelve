@@ -72,21 +72,32 @@ impl Workspace {
         }
     }
 
-    /// Open the relation `profile`'s catalog lists as `schema`.`name`, as the
-    /// explorer opens it: a query buffer's Ctrl-click on its name. Nothing
-    /// when that profile is no longer in front or the relation is gone.
+    /// A bound query must never preview a namesake in the connection's
+    /// database. If its own catalog has not loaded yet, offer no link.
+    pub(crate) fn linked_catalog(&self, id: &str) -> Option<(&Catalog, Option<&Binding>)> {
+        let profile = self.profile().filter(|profile| profile.id == id)?;
+        let binding = profile.session.active_query_tab()?.binding.as_ref();
+        let database = binding.map(|binding| binding.database.as_str());
+        Some((catalog_in(profile, database)?, binding))
+    }
+
+    /// Recheck the catalog and the front tab after the deferred click.
     pub(crate) fn open_relation_named(
         &mut self,
         profile: &str,
+        query: u64,
         schema: &str,
         name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.profile().map(|front| front.id.as_str()) != Some(profile) {
+        if self.profile().map(|front| front.session.active) != Some(Tab::Query(query)) {
             return;
         }
-        let target = self.catalog().and_then(|catalog| {
+        let Some((catalog, binding)) = self.linked_catalog(profile) else {
+            return;
+        };
+        let target = || {
             let schema_index = catalog
                 .schemas
                 .iter()
@@ -99,9 +110,14 @@ impl Workspace {
                 schema_index,
                 relation_index,
             })
-        });
-        if let Some(target) = target {
-            self.open_explorer_target(target, window, cx);
+        };
+        if let Some(target) = target() {
+            match binding {
+                Some(binding) => {
+                    self.open_object_on(profile, binding.database.clone(), target, window, cx)
+                }
+                None => self.open_explorer_target(target, window, cx),
+            }
         }
     }
 

@@ -29815,6 +29815,37 @@ fn front_object_database_and_cell(
 }
 
 #[gpui::test]
+fn a_secondary_click_on_a_relation_uses_the_bound_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        let row = connections_row(&workspace, cx, &database_row("e2e", "other")).unwrap();
+        click_connections_row(cx, row);
+        new_query_here(&workspace, cx, Some("other"), None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        let sql = "SELECT * FROM main.t";
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
+        });
+        settle(cx);
+        let name = sql.find("main").unwrap()..sql.len();
+        let point = cx
+            .update(|_, cx| editor.read(cx).range_to_bounds(&name))
+            .unwrap()
+            .center();
+        let secondary = gpui::Modifiers::secondary_key();
+        cx.simulate_mouse_move(point, None, secondary);
+        settle(cx);
+        cx.simulate_click(point, secondary);
+        settle(cx);
+        assert_eq!(
+            front_object_database_and_cell(&workspace, cx),
+            Some((Some("other".into()), Some("other".into())))
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_table_under_another_database_opens_that_databases_rows(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = two_databases_each_holding_t(cx);

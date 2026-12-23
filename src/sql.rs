@@ -5560,57 +5560,112 @@ pub(crate) struct NamePart {
     pub quoted: bool,
 }
 
-/// The dotted name `offset` falls on or at either end of, with the byte range
-/// the whole name covers: `public.companies`, `"Foo"`, `companies`. `None` in
-/// a string or a comment, on anything else that is not a name, past where the
-/// tokenizer stopped reading, and off SQL.
-///
-/// Read with the dialect's own tokenizer, so a quote means what the server
-/// would take it to: `"x"` is a name on Postgres and a string on MySQL, and
-/// `[x]` a name on SQL Server.
+/// Resolve only a relation in the statement under the pointer. A column,
+/// alias or keyword can have precisely the spelling of a real table, so the
+/// catalog alone is not enough to turn a word into a link.
 pub(crate) fn name_at(
     engine: Engine,
     sql: &str,
     offset: usize,
 ) -> Option<(Range<usize>, Vec<NamePart>)> {
     let dialect = dialect(engine)?;
-    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
-    // Each name so far, and whether a `.` has been read after its last part.
-    let mut names: Vec<(Range<usize>, Vec<NamePart>, bool)> = Vec::new();
-    let mut joined = false;
-    for (token, range) in tokens {
-        match token {
-            Token::Word(word) => {
-                let part = NamePart {
-                    value: word.value,
-                    quoted: word.quote_style.is_some(),
-                };
-                match names.last_mut() {
-                    Some((whole, parts, dotted)) if joined && *dotted => {
-                        whole.end = range.end;
-                        parts.push(part);
-                        *dotted = false;
-                    }
-                    _ => names.push((range, vec![part], false)),
-                }
-                joined = true;
-            }
-            Token::Period if joined => match names.last_mut() {
-                Some((whole, _, dotted)) if !*dotted => {
-                    whole.end = range.end;
-                    *dotted = true;
-                }
-                _ => joined = false,
-            },
-            _ => joined = false,
+    let range = Buffer::for_engine(engine, sql).statement_at(offset)?;
+    let statement = &sql[range.clone()];
+    let before = statement.get(..offset.checked_sub(range.start)?)?;
+    let at = Location::new(
+        1 + before.bytes().filter(|byte| *byte == b'\n').count() as u64,
+        1 + before.rsplit('\n').next()?.chars().count() as u64,
+    );
+    let parsed = SqlParser::parse_sql(dialect.as_ref(), statement).ok()?;
+    let mut visitor = RelationAt {
+        at,
+        aliases: Vec::new(),
+    };
+    let name = parsed.visit(&mut visitor).break_value()??;
+    let mut offset_of = location_offsets(statement);
+    let mut whole = 0..0;
+    let mut parts = Vec::new();
+    for part in &name.0 {
+        let ident = part.as_ident()?;
+        let start = offset_of(ident.span.start);
+        if parts.is_empty() {
+            whole.start = start;
+        } else if statement.get(whole.end..start)?.trim() != "." {
+            // A comment between the two parts is never itself a link.
+            return None;
         }
+        whole.end = offset_of(ident.span.end);
+        parts.push(NamePart {
+            value: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
+        });
     }
-    names
-        .into_iter()
-        // A name that ends in a dot is still being typed.
-        .filter(|(_, _, dotted)| !dotted)
-        .find(|(range, _, _)| range.start <= offset && offset <= range.end)
-        .map(|(range, parts, _)| (range, parts))
+    Some((range.start + whole.start..range.start + whole.end, parts))
+}
+
+struct RelationAt {
+    at: Location,
+    aliases: Vec<String>,
+}
+
+impl RelationAt {
+    fn covers(&self, name: &ObjectName) -> bool {
+        use sqlparser::ast::Spanned;
+        let span = name.span();
+        span.start <= self.at && self.at <= span.end
+    }
+}
+
+impl Visitor for RelationAt {
+    type Break = Option<ObjectName>;
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
+        // The parser visits the name of a table-valued function as a relation.
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = table
+            && self.covers(name)
+        {
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            self.aliases.extend(
+                with.cte_tables
+                    .iter()
+                    .map(|cte| cte.alias.name.value.clone()),
+            );
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            self.aliases
+                .truncate(self.aliases.len() - with.cte_tables.len());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
+        if !self.covers(name) {
+            return ControlFlow::Continue(());
+        }
+        if let [ObjectNamePart::Identifier(ident)] = name.0.as_slice()
+            && self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&ident.value))
+        {
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Break(Some(name.clone()))
+    }
 }
 
 /// Whether `sql` is nothing but queries that only read: no `SET`, `USE`,
@@ -7391,11 +7446,24 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
     let whole = Tokenizer::new(dialect, sql)
         .tokenize_with_location_into_buf(&mut tokens)
         .is_ok();
+    let mut offset_of = location_offsets(sql);
+    let tokens = tokens
+        .into_iter()
+        .map(|token| {
+            let start = offset_of(token.span.start);
+            (token.token, start..offset_of(token.span.end))
+        })
+        .collect();
+    (tokens, whole)
+}
+
+/// Convert locations in source order.
+fn location_offsets(sql: &str) -> impl FnMut(Location) -> usize + '_ {
     // Spans are lines and columns of chars, in source order, so one walk
     // forward through the text turns them all into byte offsets.
     let mut chars = sql.char_indices().peekable();
     let (mut line, mut column) = (1, 1);
-    let mut offset_of = |location: Location| {
+    move |location: Location| {
         while (line, column) < (location.line, location.column) {
             let Some((_, c)) = chars.next() else {
                 break;
@@ -7407,15 +7475,7 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
             }
         }
         chars.peek().map_or(sql.len(), |(offset, _)| *offset)
-    };
-    let tokens = tokens
-        .into_iter()
-        .map(|token| {
-            let start = offset_of(token.span.start);
-            (token.token, start..offset_of(token.span.end))
-        })
-        .collect();
-    (tokens, whole)
+    }
 }
 
 /// Whether `sql` opens a `$$` or `$tag$` body anywhere.
@@ -16087,6 +16147,27 @@ mod tests {
         assert_eq!(name_at_caret(pg, "SELECT 'compa|nies'"), None);
         assert_eq!(name_at_caret(pg, "SELECT 1 -- compa|nies"), None);
         assert_eq!(name_at_caret(pg, "SELECT * FROM public|."), None);
+
+        assert_eq!(name_at_caret(pg, "SELECT * FROM bir|ds()"), None);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public./*bi|rds*/birds"),
+            None
+        );
+        assert_eq!(name_at_caret(pg, "SELECT bird|s FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SEL|ECT birds FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM birds AS bir|ds"), None);
+        assert_eq!(
+            name_at_caret(pg, "WITH birds AS (SELECT 1) SELECT * FROM bir|ds"),
+            None
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT '🐦'; SELECT 'ñ'\nFROM bir|ds"),
+            Some(("birds".to_string(), vec![bare("birds")]))
+        );
+        assert_eq!(
+            name_at_caret(Engine::SqlServer, "SELECT * FROM [bir|ds]"),
+            Some(("[birds]".to_string(), vec![quoted("birds")]))
+        );
 
         // A double quote opens a string where the dialect says so.
         let mysql = Engine::MySql;

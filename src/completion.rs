@@ -41,9 +41,7 @@ use crate::{
     },
     fuzzy::{Fuzzy, Query},
     mql::{self, Completing},
-    redis_cmd,
-    session::CatalogState,
-    sql,
+    redis_cmd, sql,
 };
 
 /// What is known about one relation's columns.
@@ -1092,9 +1090,6 @@ impl CompletionProvider for FilterCompletions {
 ///
 /// Reads the profile when asked rather than holding a snapshot, so an
 /// unqualified name resolves in the schema the session is in now.
-///
-/// ponytail: a tab bound to another database still resolves in the profile's
-/// own catalog, as its completion does.
 pub struct RelationLinks {
     profile: String,
     workspace: WeakEntity<Workspace>,
@@ -1116,16 +1111,17 @@ impl DefinitionProvider for RelationLinks {
     ) -> Task<Result<Vec<LocationLink>>> {
         let link = self.workspace.upgrade().and_then(|workspace| {
             let workspace = workspace.read(cx);
-            let profile = workspace
-                .profiles
-                .iter()
-                .find(|profile| profile.id == self.profile)?;
-            let CatalogState::Loaded(catalog, _) = &profile.catalog else {
-                return None;
-            };
+            let profile = workspace.profile()?;
+            let (catalog, binding) = workspace.linked_catalog(&self.profile)?;
             let buffer = text.to_string();
             let (range, parts) = sql::name_at(profile.config.engine(), &buffer, offset)?;
-            let schema_in = profile.schema_in();
+            let schema_in = match binding {
+                Some(binding) if profile.config.target().catalog_lists_databases() => {
+                    Some(binding.database.clone())
+                }
+                Some(binding) => binding.schema.clone(),
+                None => profile.schema_in(),
+            };
             let (schema, relation) = relation_named(catalog, &parts, schema_in.as_deref())?;
             Some(LocationLink {
                 origin_selection_range: Some(lsp_types::Range {
@@ -1143,7 +1139,11 @@ impl DefinitionProvider for RelationLinks {
 
 /// Opens the relation a [`RelationLinks`] link names, as the explorer opens
 /// one, on `profile`.
-pub fn show_relation(profile: String, workspace: WeakEntity<Workspace>) -> ShowDocumentHandler {
+pub fn show_relation(
+    profile: String,
+    query: u64,
+    workspace: WeakEntity<Workspace>,
+) -> ShowDocumentHandler {
     Rc::new(
         move |params: &ShowDocumentParams, window: &mut Window, cx: &mut App| {
             let Some((schema, name)) = relation_of(&params.uri) else {
@@ -1154,7 +1154,7 @@ pub fn show_relation(profile: String, workspace: WeakEntity<Workspace>) -> ShowD
             window.defer(cx, move |window, cx| {
                 workspace
                     .update(cx, |workspace, cx| {
-                        workspace.open_relation_named(&profile, &schema, &name, window, cx)
+                        workspace.open_relation_named(&profile, query, &schema, &name, window, cx)
                     })
                     .ok();
             });
