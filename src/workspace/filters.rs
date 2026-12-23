@@ -401,7 +401,8 @@ impl Workspace {
 
     /// Move the focus out of `old`, the box a bar had before its shape
     /// changed: into the new one once the change `ran`, and to the tab while it
-    /// waits, since the bar may yet go back to the old box.
+    /// waits, since the bar may yet go back to the old box, or where the bar
+    /// draws no box.
     fn leave_filter_box(
         &mut self,
         id: u64,
@@ -414,16 +415,16 @@ impl Workspace {
         // Deferred because the menu the shape was picked from hands focus back
         // as it closes.
         cx.defer_in(window, move |workspace, window, cx| {
-            let Some(input) = workspace
+            let Some((input, shown)) = workspace
                 .filter_row_mut(id, row)
-                .map(|bar| bar.value.clone())
+                .map(|bar| (bar.value.clone(), bar.shows_value()))
             else {
                 return;
             };
             if input == old || !old.focus_handle(cx).is_focused(window) {
                 return;
             }
-            if ran {
+            if ran && shown {
                 input.focus_handle(cx).focus(window, cx);
             } else {
                 workspace.refocus_unless_asking();

@@ -39106,7 +39106,8 @@ fn cancelling_a_filter_bars_switch_of_shape_restores_its_box(cx: &mut TestAppCon
 }
 
 /// The new box a switch of shape gives a bar takes the focus the old one had,
-/// with the caret after the text it kept.
+/// with the caret after the text it kept, and the tab takes it where the bar
+/// draws no box.
 #[gpui::test]
 fn a_filter_bar_that_changes_shape_keeps_the_focus(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -39135,6 +39136,21 @@ fn a_filter_bar_that_changes_shape_keeps_the_focus(cx: &mut TestAppContext) {
         cx.simulate_input("2");
         settle(cx);
         assert_eq!(text(cx), (true, "12".into()), "the raw box");
+
+        // A raw bar keeps the operator it had, and one that takes no value
+        // leaves the column's bar without a box to focus.
+        pick(cx, "down enter");
+        cx.dispatch_action(crate::actions::SetFilterOperator {
+            row: 0,
+            operator: crate::filter::Operator::IsNull,
+        });
+        settle(cx);
+        pick(cx, "up enter");
+        click_selector(cx, "filter-value");
+        pick(cx, "down enter");
+        assert!(!text(cx).0, "the id column's bar");
+        let grid = relation_grid(&workspace, cx, id);
+        cx.update(|window, cx| assert!(grid.focus_handle(cx).is_focused(window)));
         quit(workspace, cx);
     });
 }
