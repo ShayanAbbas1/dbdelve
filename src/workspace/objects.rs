@@ -495,7 +495,15 @@ impl Workspace {
             // connection is not open. A reconnect reloads the tab in front,
             // and any other on its next visit. `stale` is left for the run the
             // structure's arrival makes, which is this one, deferred.
-            StructureState::Loading if engine.pages_by_key() && connected => return,
+            StructureState::Loading if engine.pages_by_key() && connected => {
+                // When the profile is in the background at completion,
+                // load_relation must still see a request to run on return.
+                // Only an unchanged refresh can retain a completed snapshot.
+                if !*stale && matches!(query, QueryState::Complete { .. }) {
+                    *query = QueryState::Idle;
+                }
+                return;
+            }
             _ => Vec::new(),
         };
 
