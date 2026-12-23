@@ -40909,6 +40909,51 @@ fn an_enum_field_of_the_new_row_form_offers_its_values(cx: &mut TestAppContext) 
     });
 }
 
+/// Values that differ only by spaces are each sent as the server spells them,
+/// whichever entry is picked.
+#[gpui::test]
+fn the_new_row_form_keeps_the_spaces_of_a_picked_enum_value(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            "CREATE TYPE state AS ENUM ('ready', 'ready ', ' ', '  '); \
+             CREATE TABLE jobs (id INTEGER PRIMARY KEY, state state);",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        open_own_table(&workspace, cx, "jobs");
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        let focus = |index: usize, cx: &mut VisualTestContext| {
+            let input = workspace.read_with(cx, |workspace, _| {
+                let form = workspace.profile().unwrap().session.insert_form.as_ref();
+                form.unwrap().fields[index].input.clone()
+            });
+            cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+            settle(cx);
+        };
+        for (entry, value) in [
+            ("choice-ready", "ready"),
+            ("choice-ready ", "ready "),
+            ("choice- ", " "),
+            ("choice-  ", "  "),
+        ] {
+            focus(0, cx);
+            focus(1, cx);
+            click_choice(cx, entry);
+            let sent = workspace.read_with(cx, |workspace, cx| {
+                let form = workspace.profile().unwrap().session.insert_form.as_ref();
+                let field = &form.expect("the form is open").fields[1];
+                let text = field.input.read(cx).value();
+                crate::session::insert_value(field.nulled, field.touched, &text)
+            });
+            assert_eq!(sent, Some(Some(value.to_string())), "{value:?}");
+        }
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn delete_row_in_a_classic_view_reviews_one_delete(cx: &mut TestAppContext) {
     store::tests::with_home(|| {

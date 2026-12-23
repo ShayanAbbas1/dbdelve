@@ -141,7 +141,9 @@ otherwise the best match that has a word starting with it (`prog` finds
 highlighted, or `ay` and Enter would write `happy`. A cleared input highlights
 nothing, and the text is matched as `Query::literal`, since read as fzf's
 syntax `!x` would highlight whatever has no `x` in it. A space is part of the
-value too: ` nul` or `ha ` highlights nothing. `NULL` and
+value too: ` nul` or `ha ` highlights nothing, and a row draws each space at
+either end of its value as a muted dot, or `ready` and `ready ` would look the
+same. `NULL` and
 `DEFAULT` come last, below every value typing matches unless typed in full, and
 are found by their start alone: matched as the values are, `ul` would highlight
 `NULL` and Enter write it in the text's place. They are offered only where the

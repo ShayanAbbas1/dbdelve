@@ -250,6 +250,23 @@ fn starts_a_word(label: &str, typed: &str) -> bool {
     })
 }
 
+/// `label` as its row draws it, in parts, each with whether it is a mark: a
+/// dot for every space at either end, since an enum can hold `ready` and
+/// `ready `, or ` ` alone, whose rows would otherwise look the same or blank.
+/// Drawn only; what is matched and written is the label.
+fn marked_spaces(label: &str) -> impl Iterator<Item = (SharedString, bool)> + use<> {
+    let rest = label.trim_start_matches(' ');
+    let text = rest.trim_end_matches(' ');
+    let dots = |count: usize| SharedString::from("\u{b7}".repeat(count));
+    [
+        (dots(label.len() - rest.len()), true),
+        (SharedString::from(text.to_string()), false),
+        (dots(rest.len() - text.len()), true),
+    ]
+    .into_iter()
+    .filter(|(part, _)| !part.is_empty())
+}
+
 /// The list as a card floating at the bottom edge of the input it serves, or
 /// above it where the window ends too soon: over the input it would hide the
 /// text being typed. A child of the input's own box, which must be `relative`.
@@ -304,7 +321,12 @@ pub fn list(
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         on_pick(&nth, window, cx);
                     })
-                    .child(label)
+                    .children(marked_spaces(&label).map(|(text, mark)| {
+                        div()
+                            .flex_none()
+                            .when(mark, |part| part.text_color(t.text_muted))
+                            .child(text)
+                    }))
             })
             .collect::<Vec<_>>()
     })
@@ -533,6 +555,21 @@ mod tests {
         assert_eq!(choices.picked(), None);
         choices.narrow("b");
         assert_eq!(choices.picked(), Some(&Choice::Value("a, b".into())));
+    }
+
+    #[test]
+    fn values_that_differ_by_the_spaces_around_them_are_drawn_apart() {
+        for (label, drawn) in [
+            ("ready", vec![("ready", false)]),
+            ("ready ", vec![("ready", false), ("·", true)]),
+            ("  not ok", vec![("··", true), ("not ok", false)]),
+            (" ", vec![("·", true)]),
+            ("  ", vec![("··", true)]),
+        ] {
+            let parts: Vec<_> = marked_spaces(label).collect();
+            let parts: Vec<_> = parts.iter().map(|(text, mark)| (&**text, *mark)).collect();
+            assert_eq!(parts, drawn, "{label:?}");
+        }
     }
 
     #[test]
