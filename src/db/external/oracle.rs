@@ -7,7 +7,7 @@ use crate::db::Row;
 
 pub(super) fn catalog(engine: Engine, sql: &str) -> Option<String> {
     sql.strip_prefix("SELECT * FROM ")?;
-    if engine.backslash_escapes() {
+    if engine.spec().sql.backslash_escapes {
         return None;
     }
     let (read, _, quoted) = sql::table_read_quoted(engine, &sql::unpaged(sql)).ok()?;
