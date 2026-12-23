@@ -483,6 +483,17 @@ Decided, and not to be re-litigated:
   TRANSACTION READ ONLY`, ClickHouse `readonly=2` on each request. So on the
   other four, Read-only refuses a statement `sql::classify` cannot
   read rather than offering to run it once (`Engine::holds_read_only`).
+- **Databricks SQL uses one warehouse and catalog per profile.** The
+  Statement Execution API takes a single statement with its catalog and
+  optional schema on every request. A generated preview names its own
+  schema. Catalog and structure come from Unity Catalog's
+  `information_schema`. The bearer token uses a dedicated Keychain service
+  bound to the normalized workspace host. On macOS the vault requires
+  version 4 while it holds a token. A changed workspace needs a fresh token before Test
+  or Save, and a duplicate starts without one. The profile file stores
+  the catalog in `database` and the warehouse ID in `warehouse`.
+  The grid is read-only. A warehouse has no Read-only session hold, so
+  use an identity with the intended grants. See [Databricks SQL](../databricks.md).
 - **Snowflake has no session, because it is spoken to over its SQL REST API.**
   It publishes no Rust driver. Each submission is one HTTPS request, so nothing
   set in one run reaches the next, an open transaction included. The API does

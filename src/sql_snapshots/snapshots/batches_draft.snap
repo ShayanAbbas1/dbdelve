@@ -304,6 +304,44 @@ source: src/sql_snapshots.rs
 [snowflake] empty
   error: |There are no edits to apply.|
 
+[databricks] mixed bracketed
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7';|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '8';|
+  |UPDATE `public`.`accounts` SET `Name` = 'it''s' WHERE `id` = '5';|
+  |UPDATE `public`.`accounts` SET `Name` = 'it''s' WHERE `id` = '6';|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', 'a');|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('10', 'b');|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] one delete
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7';|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] one update
+  |UPDATE `public`.`accounts` SET `Name` = 'it''s' WHERE `id` = '5';|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] one insert
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', 'a');|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] marks only
+  |DELETE FROM `public`.`accounts` WHERE `id` = '7';|
+  |DELETE FROM `public`.`accounts` WHERE `id` = '8';|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] adds only
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', 'a');|
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('10', 'b');|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] an insert holding a null
+  |INSERT INTO `public`.`accounts` (`id`, `Name`) VALUES ('9', NULL);|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[databricks] empty
+  error: |There are no edits to apply.|
+
 [clickhouse] mixed bracketed
   |DELETE FROM `public`.`accounts` WHERE `id` = '7';|
   |DELETE FROM `public`.`accounts` WHERE `id` = '8';|

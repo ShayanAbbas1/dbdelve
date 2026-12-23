@@ -190,6 +190,30 @@ source: src/sql_snapshots.rs
 
 [snowflake] delete · Analyze
   (none)
+[databricks] plain · Plan · explainable => |ok|
+
+[databricks] plain · Plan
+  (none)
+[databricks] filtered · Plan · explainable => |ok|
+
+[databricks] filtered · Plan
+  (none)
+[databricks] delete · Plan · explainable => |ok|
+
+[databricks] delete · Plan
+  (none)
+[databricks] plain · Analyze · explainable => |ok|
+
+[databricks] plain · Analyze
+  (none)
+[databricks] filtered · Analyze · explainable => |ok|
+
+[databricks] filtered · Analyze
+  (none)
+[databricks] delete · Analyze · explainable => |ok|
+
+[databricks] delete · Analyze
+  (none)
 [clickhouse] plain · Plan · explainable => |ok|
 
 [clickhouse] plain · Plan

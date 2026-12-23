@@ -80,6 +80,17 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 10 at SELECT 2 => |ok|
+[databricks] statement 0..8 => |SELECT 1|
+[databricks] statement 10..18 => |SELECT 2|
+[databricks] queued 0..8 => |SELECT 1|
+[databricks] queued 10..18 => |SELECT 2|
+[databricks] queued in 0..9 0..8 => |SELECT 1|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |SELECT 1; SELECT 2|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 10 at SELECT 2 => |ok|
 [clickhouse] statement 0..8 => |SELECT 1|
 [clickhouse] statement 10..18 => |SELECT 2|
 [clickhouse] queued 0..8 => |SELECT 1|
@@ -214,6 +225,17 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 13 at SELECT 2 => |ok|
+[databricks] statement 0..8 => |SELECT 1|
+[databricks] statement 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
+[databricks] queued 0..8 => |SELECT 1|
+[databricks] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
+[databricks] queued in 0..9 0..8 => |SELECT 1|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 13 at SELECT 2 => |ok|
 [clickhouse] statement 0..8 => |SELECT 1|
 [clickhouse] statement 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [clickhouse] queued 0..8 => |SELECT 1|
@@ -347,6 +369,15 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 18 at SELECT 2 => |ok|
+[databricks] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[databricks] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[databricks] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 18 at SELECT 2 => |ok|
 [clickhouse] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [clickhouse] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [clickhouse] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
@@ -463,6 +494,15 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 11 at the end => |ok|
+[databricks] statement 0..11 => |SELECT 1\u{a}GO|
+[databricks] queued 0..11 => |SELECT 1\u{a}GO|
+[databricks] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |SELECT 1\u{a}GO|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 11 at the end => |ok|
 [clickhouse] statement 0..11 => |SELECT 1\u{a}GO|
 [clickhouse] queued 0..11 => |SELECT 1\u{a}GO|
 [clickhouse] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
@@ -608,6 +648,19 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 46 at the end => |ok|
+[databricks] statement 0..26 => |IF 1=1 BEGIN DELETE FROM t|
+[databricks] statement 28..41 => |DELETE FROM u|
+[databricks] statement 43..46 => |END|
+[databricks] queued 0..26 => |IF 1=1 BEGIN DELETE FROM t|
+[databricks] queued 28..41 => |DELETE FROM u|
+[databricks] queued 43..46 => |END|
+[databricks] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 46 at the end => |ok|
 [clickhouse] statement 0..26 => |IF 1=1 BEGIN DELETE FROM t|
 [clickhouse] statement 28..41 => |DELETE FROM u|
 [clickhouse] statement 43..46 => |END|
@@ -744,6 +797,17 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 51 at the end => |ok|
+[databricks] statement 0..18 => |DECLARE @x int = 1|
+[databricks] statement 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
+[databricks] queued 0..18 => |DECLARE @x int = 1|
+[databricks] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
+[databricks] queued in 0..9 0..18 => |DECLARE @x int = 1|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 51 at the end => |ok|
 [clickhouse] statement 0..18 => |DECLARE @x int = 1|
 [clickhouse] statement 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [clickhouse] queued 0..18 => |DECLARE @x int = 1|
@@ -877,6 +941,15 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 20 at the end => |ok|
+[databricks] statement => (none)
+[databricks] queued => (none)
+[databricks] queued in 0..9 => (none)
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |/* only a comment */|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 20 at the end => |ok|
 [clickhouse] statement => (none)
 [clickhouse] queued => (none)
 [clickhouse] queued in 0..9 => (none)
@@ -1001,6 +1074,17 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 19 at SELECT 2 => |ok|
+[databricks] statement 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
+[databricks] statement 19..27 => |SELECT 2|
+[databricks] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
+[databricks] queued 19..27 => |SELECT 2|
+[databricks] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 19 at SELECT 2 => |ok|
 [clickhouse] statement 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [clickhouse] statement 19..27 => |SELECT 2|
 [clickhouse] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
@@ -1153,6 +1237,17 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 21 at SELECT 2 => |ok|
+[databricks] statement 9..20 => |SELECT 1\u{a}GO|
+[databricks] statement 21..29 => |SELECT 2|
+[databricks] queued 9..20 => |SELECT 1\u{a}GO|
+[databricks] queued 21..29 => |SELECT 2|
+[databricks] queued in 0..9 => (none)
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 21 at SELECT 2 => |ok|
 [clickhouse] statement 9..20 => |SELECT 1\u{a}GO|
 [clickhouse] statement 21..29 => |SELECT 2|
 [clickhouse] queued 9..20 => |SELECT 1\u{a}GO|
@@ -1298,6 +1393,17 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 36 at the end => |ok|
+[databricks] statement 0..8 => |SELECT 1|
+[databricks] statement 24..36 => |SELECT 'a;b'|
+[databricks] queued 0..8 => |SELECT 1|
+[databricks] queued 24..36 => |SELECT 'a;b'|
+[databricks] queued in 0..9 0..8 => |SELECT 1|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 36 at the end => |ok|
 [clickhouse] statement 0..8 => |SELECT 1|
 [clickhouse] statement 24..36 => |SELECT 'a;b'|
 [clickhouse] queued 0..8 => |SELECT 1|
@@ -1422,6 +1528,15 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 27 at the end => |ok|
+[databricks] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
+[databricks] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
+[databricks] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |db.a.find({})\u{a}db.b.find({})|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 27 at the end => |ok|
 [clickhouse] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [clickhouse] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [clickhouse] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
@@ -1536,6 +1651,15 @@ source: src/sql_snapshots.rs
 [snowflake] batch_counts => |ok|
 [snowflake] batch_repeats 0 => |ok|
 [snowflake] batch_repeats 13 at the end => |ok|
+[databricks] statement 0..5 => |GET a|
+[databricks] queued 0..5 => |GET a|
+[databricks] queued in 0..9 0..5 => |GET a|
+[databricks] expected_sets => |1|
+[databricks] split_reads => (none)
+[databricks] one_batch => |GET a\u{a}SET b 1|
+[databricks] batch_counts => |ok|
+[databricks] batch_repeats 0 => |ok|
+[databricks] batch_repeats 13 at the end => |ok|
 [clickhouse] statement 0..5 => |GET a|
 [clickhouse] queued 0..5 => |GET a|
 [clickhouse] queued in 0..9 0..5 => |GET a|

@@ -4998,6 +4998,7 @@ fn parser(dialect: ParserDialect) -> Box<dyn Dialect> {
         ParserDialect::Sqlite => Box::new(SQLiteDialect {}),
         ParserDialect::DuckDb => Box::new(DuckDbDialect {}),
         ParserDialect::Snowflake => Box::new(SnowflakeDialect {}),
+        ParserDialect::Databricks => Box::new(sqlparser::dialect::DatabricksDialect),
         ParserDialect::MsSql => Box::new(MsSqlDialect {}),
         ParserDialect::ClickHouse => Box::new(ClickHouseDialect {}),
     }
@@ -10952,6 +10953,29 @@ mod tests {
         ] {
             assert!(!is_generated_write(refused), "{refused}");
         }
+    }
+
+    #[test]
+    fn databricks_previews_are_gated_and_warehouse_calls_are_not_plain_reads() {
+        let engine = Engine::Databricks;
+        let preview =
+            crate::explorer::preview_sql(engine, "sales", "order lines", "`id` > 10", Some(25), 50);
+        assert_eq!(
+            preview,
+            "SELECT * FROM `sales`.`order lines` WHERE `id` > 10 LIMIT 25 OFFSET 50"
+        );
+        assert!(is_generated_select(engine, &preview));
+        assert_eq!(classify(engine, &preview), Verdict::READ);
+        assert!(!is_generated_select(
+            engine,
+            &format!("{preview}; DELETE FROM t")
+        ));
+        assert_ne!(
+            classify(engine, "SELECT http_request('connection')"),
+            Verdict::READ
+        );
+        assert!(!engine.holds_read_only());
+        assert_eq!(engine.begins_transaction(), None);
     }
 
     #[test]

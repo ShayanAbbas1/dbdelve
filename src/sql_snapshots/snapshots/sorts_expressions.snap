@@ -71,6 +71,16 @@ source: src/sql_snapshots.rs
 [snowflake] duplicates #0 id => |1|
 [snowflake] duplicates #1 id => |2|
 [snowflake] empty name #0  => |1|
+[databricks] columns #0 id => |`id`|
+[databricks] columns #1 Name => |`Name`|
+[databricks] columns #2 we"ird => |`we"ird`|
+[databricks] columns #3 back`tick => |`back``tick`|
+[databricks] columns #4 ümlaut => |`ümlaut`|
+[databricks] columns #5 select => |`select`|
+[databricks] columns #6 out of range => (none)
+[databricks] duplicates #0 id => |1|
+[databricks] duplicates #1 id => |2|
+[databricks] empty name #0  => |1|
 [clickhouse] columns #0 id => |`id`|
 [clickhouse] columns #1 Name => |`Name`|
 [clickhouse] columns #2 we"ird => |`we"ird`|

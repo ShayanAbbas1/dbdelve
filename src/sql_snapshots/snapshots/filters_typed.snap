@@ -5042,6 +5042,726 @@ source: src/sql_snapshots.rs
   |SELECT * FROM "public"."accounts" WHERE "Name" = '' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
+[databricks] Equals none · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals none · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals none · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals none · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals none · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varchar(20) · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varchar(20) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varchar(20) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varchar(20) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varchar(20) · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals nvarchar(20) · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals nvarchar(20) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals nvarchar(20) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals nvarchar(20) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals nvarchar(20) · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals int · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals int · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals int · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals int · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals int · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bit · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bit · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bit · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bit · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bit · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals datetime · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals datetime · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals datetime · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals datetime · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals datetime · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals date · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals date · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals date · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals date · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals date · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varbinary(16) · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varbinary(16) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varbinary(16) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varbinary(16) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals varbinary(16) · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals uniqueidentifier · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals uniqueidentifier · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals uniqueidentifier · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals uniqueidentifier · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals uniqueidentifier · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bytea · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bytea · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bytea · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bytea · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Equals bytea · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals none · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals none · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals none · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals none · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals none · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varchar(20) · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varchar(20) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varchar(20) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varchar(20) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varchar(20) · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals nvarchar(20) · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals nvarchar(20) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals nvarchar(20) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals nvarchar(20) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals nvarchar(20) · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals int · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals int · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals int · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals int · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals int · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bit · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bit · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bit · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bit · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bit · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals datetime · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals datetime · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals datetime · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals datetime · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals datetime · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals date · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals date · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals date · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals date · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals date · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varbinary(16) · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varbinary(16) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varbinary(16) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varbinary(16) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals varbinary(16) · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals uniqueidentifier · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals uniqueidentifier · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals uniqueidentifier · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals uniqueidentifier · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals uniqueidentifier · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bytea · ok
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bytea · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bytea · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '0xDEADbeef' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bytea · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '2024-01-02 03:04:05.123' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] NotEquals bytea · 42
+  |SELECT * FROM `public`.`accounts` WHERE `Name` <> '42' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains none · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains none · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains none · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains none · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains none · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varchar(20) · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varchar(20) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varchar(20) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varchar(20) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varchar(20) · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains nvarchar(20) · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains nvarchar(20) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains nvarchar(20) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains nvarchar(20) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains nvarchar(20) · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains int · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains int · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains int · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains int · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains int · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bit · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bit · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bit · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bit · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bit · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains datetime · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains datetime · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains datetime · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains datetime · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains datetime · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains date · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains date · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains date · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains date · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains date · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varbinary(16) · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varbinary(16) · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varbinary(16) · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varbinary(16) · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains varbinary(16) · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains uniqueidentifier · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains uniqueidentifier · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains uniqueidentifier · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains uniqueidentifier · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains uniqueidentifier · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bytea · ok
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bytea · 李小龍 ünï 😀
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '李小龍 ünï 😀') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bytea · 0xDEADbeef
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '0xDEADbeef') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bytea · 2024-01-02 03:04:05.123
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '2024-01-02 03:04:05.123') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Contains bytea · 42
+  |SELECT * FROM `public`.`accounts` WHERE CONTAINS(`Name`, '42') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList none · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList varchar(20) · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList nvarchar(20) · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList int · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList bit · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList datetime · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList date · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList varbinary(16) · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList uniqueidentifier · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] InList bytea · 1, 2
+  |SELECT * FROM `public`.`accounts` WHERE `Name` IN ('1', '2') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between none · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between varchar(20) · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between nvarchar(20) · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between int · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between bit · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between datetime · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between date · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between varbinary(16) · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between uniqueidentifier · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] Between bytea · 1..9
+  |SELECT * FROM `public`.`accounts` WHERE `Name` BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty none · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty varchar(20) · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty nvarchar(20) · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty int · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty bit · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty datetime · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty date · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty varbinary(16) · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty uniqueidentifier · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[databricks] IsEmpty bytea · 
+  |SELECT * FROM `public`.`accounts` WHERE `Name` = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
 [clickhouse] Equals none · ok
   |SELECT * FROM `public`.`accounts` WHERE `Name` = 'ok' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None

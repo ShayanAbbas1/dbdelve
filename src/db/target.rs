@@ -521,6 +521,7 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         // Followed by what became of the transaction a bracketed batch opened.
         Engine::DuckDb => message.starts_with(duckdb::INTERRUPTED),
         // The second is dbdelve's own, a cancel between partitions.
+        Engine::Databricks => message == "Cancelled.",
         Engine::Snowflake => matches!(message, "SQL execution canceled" | "Cancelled."),
         Engine::SqlServer => message.starts_with(mssql::CANCELLED),
         Engine::MongoDb => message == "Cancelled.",
@@ -598,6 +599,7 @@ pub fn cancel_cost(
         | Engine::Turso
         | Engine::MySql
         | Engine::MariaDb
+        | Engine::Databricks
         | Engine::Snowflake
         | Engine::MongoDb
         | Engine::Generic => None,
@@ -970,7 +972,9 @@ mod tests {
                 }
                 Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
                 Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
-                Engine::Sqlite | Engine::Turso | Engine::Generic => Levels::Flat,
+                Engine::Sqlite | Engine::Turso | Engine::Databricks | Engine::Generic => {
+                    Levels::Flat
+                }
             };
             assert_eq!(Target::built_in(engine).levels(), levels, "{engine:?}");
             // A plugin has none of the abilities whatever dialect it speaks.

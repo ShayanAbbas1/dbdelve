@@ -13930,6 +13930,71 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
     });
 }
 
+#[gpui::test]
+fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = 'lake'\nname = 'Lake'\nengine = 'databricks'\n\
+             host = 'db.example.com'\ndatabase = 'main'\nuser = ''\nwarehouse = 'abc123'\n\
+             schema = 'analytics'\nstatement_timeout = 17\n",
+        );
+        let config = workspace.update(cx, |workspace, cx| {
+            let config = &mut workspace.profiles[0].config;
+            *config.password_mut().unwrap() = "test-warehouse-token".into();
+            let config = config.clone();
+            workspace.remember_profiles(cx);
+            config
+        });
+        let saved =
+            std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
+                .unwrap();
+        assert!(!saved.contains("test-warehouse-token"));
+        let mut restored = super::profiles::restored(&saved).pop().unwrap().1;
+        assert_eq!(restored.password(), Some(""));
+        assert_eq!(restored.schema(), Some("analytics"));
+        assert_eq!(restored.statement_timeout(), 17);
+        *restored.password_mut().unwrap() = "test-warehouse-token".into();
+        assert_eq!(restored, config);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.form = Some(ConnectionForm::new(Some(&config), window, cx));
+        });
+        settle(cx);
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Postgres))
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Databricks))
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.warehouse), "abc123");
+        assert_eq!(form_value(&workspace, cx, |f| &f.database), "main");
+        set_form_value(&workspace, cx, |f| &f.host, "https://db.example.com/path");
+        assert!(form_error(&workspace, cx).is_some());
+        set_form_value(&workspace, cx, |f| &f.host, "https://db.example.com/");
+        cx.update(|_, cx| {
+            let form = workspace.read(cx).form.as_ref().unwrap();
+            let (_, mut edited) = form.config(cx).unwrap();
+            crate::connection_form::keep_schema(&mut edited, &config);
+            assert_eq!(edited, config);
+            assert!(!format!("{edited:?}").contains("test-warehouse-token"));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.form = Some(ConnectionForm::editing(&workspace.profiles[0], window, cx));
+        });
+        settle(cx);
+        assert_eq!(form_error(&workspace, cx), None);
+        set_form_value(&workspace, cx, |f| &f.host, "https://DB.EXAMPLE.COM/");
+        assert_eq!(form_error(&workspace, cx), None);
+        set_form_value(&workspace, cx, |f| &f.host, "another.example.com");
+        assert!(form_error(&workspace, cx).is_some());
+        set_form_value(&workspace, cx, |f| &f.password, "replacement");
+        assert_eq!(form_error(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
 /// The AWS profile and region survive the save a running app makes, which
 /// writes each profile from its live config rather than from what it read.
 #[gpui::test]

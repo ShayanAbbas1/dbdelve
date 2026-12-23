@@ -109,6 +109,18 @@ source: src/sql_snapshots.rs
 [snowflake] ROLLBACK
   |ROLLBACK|
   = write_on=true select=false classify=ReadOnly [] gate ro=None rw=None full=None bracket=true
+[databricks] all_or_nothing => error: |Databricks runs each request independently, so no transaction can span the chunks.|
+
+[databricks] transaction_start
+  (none)
+
+[databricks] COMMIT
+  |COMMIT|
+  = write_on=true select=false classify=ReadOnly [] gate ro=None rw=None full=None bracket=true
+
+[databricks] ROLLBACK
+  |ROLLBACK|
+  = write_on=true select=false classify=ReadOnly [] gate ro=None rw=None full=None bracket=true
 [clickhouse] all_or_nothing => error: |ClickHouse has no transaction, so each chunk is kept as it lands.|
 
 [clickhouse] transaction_start

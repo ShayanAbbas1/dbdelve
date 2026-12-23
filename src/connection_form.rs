@@ -73,6 +73,9 @@ pub(crate) struct ConnectionForm {
     pub(crate) database: Entity<InputState>,
     pub(crate) user: Entity<InputState>,
     pub(crate) password: Entity<InputState>,
+    /// Server passwords and warehouse tokens share a form field, but
+    /// switching engines must never transfer the text between them.
+    other_password: Entity<InputState>,
     /// Run for the password at every login, where
     /// `Target::takes_password_command`. While it holds anything the Password
     /// field is disabled and not read, but keeps what was typed in it.
@@ -217,6 +220,9 @@ pub(crate) struct ConnectionForm {
     pub(crate) notice: Option<(Status, String)>,
     /// The id of the profile being edited, or `None` for a new connection.
     pub(crate) editing: Option<String>,
+    /// A saved bearer token belongs to the workspace that issued it. Neither
+    /// Test nor Save may reuse it at another endpoint.
+    saved_workspace: Option<String>,
     /// Whether the Keychain holds each secret for the profile being edited,
     /// in [`SecretField::ALL`]'s order, never what it is. None where it has
     /// not said: until it answers, for one not asked after or that failed to
@@ -332,6 +338,7 @@ impl ConnectionForm {
             Fields::Server => self.url.clone(),
             Fields::File => self.path.clone(),
             Fields::Account => self.account.clone(),
+            Fields::Warehouse => self.host.clone(),
             Fields::ConnectionString => self.connection.clone(),
         }
     }
@@ -359,8 +366,12 @@ impl ConnectionForm {
                 Fields::Server => self.host.clone(),
                 Fields::File => self.path.clone(),
                 Fields::Account => self.account.clone(),
+                Fields::Warehouse => self.host.clone(),
                 Fields::ConnectionString => self.connection.clone(),
             });
+        }
+        if (self.target().fields() == Fields::Warehouse) != (target.fields() == Fields::Warehouse) {
+            std::mem::swap(&mut self.password, &mut self.other_password);
         }
         self.engine = target.engine;
         self.driver = target.driver;
@@ -419,6 +430,10 @@ impl ConnectionForm {
     ) -> Self {
         let value = |value: Option<&str>| value.unwrap_or_default().to_string();
         let server = config.and_then(ConnectionConfig::server);
+        let warehouse_config = match config {
+            Some(ConnectionConfig::Databricks(config)) => Some(config),
+            _ => None,
+        };
         let account = match config {
             Some(ConnectionConfig::Snowflake(account)) => Some(account),
             _ => None,
@@ -448,6 +463,7 @@ impl ConnectionForm {
                 server
                     .map(|server| server.database.as_str())
                     .or_else(|| account.map(|account| account.database.as_str()))
+                    .or_else(|| warehouse_config.map(|config| config.catalog.as_str()))
                     .or_else(|| file.map(file_stem)),
             ))
         });
@@ -472,7 +488,8 @@ impl ConnectionForm {
                     value(
                         server
                             .map(|server| server.host.as_str())
-                            .or_else(|| account.and_then(|account| account.host.as_deref())),
+                            .or_else(|| account.and_then(|account| account.host.as_deref()))
+                            .or_else(|| warehouse_config.map(|config| config.host.as_str())),
                     )
                 },
                 str::to_string,
@@ -490,7 +507,8 @@ impl ConnectionForm {
             InputState::new(window, cx).default_value(value(
                 server
                     .map(|server| server.database.as_str())
-                    .or_else(|| account.map(|account| account.database.as_str())),
+                    .or_else(|| account.map(|account| account.database.as_str()))
+                    .or_else(|| warehouse_config.map(|config| config.catalog.as_str())),
             ))
         });
         let user = cx.new(|cx| {
@@ -504,14 +522,11 @@ impl ConnectionForm {
         let password = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
-                .default_value(value(
-                    server
-                        .map(|server| server.password.as_str())
-                        .or_else(|| external.map(|external| external.password.as_str())),
-                ))
+                .default_value(value(config.and_then(ConnectionConfig::password)))
                 .masked(true)
         });
 
+        let other_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let password_command = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("May use %HOSTNAME% %PORT% %USERNAME%")
@@ -678,7 +693,9 @@ impl ConnectionForm {
             InputState::new(window, cx)
                 .placeholder("Optional")
                 .default_value(value(
-                    account.and_then(|account| account.warehouse.as_deref()),
+                    account
+                        .and_then(|account| account.warehouse.as_deref())
+                        .or_else(|| warehouse_config.map(|config| config.warehouse_id.as_str())),
                 ))
         });
         let role = cx.new(|cx| {
@@ -758,6 +775,7 @@ impl ConnectionForm {
             &database,
             &user,
             &password,
+            &other_password,
             &password_command,
             &password_expires,
             &root_certificate,
@@ -856,6 +874,7 @@ impl ConnectionForm {
             database,
             user,
             password,
+            other_password,
             password_command,
             password_expires,
             sslmode: server.map(|server| server.sslmode).unwrap_or_default(),
@@ -932,6 +951,7 @@ impl ConnectionForm {
             test: None,
             notice: None,
             editing: None,
+            saved_workspace: None,
             saved: [None; 4],
             removing: [false; 4],
             project: None,
@@ -968,6 +988,9 @@ impl ConnectionForm {
     ) -> Self {
         let mut form = Self::new(Some(&profile.config), window, cx);
         form.editing = Some(profile.id.clone());
+        if let ConnectionConfig::Databricks(config) = &profile.config {
+            form.saved_workspace = Some(crate::db::databricks_host(&config.host));
+        }
         form.color = profile.color;
         form.depth = profile.behaviour.depth;
         form.startup_script.update(cx, |input, cx| {
@@ -1038,10 +1061,25 @@ impl ConnectionForm {
         self.sync_placeholders(window, cx);
     }
 
+    /// A password and a warehouse token have distinct Keychain entries.
+    fn saved_for_target(&self, field: SecretField, cx: &App) -> Option<bool> {
+        if field == SecretField::Password {
+            if self.target().fields() == Fields::Warehouse {
+                let host = crate::db::databricks_host(&self.host.read(cx).value());
+                if self.saved_workspace.as_ref() != Some(&host) {
+                    return Some(false);
+                }
+            } else if self.saved_workspace.is_some() {
+                return Some(false);
+            }
+        }
+        self.saved[field as usize]
+    }
+
     /// Whether `field` offers to remove its saved secret: one is saved and
     /// nothing is typed over it, which would replace it anyway.
     pub(crate) fn offers_removal(&self, field: SecretField, cx: &App) -> bool {
-        self.saved[field as usize] == Some(true)
+        self.saved_for_target(field, cx) == Some(true)
             && self.secret_input(field).read(cx).unmask_value().is_empty()
     }
 
@@ -1086,7 +1124,10 @@ impl ConnectionForm {
         cx: &mut Context<Workspace>,
     ) -> Self {
         let mut config = profile.config.clone();
-        if let Some(password) = password
+        if let ConnectionConfig::Databricks(warehouse) = &mut config {
+            // A copy can be pointed at another workspace.
+            warehouse.token.clear();
+        } else if let Some(password) = password
             && let Some(slot) = config.password_mut()
         {
             *slot = password;
@@ -1202,6 +1243,22 @@ impl ConnectionForm {
             // A blank username sends none, and the server signs in `default`.
             Engine::ClickHouse => ConnectionConfig::ClickHouse(self.server_requiring(&[], cx)?),
             Engine::Snowflake => ConnectionConfig::Snowflake(self.account(cx)?),
+            Engine::Databricks => {
+                let config = crate::db::DatabricksConfig {
+                    host: crate::db::databricks_host(&read(&self.host)),
+                    warehouse_id: read(&self.warehouse),
+                    catalog: read(&self.database),
+                    token: self.password.read(cx).unmask_value().to_string(),
+                    // As on other engines, the titlebar picks the active schema.
+                    schema: None,
+                    statement_timeout,
+                };
+                config.validate_target().map_err(|error| error.message)?;
+                if config.token.is_empty() && self.saved_workspace.as_ref() != Some(&config.host) {
+                    return Err("Enter an access token for this Databricks workspace.".into());
+                }
+                ConnectionConfig::Databricks(config)
+            }
             Engine::MongoDb => {
                 let mut server = self.server_requiring(&[], cx)?;
                 // Hidden while SRV is on, so whatever it held is not asked for.
@@ -1538,12 +1595,18 @@ impl ConnectionForm {
         let from_command = self.typed_password_command(cx).is_some();
         let secrets = SecretField::ALL.map(|field| {
             let at = field as usize;
-            match self.saved[at] {
+            match self.saved_for_target(field, cx) {
                 _ if field == SecretField::Password && from_command => {
                     password_placeholder(true, true)
                 }
                 Some(true) if self.removing[at] => "Removed on save",
                 Some(true) => "Saved",
+                Some(false)
+                    if field == SecretField::Password
+                        && self.target().fields() == Fields::Warehouse =>
+                {
+                    "Required"
+                }
                 // Nothing saved, so a blank keeps nothing.
                 Some(false) => password_placeholder(false, false),
                 None => password_placeholder(false, self.editing.is_some()),
@@ -1590,6 +1653,15 @@ impl ConnectionForm {
             (&self.client_certificate, client.into()),
             (&self.client_key, client.into()),
             (&self.password, secrets[0].into()),
+            (
+                &self.warehouse,
+                if self.target().fields() == Fields::Warehouse {
+                    "Required"
+                } else {
+                    "Optional"
+                }
+                .into(),
+            ),
             (&self.ssh_passphrase, secrets[1].into()),
             (&self.ssh_password, secrets[2].into()),
             (&self.proxy_password, secrets[3].into()),
@@ -2053,6 +2125,9 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
             Some(tunnelled(signed_in(place)))
         }
         Fields::File => Some(typed.path.to_string()).filter(|path| !path.is_empty()),
+        Fields::Warehouse => {
+            (!typed.host.is_empty()).then(|| database(crate::db::databricks_host(typed.host)))
+        }
         Fields::Account => {
             (!typed.account.is_empty()).then(|| signed_in(database(typed.account.to_string())))
         }
@@ -2405,6 +2480,7 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::Turso { path, .. }
         | ConnectionConfig::DuckDb { path, .. } => file_stem(path).to_string(),
         ConnectionConfig::Snowflake(account) => account.database.clone(),
+        ConnectionConfig::Databricks(config) => config.catalog.clone(),
         // A database there is a number, which names nothing.
         ConnectionConfig::Redis(server) => server
             .kubernetes
@@ -2537,7 +2613,7 @@ mod tests {
             let target = Target::built_in(engine);
             let expected = match engine.fields() {
                 Fields::Server => "localhost",
-                Fields::File | Fields::Account | Fields::ConnectionString => "",
+                Fields::File | Fields::Account | Fields::Warehouse | Fields::ConnectionString => "",
             };
             assert_eq!(prefilled_host(target, false, false), expected, "{engine:?}");
             assert_eq!(prefilled_host(target, true, false), "", "{engine:?}");

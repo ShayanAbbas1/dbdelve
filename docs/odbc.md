@@ -1,7 +1,7 @@
 # Connecting through ODBC
 
 DBDelve has built-in engines for Postgres, MySQL, MariaDB, SQLite, Turso,
-DuckDB, Snowflake, SQL Server, MongoDB, Redis and ClickHouse. Any other
+DuckDB, Snowflake, SQL Server, MongoDB, Redis, ClickHouse and [Databricks SQL](databricks.md). Any other
 database with an ODBC driver (IBM Db2, Oracle, Informix, Teradata, Firebird and
 so on) can be reached through the ODBC bridge that ships inside DBDelve.
 

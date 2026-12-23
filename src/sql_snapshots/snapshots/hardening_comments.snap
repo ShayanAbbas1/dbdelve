@@ -358,6 +358,57 @@ source: src/sql_snapshots.rs
 [snowflake] nested block comment: /* /* n */ */ => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
 [snowflake] nested block comment hiding a statement: /* /* n */ DROP TABLE t */ => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
 [snowflake] batch separator only: GO => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] executable comment alone, destructive: /*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment alone, no version: /*M!DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment alone, version glued to the code: /*M!100100DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment alone, five digits: /*M!10010 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment alone, line break after the version: /*M!100100\u{a}DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment after an ordinary statement: SELECT 1; /*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment after an ordinary statement, own line: SELECT 1;\u{a}/*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding a truncate: /*M!100100 TRUNCATE TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding an unfiltered delete: /*M!100100 DELETE FROM t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding a write: /*M!100100 INSERT INTO t VALUES (1) */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding a read: /*M!100100 SELECT 1 */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding the write access mode: /*M!100100 SET SESSION TRANSACTION READ WRITE */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding the write access mode after a statement: SELECT 1; /*M!100100 SET SESSION TRANSACTION READ WRITE */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding the hold name: /*M!100100 SET SESSION transaction_read_only = 0 */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment holding a denied call: /*M!100100 SELECT get_lock('k', 1) */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] fragment that changes the statement around it: SELECT 1 /*M!100100 INTO @y */ FROM t => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] fragment that only extends the statement around it: SELECT 2 /*M!100100 +1 */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment fused with a bare statement: /*M!100100 DROP TABLE t */ SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment, lower-case marker: /*m!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment with a multi-byte character in the body: /*M!100100 SELECT 'é' */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment with a multi-byte character where the digits end: /*M!100100é DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment with a multi-byte character straight after the marker: /*M!é DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment with full-width digits: /*M!１００１００ DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] executable comment, empty: /*M!*/ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] four-digit version, a plain comment on the server: /*M!1234 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] space before the digits: /*M! 100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] bang before the letter: /*!M100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] the form both servers execute: /*!50000 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] the form only the older server executes: /*!50700 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] marker inside a string literal: SELECT '/*M!100100 DROP TABLE t */' => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] marker after a line comment: -- /*M!100100 DROP TABLE t */\u{a}SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] marker after a hash comment: # /*M!100100 DROP TABLE t */\u{a}SELECT 1 => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] marker inside an ordinary block comment: /* /*M!100100 DROP TABLE t */ SELECT 1 => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] unterminated executable comment: /*M!100100 DROP TABLE t => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] nested executable comment: /*M!100100 /*M!100100 SELECT 7 */ */ => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] dump header, the version no server reaches: /*M!999999\\- enable the sandbox mode */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] ordinary block comment before a read: /* c */ SELECT 1 => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] empty:  => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] whitespace only:   \u{a}\u{9} => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] lone semicolon: ; => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] two semicolons: ;; => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] semicolon then comment: ; -- c => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] line comment: -- c => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] block comment: /* c */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] block comment after a line comment: -- a\u{a}/* b */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
+[databricks] hash line comment: # c => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] hash line comment, line break: # c\u{a} => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] hash line comment after a block comment: /* a */ # c => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] nested block comment: /* /* n */ */ => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] nested block comment hiding a statement: /* /* n */ DROP TABLE t */ => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
+[databricks] batch separator only: GO => |classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)|
 [clickhouse] executable comment alone, destructive: /*M!100100 DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
 [clickhouse] executable comment alone, no version: /*M!DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|
 [clickhouse] executable comment alone, version glued to the code: /*M!100100DROP TABLE t */ => |classify=ReadOnly [] gate ro=None rw=None full=None|

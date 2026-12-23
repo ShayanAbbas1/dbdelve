@@ -1840,21 +1840,55 @@ pub fn profile_id(name: &str, existing: &[String]) -> String {
     candidate
 }
 
-/// `Ok(None)` only for a keychain that holds none for this profile. A denied
+/// Keychain and profile updates can fail independently. Bind a token to
+/// its workspace even when the profile ID survives an edit or failed save.
+#[derive(Serialize, Deserialize)]
+struct DatabricksTokenItem {
+    host: String,
+    token: String,
+}
+
+fn databricks_token_item(host: &str, token: &str) -> String {
+    serde_json::to_string(&DatabricksTokenItem {
+        host: crate::db::databricks_host(host),
+        token: token.to_owned(),
+    })
+    .expect("a pair of strings serializes")
+}
+
+fn bound_token(item: &str, host: &str) -> Option<String> {
+    let item: DatabricksTokenItem = serde_json::from_str(item).ok()?;
+    (item.host == crate::db::databricks_host(host)).then_some(item.token)
+}
+
+/// `Ok(None)` for no password matching this profile and workspace. A denied
 /// prompt, a locked keychain and a secret that is not text are failures: a
 /// blank password is valid, so none of them can be inferred from the connect
 /// attempt that would follow.
 ///
 /// Waits for every change to the keychain asked for before it, and for a
 /// prompt: never call it on the UI thread.
-pub fn password(profile_id: &str) -> Result<Option<String>, String> {
-    secret(Secret::Password, profile_id)
+pub fn password(profile_id: &str, workspace: Option<&str>) -> Result<Option<String>, String> {
+    match workspace {
+        Some(host) => {
+            Ok(secret(Secret::DatabricksToken, profile_id)?
+                .and_then(|item| bound_token(&item, host)))
+        }
+        None => secret(Secret::Password, profile_id),
+    }
 }
 
 /// Queued behind every keychain read and change asked for before it,
 /// returning at once.
-pub fn set_password(profile_id: &str, password: &str) -> Pending<()> {
-    set_secret(Secret::Password, profile_id, password)
+pub fn set_password(profile_id: &str, workspace: Option<&str>, password: &str) -> Pending<()> {
+    match workspace {
+        Some(host) => set_secret(
+            Secret::DatabricksToken,
+            profile_id,
+            &databricks_token_item(host, password),
+        ),
+        None => set_secret(Secret::Password, profile_id, password),
+    }
 }
 
 /// The passphrase of the key a profile's SSH tunnel logs in with, read as
@@ -1914,8 +1948,15 @@ fn ssh_password_item(ssh: &SshTunnel) -> String {
 
 /// The saved password, removed from an edit by asking. Queued as
 /// [`set_password`] is.
-pub fn delete_password(profile_id: &str) -> Pending<()> {
-    delete_secret(Secret::Password, profile_id)
+pub fn delete_password(profile_id: &str, workspace: Option<&str>) -> Pending<()> {
+    delete_secret(
+        if workspace.is_some() {
+            Secret::DatabricksToken
+        } else {
+            Secret::Password
+        },
+        profile_id,
+    )
 }
 
 /// The same, for the key passphrase.
@@ -6068,6 +6109,17 @@ folder = "Hot"
         assert_eq!(decoded.profiles, vec![profile]);
         // So a tunnel without Run as saves as it did before the field existed.
         assert!(!text.contains("run_as"), "{text}");
+    }
+
+    #[test]
+    fn a_persisted_databricks_token_is_usable_only_on_its_saved_workspace() {
+        let item = databricks_token_item("https://ABC.example.com/", "secret");
+        assert_eq!(
+            bound_token(&item, "abc.example.com").as_deref(),
+            Some("secret")
+        );
+        assert_eq!(bound_token(&item, "abc.example.com.other"), None);
+        assert_eq!(bound_token("secret", "abc.example.com"), None);
     }
 
     #[test]
