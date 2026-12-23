@@ -216,17 +216,13 @@ SELECT
     -- only the default would report that the user must supply a value the
     -- server generates.
     CASE
-        WHEN p.is_identity = 1 THEN CONCAT(
-            N'IDENTITY(',
-            CAST(identity_column.seed_value AS nvarchar(40)), N',',
-            CAST(identity_column.increment_value AS nvarchar(40)), N')'
-        )
-        -- `computed.definition` is null without `VIEW DEFINITION`, and `CONCAT`
-        -- turns that into a silent `N'AS '`; say the definition is hidden instead.
-        WHEN p.is_computed = 1 THEN CONCAT(
-            N'AS ', COALESCE(computed.definition COLLATE DATABASE_DEFAULT, N'<hidden>'),
-            CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
-        )
+        WHEN p.is_identity = 1 THEN N'IDENTITY('
+            + COALESCE(CAST(identity_column.seed_value AS nvarchar(40)), N'') + N','
+            + COALESCE(CAST(identity_column.increment_value AS nvarchar(40)), N'') + N')'
+        -- The definition is null without VIEW DEFINITION.
+        WHEN p.is_computed = 1 THEN N'AS '
+            + COALESCE(computed.definition COLLATE DATABASE_DEFAULT, N'<hidden>')
+            + CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
         ELSE COALESCE(default_constraint.definition COLLATE DATABASE_DEFAULT, N'')
     END AS column_default,
     -- The comment SSMS and most tools write; any other extended property is
@@ -263,21 +259,17 @@ SELECT
     CASE i.type
         -- A clustered columnstore index has no key: every column is stored,
         -- and none is worth naming.
-        WHEN 5 THEN CONCAT(i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX')
-        -- A nonclustered columnstore index has no key either; what it has is
-        -- the columns it stores, read the same way an INCLUDE list is.
-        WHEN 6 THEN CONCAT(
-            i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX (', included.list, N')'
-        )
-        ELSE CONCAT(
-            CASE WHEN i.is_unique = 1 THEN N'UNIQUE ' ELSE N'' END,
-            i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX (', keyed.list, N')',
-            CASE WHEN included.list IS NULL THEN N''
-                ELSE CONCAT(N' INCLUDE (', included.list, N')') END,
-            CASE WHEN i.has_filter = 1
-                THEN CONCAT(N' WHERE ', i.filter_definition COLLATE DATABASE_DEFAULT)
+        WHEN 5 THEN i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX'
+        WHEN 6 THEN i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX ('
+            + COALESCE(included.list, N'') + N')'
+        ELSE CASE WHEN i.is_unique = 1 THEN N'UNIQUE ' ELSE N'' END
+            + i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX ('
+            + COALESCE(keyed.list, N'') + N')'
+            + CASE WHEN included.list IS NULL THEN N''
+                ELSE N' INCLUDE (' + included.list + N')' END
+            + CASE WHEN i.has_filter = 1
+                THEN N' WHERE ' + COALESCE(i.filter_definition COLLATE DATABASE_DEFAULT, N'')
                 ELSE N'' END
-        )
     END AS definition,
     CASE
         WHEN i.is_primary_key = 1 THEN N'primary'
@@ -331,11 +323,10 @@ ORDER BY i.name, CASE i.type WHEN 6 THEN ic.index_column_id ELSE ic.key_ordinal 
 const STRUCTURE_CONSTRAINTS_SQL: &str = "
 SELECT
     k.name AS object_name,
-    CONCAT(
-        CASE k.type WHEN 'PK' THEN N'PRIMARY KEY' ELSE N'UNIQUE' END,
-        CASE WHEN {ddl} = 1 THEN N' ' + key_index.type_desc COLLATE DATABASE_DEFAULT ELSE N'' END,
-        N' (',
-        STUFF((
+    CASE k.type WHEN 'PK' THEN N'PRIMARY KEY' ELSE N'UNIQUE' END
+        + CASE WHEN {ddl} = 1 THEN N' ' + key_index.type_desc COLLATE DATABASE_DEFAULT ELSE N'' END
+        + N' ('
+        + COALESCE(STUFF((
             SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT
                 + CASE WHEN {ddl} = 1 AND ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
                 AS nvarchar(max))
@@ -347,9 +338,8 @@ SELECT
                 AND ic.is_included_column = 0
             ORDER BY ic.key_ordinal
             FOR XML PATH(''), TYPE
-        ).value('.', 'nvarchar(max)'), 1, 2, N''),
-        N')'
-    ) AS definition
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
+        + N')' AS definition
 FROM sys.key_constraints AS k
 JOIN sys.indexes AS key_index
     ON key_index.object_id = k.parent_object_id AND key_index.index_id = k.unique_index_id
@@ -357,9 +347,8 @@ WHERE k.parent_object_id = {object}
 UNION ALL
 SELECT
     f.name,
-    CONCAT(
-        N'FOREIGN KEY (',
-        STUFF((
+    N'FOREIGN KEY ('
+        + COALESCE(STUFF((
             SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
@@ -367,13 +356,15 @@ SELECT
             WHERE fc.constraint_object_id = f.object_id
             ORDER BY fc.constraint_column_id
             FOR XML PATH(''), TYPE
-        ).value('.', 'nvarchar(max)'), 1, 2, N''),
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
         -- Referenced identifiers are quoted: unlike the source column list
         -- above, they cross a schema boundary the reader has no other way to
         -- see the bounds of.
-        N') REFERENCES ', QUOTENAME(OBJECT_SCHEMA_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT,
-        N'.', QUOTENAME(OBJECT_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N' (',
-        STUFF((
+        + N') REFERENCES '
+        + COALESCE(QUOTENAME(OBJECT_SCHEMA_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N'')
+        + N'.' + COALESCE(QUOTENAME(OBJECT_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N'')
+        + N' ('
+        + COALESCE(STUFF((
             SELECT N', ' + CAST(QUOTENAME(c.name, '\"') COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
@@ -381,22 +372,21 @@ SELECT
             WHERE fc.constraint_object_id = f.object_id
             ORDER BY fc.constraint_column_id
             FOR XML PATH(''), TYPE
-        ).value('.', 'nvarchar(max)'), 1, 2, N''),
-        N')',
-        CASE WHEN f.delete_referential_action_desc <> 'NO_ACTION'
-            THEN CONCAT(N' ON DELETE ', REPLACE(f.delete_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
-            ELSE N'' END,
-        CASE WHEN f.update_referential_action_desc <> 'NO_ACTION'
-            THEN CONCAT(N' ON UPDATE ', REPLACE(f.update_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
-            ELSE N'' END,
-        CASE WHEN f.is_not_for_replication = 1 THEN N' NOT FOR REPLICATION' ELSE N'' END,
-        CASE WHEN {ddl} = 0 AND f.is_disabled = 1 THEN N' DISABLED' ELSE N'' END,
-        CASE WHEN {ddl} = 0 AND f.is_not_trusted = 1 THEN N' NOT TRUSTED' ELSE N'' END
-    )
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
+        + N')'
+        + CASE WHEN f.delete_referential_action_desc <> 'NO_ACTION'
+            THEN N' ON DELETE ' + REPLACE(f.delete_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT
+            ELSE N'' END
+        + CASE WHEN f.update_referential_action_desc <> 'NO_ACTION'
+            THEN N' ON UPDATE ' + REPLACE(f.update_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT
+            ELSE N'' END
+        + CASE WHEN f.is_not_for_replication = 1 THEN N' NOT FOR REPLICATION' ELSE N'' END
+        + CASE WHEN {ddl} = 0 AND f.is_disabled = 1 THEN N' DISABLED' ELSE N'' END
+        + CASE WHEN {ddl} = 0 AND f.is_not_trusted = 1 THEN N' NOT TRUSTED' ELSE N'' END
 FROM sys.foreign_keys AS f
 WHERE f.parent_object_id = {object}
 UNION ALL
-SELECT c.name, CONCAT(N'CHECK ', c.definition COLLATE DATABASE_DEFAULT)
+SELECT c.name, N'CHECK ' + COALESCE(c.definition COLLATE DATABASE_DEFAULT, N'')
 FROM sys.check_constraints AS c
 WHERE c.parent_object_id = {object}
 ORDER BY object_name
@@ -725,9 +715,9 @@ impl Session {
             self,
             &scoped("SELECT CONVERT(varchar(128), SERVERPROPERTY('ProductVersion'))"),
         );
-        let legacy = version.ok().flatten().is_some_and(|v| before_2012(&v));
-        self.legacy_paging = Some(legacy);
-        legacy
+        // FMTONLY can suppress the row. Retry on the next generated page.
+        self.legacy_paging = version.ok().flatten().as_deref().and_then(before_2012);
+        self.legacy_paging.unwrap_or(false)
     }
 
     /// One round trip, under the statement timeout. `None` once a trip has
@@ -2331,11 +2321,11 @@ fn readable_preview(sql: &str, described: &QueryResult) -> Option<String> {
     })
 }
 
-fn before_2012(version: &str) -> bool {
+fn before_2012(version: &str) -> Option<bool> {
     version
         .split_once('.')
         .and_then(|(major, _)| major.parse::<u32>().ok())
-        .is_some_and(|major| major < 11)
+        .map(|major| major < 11)
 }
 
 /// SQL Server 2008 R2 and earlier cannot parse OFFSET. Ask for at most the
@@ -3621,10 +3611,10 @@ mod tests {
 
     #[test]
     fn only_generated_pages_on_pre_2012_servers_need_top() {
-        assert!(before_2012("10.50.6000.34"));
-        assert!(!before_2012("11.0.2100.60"));
-        assert!(!before_2012("16.0.1000.6"));
-        assert!(!before_2012("unknown"));
+        assert_eq!(before_2012("10.50.6000.34"), Some(true));
+        assert_eq!(before_2012("11.0.2100.60"), Some(false));
+        assert_eq!(before_2012("16.0.1000.6"), Some(false));
+        assert_eq!(before_2012("unknown"), None);
         let engine = Engine::SqlServer;
         let raw = relation_sql(engine, "dbo", "sales", "", &[], Some(10), 0);
         let paged = sql::paged(engine, &raw, &["id".into()]).unwrap();
@@ -4430,14 +4420,18 @@ mod tests {
     /// The compose server's database is at level 160, where `STRING_AGG`
     /// works, so no live test would see it come back.
     #[test]
-    fn catalog_queries_never_use_string_agg() {
+    fn catalog_queries_work_before_concat_and_string_agg() {
         for sql in [
             ROUTINES_SQL,
+            TYPE_SQL,
+            STRUCTURE_COLUMNS_SQL,
+            STRUCTURE_FOREIGN_KEYS_SQL,
             STRUCTURE_INDEXES_SQL,
             STRUCTURE_INDEX_COLUMNS_SQL,
             STRUCTURE_CONSTRAINTS_SQL,
         ] {
             assert!(!sql.contains("STRING_AGG"), "{sql}");
+            assert!(!sql.to_ascii_uppercase().contains("CONCAT("), "{sql}");
         }
     }
 
