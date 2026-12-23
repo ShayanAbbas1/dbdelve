@@ -3557,6 +3557,11 @@ mod tests {
             None
         );
         assert_eq!(
+            suggested_dialect(Engine::Generic, &reported("Oracle")),
+            Some(Engine::Oracle)
+        );
+        assert_eq!(suggested_dialect(Engine::Oracle, &reported("Oracle")), None);
+        assert_eq!(
             suggested_dialect(Engine::Generic, &reported("DB2/LINUXX8664")),
             None
         );

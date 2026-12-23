@@ -13250,6 +13250,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
         std::fs::write(&database, b"").unwrap();
         let strings = [
             "Db2Dev",
+            "OracleDev",
             "DRIVER={PostgreSQL Unicode}; Server = pg.internal ;Port=5432;Opts={a;b}}c}",
         ];
         std::fs::write(
@@ -13262,6 +13263,9 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                  [[profiles]]\nid = \"dsn\"\nname = \"DSN\"\nhost = \"\"\ndatabase = \"\"\n\
                  user = \"a@b.example\"\nengine = \"plugin:odbc\"\nspeaks = \"generic\"\n\
                  connection = {:?}\nstatement_timeout = 30\n\
+                 [[profiles]]\nid = \"ora\"\nname = \"Oracle\"\nhost = \"\"\ndatabase = \"\"\n\
+                 user = \"scott\"\nengine = \"plugin:odbc\"\nspeaks = \"oracle\"\n\
+                 connection = {:?}\n\
                  [[profiles]]\nid = \"tunnel\"\nname = \"Tunnel\"\nhost = \"\"\ndatabase = \"\"\n\
                  user = \"u\"\nengine = \"plugin:odbc\"\nspeaks = \"postgres\"\n\
                  connection = {:?}\n\
@@ -13269,6 +13273,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 database.display().to_string(),
                 strings[0],
                 strings[1],
+                strings[2],
             ),
         )
         .unwrap();
@@ -13301,8 +13306,9 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
             restored,
             [
                 expected(strings[0], Engine::Generic, "a@b.example", 30, None),
+                expected(strings[1], Engine::Oracle, "scott", 0, None),
                 expected(
-                    strings[1],
+                    strings[2],
                     Engine::Postgres,
                     "u",
                     0,
@@ -13345,7 +13351,8 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
             written,
             [
                 ("plugin:odbc", "generic", strings[0]),
-                ("plugin:odbc", "postgres", strings[1]),
+                ("plugin:odbc", "oracle", strings[1]),
+                ("plugin:odbc", "postgres", strings[2]),
             ]
         );
 
