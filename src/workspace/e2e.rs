@@ -13935,22 +13935,34 @@ fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppC
     store::tests::with_home(|| {
         let (workspace, cx) = launch_with_profiles(
             cx,
-            "[[profiles]]\nid = 'lake'\nname = 'Lake'\nengine = 'databricks'\n\
+            "[[profiles]]\nid = 'other'\nname = 'Other'\nengine = 'postgres'\n\
+             host = 'pg.example.com'\ndatabase = 'other'\nuser = 'reader'\n\
+             [[profiles]]\nid = 'lake'\nname = 'Lake'\nengine = 'databricks'\n\
              host = 'db.example.com'\ndatabase = 'main'\nuser = ''\nwarehouse = 'abc123'\n\
              schema = 'analytics'\nstatement_timeout = 17\n",
         );
-        let config = workspace.update(cx, |workspace, cx| {
-            let config = &mut workspace.profiles[0].config;
+        // CI may also put an environment profile before the saved ones.
+        let (index, config) = workspace.update(cx, |workspace, cx| {
+            let index = workspace
+                .profiles
+                .iter()
+                .position(|profile| profile.id == "lake")
+                .unwrap();
+            let config = &mut workspace.profiles[index].config;
             *config.password_mut().unwrap() = "test-warehouse-token".into();
             let config = config.clone();
             workspace.remember_profiles(cx);
-            config
+            (index, config)
         });
         let saved =
             std::fs::read_to_string(store::dbdelve_directory().unwrap().join("profiles.toml"))
                 .unwrap();
         assert!(!saved.contains("test-warehouse-token"));
-        let mut restored = super::profiles::restored(&saved).pop().unwrap().1;
+        let mut restored = super::profiles::restored(&saved)
+            .into_iter()
+            .find(|(id, _)| id == "lake")
+            .unwrap()
+            .1;
         assert_eq!(restored.password(), Some(""));
         assert_eq!(restored.schema(), Some("analytics"));
         assert_eq!(restored.statement_timeout(), 17);
@@ -13981,7 +13993,11 @@ fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppC
             assert!(!format!("{edited:?}").contains("test-warehouse-token"));
         });
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.form = Some(ConnectionForm::editing(&workspace.profiles[0], window, cx));
+            workspace.form = Some(ConnectionForm::editing(
+                &workspace.profiles[index],
+                window,
+                cx,
+            ));
         });
         settle(cx);
         assert_eq!(form_error(&workspace, cx), None);
