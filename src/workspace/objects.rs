@@ -430,6 +430,19 @@ impl Workspace {
         else {
             return;
         };
+        // Keep the displayed page and controls together when metadata failed.
+        // An unknown key is different from a successfully read keyless table.
+        if connected
+            && page_needs_structure(profile.config.target(), structure, new_offset, &new_sort)
+        {
+            *stale = false;
+            let message = "Could not load the table key. Refresh the structure or choose a server sort before changing pages.";
+            match refuse(query, message) {
+                Some(note) => self.note(note, cx),
+                None => cx.notify(),
+            }
+            return;
+        }
         *filter = new_filter;
         *sort = new_sort;
         *limit = new_limit;
@@ -3455,11 +3468,42 @@ fn relation_kind_label(kind: RelationKind) -> &'static str {
     }
 }
 
+/// A failed metadata read must not turn an unsorted page turn into a
+/// different arbitrary prefix. Keep the first preview available for diagnosis.
+fn page_needs_structure(
+    target: crate::db::Target,
+    structure: &StructureState,
+    offset: usize,
+    sort: &[SortKey],
+) -> bool {
+    target == crate::db::Target::built_in(crate::db::Engine::SqlServer)
+        && offset > 0
+        && sort.is_empty()
+        && matches!(structure, StructureState::Failed(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::db::{Routine, RoutineKind, Schema};
+
+    #[test]
+    fn a_failed_sql_server_key_lookup_cannot_silently_page_an_arbitrary_prefix() {
+        use crate::db::{Engine, Target};
+        let server = Target::built_in(Engine::SqlServer);
+        let failed = StructureState::Failed("permission denied".into());
+        assert!(page_needs_structure(server, &failed, 10, &[]));
+        assert!(!page_needs_structure(server, &failed, 0, &[]));
+        let keyless = StructureState::Loaded(Structure::default());
+        assert!(!page_needs_structure(server, &keyless, 10, &[]));
+        assert!(!page_needs_structure(
+            Target::built_in(Engine::Postgres),
+            &failed,
+            10,
+            &[]
+        ));
+    }
 
     fn stored(name: &str, routine: bool) -> store::StoredObject {
         store::StoredObject {
