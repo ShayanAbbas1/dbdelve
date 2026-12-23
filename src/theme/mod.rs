@@ -1194,10 +1194,10 @@ impl Theme {
             component.colors.foreground = self.text.into();
             component.colors.input = self.border.into();
             component.colors.border = self.border.into();
-            // The Linux client-side frame draws from its own token, so it is
-            // the same hairline as every other border rather than the
-            // library's default grey.
-            component.colors.window_border = self.border.into();
+            // Only the patched `window_border.rs` reads this. Flattened because
+            // that frame is drawn outside every plane, where a translucent
+            // hairline shows the desktop instead.
+            component.colors.window_border = self.border.flatten(self.surface).into();
             component.colors.caret = self.cursor.into();
             component.colors.selection = self.selection.into();
             component.colors.ring = self.accent.into();
@@ -2234,17 +2234,12 @@ mod tests {
             gpui_component::init(cx);
             cx.set_global(Fonts::default());
 
-            Theme::black().apply_to_components(cx);
-            assert_eq!(
-                gpui_component::Theme::global(cx).window_border,
-                Theme::black().border.into()
-            );
-
-            Theme::light().apply_to_components(cx);
-            assert_eq!(
-                gpui_component::Theme::global(cx).window_border,
-                Theme::light().border.into()
-            );
+            for theme in [Theme::black(), Theme::light()] {
+                theme.apply_to_components(cx);
+                let frame = gpui_component::Theme::global(cx).window_border;
+                assert_eq!(frame.a, 1.0, "{} frame is see-through", theme.name);
+                assert_eq!(frame, theme.border.flatten(theme.surface).into());
+            }
         });
     }
 
