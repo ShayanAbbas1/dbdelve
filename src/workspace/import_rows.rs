@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{ClipboardEntry, ClipboardItem, PathPromptOptions};
+use gpui::PathPromptOptions;
 
 use super::import_dialog::{import_blocked, new_preview, show_preview, show_preview_row};
 use super::*;
@@ -55,14 +55,10 @@ impl Workspace {
         else {
             return;
         };
-        let item = cx.read_from_clipboard();
-        let text = item.as_ref().and_then(ClipboardItem::text);
-        let metadata = item.as_ref().and_then(|item| {
-            item.entries().iter().find_map(|entry| match entry {
-                ClipboardEntry::String(string) => string.metadata.clone(),
-                _ => None,
-            })
-        });
+        let (text, metadata) = match views::read_clipboard(cx) {
+            Some((text, metadata)) => (Some(text), metadata),
+            None => (None, None),
+        };
         let documents = self.engine().takes_new_fields();
         let request = self.import_requests;
         let reading = cx.background_executor().spawn(async move {

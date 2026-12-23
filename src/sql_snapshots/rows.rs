@@ -449,6 +449,7 @@ fn single_inserts_per_engine() {
 
 fn column(name: &str, default: Option<&str>) -> ColumnDefinition {
     ColumnDefinition {
+        choices: Vec::new(),
         name: name.to_owned(),
         data_type: "text".to_owned(),
         nullable: true,

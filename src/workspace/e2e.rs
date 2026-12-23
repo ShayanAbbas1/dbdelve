@@ -611,6 +611,276 @@ fn startup_restores_system_colors_with_the_saved_theme_as_fallback(cx: &mut Test
     });
 }
 
+#[gpui::test]
+fn breadcrumb_menu_switches_project_by_fuzzy_name(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(
+            cx,
+            "",
+            "view_mode = \"complex\"",
+            &format!(
+                "[[projects]]\nname = \"Work\"\nconnections = [\"a\"]\n[[projects]]\nname = \"Database Development\"\nconnections = [\"b\"]\n{}{}",
+                sqlite_profile("a", "Birds", ""),
+                sqlite_profile("b", "Flocks", "")
+            ),
+        );
+        click_selector(cx, "project-switcher");
+        assert!(cx.debug_bounds("crumb-choice-Rename project…").is_some());
+        cx.simulate_input("dbdev");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("crumb-choice-Database Development")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("crumb-choice-Work").is_none());
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_keeps_the_tab_and_opens_the_form_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let before = cx.debug_bounds("profile-switcher").unwrap();
+        click_selector(cx, "profile-switcher");
+        assert_eq!(cx.debug_bounds("profile-switcher"), Some(before));
+        assert!(palette_mode(&workspace, cx).is_none());
+        cx.simulate_keystrokes("up enter");
+        settle(cx);
+        assert!(workspace.update(cx, |w, _| w.form.is_some()));
+        click_selector(cx, "cancel-connection");
+        assert!(workspace.update(cx, |w, _| w.form.is_none() && w.palette.is_none()));
+        click_selector(cx, "all-connections");
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Search(Scope::Connections))
+        ));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_enter_uses_the_remaining_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        click_selector(cx, "database-switcher");
+        cx.simulate_input("e");
+        settle(cx);
+        cx.simulate_keystrokes("down");
+        workspace.update(cx, |w, cx| {
+            w.profile_mut()
+                .unwrap()
+                .databases
+                .names
+                .retain(|name| name == "other");
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-refresh").is_none());
+        workspace.update(cx, |w, _| {
+            assert_eq!(
+                w.profile().unwrap().active_database().as_deref(),
+                Some("other")
+            )
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_drops_search_after_reordering_profiles(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            let other = w.profiles.iter().position(|p| p.id == "b").unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
+            w.profiles.swap(active, other);
+            w.active = Some(other);
+        });
+        settle(cx);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "a"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_drops_search_after_projects_change(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        // The Keychain read is the one stretch the main surface, and with it
+        // every project control, stays live under a search-opened form.
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
+            w.project_named("Later");
+        });
+        settle(cx);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_duplicate_leaves_a_form_opened_while_its_keychain_read_ran(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb(cx, "introspection_depth = \"relations\"");
+        workspace.update_in(cx, |w, window, cx| {
+            w.duplicate_profile(0, None, window, cx);
+            w.run_command(Command::NewConnection, window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let form = w.form.as_ref().expect("the new connection form stays open");
+            assert_ne!(
+                form.depth,
+                crate::session::Depth::Relations,
+                "not the duplicate"
+            );
+        });
+        workspace.read_with(cx, |w, _| {
+            let notice = w.form.as_ref().and_then(|form| form.notice.clone());
+            assert_eq!(
+                notice.map(|(_, said)| said).as_deref(),
+                Some("The duplicate was not opened over this form.")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_drops_search_after_a_switch(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let list = w.palette.take().unwrap();
+            let active = w.active.unwrap();
+            let other = w.profiles.iter().position(|p| p.id == "b").unwrap();
+            w.duplicate_profile(active, Some(list), window, cx);
+            w.activate(other, cx);
+        });
+        settle(cx);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        workspace.update(cx, |w, _| assert_eq!(w.profile().unwrap().id, "b"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn breadcrumb_menu_filters_and_refreshes_databases_in_place(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = duckdb_with_other_attached(cx);
+        click_selector(cx, "database-switcher");
+        assert!(cx.debug_bounds("crumb-choice-e2e").is_some());
+        cx.simulate_input("OHR");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_some());
+        workspace.update(cx, |w, cx| {
+            w.profile_mut().unwrap().databases.names.clear();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_none());
+        click_selector(cx, "crumb-refresh");
+        assert!(cx.debug_bounds("crumb-choice-e2e").is_none());
+        assert!(cx.debug_bounds("crumb-choice-other").is_some());
+        assert!(palette_mode(&workspace, cx).is_none());
+        cx.simulate_input("xyz");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-choice-other").is_none());
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.debug_bounds("crumb-refresh").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_duplicate_restores_search_with_the_new_catalog(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text)");
+        run_in_front(&workspace, cx, "select * from birds");
+        let catalog = workspace.update(cx, |w, _| {
+            std::mem::replace(&mut w.profile_mut().unwrap().catalog, CatalogState::Loading)
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        cx.simulate_input("duplicate connection");
+        settle(cx);
+        click_selector(cx, "palette-label-Duplicate connection…");
+        workspace.update(cx, |w, cx| {
+            assert!(w.form.is_some());
+            w.profile_mut().unwrap().catalog = catalog;
+            w.catalog_landed("e2e", cx);
+        });
+        click_selector(cx, "cancel-connection");
+        assert!(
+            cx.debug_bounds("palette-label-Duplicate connection…")
+                .is_some()
+        );
+        cx.simulate_keystrokes("secondary-a backspace tab");
+        settle(cx);
+        assert_palette_matches(&workspace, cx, &["main.birds"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cancelling_connection_returns_to_the_filtered_list_then_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        let tab = workspace.update(cx, |w, _| w.profile().unwrap().session.active);
+        run_command(&workspace, cx, Command::SwitchConnection);
+        cx.simulate_input("new connection");
+        settle(cx);
+        let list = workspace.update(cx, |w, _| w.palette.clone().unwrap());
+        for dismiss in [None, Some("cancel-connection"), Some("close-connection")] {
+            click_selector(cx, "palette-label-New connection…");
+            assert!(workspace.update(cx, |w, _| w.form.is_some()));
+            if let Some(button) = dismiss {
+                click_selector(cx, button);
+            } else {
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+            }
+            assert!(workspace.update(cx, |w, _| w.palette.as_ref() == Some(&list)));
+            assert!(cx.debug_bounds("palette-label-New connection…").is_some());
+        }
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        run_command(&workspace, cx, Command::NewConnection);
+        click_selector(cx, "cancel-connection");
+        assert!(palette_mode(&workspace, cx).is_none());
+        assert_eq!(
+            workspace.update(cx, |w, _| w.profile().unwrap().session.active),
+            tab
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// A theme file in the test home's theme directory, written whole.
 fn write_user_theme(file: &str, name: &str, appearance: &str, surface: &str) {
     let path = store::dbdelve_directory()
@@ -629,6 +899,234 @@ fn poll_themes(cx: &mut VisualTestContext) -> theme::Theme {
     cx.executor().advance_clock(super::THEME_RECHECK);
     settle(cx);
     cx.update(|_, cx| *theme::theme(cx))
+}
+
+#[gpui::test]
+fn theme_menu_releases_focus_when_its_row_scrolls_away(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        for n in 0..30 {
+            write_user_theme(
+                &format!("{n}.json"),
+                &format!("Lagoon {n:02}"),
+                "dark",
+                "#102030",
+            );
+        }
+        let mut picks = ThemePicks::launch(
+            "theme = \"Lagoon 00\"\nmatch_system_appearance = false\n",
+            cx,
+        );
+        picks.highlight("Lagoon");
+        let row = picks.cx.debug_bounds("palette-label-Lagoon 00").unwrap();
+        click_selector(picks.cx, "palette-actions-Lagoon 00");
+        assert!(picks.cx.debug_bounds("palette-row-menu").is_some());
+        picks.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: row.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1600.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        settle(picks.cx);
+        assert!(picks.cx.debug_bounds("palette-label-Lagoon 00").is_none());
+        picks.cx.simulate_input(" 29");
+        settle(picks.cx);
+        assert_palette_matches(&picks.workspace, picks.cx, &["Lagoon 29"]);
+        picks.press("escape");
+        assert!(palette_mode(&picks.workspace, picks.cx).is_none());
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn theme_rename_rejects_a_replacement_with_the_same_name(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        write_user_theme("mine.json", "Lagoon", "dark", "#102030");
+        let mut picks =
+            ThemePicks::launch("theme = \"Lagoon\"\nmatch_system_appearance = false\n", cx);
+        picks.highlight("Lagoon");
+        picks.press("shift-enter");
+        picks.press("down enter");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Pond");
+        settle(picks.cx);
+        write_user_theme("mine.json", "Lagoon", "dark", "#405060");
+        theme::user::reload();
+        picks.press("enter");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Lagoon"));
+        let replacement = theme::user::files()
+            .into_iter()
+            .find(|file| file.name == "Lagoon")
+            .unwrap();
+        picks.highlight("Dracula");
+        picks.wear(theme::system::accent(0.6, 0.85, 0.2));
+        picks
+            .workspace
+            .update_in(picks.cx, |workspace, window, cx| {
+                workspace.rename_theme(replacement, "Pond".into(), window, cx);
+            });
+        settle(picks.cx);
+        assert_eq!(picks.shown().name, "Dracula");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Pond"));
+        picks.press("escape");
+        assert_eq!(picks.shown().name, "Pond");
+        assert_eq!(
+            picks.shown().accent,
+            theme::user::current(picks.shown()).accent
+        );
+        assert_eq!(picks.shown().surface.hex(), "#405060");
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn renaming_a_json_theme_keeps_its_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        write_user_theme("mine.json", "Rewritten", "dark", "#102030");
+        let mut picks = ThemePicks::launch(
+            "theme = \"Rewritten\"\nmatch_system_appearance = false\ndark_theme = \"Rewritten\"\n[settings.theme_opacity]\nRewritten = 0.6\n",
+            cx,
+        );
+        picks.highlight("Rewritten");
+        let row = picks.cx.debug_bounds("palette-actions-Rewritten").unwrap();
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        assert_eq!(
+            picks.cx.debug_bounds("palette-actions-Rewritten"),
+            Some(row)
+        );
+        let menu = picks.cx.debug_bounds("palette-row-menu").unwrap();
+        assert!(menu.size.height > row.size.height && menu.size.height < gpui::px(120.));
+        assert!(menu.size.width > row.size.width && menu.size.width < gpui::px(300.));
+        assert!(matches!(
+            palette_mode(&picks.workspace, picks.cx),
+            Some(PaletteMode::Theme(None))
+        ));
+        picks.press("escape");
+        assert!(picks.cx.debug_bounds("palette-row-menu").is_none());
+        assert!(picks.cx.debug_bounds("palette-label-Rewritten").is_some());
+        click_selector(picks.cx, "palette-actions-Rewritten");
+        picks.press("down enter");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Dracula");
+        settle(picks.cx);
+        picks.press("enter");
+        assert_eq!(picks.shown().name, "Rewritten");
+        picks.press("secondary-a");
+        picks.cx.simulate_input("Lagoon");
+        settle(picks.cx);
+        picks.press("enter");
+        let saved = picks.saved();
+        assert_eq!(saved.dark_theme.as_deref(), Some("Lagoon"));
+        assert_eq!(saved.theme_opacity.unwrap().get("Lagoon"), Some(&0.6));
+        assert_eq!(picks.shown().name, "Lagoon");
+        assert_eq!(picks.shown().surface.hex(), "#102030");
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn theme_row_actions_keep_the_original_file(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        let source = picks.path.with_file_name("Forest.toml");
+        let colors = "background = '#101010'\nforeground = '#eeeeee'\naccent = '#78cc55'\n";
+        std::fs::write(&source, colors).unwrap();
+        let directory = store::theme_directory().unwrap();
+        for (action, style, name, file, remove) in [
+            ("Import theme file", None, "Forest", "Forest.toml", "Remove"),
+            (
+                "Link palette file",
+                Some("Full palette"),
+                "Forest",
+                "Forest.toml",
+                "Unlink",
+            ),
+            (
+                "Link palette file",
+                Some("Glass accent"),
+                "Forest Glass",
+                "Forest Glass.accent.toml",
+                "Unlink",
+            ),
+        ] {
+            picks.pick(action);
+            if let Some(row) = style {
+                picks.cx.simulate_input(row);
+                settle(picks.cx);
+                picks.press("enter");
+            }
+            assert!(picks.cx.did_prompt_for_paths());
+            picks
+                .cx
+                .simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+            settle(picks.cx);
+            assert_eq!(picks.shown().name, name);
+            assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
+            assert_eq!(directory.join(file).is_symlink(), style.is_some());
+            picks.highlight(name);
+            picks.press("shift-enter");
+            picks.press("down enter");
+            picks.press("secondary-a");
+            picks.cx.simulate_input("Woods");
+            settle(picks.cx);
+            picks.press("enter");
+            let renamed = directory.join(file.replace(name, "Woods"));
+            assert!(!directory.join(file).exists());
+            assert_eq!(renamed.is_symlink(), style.is_some());
+            assert_eq!(picks.shown().name, "Woods");
+            assert_eq!(picks.shown().is_glass, style == Some("Glass accent"));
+            assert_eq!(picks.saved().theme.as_deref(), Some("Woods"));
+            picks.pick("Dracula");
+            picks.pick("Woods");
+            assert_eq!(picks.shown().name, "Woods");
+            for button in ["Cancel", remove] {
+                picks.highlight("Woods");
+                picks.press("shift-enter");
+                picks.press("up enter");
+                answer_platform_prompt(picks.cx, button);
+                assert_eq!(renamed.exists(), button == "Cancel");
+            }
+            assert_ne!(picks.saved().theme.as_deref(), Some("Woods"));
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), colors);
+        }
+        quit(picks.workspace, picks.cx);
+    });
+}
+
+#[gpui::test]
+fn a_palette_theme_follows_a_replaced_file_without_changing_the_saved_choice(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let directory = store::theme_directory().unwrap();
+        let file = directory.join("Desktop.toml");
+        let write = |accent: &str| {
+            store::write_file(&file, &format!(
+                "mode = \"dark\"\nbackground = \"#0a120f\"\nforeground = \"#d6e6ce\"\naccent = \"{accent}\"\n"
+            )).unwrap();
+        };
+        write("#3bc754");
+        let mut picks =
+            ThemePicks::launch("theme = \"Dracula\"\nmatch_system_appearance = false\n", cx);
+        picks.pick("Desktop");
+        let before = picks.shown();
+        assert_eq!(before.name, "Desktop");
+        assert_eq!(before.surface.hex(), "#0a120f");
+        assert_eq!(picks.saved().theme.as_deref(), Some("Desktop"));
+        let saved = std::fs::read(&picks.path).unwrap();
+        picks.highlight("Dracula");
+        write("#ff99aa");
+        assert_eq!(poll_themes(picks.cx).name, "Dracula");
+        picks.press("escape");
+        let after = picks.shown();
+        assert_eq!(after.name, before.name);
+        assert_ne!(after.accent, before.accent);
+        std::fs::write(&file, "accent = ").unwrap();
+        assert_eq!(poll_themes(picks.cx), after);
+        assert_eq!(std::fs::read(&picks.path).unwrap(), saved);
+        quit(picks.workspace, picks.cx);
+    });
 }
 
 #[gpui::test]
@@ -4515,7 +5013,7 @@ fn editing_a_filtered_profile_in_the_form_keeps_its_filter_and_a_duplicate_start
         });
 
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
@@ -5893,7 +6391,7 @@ fn a_duplicate_starts_with_the_copied_depth(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_duckdb(cx, "introspection_depth = \"relations\"");
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
@@ -8320,10 +8818,8 @@ fn running_from_copy_json_returns_focus_to_the_query_editor(cx: &mut TestAppCont
                 let button = cx.update(|window, cx| {
                     let pane = results.focus_handle(cx);
                     pane.focus(window, cx);
-                    // The pane starts with Table, JSON, then Copy JSON.
-                    for _ in 0..3 {
-                        window.focus_next(cx);
-                    }
+                    // The pane starts with Copy JSON.
+                    window.focus_next(cx);
                     assert!(pane.contains_focused(window, cx));
                     assert!(!json.focus_handle(cx).is_focused(window));
                     window.focused(cx).unwrap()
@@ -12952,6 +13448,7 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                         identity_file: None,
                         run_as: None,
                         passphrase: String::new(),
+                        password: String::new(),
                     })
                 ),
             ]
@@ -17488,12 +17985,8 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
         settle(cx);
 
         let read_clipboard = |cx: &mut VisualTestContext| {
-            let item = cx.read_from_clipboard().expect("copy writes the clipboard");
-            let metadata = item.entries().iter().find_map(|entry| match entry {
-                gpui::ClipboardEntry::String(string) => string.metadata.clone(),
-                _ => None,
-            });
-            (item.text().unwrap(), metadata)
+            cx.update(|_, cx| crate::views::read_clipboard(cx))
+                .expect("copy writes the clipboard")
         };
         let expected = |format: crate::export::ExportFormat, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| {
@@ -17536,12 +18029,19 @@ fn copy_results_formats_work_from_menu_and_palette_and_restore_focus(cx: &mut Te
                 workspace.update(cx, |workspace, cx| workspace.set_export_format(format, cx));
                 settle(cx);
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("before menu".into()));
+                let (_, stale) = read_clipboard(cx);
+                assert!(stale.is_none(), "an earlier copy's rows stay with its text");
                 open_menu(cx);
                 // "Copy to clipboard", in the format the selector shows.
                 cx.simulate_keystrokes("down");
                 press(cx, "enter");
                 let (text, metadata) = read_clipboard(cx);
                 assert_eq!(text, expected(format, cx), "menu {format:?}");
+                if format == crate::export::ExportFormat::Html {
+                    // The same markup is offered as HTML and as text.
+                    let html = cx.update(|_, cx| crate::views::copied_html(cx));
+                    assert_eq!(html.as_deref(), Some(text.as_str()));
+                }
                 let metadata = metadata.expect("all successful table copies carry original rows");
                 let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
                 assert_eq!(metadata["rows"][0]["note"], serde_json::Value::Null);
@@ -26396,6 +26896,81 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
     });
 }
 
+/// An edit says which secrets are saved without ever holding them: a saved one
+/// is a placeholder over an empty field, its button marks it to be removed on
+/// save and back, and typing over it saves the typed one instead.
+#[gpui::test]
+fn an_edit_says_which_secrets_are_saved_and_never_holds_them(cx: &mut TestAppContext) {
+    use crate::connection_form::SecretField;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
+            server: crate::db::ServerConfig {
+                host: "private.example.test".into(),
+                user: "reader".into(),
+                ssh: Some(crate::db::SshTunnel {
+                    host: "bastion".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.create_profile(
+                "Tunnelled".into(),
+                config,
+                None,
+                crate::sql::Mode::ReadOnly,
+                crate::connection_form::Origin::Form,
+                window,
+                cx,
+            );
+            let profile = workspace.profiles.last().unwrap();
+            let mut form = ConnectionForm::editing(profile, window, cx);
+            form.show_saved([Some(true), Some(false), Some(true), None], window, cx);
+            let shown = |form: &ConnectionForm, field, cx: &App| {
+                let input = form.secret_input(field).read(cx);
+                (
+                    input.unmask_value().to_string(),
+                    input.presentation().placeholder().to_string(),
+                )
+            };
+            assert_eq!(
+                shown(&form, SecretField::Password, cx),
+                (String::new(), "Saved".to_owned())
+            );
+            assert_eq!(shown(&form, SecretField::SshPassword, cx).1, "Saved");
+            assert_eq!(shown(&form, SecretField::SshPassphrase, cx).1, "Optional");
+            assert!(form.offers_removal(SecretField::Password, cx));
+            assert!(!form.offers_removal(SecretField::SshPassphrase, cx));
+            assert!(form.removed(cx).is_empty());
+
+            // A pass with the saved one says nothing once it is to be removed.
+            form.test = Some(ConnectionTest::Passed(None));
+            form.toggle_removing(SecretField::Password, window, cx);
+            assert!(form.test.is_none());
+            assert_eq!(shown(&form, SecretField::Password, cx).1, "Removed on save");
+            assert_eq!(form.removed(cx), [SecretField::Password]);
+
+            // Typed over, the saved one is replaced, not removed.
+            form.toggle_removing(SecretField::SshPassword, window, cx);
+            form.ssh_password
+                .update(cx, |input, cx| input.set_value("typed", window, cx));
+            assert_eq!(form.removed(cx), [SecretField::Password]);
+            let (_, edited) = form.config(cx).unwrap();
+            assert_eq!(edited.ssh().unwrap().password, "typed");
+            assert_eq!(edited.password(), Some(""));
+
+            form.toggle_removing(SecretField::Password, window, cx);
+            assert!(form.removed(cx).is_empty());
+            assert_eq!(shown(&form, SecretField::Password, cx).1, "Saved");
+        });
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -28002,7 +28577,7 @@ fn adding_renaming_and_removing_a_connection_redraws_the_connections_tree(cx: &m
 
         // A duplicate is a form until it is saved, and the save adds the row.
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.duplicate_profile(0, window, cx);
+            workspace.duplicate_profile(0, None, window, cx);
         });
         settle(cx);
         workspace.update_in(cx, |workspace, window, cx| {
@@ -43928,6 +44503,49 @@ fn live_a_failed_postgres_transaction_only_rolls_back(cx: &mut TestAppContext) {
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
         assert!(auto_commit && !open);
         assert!(!failed(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+/// Against the Postgres the environment names: Select Database, which the
+/// titlebar's database menu shares, lists over a session of its own while a
+/// transaction is open, so a failed one does not refuse it and a failing
+/// listing could not fail the user's.
+#[gpui::test]
+fn live_select_database_lists_beside_a_failed_postgres_transaction(cx: &mut TestAppContext) {
+    if std::env::var_os("PGHOST").is_none() {
+        return;
+    }
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::Full, cx)
+        });
+        settle(cx);
+        toggle_auto_commit(cx);
+        cx.update(|window, cx| {
+            let editor = workspace
+                .read(cx)
+                .profile()
+                .and_then(|profile| profile.session.active_query_tab())
+                .expect("a query tab")
+                .editor
+                .clone();
+            editor.update(cx, |input, cx| input.set_value("SELECT 1/0", window, cx));
+        });
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.profile().unwrap().transaction_failed()));
+
+        cx.dispatch_action(crate::actions::SelectDatabase);
+        settle(cx);
+        assert_eq!(profile_notice(&workspace, cx), None);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::Database)
+        ));
         quit(workspace, cx);
     });
 }

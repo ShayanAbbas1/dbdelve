@@ -55,6 +55,80 @@ A theme already imported is marked so. Importing it again overwrites the file
 that holds it. An import never overwrites a file holding a different theme; it
 picks a free filename instead.
 
+## Managing custom themes
+
+Open **Select Theme**. The **Import** section follows the list of themes.
+
+- **Import theme file…** copies a single JSON theme or TOML palette into
+  the themes folder. Edit the copy there to change the theme.
+- **Link palette file…** follows changes to a TOML file you choose. Pick
+  **Full palette** for the background, text and accent, or **Glass accent**
+  for DBDelve's glass surfaces with the palette's accent. Then choose the
+  file. For example, linking `Forest.toml` offers **Forest** or **Forest Glass**.
+  Windows may require permission to create symbolic links.
+- **Open themes folder** shows the files in your file manager. Use it for
+  JSON files that contain a family of themes, which share a single file.
+
+Choose a unique theme name and file name. DBDelve selects the new theme
+after adding it. With **Match system appearance** on, a dark theme takes
+effect when the system is dark and a light theme when it is light.
+
+Open **⋯** on a custom theme, right-click its row or press **Shift+Enter**.
+The menu opens beside the row. **Esc** closes it and keeps your search.
+Pressing **Enter** on the row applies the theme.
+
+- **Rename…** keeps the selection and opacity. For a linked palette, only
+  the link in the themes folder changes name. For a local JSON theme, the
+  name changes inside the file.
+- **Unlink…** keeps the original file.
+- **Remove…** permanently deletes the local file, including edits you made
+  to it. Both removal actions ask for confirmation. Removing the current
+  theme restores the default for its appearance.
+
+## Following a palette file
+
+DBDelve can read a flat TOML palette directly. If your desktop or another
+app updates a file like this one, link it once and select it like any other
+theme. You do not need an editor, an extension or a script that copies
+colours on every change.
+
+```toml
+mode = "dark"
+background = "#0a120f"
+foreground = "#d6e6ce"
+accent = "#3bc754"
+```
+
+To set a custom name for the link, you can also create it yourself in the
+[themes folder](#writing-your-own).
+Use a name distinct from your other themes. For example, on Linux, with a
+palette at `~/.config/desktop/colors.toml`, run
+
+```sh
+themes="${XDG_DATA_HOME:-$HOME/.local/share}/dbdelve/themes"
+mkdir -p "$themes"
+ln -s "$HOME/.config/desktop/colors.toml" "$themes/Desktop.toml"
+```
+
+Replace the source path with the path your desktop updates. Use
+`dbdelve-nightly` in place of `dbdelve` for Nightly. Open **Select Theme**
+and pick **Desktop**. The name comes from the link, so the choice survives
+a change of palette. To follow both light and dark palettes under the same
+name, turn off **Match system appearance**.
+
+To keep DBDelve's glass surfaces and use only the accent and selection,
+name the link `Desktop.accent.toml` instead. Both names give you **Desktop**,
+so use just one. DBDelve adjusts the accent for readability.
+
+Use opaque hex colours for `background`, `foreground` and `accent`. Set
+`mode` to `light` or `dark`, or leave it out to infer the appearance from
+the foreground and background. The full palette can also supply `magenta`,
+`green`, `yellow`, `blue` and `cyan` for SQL highlighting. DBDelve saves the
+last valid palette in `themes/.linked` so it can start even when the source
+is missing or incomplete. It checks the source in the background and
+applies changes when the file is readable again. **⋯ → Unlink…** removes
+the link and its cached copy. The source file stays in place.
+
 ## Writing your own
 
 Imported themes, and any you write yourself, live in a `themes` folder next
@@ -64,8 +138,8 @@ to DBDelve's other data:
 - Linux: `$XDG_DATA_HOME/dbdelve/themes`, or `~/.local/share/dbdelve/themes`
 - Windows: `%APPDATA%\dbdelve\themes`
 
-A file there is either a Zed theme file or one DBDelve theme, a `.json` file
-like this one. It is DBDelve Dark, so you can save it as `harbor.json` and
+Alongside TOML palettes, this folder accepts Zed theme files and DBDelve
+themes in JSON. This example is DBDelve Dark, so you can save it as `harbor.json` and
 change the colours from there:
 
 ```json

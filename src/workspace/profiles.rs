@@ -8,7 +8,7 @@ use gpui_component::menu::PopupMenuItem;
 use gpui_component::tree::{TreeEvent, TreeState};
 
 use crate::connection_form::{
-    ConnectionTest, Reported, duplicate_profile_name, keep_schema, name_is_automatic,
+    ConnectionTest, Reported, SecretField, duplicate_profile_name, keep_schema, name_is_automatic,
     wants_saved_proxy_password,
 };
 use crate::db::{
@@ -661,6 +661,7 @@ impl Workspace {
         );
         let password = password_to_persist(&config, origin).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
@@ -722,6 +723,7 @@ impl Workspace {
         let saves = [
             password.map(|password| store::set_password(&id, &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            ssh_password.map(|ssh| store::set_ssh_password(&id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(&id, &password)),
         ];
         self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
@@ -735,6 +737,7 @@ impl Workspace {
     pub(crate) fn duplicate_profile(
         &mut self,
         index: usize,
+        return_palette: Option<Entity<Palette>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -755,6 +758,7 @@ impl Workspace {
         let proxied = profile.config.proxy().is_some();
         // A login the AWS SDK signs reads no password, so none is copied.
         let passworded = !profile.config.signs_with_aws();
+        let formless = self.form.is_none();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
@@ -780,7 +784,19 @@ impl Workspace {
                 else {
                     return;
                 };
+                // A form opened while the Keychain answered holds what the
+                // user typed since.
+                if formless && workspace.form.is_some() {
+                    workspace.help_notice(
+                        crate::ui::Status::Idle,
+                        "The duplicate was not opened over this form.".into(),
+                        cx,
+                    );
+                    return;
+                }
                 let mut form = ConnectionForm::duplicating(profile, name, secrets, window, cx);
+                form.return_palette =
+                    return_palette.filter(|list| list.read(cx).can_resume(workspace));
                 form.project = workspace.group_of(&id).map(str::to_string);
                 workspace.form = Some(form);
                 cx.notify();
@@ -1171,6 +1187,7 @@ impl Workspace {
         let shortcuts = form.shortcuts.clone();
         let folds = form.folds.clone();
         let editing = form.editing.clone();
+        let removed = form.removed(cx);
         let typed = form
             .naming_project
             .then(|| form.project_name.read(cx).value().to_string());
@@ -1269,6 +1286,9 @@ impl Workspace {
                 {
                     profile.behaviour.startup_script = behaviour.startup_script.clone();
                 }
+                // Queued ahead of the reconnect `save_profile` may start, so
+                // its Keychain read finds the removed secrets already gone.
+                self.forget_secrets(&id, &removed, cx);
                 self.save_profile(&id, name, config, color, window, cx);
                 self.set_behaviour(&id, behaviour, cx);
                 if self.group_of(&id) != project.as_deref()
@@ -1407,6 +1427,10 @@ impl Workspace {
             }
         };
         let editing = form.editing.clone();
+        // A Test tries what a save would keep: a secret marked to be removed
+        // is not filled in from the Keychain.
+        let removed = form.removed(cx);
+        let keeps = move |field| !removed.contains(&field);
         let (mode, confirmed) = editing
             .as_ref()
             .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
@@ -1428,6 +1452,7 @@ impl Workspace {
                 // A blank password on an existing profile means "keep the saved
                 // one", which is what the connect would use.
                 if let Some(id) = &editing
+                    && keeps(SecretField::Password)
                     && config.password_command().is_none()
                     && !config.signs_with_aws()
                     && let Some(slot) = config.password_mut()
@@ -1438,12 +1463,24 @@ impl Workspace {
                 }
                 if let Some(id) = &editing
                     && let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
-                    && let Some(passphrase) = store::ssh_passphrase(id)?
                 {
-                    ssh.passphrase = passphrase;
+                    if ssh.passphrase.is_empty()
+                        && keeps(SecretField::SshPassphrase)
+                        && let Some(passphrase) = store::ssh_passphrase(id)?
+                    {
+                        ssh.passphrase = passphrase;
+                    }
+                    // Only for the login it was saved for: a form moved to
+                    // another SSH host is never handed it, even by a Test.
+                    if ssh.password.is_empty()
+                        && keeps(SecretField::SshPassword)
+                        && let Some(password) = store::ssh_password(id, ssh)?
+                    {
+                        ssh.password = password;
+                    }
                 }
                 if let Some(id) = &editing
+                    && keeps(SecretField::ProxyPassword)
                     && let Some(proxy) = config.proxy_mut()
                     && wants_saved_proxy_password(proxy)
                 {
@@ -1513,10 +1550,14 @@ impl Workspace {
 
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
         let target_changed = profile.config.needs_reconnect(&config);
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
+        // One typed with the edit is saved over it instead.
+        let orphaned_ssh_password =
+            ssh_password.is_none() && drops_saved_ssh_password(&profile.config, &config);
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);
@@ -1581,6 +1622,7 @@ impl Workspace {
         let mut saves: Vec<_> = [
             password.map(|password| store::set_password(id, &password)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            ssh_password.map(|ssh| store::set_ssh_password(id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(id, &password)),
         ]
         .into_iter()
@@ -1588,13 +1630,23 @@ impl Workspace {
         .collect();
         // After the write: a delete cannot be undone, and a profiles.toml that
         // failed to save, or was skipped as unreadable, still names the proxy
-        // user the password was for.
+        // user or the tunnel the password was for.
         if self.remember_profiles(cx)
             && !self.store_unreadable
-            && orphaned_proxy_password
             && !held_by_unavailable(id, &self.unavailable)
         {
-            saves.push(store::delete_proxy_password(id));
+            if orphaned_proxy_password {
+                saves.push(store::delete_proxy_password(id));
+            }
+            // The item is keyed by profile id alone, which a hand-edited file
+            // can give another profile that still tunnels.
+            let shared =
+                self.profiles.iter().enumerate().any(|(at, other)| {
+                    at != index && other.id == id && other.config.ssh().is_some()
+                });
+            if orphaned_ssh_password && !shared {
+                saves.push(store::delete_ssh_password(id));
+            }
         }
         self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
@@ -1842,6 +1894,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_databases(true, window, cx);
+    }
+
+    /// Both pickers ask the connection for the same list, over a session of
+    /// its own while a transaction is open (`metadata_reader`). The titlebar
+    /// already has a picker open when the answer arrives.
+    pub(crate) fn request_databases(
+        &mut self,
+        open_palette: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(profile) = self.profile() else {
             return;
@@ -1862,13 +1926,15 @@ impl Workspace {
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
+        let in_transaction = profile.in_transaction;
         let shown = profile.shown();
         let asked = shown.clone();
         let Some(listing) = self.profile_mut().map(Profile::start_listing) else {
             return;
         };
         let fetch = spawn_blocking(cx.background_executor(), move || {
-            connection.databases(target.engine, &shown)
+            metadata_reader(&connection, in_transaction)
+                .and_then(|reader| reader.databases(target.engine, &shown))
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let result = fetch.await;
@@ -1883,7 +1949,7 @@ impl Workspace {
                 // asked again, so the keypress is never lost.
                 if !profile.latest_listing(listing) && profile.shown() != asked {
                     if workspace.profile().is_some_and(|profile| profile.id == id) {
-                        workspace.select_database(&SelectDatabase, window, cx);
+                        workspace.request_databases(open_palette, window, cx);
                     }
                     return;
                 }
@@ -1901,7 +1967,9 @@ impl Workspace {
                 // palette would open over that one's databases. And
                 // `open_palette` toggles, so one already up -- a second press,
                 // another list -- is left as it is, as is the form.
-                if workspace.profile().is_some_and(|profile| profile.id == id)
+                cx.notify();
+                if open_palette
+                    && workspace.profile().is_some_and(|profile| profile.id == id)
                     && workspace.palette.is_none()
                     && workspace.form.is_none()
                 {
@@ -2458,6 +2526,26 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The saved secrets an edit marked to be removed, deleted from the
+    /// Keychain. Asked for outright, so not held back by a failed write of
+    /// `profiles.toml` as an orphan's delete is; only by a profile this build
+    /// cannot read that may share the id.
+    fn forget_secrets(&mut self, id: &str, removed: &[SecretField], cx: &mut Context<Self>) {
+        if removed.is_empty() || held_by_unavailable(id, &self.unavailable) {
+            return;
+        }
+        let deletes = removed
+            .iter()
+            .map(|field| match field {
+                SecretField::Password => store::delete_password(id),
+                SecretField::SshPassphrase => store::delete_ssh_passphrase(id),
+                SecretField::SshPassword => store::delete_ssh_password(id),
+                SecretField::ProxyPassword => store::delete_proxy_password(id),
+            })
+            .collect();
+        self.note_keychain_failures(id, deletes, cx);
+    }
+
     /// Opens the form over a saved connection, in its own project.
     pub(crate) fn edit_profile(
         &mut self,
@@ -2470,8 +2558,27 @@ impl Workspace {
         };
         let mut form = ConnectionForm::editing(profile, window, cx);
         form.project = self.group_of(&profile.id).map(str::to_string);
+        let id = profile.id.clone();
+        // The form this read is for, told apart from a later one opened on the
+        // same profile.
+        let opened = form.opened;
+        let saved_task = saved_secrets(profile, cx);
         self.form = Some(form);
         cx.notify();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let saved = saved_task.await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                // Closed, or another form opened, while the Keychain answered.
+                let Some(form) = workspace.form.as_mut().filter(|form| {
+                    form.opened == opened && form.editing.as_deref() == Some(id.as_str())
+                }) else {
+                    return;
+                };
+                form.show_saved(saved, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn import_from(
@@ -2809,14 +2916,22 @@ impl Workspace {
                         Err(message) => return Err(failed("keychain", message)),
                     }
                 }
-                // Only a profile with a tunnel reaches for it, and blank is
+                // Only a profile with a tunnel reaches for them, and blank is
                 // none, as it is for the password.
-                if let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
-                {
-                    match store::ssh_passphrase(&id) {
-                        Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
-                        Err(message) => return Err(failed("keychain", message)),
+                if let Some(ssh) = config.ssh_mut() {
+                    if ssh.passphrase.is_empty() {
+                        match store::ssh_passphrase(&id) {
+                            Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
+                    }
+                    // Withheld from a login it was not saved for, whatever
+                    // became of the delete an edit to the login queued.
+                    if ssh.password.is_empty() {
+                        match store::ssh_password(&id, ssh) {
+                            Ok(password) => ssh.password = password.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
                     }
                 }
                 if let Some(proxy) = config.proxy_mut()
@@ -4164,6 +4279,7 @@ impl Workspace {
             self.note(message, cx);
         }
         self.active = Some(index);
+        self.crumb_picker = None;
         self.form = None;
         // Written here rather than at quit, so the profile in front survives a
         // crash as well as a close.
@@ -4727,6 +4843,38 @@ pub(crate) fn unavailable_reason(
 /// Whether a profile this build cannot read holds `id`. Ids are not unique in
 /// a hand-edited file, and the keychain entry, saved queries, grid snapshots
 /// and project membership are filed by id, so they are that profile's too.
+/// Which secrets the Keychain holds for `profile`, read in the background, in
+/// `SecretField::ALL`'s order. Only whether each is there leaves the read:
+/// the values are dropped on its thread, so an edit form can say a secret is
+/// saved without ever holding it. Only the ones the profile has a field for
+/// are asked after, and the SSH password only for the login it was saved
+/// for. One not asked after, or that fails to read, is None, unknown, which
+/// leaves its field as an edit always had it: blank, keeping whatever is
+/// saved.
+fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
+    let id = profile.id.clone();
+    let config = &profile.config;
+    let password = config.password().is_some()
+        && config.password_command().is_none()
+        && !config.signs_with_aws();
+    let ssh = config.ssh().cloned();
+    let proxied = config.proxy().is_some();
+    spawn_blocking(cx.background_executor(), move || {
+        let held = |asked: bool, read: &dyn Fn() -> Result<Option<String>, String>| {
+            asked
+                .then(|| read().ok().map(|secret| secret.is_some()))
+                .flatten()
+        };
+        [
+            held(password, &|| store::password(&id)),
+            held(ssh.is_some(), &|| store::ssh_passphrase(&id)),
+            ssh.as_ref()
+                .and_then(|ssh| held(true, &|| store::ssh_password(&id, ssh))),
+            held(proxied, &|| store::proxy_password(&id)),
+        ]
+    })
+}
+
 fn held_by_unavailable(id: &str, unavailable: &[store::UnavailableProfile]) -> bool {
     unavailable.iter().any(|gone| gone.id == id)
 }

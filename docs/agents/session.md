@@ -235,15 +235,26 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`close_chip`), because a close acts on the front connection and two
   connections' tab ids collide. Next Tab and Previous Tab walk the whole strip
   and bring a connection forward when they step onto its chip. A coloured
-  connection's chips carry its colour only while `color_titlebar` is on: a bar
-  in its swatch on every chip, the front chip's ground its band (legibility:
-  `a_tinted_tab_chip_reads_in_every_theme`). Only the front connection's chips
+  connection's chips carry its colour only while `color_titlebar` is on: every
+  chip's icon in its ink, and the rail under the front chip in that ink
+  instead of the accent (legibility: `a_tab_rail_reads_in_every_theme`). No
+  chip has a fill but the one being dragged, so a tab never reads as one more
+  of the pill toggles under the strip. Only the front connection's chips
   drag, because the strip's bounds and glide are keyed by `TabKey`, which is
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
-- **The titlebar's project and connection open the palette on Connections**
-  (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
-  there is no switcher panel of its own. That scope is a tree
+- **The titlebar's All connections button opens the palette on Connections**
+  (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
+  Breadcrumbs use the palette's fuzzy matcher on local rows. A project
+  switches to its first available connection, keeping the current one
+  within its own project. An empty project opens New Connection there.
+  Refresh uses Select Database's list or reloads the catalog without
+  clearing the filter. An empty database list loads on open because the
+  simple sidebar does not request it.
+  A form opened from search keeps the search through the background
+  credential read for a duplicate. Cancelling reconciles the catalog
+  before restoring the list, since it can finish loading behind the form.
+  The Connections scope is a tree
   (`palette::tree`, over the rows `palette::listed_connections` builds): the
   connections in no project first, under No project ("Connections" when
   there are no projects and another group stands beside them), then under
@@ -278,15 +289,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   is its own project. A connection also matches on its host (`Item::also`),
   scored apart so a match never runs from its name into it, but highlights
   only in its name. Under All the tree is not drawn: only the other
-  connections in the project in front appear, as a flat group. Whatever is
-  done to one connection or project is a follow-up list, never a panel of
-  its own: `shift-enter` on a connection's row (`palette_row_actions`), its
-  trailing actions button or a right click puts up `Mode::ConnectionActions`
-  (switch, edit, duplicate, move to a project, leave its project, remove,
-  and its project's new connection, rename and delete), the same on a
-  project's row puts up `Mode::ProjectActions` (new connection in it,
-  rename, delete), and the Commands scope offers the same for the connection
-  in front plus Rename/Delete project over `Mode::Projects`. On a row with no
+  connections in the project in front appear, as a flat group.
+  `shift-enter` (`palette_row_actions`), the trailing actions button and a
+  right click open a `PopupMenu` beside a connection, project or custom theme.
+  Anchor the menu outside the row's layout so opening it keeps the list and
+  search in place. Dismissal returns focus to the search field. The Commands
+  scope offers the actions for the connection in front plus Rename/Delete
+  project over `Mode::Projects`. On a row with no
   actions `shift-enter` is `enter`. Removing a connection or deleting a
   project goes through a one-row `Mode::Confirm`, which is the only arming
   they get: it opens with nothing selected, and a click there only selects,
@@ -1498,6 +1507,23 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   per action. TSV is the default because a spreadsheet splits it into cells on
   paste.
 
+  HTML is the one format a copy offers as more than text: the same markup
+  goes on the clipboard as HTML and as text (`views::put_on_clipboard`),
+  because a mail or a document only makes a table of what the clipboard says
+  is HTML, while a text editor pastes the markup the user chose, as a file
+  export writes it. GPUI's clipboard cannot say "HTML", so that copy goes
+  through `arboard` and every other copy stays on GPUI's. On Wayland arboard
+  writes through the data-control protocol, or through XWayland's X11
+  clipboard where the compositor has none; only where neither takes it does
+  the markup go through GPUI as text alone, and the status line says so. The
+  system clipboard has no room for `CopiedRows` beside the HTML, so DBDelve
+  keeps the rows of the last copy as HTML itself, and a paste back takes them
+  while the clipboard still holds that markup (`views::read_clipboard`), as it
+  takes the rows of every other format's copy.
+  Like the other tables, a copy past 16 MiB is refused.
+  The table spells out only what a default gets wrong (`export::html::row`):
+  a `<td>` is left-aligned already, so only numbers say `align="right"`.
+
   INSERTs are the engine's own: `INSERT` on SQL, `insertOne`/`insertMany` on
   MongoDB, and the command that adds a row on a browsed Redis key. A result
   with nowhere to insert (a Redis `KEYS *`) greys it out and is written as
@@ -1534,10 +1560,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   the folder the user had picked. The warning lives on the profile that
   asked (`pending_extension`), because the save panel is modeless and another
   profile can be in front by the time it closes. An unknown extension is the
-  user's choice. Markdown streams without padding. The Unicode and ASCII
-  tables pad each column to its widest cell, unknown until the last row, so
-  an export of every row spools the rows beside the file while measuring and
-  writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
+  user's choice. Markdown streams without padding, and HTML row by row. The
+  Unicode and ASCII tables pad each column to its widest cell, unknown until
+  the last row, so an export of every row spools the rows beside the file
+  while measuring and writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
   the clipboard's only. A cancelled or failed export leaves no `.partial` file
   and no spool, and nothing under the name the user chose.
 
@@ -1717,8 +1743,18 @@ one waiting on a column ignores whatever is typed into it.
   is centred on the primary display.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
-  SSH key's passphrase and a proxy's password, each as an item per profile in
-  a service of its own.
+  SSH key's passphrase, an SSH password and a proxy's password, each as an
+  item per profile in a service of its own.
+- **An edit form never holds a saved secret.** It says which are saved
+  (`saved_secrets`, a background read whose values are dropped on its
+  thread, then `ConnectionForm::show_saved`), so a saved one is the
+  placeholder "Saved" over an empty field: the eye toggle has nothing to
+  reveal to whoever sits at an unlocked machine. Leaving the field empty
+  keeps it, as an edit always has; typing replaces it; the button at the
+  field's end marks it "Removed on save", and back (`removed`,
+  `Workspace::forget_secrets`), which a Test honours too. Secrets are read
+  for use only at Connect and Test. The read is matched to the form by when
+  it opened, so a slow answer never lands in a later one.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and

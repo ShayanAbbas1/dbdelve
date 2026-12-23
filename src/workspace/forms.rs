@@ -23,7 +23,8 @@ use super::*;
 use crate::actions::{ConfirmDialog, NextDialogButton, PreviousDialogButton, TickDialogBox};
 use crate::agent::result::Total;
 use crate::connection_form::{
-    ConnectionTest, K8sCache, K8sDiscovery, Reported, Transport, dialects, suggested_dialect,
+    ConnectionTest, K8sCache, K8sDiscovery, Reported, SecretField, Transport, dialects,
+    suggested_dialect,
 };
 use crate::db::proxy::ProxyKind;
 use crate::db::{CloudSqlIp, K8sResourceKind, SslMode};
@@ -32,7 +33,7 @@ use crate::explorer::{
     ShortcutDatabase, Shortcuts, is_schema_row, landing, relation_copies, saved_query,
 };
 use crate::icons::{queries_group_icon, saved_query_icon};
-use crate::palette::K8sPicker;
+use crate::palette::{Crumb, K8sPicker};
 use crate::scroller::{SmoothScrollable, smooth_scoped};
 use crate::session::{Depth, PendingDelete};
 use crate::sidebar::{NodeAction, NodeKind, SelectedNode, SelectionAction, node_actions};
@@ -236,6 +237,7 @@ impl Workspace {
             )
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "close-connection".into())
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -359,7 +361,7 @@ impl Workspace {
                 let password_input = if from_command {
                     bare(&form.password).disabled(true)
                 } else {
-                    bare(&form.password).mask_toggle()
+                    secret_field(form, SecretField::Password, t, cx)
                 };
                 connection.push(
                     field_row(
@@ -514,7 +516,7 @@ impl Workspace {
                             "password",
                             "Password",
                             &form.password,
-                            bare(&form.password).mask_toggle(),
+                            secret_field(form, SecretField::Password, t, cx),
                             t,
                         ),
                     ]
@@ -819,6 +821,12 @@ impl Workspace {
                         .child(port_field(&form.ssh_port, t)),
                     nested("ssh-user", "SSH user", &form.ssh_user, bare(&form.ssh_user)),
                     nested(
+                        "ssh-password",
+                        "SSH password",
+                        &form.ssh_password,
+                        secret_field(form, SecretField::SshPassword, t, cx),
+                    ),
+                    nested(
                         "identity-file",
                         "Identity file",
                         &form.ssh_identity_file,
@@ -834,7 +842,7 @@ impl Workspace {
                         "ssh-passphrase",
                         "Key passphrase",
                         &form.ssh_passphrase,
-                        bare(&form.ssh_passphrase).mask_toggle(),
+                        secret_field(form, SecretField::SshPassphrase, t, cx),
                     ),
                 ];
                 if socket {
@@ -924,7 +932,7 @@ impl Workspace {
                         "proxy-password",
                         "Proxy password",
                         &form.proxy_password,
-                        bare(&form.proxy_password).mask_toggle(),
+                        secret_field(form, SecretField::ProxyPassword, t, cx),
                     ),
                 ];
                 let reveal = !cx.reduce_motion();
@@ -1538,6 +1546,7 @@ impl Workspace {
             )
             .child(
                 button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "cancel-connection".into())
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
@@ -2588,10 +2597,22 @@ impl Workspace {
         .detach();
     }
 
-    /// Closes the form without saving, from its × or its Cancel.
+    /// Closes the form without saving, from its ×, Cancel or Escape.
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
-        self.form = None;
-        self.refocus_front();
+        if let Some(list) = self
+            .form
+            .take()
+            .and_then(|form| form.return_palette)
+            .filter(|list| list.read(cx).can_resume(self))
+        {
+            // A catalog may have finished loading while the search was suspended.
+            if let Some(profile) = self.profile() {
+                list.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
+            }
+            self.palette = Some(list);
+        } else {
+            self.refocus_front();
+        }
         cx.notify();
     }
 
@@ -5824,10 +5845,8 @@ impl Workspace {
         )
     }
 
-    /// The titlebar's project and connection, the first steps of its path,
-    /// each of which opens the palette over every connection. It is the one
-    /// place the connection is named, so it stays reachable with the sidebar
-    /// folded.
+    /// The one place that always names the connection, so it stays reachable
+    /// even with the sidebar folded.
     pub(crate) fn render_connection_name(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *theme(cx);
         let active_name = self
@@ -5862,13 +5881,6 @@ impl Workspace {
             _ => active_logo,
         };
         let project_name = self.current_group().map(str::to_string);
-        let open_from_project = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-        let open_from_connection = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-
         div()
             .flex_shrink_0()
             .flex()
@@ -5886,7 +5898,7 @@ impl Workspace {
                         false,
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
-                    .on_click(open_from_project),
+                    .map(|button| Crumb::Project.picker(button, self, cx)),
                 )
                 .child(crumb_separator(t))
             })
@@ -5905,7 +5917,7 @@ impl Workspace {
                     active_color.filter(|_| !self.settings.color_titlebar),
                     |pill, color| pill.bg(color.chip(t)),
                 )
-                .on_click(open_from_connection),
+                .map(|button| Crumb::Connection.picker(button, self, cx)),
             )
             .into_any_element()
     }
@@ -5937,9 +5949,7 @@ impl Workspace {
             steps.push(separator());
             steps.push(
                 segment("database-switcher", database, false)
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.select_database(&SelectDatabase, window, cx);
-                    }))
+                    .map(|button| Crumb::Database.picker(button, self, cx))
                     .into_any_element(),
             );
         }
@@ -5952,9 +5962,7 @@ impl Workspace {
                     schema.unwrap_or("Schema").to_string(),
                     schema.is_none(),
                 )
-                .on_click(cx.listener(|workspace, _, window, cx| {
-                    workspace.select_schema(window, cx);
-                }))
+                .map(|button| Crumb::Schema.picker(button, self, cx))
                 .into_any_element(),
             );
         }
@@ -7490,10 +7498,11 @@ fn crumb(
     label: impl Into<gpui::SharedString>,
     placeholder: bool,
     max_width: f32,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
+) -> Button {
+    let label = label.into();
+    ui::control(id, Tone::Quiet, Control::Compact)
+        .debug_selector(move || id.into())
+        .accessibility_label(label.clone())
         .flex_shrink_0()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -7503,7 +7512,6 @@ fn crumb(
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .text_color(t.text)
         .font_weight(FontWeight::MEDIUM)
-        .hover(|style| style.bg(t.element_hover))
         .children(marker)
         .child(
             div()
@@ -7512,7 +7520,7 @@ fn crumb(
                 .text_ellipsis()
                 .whitespace_nowrap()
                 .when(placeholder, |label| label.italic())
-                .child(label.into()),
+                .child(label),
         )
         .child(row_icon(t, icon::CHEVRON_DOWN))
 }
@@ -7645,6 +7653,43 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             shown
         }
     }
+}
+
+/// A secret's field, masked. On an edit whose profile has one saved and
+/// nothing typed over it, it ends in a button that marks the saved one to be
+/// removed on save, and back: the way to remove a secret the field never
+/// shows.
+fn secret_field(
+    form: &crate::connection_form::ConnectionForm,
+    field: SecretField,
+    t: Theme,
+    cx: &Context<Workspace>,
+) -> Input {
+    let input = bare(form.secret_input(field)).mask_toggle();
+    if !form.offers_removal(field, cx) {
+        return input;
+    }
+    let id = match field {
+        SecretField::Password => "remove-password",
+        SecretField::SshPassphrase => "remove-ssh-passphrase",
+        SecretField::SshPassword => "remove-ssh-password",
+        SecretField::ProxyPassword => "remove-proxy-password",
+    };
+    let (icon, tooltip) = if form.is_removing(field) {
+        (icon::RESET, "Keep the saved one")
+    } else {
+        (icon::DELETE, "Remove the saved one")
+    };
+    input.suffix(
+        icon_button(id, icon, Tone::Quiet, Control::Compact, t)
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |workspace, _, window, cx| {
+                if let Some(form) = &mut workspace.form {
+                    form.toggle_removing(field, window, cx);
+                }
+                cx.notify();
+            })),
+    )
 }
 
 fn browse_button(

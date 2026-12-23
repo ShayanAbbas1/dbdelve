@@ -1947,6 +1947,7 @@ fn sampled_columns(documents: &[Document]) -> Vec<ColumnDefinition> {
         .map(|(name, mut types, present)| {
             types.sort_by_key(|alias| TYPE_ORDER.iter().position(|order| order == alias));
             ColumnDefinition {
+                choices: Vec::new(),
                 name: name.to_string(),
                 nullable: present < documents.len() || types.contains(&"null"),
                 data_type: types.join(" | "),

@@ -71,8 +71,8 @@ pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 use crate::actions::{DisconnectAgents, ShowAgentActivity};
 use crate::channel::Channel;
 use crate::connection_form::{
-    Origin, drops_saved_proxy_password, passphrase_to_persist, password_to_persist,
-    proxy_password_to_persist,
+    Origin, drops_saved_proxy_password, drops_saved_ssh_password, passphrase_to_persist,
+    password_to_persist, proxy_password_to_persist, ssh_password_to_persist,
 };
 use crate::session::{ResultView, catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
@@ -489,11 +489,10 @@ pub(crate) struct Workspace {
     /// one that overwrites it, whatever it has made since.
     pub(crate) store_unreadable: bool,
     pub(crate) next_generation: u64,
-    /// The palette, built from scratch every time it opens. Its rows are a
-    /// snapshot of what the catalog held and which tab was in front, and both
-    /// can move underneath it — so it is thrown away on the way out rather
-    /// than kept and refreshed.
+    /// Each search snapshots the catalog and tab in front. A connection form
+    /// can suspend the search that opened it until the user cancels.
     pub(crate) palette: Option<Entity<Palette>>,
+    pub(crate) crumb_picker: Option<crate::palette::CrumbPicker>,
     /// The rows last confirmed in the palette, by scope and label, newest
     /// first, for its Recent group. Kept for the session only.
     pub(crate) palette_recents: Vec<(Scope, String)>,
@@ -801,6 +800,7 @@ impl Workspace {
             store_unreadable: false,
             next_generation: 0,
             palette: None,
+            crumb_picker: None,
             palette_recents: Vec::new(),
             collapsed_projects: HashSet::new(),
             theme_before_preview: None,
@@ -1592,7 +1592,7 @@ impl Workspace {
         cx.spawn_in(window, async move |workspace, cx| {
             loop {
                 cx.background_executor().timer(THEME_RECHECK).await;
-                spawn_blocking(cx.background_executor(), theme::user::reload).await;
+                spawn_blocking(cx.background_executor(), theme::user::poll).await;
                 if workspace
                     .update_in(cx, |workspace, window, cx| {
                         workspace.wear_reloaded_themes(window, cx)
@@ -2172,15 +2172,21 @@ impl Render for Workspace {
                 return None;
             }
             // A run can remove the switch, which holds the keyboard for the
-            // map, and a new result hides the JSON editor, even where it lands
+            // map, and a new result hides the JSON pane, even where it lands
             // before a frame could see either go.
             let session = &profile.session;
             let view_unmounted = (session.view_focus.contains_focused(window, cx)
                 && !session.offers_result_views(cx))
                 || (session
                     .json_results()
-                    .is_some_and(|json| json.editor.focus_handle(cx).contains_focused(window, cx))
-                    && session.shown_view(cx) != ResultView::Json);
+                    .is_some_and(|json| json.pane.contains_focused(window, cx))
+                    && session.shown_view(cx) != ResultView::Json
+                    // Picking Table hands the grid the keyboard; nothing
+                    // else leaves it on the handle with the pane gone.
+                    && !(session.offers_result_views(cx)
+                        && session
+                            .active_results()
+                            .is_some_and(|results| results.focus_handle(cx).is_focused(window))));
             if !profile.session.editor_needs_focus && !view_unmounted {
                 return None;
             }
@@ -3429,6 +3435,20 @@ impl Render for Workspace {
                             .debug_selector(|| "toggle-sidebar".into())
                             .on_click(cx.listener(|workspace, _, window, cx| {
                                 workspace.toggle_sidebar(&ToggleSidebar, window, cx);
+                            }))
+                            .into_any_element(),
+                            icon_button(
+                                "all-connections",
+                                icon::DATABASE,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "all-connections".into())
+                            .accessibility_label("All connections")
+                            .tooltip("All connections")
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.open_connections(window, cx)
                             }))
                             .into_any_element(),
                             self.render_connection_name(cx),

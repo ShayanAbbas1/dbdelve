@@ -1,7 +1,7 @@
 # First in the file: the release scripts read the version from the first line
 # that starts with `version`, and the plugin crates under plugins/ share it.
 [workspace.package]
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -64,12 +64,24 @@ gpui-base = "=0.8.0"
 # not start another thread. Pinned to the version already locked through GPUI.
 blocking = "=1.6.2"
 
+# Copy as HTML only: GPUI's clipboard holds text, an image or paths, never
+# HTML beside the text, which is what makes a paste into mail a table. Every
+# other copy stays on GPUI's. No default features: they are image support,
+# which pulls in the `image` crate for nothing copied here.
+# `wayland-data-control` is how it writes on Wayland itself; a compositor
+# without that protocol has it write through XWayland's X11 clipboard instead.
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
+
 # Async, driven the way SQL Server's tiberius is below: each connection owns a
 # tokio current-thread runtime and blocks on it from the background executor,
 # so no tokio future reaches GPUI's. Directly rather than through the blocking
 # `postgres` crate, whose `simple_query` collects every row before returning
 # one, which leaves nothing to stop at a row limit. See AGENTS.md.
 tokio-postgres = "0.7"
+# The login a Postgres profile with no username signs in as, the name libpq
+# and tokio-postgres fall back to. Already in the graph through tokio-postgres,
+# pinned to the version locked there.
+whoami = "=2.1.3"
 
 # The SCRAM-SHA-256 verifier a new or reset password is sent as, so a role
 # change carries the hash and never the password itself, as psql's
@@ -499,6 +511,8 @@ tar = { version = "=0.4.46", default-features = false }
 flate2 = "=1.1.9"
 # The desktop accent, through the portal client GPUI already uses.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
+# GPUI's X11 window icon is an `image::RgbaImage`: the copy it already links.
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The system accent, through the bindings GPUI already uses.

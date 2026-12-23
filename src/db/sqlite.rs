@@ -4008,6 +4008,7 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                 // Not nullable, though the pragma reports it as such: this is
                 // the rowid alias, and the query knows it.
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "id".into(),
                     data_type: "INTEGER".into(),
                     nullable: false,
@@ -4015,6 +4016,7 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                     comment: None,
                 },
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "label".into(),
                     data_type: "TEXT".into(),
                     nullable: false,
@@ -4022,6 +4024,7 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                     comment: None,
                 },
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "note".into(),
                     data_type: "TEXT".into(),
                     nullable: true,

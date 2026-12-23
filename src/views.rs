@@ -1154,8 +1154,19 @@ fn render_object(
     let key_tree_controls = engine
         .groups_keys_as_tree()
         .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
-    let controls =
-        relation_controls(false, takes_inserts, key_tree_controls, cx).into_any_element();
+    let controls = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_SM))
+        .children(result_view_tabs(&profile.session, cx))
+        .child(relation_controls(
+            false,
+            takes_inserts,
+            key_tree_controls,
+            cx,
+        ))
+        .into_any_element();
     div()
         .size_full()
         .flex()
@@ -1771,58 +1782,43 @@ fn render_results(
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
     let shown = session.shown_view(cx);
-    let switch = session.offers_result_views(cx).then(|| {
-        control_row().border_b_1().border_color(t.border).children(
-            ResultView::ALL
-                .into_iter()
-                .filter(|view| session.offers(*view, cx))
-                .map(|view| {
-                    let blocked = session.view_blocked(view, cx);
-                    let selector = format!("{}-results", view.label().to_lowercase());
-                    choice_button(selector.clone(), view.label(), shown == view, t, cx)
-                        .accessibility_label(format!("Show results {}", view.phrase()))
-                        .debug_selector(move || selector)
-                        .disabled(blocked.is_some())
-                        .when_some(blocked, |button, why| button.tooltip(why))
-                        .on_click(cx.listener(move |workspace, _, window, cx| {
-                            workspace.set_result_view(view, window, cx);
-                        }))
-                }),
-        )
-    });
-    // The map takes no keys, so the switch over it holds the keyboard, as it
-    // does over the table; it stays mounted when a message takes the map's
-    // place. JSON has no switch of its own: its pane holds the keyboard.
-    let (switch, json, map) = match (shown, switch) {
-        (ResultView::Json, Some(switch)) if let Some(json) = session.json_results() => {
+    // The switch between the views sits on the bar above (`result_view_tabs`).
+    let (json, map) = match shown {
+        ResultView::Json if let Some(json) = session.json_results() => {
             // Explain leaves Data in the grid but takes over its status line.
             let result = grid.result();
             let capped =
                 result.capped_from.is_some() || result.stopped == Some(db::Stopped::AtLimit);
-            let controls = switch.child(div().flex_1()).when(
-                matches!(query, QueryState::Explained { .. }) && capped,
-                |bar| {
-                    bar.child(
-                        div()
-                            .text_color(t.text_faint)
-                            .debug_selector(|| "json-row-limit".into())
-                            .child("Row limit reached"),
-                    )
-                },
+            let controls = control_row()
+                .border_b_1()
+                .border_color(t.border)
+                .child(div().flex_1())
+                .when(
+                    matches!(query, QueryState::Explained { .. }) && capped,
+                    |bar| {
+                        bar.child(
+                            div()
+                                .text_color(t.text_faint)
+                                .debug_selector(|| "json-row-limit".into())
+                                .child("Row limit reached"),
+                        )
+                    },
+                );
+            let json = (
+                json.pane.clone(),
+                render_json_results(results, json, controls, window, cx),
             );
-            let json = render_json_results(results, json, controls, window, cx);
-            (None, Some(json), None)
+            (Some(json), None)
         }
-        (ResultView::Map, Some(switch)) => {
-            let (chrome, pane) = crate::workspace::render_result_map(session, results, t, cx);
-            let switch = switch.child(div().flex_1()).child(chrome);
-            (Some(switch), None, Some(pane.into_any_element()))
+        ResultView::Map => {
+            let (_, pane) = crate::workspace::render_result_map(session, results, t, cx);
+            (None, Some(pane.into_any_element()))
         }
-        (_, switch) => (switch, None, None),
+        _ => (None, None),
     };
     let pane = div().flex_1().min_h_0();
     let pane = match json {
-        Some(json) => pane.track_focus(&session.view_focus).child(json),
+        Some((focus, json)) => pane.track_focus(&focus).child(json),
         None => pane.child(render_result_body(
             engine,
             disconnected,
@@ -1850,13 +1846,62 @@ fn render_results(
         .flex()
         .flex_col()
         .children(query_tab.and_then(|tab| result_switcher(tab, cx)))
-        .children(switch.map(|switch| switch.track_focus(&session.view_focus)))
         .child(pane)
         .into_any_element()
 }
 
+/// The Table / JSON / Map switch for the result in front, on the bar above
+/// the pane rather than over the rows, which it pushed down as it appeared.
+/// The map takes no keys, so the switch holds the keyboard for it, with the
+/// map's own controls beside it.
+fn result_view_tabs(session: &Session, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    if !session.offers_result_views(cx) {
+        return None;
+    }
+    let t = *theme(cx);
+    let shown = session.shown_view(cx);
+    let tabs = ResultView::ALL
+        .into_iter()
+        .filter(|view| session.offers(*view, cx))
+        .map(|view| {
+            let blocked = session.view_blocked(view, cx);
+            let selector = format!("{}-results", view.label().to_lowercase());
+            choice_button(selector.clone(), view.label(), shown == view, t, cx)
+                .accessibility_label(format!("Show results {}", view.phrase()))
+                .debug_selector(move || selector)
+                .disabled(blocked.is_some())
+                .when_some(blocked, |button, why| button.tooltip(why))
+                .on_click(cx.listener(move |workspace, _, window, cx| {
+                    workspace.set_result_view(view, window, cx);
+                }))
+        })
+        .collect::<Vec<_>>();
+    // ponytail: the map's column picker shares the bar, which neither wraps
+    // nor clips, so several long geometry column names in a narrow window
+    // push the bar's right end off screen. A menu in place of the buttons
+    // past two columns is the upgrade.
+    let chrome = (shown == ResultView::Map)
+        .then(|| session.active_results())
+        .flatten()
+        .map(|results| crate::workspace::render_result_map(session, results, t, cx).0);
+    Some(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_SM))
+            .track_focus(&session.view_focus)
+            .children(tabs)
+            .children(chrome)
+            .into_any_element(),
+    )
+}
+
 pub(crate) struct JsonResults {
     pub(crate) editor: Entity<EditorState>,
+    /// The pane around the editor and its bar, so a run that hides it can
+    /// tell the keyboard was in it.
+    pub(crate) pane: gpui::FocusHandle,
     /// The result the editor is being given, by its grid's fetched revision.
     revision: Rc<Cell<Option<(u64, u64)>>>,
     /// How many rows of how many the editor holds, once that result's
@@ -1899,6 +1944,98 @@ pub(crate) fn copy_to_clipboard(item: ClipboardItem, cx: &mut App) {
         cx.global_mut::<JsonCopy>().next_click();
     }
     cx.write_to_clipboard(item);
+}
+
+/// The system clipboard as arboard holds it, for a copy as HTML. Kept for the
+/// app's life: on X11 the copy is served from this process, and arboard stops
+/// serving it once the last handle is dropped.
+#[derive(Default)]
+struct HtmlClipboard {
+    #[cfg_attr(test, allow(dead_code))]
+    clipboard: Option<arboard::Clipboard>,
+    /// The last copy as HTML and the rows it was rendered from, which the
+    /// system clipboard has no room for beside the HTML: a paste back takes
+    /// them while the clipboard still holds that markup ([`read_clipboard`]).
+    copied: Option<(String, String)>,
+    /// What a test copied as HTML, where the real clipboard is left alone.
+    #[cfg(test)]
+    written: Option<String>,
+}
+
+impl gpui::Global for HtmlClipboard {}
+
+/// What `copied` holds on the clipboard: its item, and for a table its text as
+/// HTML too, the same markup a text editor pastes. `Err` says it did not go
+/// as HTML and the item went alone, through GPUI as every other copy does.
+pub(crate) fn put_on_clipboard(copied: result_grid::Copied, cx: &mut App) -> Result<(), String> {
+    if !copied.html {
+        copy_to_clipboard(copied.item, cx);
+        return Ok(());
+    }
+    let html = copied.item.text().unwrap_or_default();
+    let rows = copied.item.metadata().cloned();
+    match write_html(html.clone(), html.clone(), cx) {
+        Ok(()) => {
+            if cx.has_global::<JsonCopy>() {
+                cx.global_mut::<JsonCopy>().next_click();
+            }
+            cx.default_global::<HtmlClipboard>().copied = rows.map(|rows| (html, rows));
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the clipboard refused HTML");
+            cx.default_global::<HtmlClipboard>().copied = None;
+            copy_to_clipboard(copied.item, cx);
+            Err(format!(
+                "Copied the HTML as text: the clipboard would not take it as HTML here ({error})."
+            ))
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn write_html(html: String, text: String, cx: &mut App) -> Result<(), arboard::Error> {
+    let held = &mut cx.default_global::<HtmlClipboard>().clipboard;
+    let clipboard = match held {
+        Some(clipboard) => clipboard,
+        None => held.insert(arboard::Clipboard::new()?),
+    };
+    clipboard.set().html(html, Some(text))
+}
+
+#[cfg(test)]
+fn write_html(html: String, text: String, cx: &mut App) -> Result<(), arboard::Error> {
+    cx.default_global::<HtmlClipboard>().written = Some(html);
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    Ok(())
+}
+
+/// The clipboard's text and the rows a copy from DBDelve carried beside it:
+/// GPUI's own, or a copy as HTML's, which went through arboard without them.
+pub(crate) fn read_clipboard(cx: &App) -> Option<(String, Option<String>)> {
+    let item = cx.read_from_clipboard()?;
+    let text = item.text()?;
+    let rows = item
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            gpui::ClipboardEntry::String(string) => string.metadata.clone(),
+            _ => None,
+        })
+        .or_else(|| {
+            cx.try_global::<HtmlClipboard>()
+                .and_then(|held| held.copied.as_ref())
+                .filter(|(html, _)| *html == text)
+                .map(|(_, rows)| rows.clone())
+        });
+    Some((text, rows))
+}
+
+/// The HTML the last copy as HTML wrote, in a test.
+#[cfg(test)]
+pub(crate) fn copied_html(cx: &App) -> Option<String> {
+    cx.try_global::<HtmlClipboard>()
+        .and_then(|held| held.written.clone())
 }
 
 /// Reading DDL or formatting an import can finish after a newer Copy JSON.
@@ -1971,6 +2108,7 @@ impl JsonResults {
         });
         Self {
             editor,
+            pane: cx.focus_handle(),
             revision: Rc::default(),
             shown: Rc::default(),
             writing: RefCell::default(),
@@ -4162,9 +4300,10 @@ pub(crate) fn render_transaction(
 
 /// The tab strip. It sits directly above the tab's surface and starts where the
 /// editor's text does, so a tab labels the surface under it rather than the
-/// window: the active one is lifted to the editor's tone, the rest are names
-/// that reveal a wash on hover. No boxes, no hairlines — tone carries the
-/// state.
+/// window. No tab has a fill: every toggle under the strip is a pill, and a
+/// tab drawn as one more pill would read as one more toggle. The tab in front
+/// is its name at full ink over a rail on the strip's hairline; the rest are
+/// muted names that show a faint rail under the pointer.
 fn render_tab_strip(
     front: &Profile,
     profiles: &[Profile],
@@ -4179,39 +4318,66 @@ fn render_tab_strip(
     let session = &front.session;
     let runnable = session.editor(session.active).is_some();
     let complex = mode == ViewMode::Complex;
-    // The sidebar's selected row (`list_active` is `selection`), over the
-    // chrome the strip sits on, so the tab in front is marked the way the
-    // table it shows is.
-    let selected = t.selection.flatten(t.surface);
+    let code = fonts(cx).editor.clone();
 
-    let chip = |active: bool, tint: Option<ConnectionColor>| {
+    // Full height, so the rail at its foot lands on the strip's hairline.
+    // Bounded both ways and the name ellipsized, so a chip's width does not
+    // follow its name and the strip stops jumping as tabs open and close.
+    let chip = |active: bool, group: &str| {
         div()
-            .h(px(layout::chrome(layout::TAB_CHIP_HEIGHT)))
+            .group(SharedString::from(group.to_string()))
+            .relative()
+            .h_full()
+            .min_w(px(layout::chrome(layout::TAB_MIN_WIDTH)))
+            .max_w(px(layout::chrome(layout::TAB_MAX_WIDTH)))
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(layout::SPACE_XS))
-            .rounded(px(layout::RADIUS_CONTROL))
-            .map(|tab| {
-                if active {
-                    // The band's own flattening, as its legibility test reads
-                    // it: `t.text` over this stays above the floor in every
-                    // theme (`a_tinted_tab_chip_reads_in_every_theme`).
-                    let ground = tint.map_or(selected, |color| color.band(t).flatten(t.panel));
-                    tab.bg(ground).text_color(t.text)
-                } else {
-                    tab.text_color(t.text_muted)
-                        .hover(|style| style.bg(t.element_hover))
-                }
+            .pl(px(layout::SPACE_SM))
+            .pr(px(layout::SPACE_XS))
+            .map(|tab| match active {
+                true => tab.text_color(t.text),
+                false => tab
+                    .text_color(t.text_muted)
+                    .hover(|style| style.text_color(t.text)),
             })
+    };
+    // Colour marks the one tab that matters: behind it, every icon is the
+    // muted ink of its name, unless its connection is coloured.
+    let tab_icon = |active: bool, path: &'static str| -> AnyElement {
+        match active {
+            true => row_icon(t, path).into_any_element(),
+            false => icon(path)
+                .size(px(layout::chrome(layout::ICON_SIZE)))
+                .text_color(t.text_muted)
+                .into_any_element(),
+        }
     };
     let name_label = |name: String| {
         div()
-            .max_w(px(180.))
+            // Gives way to the connection after it, whose width is capped so
+            // the name keeps most of a crowded chip: it should still say
+            // which table it is, and the label whose.
+            .min_w_0()
+            .max_w(px(layout::chrome(layout::TAB_NAME_MAX_WIDTH)))
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
             .child(name)
+    };
+    // The close button sits in front always, behind only under the pointer.
+    // An unsaved file's dot holds the slot until the pointer comes for it.
+    let close_slot = |shown: bool, group: &str| {
+        div()
+            .flex_shrink_0()
+            // At the chip's right edge however short the name, so a chip held
+            // at its minimum width keeps its button where the others do.
+            .ml_auto()
+            .when(!shown, |slot| slot.opacity(0.))
+            .group_hover(SharedString::from(group.to_string()), |style| {
+                style.opacity(1.)
+            })
     };
     // The connection a tab runs on and the database it is bound to, after its
     // name. A chip of another connection is the only way to tell whose tab it
@@ -4224,7 +4390,8 @@ fn render_tab_strip(
                     let name = chip_selector("context", &profile.id, tab);
                     move || name
                 })
-                .max_w(px(160.))
+                .flex_shrink_0()
+                .max_w(px(layout::chrome(layout::TAB_CONTEXT_MAX_WIDTH)))
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
@@ -4235,20 +4402,52 @@ fn render_tab_strip(
         )
     };
     // A coloured connection's chips wear its colour, as its titlebar and its
-    // sidebar row do, while the setting that colours them is on. A bar in the
-    // swatch on every chip; the front chip's ground is the band (see `chip`).
+    // sidebar row do, while the setting that colours them is on: the rail in
+    // front is in the connection's ink rather than the accent, and every one
+    // of its chips draws its icon in that ink, since in complex mode the
+    // strip mixes connections and the colour is the one way to tell them
+    // apart at a glance. The icon rather than a mark of its own: a dot reads
+    // as the unsaved file's, and a faint rail under every tab as a row of
+    // half-selected tabs.
     let tint_of = |profile: &Profile| profile.color.filter(|_| complex && color_titlebar);
-    let tint_bar = |color: ConnectionColor, profile: &Profile, tab: Tab| {
+    let tinted_icon = |color: ConnectionColor, profile: &Profile, tab: Tab, path: &'static str| {
         div()
             .debug_selector({
                 let name = chip_selector("tint", &profile.id, tab);
                 move || name
             })
-            .w(px(2.))
-            .h(px(layout::chrome(layout::TAB_CHIP_HEIGHT) * 0.6))
+            .flex()
             .flex_shrink_0()
+            .child(
+                icon(path)
+                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                    .text_color(color.ink(t)),
+            )
+            .into_any_element()
+    };
+    let rail = |active: bool, tint: Option<ConnectionColor>, group: &str| {
+        // `a_tab_rail_reads_in_every_theme` holds the rail in front against
+        // the chrome under it.
+        let (rest, hover) = match active {
+            true => (
+                tint.map_or(t.tab_rail(), |color| color.ink(t)).alpha(1.),
+                None,
+            ),
+            false => (t.text.alpha(0.), Some(t.text.alpha(0.2))),
+        };
+        div()
+            .absolute()
+            .bottom_0()
+            .left(px(layout::SPACE_XS))
+            .right(px(layout::SPACE_XS))
+            .h(px(2.))
             .rounded_full()
-            .bg(color.swatch())
+            .bg(rest)
+            .when_some(hover, |rail, hover| {
+                rail.group_hover(SharedString::from(group.to_string()), move |style| {
+                    style.bg(hover)
+                })
+            })
     };
 
     // Middle-click closes the tab, as it does in every browser and editor,
@@ -4296,7 +4495,9 @@ fn render_tab_strip(
             .left(px(offset))
             // Lifted: a chip with no fill of its own would be a name sliding
             // over the names it passes.
-            .when(held, |chip| chip.bg(t.overlay))
+            .when(held, |chip| {
+                chip.bg(t.overlay).rounded(px(layout::RADIUS_CONTROL))
+            })
             .on_drag(DragTab, move |_, _, window, cx| {
                 let pointer = f32::from(window.mouse_position().x);
                 _ = begin.update(cx, |workspace, cx| {
@@ -4338,7 +4539,11 @@ fn render_tab_strip(
         // The chip in front is one of the connection in front only; every
         // connection keeps its own tab in front for when it comes back.
         let active_is = |tab: Tab| is_front && session.active == tab;
-        let leading = |tab: Tab| tint.map(|color| tint_bar(color, profile, tab));
+        let rail_of = |tab: Tab, group: &str| rail(active_is(tab), tint, group);
+        let icon_of = |tab: Tab, path: &'static str| match tint {
+            Some(color) => tinted_icon(color, profile, tab, path),
+            None => tab_icon(active_is(tab), path),
+        };
         let mut tabs = session
             .queries
             .iter()
@@ -4354,42 +4559,38 @@ fn render_tab_strip(
                     0 => "New Query".to_string(),
                     _ => format!("New Query {}", position + 1),
                 };
-                chip(active_is(this), tint)
+                let active = active_is(this);
+                chip(active, &group)
                     .id(SharedString::from(format!("unsaved-query-tab-{pid}-{id}")))
                     .debug_selector({
                         let name = chip_selector("", pid, this);
                         move || name
                     })
-                    .group(group.clone())
-                    .px(px(layout::SPACE_SM))
-                    .children(leading(this))
+                    .child(rail_of(this, &group))
                     // A pen, not a file: an unsaved buffer is a place to write, and
                     // the distinction is what makes the saved tabs read as files.
-                    .child(row_icon(t, icon::SCRATCH_QUERY))
-                    .child(label)
+                    .child(icon_of(this, icon::SCRATCH_QUERY))
+                    .child(name_label(label))
                     .children(context_label(profile, this))
                     .child(
-                        div()
-                            .opacity(0.)
-                            .group_hover(group, |style| style.opacity(1.))
-                            .child(
-                                icon_button(
-                                    SharedString::from(format!("close-unsaved-query-{pid}-{id}")),
-                                    icon::CLOSE,
-                                    Tone::Quiet,
-                                    Control::Inline,
-                                    t,
-                                )
-                                .tooltip("Close tab")
-                                .on_click(move |_, window, cx| {
-                                    // Or the chip underneath activates the tab
-                                    // this just closed, in the same click.
-                                    cx.stop_propagation();
-                                    _ = close_workspace.update(cx, |workspace, cx| {
-                                        workspace.close_chip(index, this, window, cx);
-                                    });
-                                }),
-                            ),
+                        close_slot(active, &group).child(
+                            icon_button(
+                                SharedString::from(format!("close-unsaved-query-{pid}-{id}")),
+                                icon::CLOSE,
+                                Tone::Quiet,
+                                Control::Inline,
+                                t,
+                            )
+                            .tooltip("Close tab")
+                            .on_click(move |_, window, cx| {
+                                // Or the chip underneath activates the tab
+                                // this just closed, in the same click.
+                                cx.stop_propagation();
+                                _ = close_workspace.update(cx, |workspace, cx| {
+                                    workspace.close_chip(index, this, window, cx);
+                                });
+                            }),
+                        ),
                     )
                     .on_click(move |_, window, cx| {
                         _ = open_workspace.update(cx, |workspace, cx| {
@@ -4409,22 +4610,21 @@ fn render_tab_strip(
             let open_workspace = workspace.clone();
             let close_workspace = workspace.clone();
             let dirty = tab.dirty;
+            let active = active_is(this);
             Some(
-                chip(active_is(this), tint)
+                chip(active, &group)
                     .id(SharedString::from(format!("file-tab-{pid}-{id}")))
                     .debug_selector({
                         let name = chip_selector("", pid, this);
                         move || name
                     })
-                    .group(group.clone())
-                    .px(px(layout::SPACE_SM))
+                    .child(rail_of(this, &group))
                     .tooltip({
                         let path = path.display().to_string();
                         move |window, cx| Tooltip::new(path.clone()).build(window, cx)
                     })
-                    .children(leading(this))
-                    .child(row_icon(
-                        t,
+                    .child(icon_of(
+                        this,
                         saved_query_icon(profile.config.engine().syntax()),
                     ))
                     .child(name_label(crate::explorer::file_label(
@@ -4441,33 +4641,30 @@ fn render_tab_strip(
                         // goes, and gives way to it under the pointer.
                         div()
                             .relative()
+                            .flex_shrink_0()
+                            .ml_auto()
                             .child(
-                                div()
-                                    .opacity(0.)
-                                    .group_hover(group.clone(), |style| style.opacity(1.))
-                                    .child(
-                                        icon_button(
-                                            SharedString::from(format!(
-                                                "close-file-tab-{pid}-{id}"
-                                            )),
-                                            icon::CLOSE,
-                                            Tone::Quiet,
-                                            Control::Inline,
-                                            t,
-                                        )
-                                        .tooltip("Close tab")
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                // Or the chip underneath activates
-                                                // the tab this just closed, in the
-                                                // same click.
-                                                cx.stop_propagation();
-                                                _ = close_workspace.update(cx, |workspace, cx| {
-                                                    workspace.close_chip(index, this, window, cx);
-                                                });
-                                            },
-                                        ),
+                                close_slot(active && !dirty, &group).child(
+                                    icon_button(
+                                        SharedString::from(format!("close-file-tab-{pid}-{id}")),
+                                        icon::CLOSE,
+                                        Tone::Quiet,
+                                        Control::Inline,
+                                        t,
+                                    )
+                                    .tooltip("Close tab")
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            // Or the chip underneath activates
+                                            // the tab this just closed, in the
+                                            // same click.
+                                            cx.stop_propagation();
+                                            _ = close_workspace.update(cx, |workspace, cx| {
+                                                workspace.close_chip(index, this, window, cx);
+                                            });
+                                        },
                                     ),
+                                ),
                             )
                             .when(dirty, |slot| {
                                 slot.child(
@@ -4502,17 +4699,16 @@ fn render_tab_strip(
             let group = format!("object-tab-{pid}-{id}");
             let open_workspace = workspace.clone();
             let close_workspace = workspace.clone();
-            chip(active_is(this), tint)
+            let active = active_is(this);
+            chip(active, &group)
                 .id(SharedString::from(format!("object-tab-{pid}-{id}")))
                 .debug_selector({
                     let name = chip_selector("", pid, this);
                     move || name
                 })
-                .group(group.clone())
-                .px(px(layout::SPACE_SM))
-                .children(leading(this))
-                .child(row_icon(
-                    t,
+                .child(rail_of(this, &group))
+                .child(icon_of(
+                    this,
                     match object.body {
                         ObjectBody::Structure { .. } => icon::STRUCTURE,
                         ObjectBody::Diagram { .. } => icon::DIAGRAM,
@@ -4524,12 +4720,14 @@ fn render_tab_strip(
                 // One relation can have as many tabs as it has filters (spec §6.3),
                 // so a strip that labelled them all `customers` would cost a click
                 // each to tell apart. Bounded and ellipsized: a filter can be long.
+                // Muted text in the editor's face rather than a pill: a pill in
+                // a tab would read as a control inside it. Not faint, which is
+                // under any floor in some light themes at this size.
                 .children((!object.filter().is_empty()).then(|| {
                     div()
                         .max_w(px(120.))
-                        .px(px(layout::SPACE_XS))
-                        .rounded(px(layout::RADIUS_CONTROL))
-                        .bg(t.element_active)
+                        .min_w_0()
+                        .font_family(code.clone())
                         .text_size(px(layout::chrome(layout::TEXT_XS)))
                         .text_color(t.text_muted)
                         .overflow_hidden()
@@ -4539,27 +4737,24 @@ fn render_tab_strip(
                 }))
                 .children(context_label(profile, this))
                 .child(
-                    div()
-                        .opacity(0.)
-                        .group_hover(group, |style| style.opacity(1.))
-                        .child(
-                            icon_button(
-                                SharedString::from(format!("close-object-{pid}-{id}")),
-                                icon::CLOSE,
-                                Tone::Quiet,
-                                Control::Inline,
-                                t,
-                            )
-                            .tooltip("Close tab")
-                            .on_click(move |_, window, cx| {
-                                // Or the chip underneath activates the tab
-                                // this just closed, in the same click.
-                                cx.stop_propagation();
-                                _ = close_workspace.update(cx, |workspace, cx| {
-                                    workspace.close_chip(index, this, window, cx);
-                                });
-                            }),
-                        ),
+                    close_slot(active, &group).child(
+                        icon_button(
+                            SharedString::from(format!("close-object-{pid}-{id}")),
+                            icon::CLOSE,
+                            Tone::Quiet,
+                            Control::Inline,
+                            t,
+                        )
+                        .tooltip("Close tab")
+                        .on_click(move |_, window, cx| {
+                            // Or the chip underneath activates the tab
+                            // this just closed, in the same click.
+                            cx.stop_propagation();
+                            _ = close_workspace.update(cx, |workspace, cx| {
+                                workspace.close_chip(index, this, window, cx);
+                            });
+                        }),
+                    ),
                 )
                 .on_click(move |_, window, cx| {
                     _ = open_workspace.update(cx, |workspace, cx| {
@@ -4600,6 +4795,7 @@ fn render_tab_strip(
     let new_workspace = workspace.clone();
 
     div()
+        .relative()
         .h(px(layout::chrome(layout::TAB_HEIGHT)))
         .w_full()
         .flex_shrink_0()
@@ -4608,18 +4804,28 @@ fn render_tab_strip(
         .gap(px(layout::SPACE_SM))
         .px(px(layout::SPACE_SM))
         // Between the tabs and whatever is under them: the editor, the
-        // filters, or the Structure bar.
-        .border_b_1()
-        .border_color(t.border)
+        // filters, or the Structure bar. Drawn under the tabs rather than as
+        // the strip's border, which the scrolling tabs would be clipped above,
+        // so the rail in front can lie over it.
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(1.))
+                .bg(t.border),
+        )
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .child(
             div()
                 .id("query-tabs-scroll")
                 .flex_1()
                 .min_w_0()
+                .h_full()
                 .flex()
                 .items_center()
-                .gap(px(layout::SPACE_SM))
+                .gap(px(layout::SPACE_XS / 2.))
                 .overflow_x_scroll()
                 .smooth_scroll(&smooth("tab-strip", cx))
                 .on_drag_move::<DragTab>({
@@ -4752,6 +4958,7 @@ fn render_query_toolbar(
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .children(results_toggle)
         .children(plan_toggle)
+        .children(result_view_tabs(session, cx))
         .child(div().flex_1())
         .children(new_row)
         .children(session.active_query_tab().map(|_| {

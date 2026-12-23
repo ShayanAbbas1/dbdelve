@@ -196,10 +196,10 @@ impl Workspace {
         }
     }
 
-    /// The Help commands answer from the connection form too, which hides the
-    /// status bar `note` writes to, so there the answer goes in the form's
-    /// footer for a few seconds instead.
-    fn help_notice(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
+    /// The Help commands answer from the connection form too, as does work
+    /// that finishes behind it, which hides the status bar `note` writes to,
+    /// so there the answer goes in the form's footer for a few seconds instead.
+    pub(super) fn help_notice(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else {
             if status == Status::Failed {
                 self.note(message, cx);
@@ -397,6 +397,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.crumb_picker = None;
         // With no connection in front, the palette opens only on what the
         // welcome surface can use, and on the connections to pick from or,
         // those this build cannot open, to remove.
@@ -415,8 +416,6 @@ impl Workspace {
             PaletteMode::NameProject(_)
                 | PaletteMode::Projects(_)
                 | PaletteMode::MoveToProject(_)
-                | PaletteMode::ConnectionActions(_)
-                | PaletteMode::ProjectActions(_)
                 | PaletteMode::Confirm(_)
         );
         if names_projects && self.pending_import.is_some() {
@@ -623,7 +622,17 @@ impl Workspace {
             return;
         }
         self.palette_from_settings = from_settings;
-        self.run_command(command, window, cx);
+        let from_search = searching && self.form.is_none();
+        if let Command::DuplicateConnection(index) = command {
+            // The form is created only after the background Keychain read.
+            self.duplicate_profile(index, from_search.then(|| palette.clone()), window, cx);
+        } else {
+            self.run_command(command, window, cx);
+        }
+        if from_search && let Some(form) = &mut self.form {
+            // Keep the search, selection and scroll only for the lifetime of this form.
+            form.return_palette = Some(palette.clone());
+        }
         // Kept only for a list the command put up in the palette's place.
         if self.palette.is_none() {
             self.palette_from_settings = false;
@@ -664,7 +673,11 @@ impl Workspace {
         let mode = palette.read(cx).mode();
         let picks_setting = matches!(
             mode,
-            PaletteMode::Theme(_) | PaletteMode::ImportTheme(..) | PaletteMode::Font(_)
+            PaletteMode::Theme(_)
+                | PaletteMode::ImportTheme(..)
+                | PaletteMode::NameTheme(_)
+                | PaletteMode::LinkPalette
+                | PaletteMode::Font(_)
         );
         self.end_theme_preview(window, cx);
         let to_settings = std::mem::take(&mut self.palette_from_settings)
@@ -938,17 +951,11 @@ impl Workspace {
             Command::SwitchConnection => self.open_connections(window, cx),
             Command::ShowSsmCleanup => self.show_pending_cleanup(window, cx),
             Command::Disconnect => self.disconnect(&Disconnect, window, cx),
-            Command::ConnectionActions(index) => {
-                self.open_palette(PaletteMode::ConnectionActions(index), window, cx)
-            }
             Command::ToggleProject(at) => self.toggle_project(at, cx),
-            Command::ProjectActions(at) => {
-                self.open_palette(PaletteMode::ProjectActions(at), window, cx)
-            }
             Command::SetProjectViewMode(at, mode) => self.set_project_view_mode(at, mode, cx),
             Command::SetProjectListing(at, scope) => self.set_project_listing(at, scope, cx),
             Command::EditConnection(index) => self.edit_profile(index, window, cx),
-            Command::DuplicateConnection(index) => self.duplicate_profile(index, window, cx),
+            Command::DuplicateConnection(index) => self.duplicate_profile(index, None, window, cx),
             Command::ShowToAgents(index) => self.open_agent_visibility(index, cx),
             Command::HideFromAgents(index) => {
                 // Resolved to the id before anything else, as the dialog does.
@@ -1067,6 +1074,20 @@ impl Workspace {
             Command::BrowseThemes(source, side) => {
                 self.open_palette(PaletteMode::ImportTheme(source, side), window, cx)
             }
+            Command::NameTheme(file) => {
+                self.open_palette(PaletteMode::NameTheme(file.name), window, cx);
+                if let Some(palette) = &self.palette {
+                    palette.update(cx, |palette, _| palette.rename_file = Some(file));
+                }
+            }
+            Command::RenameTheme(file, name) => self.rename_theme(file, name, window, cx),
+            Command::LinkPalette => self.open_palette(PaletteMode::LinkPalette, window, cx),
+            Command::OpenThemesFolder => match theme::user::directory() {
+                Ok(path) => cx.open_with_system(&path),
+                Err(message) => self.note(message, cx),
+            },
+            Command::AddTheme(how) => self.add_theme(how, window, cx),
+            Command::RemoveTheme(file) => self.remove_theme(file, window, cx),
             Command::ImportTheme(source, index, side) => {
                 self.import_theme(source, index, side, window, cx)
             }

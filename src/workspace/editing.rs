@@ -1910,8 +1910,9 @@ impl Workspace {
                 .read(cx)
                 .delegate()
                 .render_copy(format, &picked, relation)
+                .and_then(|copied| views::put_on_clipboard(copied, cx))
             {
-                Ok(item) => views::copy_to_clipboard(item, cx),
+                Ok(()) => {}
                 Err(message) => workspace.note(message, cx),
             }
         });
@@ -2117,23 +2118,17 @@ impl Workspace {
         let rows = result.rows.len();
         let target = grid.with_table_fills(self.insert_target(cx));
         let format = format.effective(self.engine(), &target);
-        let text = match format.render(self.engine(), &target, result) {
-            Ok(text) => text,
+        let copied = match result_grid::copied_as(format, self.engine(), &target, result) {
+            Ok(copied) => copied,
             Err(message) => {
                 self.note(message, cx);
                 return;
             }
         };
-        views::copy_to_clipboard(
-            result_grid::copied_row_slice(
-                text,
-                format.has_header(true),
-                &result.columns,
-                &result.rows,
-                &result.cell_types,
-            ),
-            cx,
-        );
+        if let Err(message) = views::put_on_clipboard(copied, cx) {
+            self.note(message, cx);
+            return;
+        }
         // A copy changes nothing on screen, and a whole result set is too much
         // to take on trust. Unlike a refusal, the confirmation goes by itself.
         self.confirm(

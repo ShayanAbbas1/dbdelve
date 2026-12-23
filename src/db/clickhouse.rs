@@ -876,6 +876,9 @@ impl Connection {
             cancel,
         )?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        for column in &mut structure.columns {
+            column.choices = enum_choices(&column.data_type);
+        }
         for index in &mut structure.indexes {
             index.columns = index
                 .columns
@@ -1409,6 +1412,29 @@ impl Connection {
     }
 }
 
+/// An `Enum8` or `Enum16` column's values, read out of its type, which
+/// numbers each value and escapes with backslashes. A nullable one is
+/// `Nullable(Enum8(…))`; an `Array` of them lists nothing, since its value is
+/// a list.
+fn enum_choices(data_type: &str) -> Vec<String> {
+    let mut data_type = data_type;
+    while let Some(inner) = ["Nullable(", "LowCardinality("]
+        .iter()
+        .find_map(|wrapper| data_type.strip_prefix(wrapper)?.strip_suffix(')'))
+    {
+        data_type = inner;
+    }
+    super::enum_labels(
+        data_type,
+        super::EnumSpelling {
+            heads: &["Enum8", "Enum16"],
+            backslash: true,
+            numbered: true,
+        },
+    )
+    .unwrap_or_default()
+}
+
 /// The rows of a body, the first set into `fetch`'s feed, and the sets after
 /// an empty line (`WITH TOTALS`, `extremes`) as further results. Past the
 /// limit the first set is drained to its end and counted, never kept, or for
@@ -1781,6 +1807,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::mock::{Aftermath, Mock, Registration, Request, Response};
     use super::*;
+
+    #[test]
+    fn an_enum_reads_its_values_through_nullable_and_an_array_of_them_offers_none() {
+        let values = vec!["a, b".to_string(), "it's".to_string()];
+        assert_eq!(enum_choices(r"Enum8('a, b' = -3, 'it\'s' = 2)"), values);
+        assert_eq!(
+            enum_choices(r"Nullable(Enum16('a, b' = -3, 'it\'s' = 1000))"),
+            values
+        );
+        assert!(enum_choices("Array(Enum8('a' = 1))").is_empty());
+        assert!(enum_choices("LowCardinality(Nullable(String))").is_empty());
+    }
     use crate::db::{Column, Engine, Feed, is_cancel};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -5424,6 +5462,45 @@ mod live {
             .unwrap();
         ran(&connection, "DROP TABLE dbdelve_dev.fix2_keys");
         assert_eq!(structure.row_key(), ["user id", "we`ird"]);
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_CLICKHOUSE_URL"]
+    fn live_an_enum_columns_values_read_back_and_an_array_of_them_offers_none() {
+        let connection = live();
+        ran(
+            &connection,
+            "CREATE OR REPLACE TABLE dbdelve_dev.dbdelve_test_enums \
+             (id UInt64, mood Enum8('Sad' = 1, 'it\\'s ok' = 2, 'a, b' = -3), \
+              maybe Nullable(Enum16('x' = 1000, 'y' = 2)), many Array(Enum8('p' = 1)), \
+              odd Enum8('\\a\\b\\t\\n\\v\\f\\r\\e\\0' = 1)) \
+             ENGINE = Memory",
+        );
+        let structure = live_any(live_config()).structure("dbdelve_dev", "dbdelve_test_enums");
+        ran(&connection, "DROP TABLE dbdelve_dev.dbdelve_test_enums");
+        let choices: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.choices))
+            .collect();
+        // In the server's own order, which is by number.
+        assert_eq!(
+            choices,
+            [
+                ("id".to_string(), vec![]),
+                (
+                    "mood".to_string(),
+                    vec!["a, b".to_string(), "Sad".to_string(), "it's ok".to_string()]
+                ),
+                ("maybe".to_string(), vec!["y".to_string(), "x".to_string()]),
+                ("many".to_string(), vec![]),
+                (
+                    "odd".to_string(),
+                    vec!["\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b}\0".to_string()]
+                ),
+            ]
+        );
     }
 
     #[test]

@@ -409,7 +409,9 @@ pub(crate) fn row_icon(t: Theme, path: &'static str) -> impl IntoElement {
 /// tables and views blue, queries red, functions and structure yellow,
 /// procedures orange.
 /// Keyed by the icon rather than passed by each caller, so the sidebar, the
-/// tabs, the palette and the toggles cannot disagree.
+/// tabs, the palette and the toggles cannot disagree. The tab strip is the one
+/// place it gives way: a tab behind the front one, and every tab of a coloured
+/// connection, draws its icon in another ink (`render_tab_strip`).
 pub(crate) fn kind_color(path: &str) -> Option<ConnectionColor> {
     match path {
         icon::TABLE | icon::PARTITIONED_TABLE | icon::VIEW | icon::MATERIALIZED_VIEW => {

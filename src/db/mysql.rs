@@ -845,6 +845,26 @@ fn assemble_show_tables(schema: &str, result: &QueryResult) -> Catalog {
     }
 }
 
+/// An `ENUM` column's values, read out of its `COLUMN_TYPE`, which spells a
+/// quote in a value as two and a backslash as two. A `SET` holds several of
+/// its values at once, so it is not offered one to pick.
+///
+/// The server builds that text in `utf8mb3` and writes `?` for a character
+/// past it, in `SHOW CREATE TABLE` too, so a value holding a `?` may be
+/// another one, and the column is offered none.
+fn enum_choices(column_type: &str) -> Vec<String> {
+    super::enum_labels(
+        column_type,
+        super::EnumSpelling {
+            heads: &["enum"],
+            backslash: true,
+            numbered: false,
+        },
+    )
+    .filter(|labels| !labels.iter().any(|label| label.contains('?')))
+    .unwrap_or_default()
+}
+
 fn assemble_show_columns(result: &QueryResult) -> Result<Vec<ColumnDefinition>, DbError> {
     let mut columns = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
@@ -865,6 +885,7 @@ fn assemble_show_columns(result: &QueryResult) -> Result<Vec<ColumnDefinition>, 
             raw_default.filter(|v| !v.is_empty()).map(str::to_string)
         };
         columns.push(ColumnDefinition {
+            choices: enum_choices(data_type),
             name: name.to_string(),
             data_type: data_type.to_string(),
             nullable,
@@ -2765,6 +2786,9 @@ impl Connection {
 
         let mut structure =
             assemble_structure(columns_result, QueryResult::default(), constraints)?;
+        for column in &mut structure.columns {
+            column.choices = enum_choices(&column.data_type);
+        }
         structure.indexes = assemble_indexes(&indexes)?;
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
@@ -6923,6 +6947,7 @@ ORDER BY 1, 2
 
         assert!(
             structure.columns.contains(&ColumnDefinition {
+                choices: Vec::new(),
                 name: "id".into(),
                 // MariaDB still reports the display width MySQL 8 dropped.
                 data_type: match engine {
@@ -7181,6 +7206,56 @@ ORDER BY 1, 2
             [
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
+            ]
+        );
+    }
+
+    fn live_an_enum_columns_values_read_back_and_a_set_offers_none(engine: Engine) {
+        let connection = live(engine);
+        for statement in [
+            "DROP TABLE IF EXISTS dbdelve_test_enums",
+            "CREATE TABLE dbdelve_test_enums (id bigint, \
+             mood ENUM('Sad', 'it''s ok', 'a, b', 'back\\\\slash', ''), \
+             face ENUM('😀', 'ok') CHARACTER SET utf8mb4, \
+             accent ENUM('é', 'ok') CHARACTER SET utf8mb4, \
+             tags SET('x', 'y'), note text)",
+        ] {
+            connection
+                .query(statement, Fetch::default())
+                .expect("the fixture table should be created");
+        }
+        let structure = connection.structure("dbdelve_dev", "dbdelve_test_enums");
+        connection
+            .query("DROP TABLE dbdelve_test_enums", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let choices: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.choices))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("id".to_string(), vec![]),
+                (
+                    "mood".to_string(),
+                    vec![
+                        "Sad".to_string(),
+                        "it's ok".to_string(),
+                        "a, b".to_string(),
+                        "back\\slash".to_string(),
+                        String::new(),
+                    ]
+                ),
+                // The server gives the first value as `?`.
+                ("face".to_string(), vec![]),
+                (
+                    "accent".to_string(),
+                    vec!["é".to_string(), "ok".to_string()]
+                ),
+                ("tags".to_string(), vec![]),
+                ("note".to_string(), vec![]),
             ]
         );
     }
@@ -8302,6 +8377,7 @@ ORDER BY 1, 2
         live_an_empty_database_is_listed,
         live_structure_round_trip,
         live_a_column_comment_reads_back_and_an_uncommented_column_has_none,
+        live_an_enum_columns_values_read_back_and_a_set_offers_none,
         live_a_single_table_select_is_editable_by_its_primary_key,
         live_an_aliased_or_computed_column_reports_what_the_table_calls_it,
         live_a_join_an_aggregate_or_a_missing_key_is_not_editable,
