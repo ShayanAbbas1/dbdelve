@@ -455,6 +455,15 @@ impl Workspace {
             }
             return;
         }
+        // A deferred refresh may restore its rows on Cancel only while they
+        // still describe this request. A page turn can arrive before the key.
+        if *filter != new_filter
+            || *sort != new_sort
+            || *limit != new_limit
+            || *offset != new_offset
+        {
+            *stale = false;
+        }
         *filter = new_filter;
         *sort = new_sort;
         *limit = new_limit;
