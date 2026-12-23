@@ -170,8 +170,11 @@ Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch of
   system titlebar (`ui::CLIENT_TITLEBAR`); Windows draws no buttons into it, so
   `ui::titlebar` draws them. Linux keeps the system bar.
 - **Window frame (Linux client-side decorations)**: `Theme::apply_to_components`
-  maps the frame's `window_border` token to the theme's `border`, so the frame
-  follows the palette instead of the library's hard-coded light/dark greys.
+  maps the frame's `window_border` token to the theme's `border` flattened onto
+  its `surface`, because the frame has no surface of its own behind it. The
+  token reaches the frame only through the vendored `window_border.rs` patch: a
+  gpui-component bump that drops the patch brings the library's hard-coded greys
+  back and keeps the token's test green.
 - **Appearance**: with Match system appearance on, the window wears
   `Settings::light_theme` or `dark_theme` by the system's side, switched by
   `cx.observe_window_appearance` (`follow_system_appearance`). All three
