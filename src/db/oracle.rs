@@ -270,7 +270,7 @@ impl Connection {
             .map_err(|error| self.failed(&error))?;
         // `is_plsql` is read off the text, before anything is sent.
         let block;
-        if statement.is_plsql() && !sql.trim_end().ends_with(';') {
+        if statement.is_plsql() && block_needs_terminator(sql) {
             block = format!("{sql};");
             statement = connection
                 .statement(&block)
@@ -454,6 +454,17 @@ fn emptied(mut result: QueryResult, columns: &[&str]) -> Result<QueryResult, DbE
     Ok(result)
 }
 
+// The driver groups CALL with anonymous blocks for binding, but CALL is
+// a SQL statement and the server rejects a trailing semicolon on it.
+fn block_needs_terminator(sql: &str) -> bool {
+    !sql.trim_end().ends_with(';')
+        && crate::sql::bare_words(super::Engine::Oracle, sql).is_some_and(|words| {
+            words.first().is_some_and(|word| {
+                word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("DECLARE")
+            })
+        })
+}
+
 /// `STRUCTURE_*_SQL`'s placeholders, filled with the quoted names.
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
     template
@@ -603,6 +614,17 @@ fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unterminated_anonymous_block_gets_its_semicolon_back() {
+        assert!(block_needs_terminator("begin null; end"));
+        assert!(block_needs_terminator(
+            "/* call */ DECLARE n INTEGER; BEGIN NULL; END"
+        ));
+        assert!(!block_needs_terminator("BEGIN NULL; END;  "));
+        assert!(!block_needs_terminator("-- begin\nCaLl p('DECLARE')"));
+        assert!(!block_needs_terminator("CALL p()"));
+    }
 
     #[test]
     fn a_names_literal_doubles_its_quotes() {

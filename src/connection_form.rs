@@ -11,23 +11,44 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use gpui::{App, AppContext, Context, Entity, SharedString, Subscription, Task, TextAlign, Window};
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 
 use crate::{
     Workspace,
     db::{
-        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, MongoConfig, PasswordCommand,
-        Plugin, PostgresConfig, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel,
-        Target, odbc_string,
+        CloudSqlIp, CloudSqlTunnel, ConnectionConfig, Driver, Engine, ExternalConfig, Fields,
+        K8sResourceKind, K8sTunnel, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
+        Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target,
+        check_time_zone, cloudsql, k8s, odbc_string,
+        proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
-    session::Profile,
+    session::{Behaviour, Depth, MAX_IDLE_TIMEOUT, MAX_KEEP_ALIVE, MIN_KEEP_ALIVE, Profile},
     sql::Mode,
     theme::ConnectionColor,
     ui::Status,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum K8sDiscovery<T> {
+    Loading,
+    Loaded(T),
+    Failed(String),
+}
+
+pub(crate) type K8sToolsKey = (String, String);
+pub(crate) type K8sNamespaceKey = (String, String, String);
+pub(crate) type K8sResourceKey = (String, String, String, String, K8sResourceKind);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct K8sCache<K, T> {
+    pub(crate) key: K,
+    pub(crate) state: K8sDiscovery<T>,
+    pub(crate) pending: Option<std::rc::Rc<()>>,
+}
+
 pub(crate) struct ConnectionForm {
+    pub(crate) return_palette: Option<Entity<crate::palette::Palette>>,
     pub(crate) url: Entity<InputState>,
     /// Which set of fields below is the connection. Every input is built once
     /// and kept; the engine decides which are drawn and which are read, so
@@ -63,10 +84,14 @@ pub(crate) struct ConnectionForm {
     /// Only reachable while the mode consults one, so the field cannot sit
     /// there filled in and doing nothing.
     pub(crate) root_certificate: Entity<InputState>,
-    /// Off, the SSH fields are kept but not read, the way another engine's
-    /// fields are, so turning it back on finds them as they were typed.
-    pub(crate) ssh: bool,
-    pub(crate) ssm: bool,
+    /// Shown while the target takes one and the mode encrypts, for the same
+    /// reason. Both or neither.
+    pub(crate) client_certificate: Entity<InputState>,
+    pub(crate) client_key: Entity<InputState>,
+    /// The fields of a transport not picked are kept but not read, the way
+    /// another engine's fields are, so picking it again finds them as they
+    /// were typed.
+    pub(crate) transport: Transport,
     pub(crate) ssm_target: Entity<InputState>,
     pub(crate) ssm_profile: Entity<InputState>,
     pub(crate) ssm_region: Entity<InputState>,
@@ -78,11 +103,47 @@ pub(crate) struct ConnectionForm {
     pub(crate) ssh_host: Entity<InputState>,
     pub(crate) ssh_port: Entity<InputState>,
     pub(crate) ssh_user: Entity<InputState>,
+    /// Kept in the Keychain and never read back onto an edited profile's
+    /// screen, as the key passphrase is.
+    pub(crate) ssh_password: Entity<InputState>,
     pub(crate) ssh_identity_file: Entity<InputState>,
     /// A secret, kept in the Keychain like the password and, like it, never
     /// read back onto the screen of an edited profile.
     pub(crate) ssh_passphrase: Entity<InputState>,
     pub(crate) ssh_run_as: Entity<InputState>,
+    pub(crate) proxy_kind: ProxyKind,
+    pub(crate) proxy_host: Entity<InputState>,
+    pub(crate) proxy_port: Entity<InputState>,
+    pub(crate) proxy_user: Entity<InputState>,
+    /// Kept in the Keychain and never read back onto an edited profile's
+    /// screen, as the key passphrase is.
+    pub(crate) proxy_password: Entity<InputState>,
+    pub(crate) k8s_context: Entity<InputState>,
+    pub(crate) k8s_namespace: Entity<InputState>,
+    k8s_namespace_hint: String,
+    pub(crate) k8s_resource_kind: K8sResourceKind,
+    pub(crate) k8s_resource: Entity<InputState>,
+    pub(crate) k8s_port: Entity<InputState>,
+    pub(crate) k8s_kubeconfig: Entity<InputState>,
+    pub(crate) k8s_kubectl: Entity<InputState>,
+    pub(crate) k8s_advanced: bool,
+    pub(crate) k8s_contexts: Option<K8sCache<K8sToolsKey, k8s::KubeConfigSummary>>,
+    pub(crate) k8s_namespaces: Option<K8sCache<K8sNamespaceKey, Vec<String>>>,
+    pub(crate) k8s_resources: Option<K8sCache<K8sResourceKey, Vec<k8s::K8sResource>>>,
+    /// Only feeds the instance list; not saved.
+    pub(crate) cloud_sql_project: Entity<InputState>,
+    pub(crate) cloud_sql_instance: Entity<InputState>,
+    pub(crate) cloud_sql_ip: CloudSqlIp,
+    /// An IP type saved by a newer build, kept as written until one is picked
+    /// here, so editing anything else does not turn it into Public.
+    pub(crate) cloud_sql_unknown_ip: Option<String>,
+    pub(crate) cloud_sql_proxy: Entity<InputState>,
+    pub(crate) cloud_sql_gcloud: Entity<InputState>,
+    pub(crate) cloud_sql_credentials: Entity<InputState>,
+    pub(crate) cloud_sql_impersonate: Entity<InputState>,
+    pub(crate) cloud_sql_advanced: bool,
+    /// Keyed by the gcloud path and the project they were listed for.
+    pub(crate) cloud_sql_instances: Option<K8sCache<(String, String), Vec<cloudsql::SqlInstance>>>,
     /// What an account has that a server does not. `host`, `database` and
     /// `user` are shared with the server fields: they mean the same thing, and
     /// sharing them is what keeps a value typed under one engine there under the
@@ -101,9 +162,45 @@ pub(crate) struct ConnectionForm {
     /// The profile's login database, which the form does not show and keeps
     /// as it was.
     pub(crate) login_database: Option<String>,
+    /// The AWS profile and region a login signed with AWS credentials
+    /// resolves them with, where `Target::takes_aws_iam`. Blank is the AWS
+    /// SDK's own choice of each.
+    pub(crate) aws_profile: Entity<InputState>,
+    pub(crate) aws_region: Entity<InputState>,
+    /// The profile names in the AWS config files, for the picker beside the
+    /// field. `None` until they have been read, off the UI thread.
+    pub(crate) aws_profiles: Option<Vec<String>>,
+    pub(crate) aws_profiles_loading: bool,
+    /// The Options as they were when the picker turned AWS IAM on, to put back
+    /// when it is turned off with nothing edited in between: the mechanism and
+    /// source it replaced are not ones it can write again.
+    pub(crate) options_before_aws: Option<String>,
+    /// The Encryption the picker moved off when it turned AWS IAM on, to put
+    /// back with it, and whether the user chose the mode themselves, which the
+    /// picker then leaves alone.
+    pub(crate) sslmode_before_aws: Option<SslMode>,
+    pub(crate) sslmode_picked: bool,
+    /// The session time zone, where `Target::takes_time_zone`. Blank is none.
+    /// Kept, not read, under any other target, as another engine's fields are.
+    pub(crate) time_zone: Entity<InputState>,
+    /// The profile's driver properties, one `key = value` per line, where
+    /// `Target::driver_properties` is not empty.
+    pub(crate) properties: Entity<TextareaState>,
     /// Seconds, and blank is the same as 0: no limit. Every engine has one, so
     /// unlike the credential fields it is drawn whichever engine is selected.
     pub(crate) statement_timeout: Entity<InputState>,
+    /// Seconds between pings of the sessions the connection holds open, read
+    /// only under a target where `Target::keeps_alive`. Kept, not read, under
+    /// any other.
+    pub(crate) keep_alive: Entity<InputState>,
+    pub(crate) idle_timeout: Entity<InputState>,
+    /// Which connect-time loads run, read on save for every target as the
+    /// statement timeout is.
+    pub(crate) depth: Depth,
+    /// SQL run on every session opened for this connection, where
+    /// `Target::takes_startup_script`. Kept, not read, under any other target,
+    /// as another engine's fields are.
+    pub(crate) startup_script: Entity<TextareaState>,
     /// An input to focus once it has been mounted.
     ///
     /// A picker can unmount the field the user was typing in, and a window with
@@ -120,6 +217,13 @@ pub(crate) struct ConnectionForm {
     pub(crate) notice: Option<(Status, String)>,
     /// The id of the profile being edited, or `None` for a new connection.
     pub(crate) editing: Option<String>,
+    /// Whether the Keychain holds each secret for the profile being edited,
+    /// in [`SecretField::ALL`]'s order, never what it is. None where it has
+    /// not said: until it answers, for one not asked after or that failed to
+    /// read, and on a new form.
+    pub(crate) saved: [Option<bool>; 4],
+    /// The saved secrets marked to be removed on save.
+    pub(crate) removing: [bool; 4],
     /// The project the connection is saved into, or `None` for No project.
     pub(crate) project: Option<String>,
     /// Whether the project control is the name field for a new project, made
@@ -132,9 +236,9 @@ pub(crate) struct ConnectionForm {
     /// the same ones, are there from the start rather than fading in again.
     pub(crate) backdrop_shown: bool,
     /// The target the target-dependent placeholders were last written for,
-    /// whether a service was typed then, the root certificate's, the
-    /// password's, and whether the host is an SRV name.
-    pub(crate) placeholders_for: Option<(Target, bool, &'static str, &'static str, bool)>,
+    /// whether a service was typed then, the root certificate's, the secret
+    /// fields', and whether the host is an SRV name.
+    pub(crate) placeholders_for: Option<(Target, bool, &'static str, [&'static str; 4], bool)>,
     /// The URL field as of its last change, to tell a URL pasted whole from
     /// one being typed.
     pub(crate) last_url: SharedString,
@@ -152,6 +256,68 @@ pub(crate) struct ConnectionForm {
     _subscriptions: Vec<Subscription>,
 }
 
+/// What carries the connection to the database: one at a time, so a profile
+/// saved from the form never names two ways in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Transport {
+    #[default]
+    Direct,
+    Ssh,
+    Ssm,
+    Proxy,
+    Kubernetes,
+    CloudSql,
+}
+
+impl Transport {
+    /// In the selector's order, which its segments' ids are numbered by.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Direct,
+        Self::Ssh,
+        Self::Ssm,
+        Self::Proxy,
+        Self::Kubernetes,
+        Self::CloudSql,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "None",
+            Self::Ssh => "SSH",
+            Self::Ssm => "AWS SSM",
+            Self::Proxy => "Proxy",
+            Self::Kubernetes => "Kubernetes",
+            Self::CloudSql => "Cloud SQL",
+        }
+    }
+
+    pub(crate) fn offered(self, target: Target) -> bool {
+        match self {
+            Self::Direct | Self::Ssh => true,
+            Self::Ssm => target.takes_ssm_tunnel(),
+            Self::Proxy => target.takes_proxy(),
+            Self::Kubernetes => target.takes_k8s_tunnel(),
+            Self::CloudSql => target.takes_cloud_sql(),
+        }
+    }
+
+    fn of(config: &ConnectionConfig) -> Self {
+        if config.ssm().is_some() {
+            Self::Ssm
+        } else if config.ssh().is_some() {
+            Self::Ssh
+        } else if config.proxy().is_some() {
+            Self::Proxy
+        } else if config.kubernetes().is_some() {
+            Self::Kubernetes
+        } else if config.cloud_sql().is_some() {
+            Self::CloudSql
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 impl ConnectionForm {
     pub(crate) fn target(&self) -> Target {
         Target {
@@ -167,6 +333,14 @@ impl ConnectionForm {
             Fields::File => self.path.clone(),
             Fields::Account => self.account.clone(),
             Fields::ConnectionString => self.connection.clone(),
+        }
+    }
+
+    pub(crate) fn active_transport(&self) -> Transport {
+        if self.transport.offered(self.target()) {
+            self.transport
+        } else {
+            Transport::Direct
         }
     }
 
@@ -203,6 +377,41 @@ impl ConnectionForm {
         self.test = None;
     }
 
+    /// Encryption follows the login: one signed with AWS credentials hands
+    /// the server a session token and a signed request, so the default stops
+    /// being a mode that does not check who the server is, and comes back
+    /// with the login it suited. A mode the user picked stays theirs. Called
+    /// however the mechanism came to change, the picker or the Options text.
+    pub(crate) fn follow_aws_iam(&mut self, aws_iam: bool) {
+        // `set_sslmode` moves the focus off a field it unmounts, which is
+        // not where the keyboard is here.
+        let focus = self.needs_focus.take();
+        if aws_iam && !self.sslmode_picked && self.sslmode == SslMode::default() {
+            self.sslmode_before_aws = Some(self.sslmode);
+            self.set_sslmode(SslMode::VerifyFull);
+        } else if !aws_iam && let Some(before) = self.sslmode_before_aws.take() {
+            self.set_sslmode(before);
+        }
+        self.needs_focus = focus;
+    }
+
+    pub(crate) fn set_sslmode(&mut self, mode: SslMode) {
+        if self.sslmode == mode {
+            return;
+        }
+        // Stepping down from a verifying mode unmounts the certificate field,
+        // and Disable the client certificate's, either of which may be the one
+        // holding focus.
+        if (self.sslmode.checks_certificate() && !mode.checks_certificate())
+            || (mode == SslMode::Disable && self.shows_client_certificate())
+        {
+            self.needs_focus = Some(self.password.clone());
+        }
+        self.sslmode = mode;
+        self.error = None;
+        self.test = None;
+    }
+
     pub(crate) fn new(
         config: Option<&ConnectionConfig>,
         window: &mut Window,
@@ -232,6 +441,8 @@ impl ConnectionForm {
         };
 
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a connection URL"));
+        // The placeholder is the target's, written by `sync_placeholders`.
+        let startup_script = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
         let name = cx.new(|cx| {
             InputState::new(window, cx).default_value(value(
                 server
@@ -251,6 +462,7 @@ impl ConnectionForm {
                 .default_value(value(external.map(|external| external.connection.as_str())))
         });
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
+        let command = server.and_then(|server| server.password_command.as_ref());
         let auto_host = config
             .is_none()
             .then(|| prefilled_host(Target::built_in(engine), false, false));
@@ -300,7 +512,6 @@ impl ConnectionForm {
                 .masked(true)
         });
 
-        let command = server.and_then(|server| server.password_command.as_ref());
         let password_command = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("May use %HOSTNAME% %PORT% %USERNAME%")
@@ -323,6 +534,21 @@ impl ConnectionForm {
                     server.and_then(|server| server.root_certificate.as_deref()),
                 ))
         });
+        let mut path_input = |placeholder: &'static str, path: Option<&str>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value(path))
+            })
+        };
+        let client_certificate = path_input(
+            "None",
+            server.and_then(|server| server.client_certificate.as_deref()),
+        );
+        let client_key = path_input(
+            "None",
+            server.and_then(|server| server.client_key.as_deref()),
+        );
         let ssh = config.and_then(ConnectionConfig::ssh);
         let [ssh_host, ssh_port, ssh_user, ssh_identity_file, ssh_run_as] = ssh_fields(ssh);
         let mut input = |placeholder: &'static str, value: String| {
@@ -339,6 +565,14 @@ impl ConnectionForm {
         let ssm_target = input("i-… or mi-…", ssm.target);
         let ssm_profile = input("AWS default", ssm.profile.unwrap_or_default());
         let ssm_region = input("AWS configured region", ssm.region.unwrap_or_default());
+        let aws_profile = input(
+            "Default credential chain",
+            value(mongo.map(|mongo| mongo.aws_profile.as_str())),
+        );
+        let aws_region = input(
+            "Optional",
+            value(mongo.map(|mongo| mongo.aws_region.as_str())),
+        );
         let ssm_aws_cli = input(
             "aws on PATH",
             ssm.aws_cli
@@ -356,10 +590,78 @@ impl ConnectionForm {
         let ssh_user = input("Optional", ssh_user);
         let ssh_identity_file = input("SSH agent", ssh_identity_file);
         let ssh_run_as = input("SSH user", ssh_run_as);
+        let proxy = config.and_then(ConnectionConfig::proxy);
+        let [proxy_host, proxy_port, proxy_user] = proxy_fields(proxy);
+        let proxy_host = input("Host name or address", proxy_host);
+        let proxy_port = input("Required", proxy_port);
+        let proxy_user = input("Optional", proxy_user);
+        let kubernetes = config
+            .and_then(ConnectionConfig::kubernetes)
+            .cloned()
+            .unwrap_or_default();
+        let k8s_resource_kind = kubernetes.resource_kind;
+        let k8s_context = input("Select or type a kube context", kubernetes.context);
+        let k8s_namespace = input("Context namespace", kubernetes.namespace);
+        let k8s_resource = input("Resource name", kubernetes.resource);
+        let k8s_port = input(
+            "Required",
+            match kubernetes.remote_port {
+                0 => String::new(),
+                port => port.to_string(),
+            },
+        );
+        let k8s_kubeconfig = input(
+            "Default ($KUBECONFIG or ~/.kube/config)",
+            kubernetes
+                .kubeconfig
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
+        let k8s_kubectl = input(
+            "From PATH",
+            kubernetes
+                .kubectl
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
+        let cloud_sql = config
+            .and_then(ConnectionConfig::cloud_sql)
+            .cloned()
+            .unwrap_or_default();
+        let path_text = |path: &Option<std::path::PathBuf>| {
+            path.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        };
+        let cloud_sql_project = input("For the instance list", String::new());
+        let cloud_sql_instance = input("project:region:instance", cloud_sql.instance.clone());
+        let cloud_sql_ip = cloud_sql.ip_kind().unwrap_or_default();
+        let cloud_sql_unknown_ip = cloud_sql.ip_kind().is_err().then(|| cloud_sql.ip.clone());
+        let cloud_sql_proxy = input("From PATH", path_text(&cloud_sql.proxy));
+        let cloud_sql_gcloud = input("From PATH", path_text(&cloud_sql.gcloud));
+        let cloud_sql_credentials = input(
+            "Application Default Credentials",
+            path_text(&cloud_sql.credentials_file),
+        );
+        let cloud_sql_impersonate = input("Optional", cloud_sql.impersonate.clone());
         let ssh_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
                 .default_value(value(ssh.map(|ssh| ssh.passphrase.as_str())))
+                .masked(true)
+        });
+        let ssh_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .default_value(value(ssh.map(|ssh| ssh.password.as_str())))
+                .masked(true)
+        });
+        let proxy_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .default_value(value(proxy.and_then(|proxy| proxy.password.as_deref())))
                 .masked(true)
         });
         let account_name = cx.new(|cx| {
@@ -395,6 +697,20 @@ impl ConnectionForm {
                 .default_value(value(config.and_then(ConnectionConfig::service)))
         });
         let project_name = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        let time_zone = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("UTC")
+                .default_value(value(server.and_then(|server| server.time_zone.as_deref())))
+        });
+        let properties = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 8)
+                .placeholder("application_name = billing")
+        });
+        if let Some(server) = server {
+            let lines = server.properties.lines();
+            properties.update(cx, |input, cx| input.set_value(lines, window, cx));
+        }
         let statement_timeout = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("No limit")
@@ -410,6 +726,10 @@ impl ConnectionForm {
         for seconds in [&statement_timeout, &password_expires] {
             seconds.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
         }
+        let keep_alive = cx.new(|cx| InputState::new(window, cx).placeholder("120"));
+        keep_alive.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
+        let idle_timeout = cx.new(|cx| InputState::new(window, cx).placeholder("30"));
+        idle_timeout.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
 
         let mut subscriptions = vec![cx.subscribe_in(
             &url,
@@ -420,46 +740,108 @@ impl ConnectionForm {
                 _ => {}
             },
         )];
-        // What the header reads: its title and the line saying where the
-        // form points.
+        // The header reads the display name, which does not change how the
+        // connection opens and must keep any Test result.
+        subscriptions.push(cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        // Every field that affects how DBDelve connects invalidates the last
+        // Test result (and cancels an in-flight one by dropping it), and what
+        // Save or Test last refused.
         for input in [
-            &name,
             &path,
             &connection,
             &host,
             &port,
             &database,
             &user,
-            &service,
-            &ssh_host,
+            &password,
+            &password_command,
+            &password_expires,
+            &root_certificate,
+            &client_certificate,
+            &client_key,
             &ssm_target,
             &ssm_profile,
             &ssm_region,
             &ssm_aws_cli,
             &ssm_plugin,
+            &ssh_host,
+            &ssh_port,
+            &ssh_user,
+            &ssh_password,
+            &ssh_identity_file,
+            &ssh_passphrase,
+            &ssh_run_as,
+            &proxy_host,
+            &proxy_port,
+            &proxy_user,
+            &proxy_password,
+            &k8s_context,
+            &k8s_namespace,
+            &k8s_resource,
+            &k8s_port,
+            &k8s_kubeconfig,
+            &k8s_kubectl,
+            &cloud_sql_instance,
+            &cloud_sql_proxy,
+            &cloud_sql_credentials,
+            &cloud_sql_impersonate,
             &account_name,
-            // And the Password field, disabled while a command is typed.
-            &password_command,
+            &private_key,
+            &warehouse,
+            &role,
+            &options,
+            &aws_profile,
+            &aws_region,
+            &service,
+            &statement_timeout,
+            &time_zone,
+            &keep_alive,
+            &idle_timeout,
         ] {
-            subscriptions.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
+            subscriptions.push(cx.subscribe(input, |workspace, _, event, cx| {
+                edited(workspace, event, cx)
             }));
         }
+        subscriptions.push(cx.subscribe(&properties, |workspace, _, event, cx| {
+            edited(workspace, event, cx)
+        }));
+        fn edited(workspace: &mut Workspace, event: &InputEvent, cx: &mut Context<Workspace>) {
+            if matches!(event, InputEvent::Change) {
+                if let Some(form) = &mut workspace.form {
+                    form.error = None;
+                    form.test = None;
+                }
+                cx.notify();
+            }
+        }
 
+        subscriptions.push(
+            cx.subscribe(&options, |workspace, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(form) = &mut workspace.form
+                {
+                    let aws_iam = form.uses_aws_iam(cx);
+                    form.follow_aws_iam(aws_iam);
+                    cx.notify();
+                }
+            }),
+        );
         for input in [&ssm_aws_cli, &ssm_plugin] {
             subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     if let Some(form) = &mut workspace.form {
                         form.ssm_dependencies = None;
-                        form.test = None;
                     }
                     cx.notify();
                 }
             }));
         }
         let mut form = Self {
+            return_palette: None,
             needs_focus: None,
             url,
             engine,
@@ -478,8 +860,9 @@ impl ConnectionForm {
             password_expires,
             sslmode: server.map(|server| server.sslmode).unwrap_or_default(),
             root_certificate,
-            ssh: ssh.is_some(),
-            ssm: config.and_then(ConnectionConfig::ssm).is_some(),
+            client_certificate,
+            client_key,
+            transport: config.map(Transport::of).unwrap_or_default(),
             ssm_target,
             ssm_profile,
             ssm_region,
@@ -491,9 +874,37 @@ impl ConnectionForm {
             ssh_host,
             ssh_port,
             ssh_user,
+            ssh_password,
             ssh_identity_file,
             ssh_passphrase,
             ssh_run_as,
+            proxy_kind: proxy.map(|proxy| proxy.kind).unwrap_or_default(),
+            proxy_host,
+            proxy_port,
+            proxy_user,
+            proxy_password,
+            k8s_context,
+            k8s_namespace,
+            k8s_namespace_hint: "Context namespace".into(),
+            k8s_resource_kind,
+            k8s_resource,
+            k8s_port,
+            k8s_kubeconfig,
+            k8s_kubectl,
+            k8s_advanced: false,
+            k8s_contexts: None,
+            k8s_namespaces: None,
+            k8s_resources: None,
+            cloud_sql_project,
+            cloud_sql_instance,
+            cloud_sql_ip,
+            cloud_sql_unknown_ip,
+            cloud_sql_proxy,
+            cloud_sql_gcloud,
+            cloud_sql_credentials,
+            cloud_sql_impersonate,
+            cloud_sql_advanced: false,
+            cloud_sql_instances: None,
             account: account_name,
             private_key,
             warehouse,
@@ -502,11 +913,27 @@ impl ConnectionForm {
             service,
             srv: mongo.is_some_and(|mongo| mongo.srv),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
+            aws_profile,
+            aws_region,
+            aws_profiles: None,
+            aws_profiles_loading: false,
+            options_before_aws: None,
+            sslmode_before_aws: None,
+            // A profile saved as an AWS IAM login was saved with its mode.
+            sslmode_picked: mongo.is_some_and(MongoConfig::signs_with_aws),
+            time_zone,
+            properties,
             statement_timeout,
+            keep_alive,
+            idle_timeout,
+            depth: Depth::default(),
+            startup_script,
             error: None,
             test: None,
             notice: None,
             editing: None,
+            saved: [None; 4],
+            removing: [false; 4],
             project: None,
             naming_project: false,
             project_name,
@@ -531,8 +958,9 @@ impl ConnectionForm {
     /// The same form, pointed at a profile that already exists.
     ///
     /// Its name is the profile's own rather than the database name a fresh form
-    /// falls back to, and the password starts blank: what the Keychain holds is
-    /// never read back onto the screen, so leaving it alone keeps it.
+    /// falls back to, and the secrets start blank: what the Keychain holds is
+    /// never read back onto the screen, so leaving one alone keeps it. Which
+    /// are saved arrives later, by [`Self::show_saved`].
     pub(crate) fn editing(
         profile: &Profile,
         window: &mut Window,
@@ -541,6 +969,32 @@ impl ConnectionForm {
         let mut form = Self::new(Some(&profile.config), window, cx);
         form.editing = Some(profile.id.clone());
         form.color = profile.color;
+        form.depth = profile.behaviour.depth;
+        form.startup_script.update(cx, |input, cx| {
+            input.set_value(profile.behaviour.startup_script.clone(), window, cx);
+        });
+        form.keep_alive.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .keep_alive
+                    .map(|seconds| seconds.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        form.idle_timeout.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .idle_timeout
+                    .map(|minutes| minutes.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
         // No `form.mode` here: the mode dropdown draws only on a fresh form and
         // `save_profile` has no mode to take, so copying it in was a write
         // nothing ever read. The titlebar picker is where an existing
@@ -549,7 +1003,12 @@ impl ConnectionForm {
             name.set_value(profile.name.clone(), window, cx);
         });
         form.auto_name = default_profile_name(&profile.config);
-        for secret in [&form.password, &form.ssh_passphrase] {
+        for secret in [
+            &form.password,
+            &form.ssh_password,
+            &form.ssh_passphrase,
+            &form.proxy_password,
+        ] {
             secret.update(cx, |secret, cx| {
                 secret.set_value("", window, cx);
             });
@@ -557,14 +1016,72 @@ impl ConnectionForm {
         form
     }
 
+    pub(crate) fn secret_input(&self, field: SecretField) -> &Entity<InputState> {
+        match field {
+            SecretField::Password => &self.password,
+            SecretField::SshPassphrase => &self.ssh_passphrase,
+            SecretField::SshPassword => &self.ssh_password,
+            SecretField::ProxyPassword => &self.proxy_password,
+        }
+    }
+
+    /// Takes in which secrets the Keychain holds for the profile being
+    /// edited, as `saved_secrets` read it: whether each is saved, never what
+    /// it is, so nothing saved can be revealed from the form.
+    pub(crate) fn show_saved(
+        &mut self,
+        saved: [Option<bool>; 4],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.saved = saved;
+        self.sync_placeholders(window, cx);
+    }
+
+    /// Whether `field` offers to remove its saved secret: one is saved and
+    /// nothing is typed over it, which would replace it anyway.
+    pub(crate) fn offers_removal(&self, field: SecretField, cx: &App) -> bool {
+        self.saved[field as usize] == Some(true)
+            && self.secret_input(field).read(cx).unmask_value().is_empty()
+    }
+
+    pub(crate) fn is_removing(&self, field: SecretField) -> bool {
+        self.removing[field as usize]
+    }
+
+    pub(crate) fn toggle_removing(
+        &mut self,
+        field: SecretField,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.removing[field as usize] ^= true;
+        // A Test passed or running with the saved secret no longer says
+        // anything about the credentials a save would keep.
+        self.error = None;
+        self.test = None;
+        self.sync_placeholders(window, cx);
+    }
+
+    /// The saved secrets saving the form removes: marked, and not typed
+    /// over, which saves the typed one instead.
+    pub(crate) fn removed(&self, cx: &App) -> Vec<SecretField> {
+        SecretField::ALL
+            .into_iter()
+            .filter(|field| self.is_removing(*field) && self.offers_removal(*field, cx))
+            .collect()
+    }
+
     /// Seeded from `profile` but never bound to it: no `editing` id, so saving
-    /// creates a new profile. Unlike `editing`, the password and the key
-    /// passphrase are prefilled, because a duplicate has no Keychain entry of
-    /// its own to fall back to.
+    /// creates a new profile. Unlike `editing`, the password, the key
+    /// passphrase and the proxy password are prefilled, because a duplicate
+    /// has no Keychain entry of its own to fall back to. The SSH password is
+    /// not: a duplicate is usually made to point elsewhere, and a prefilled
+    /// one would follow the copy to whatever SSH host it is given.
     pub(crate) fn duplicating(
         profile: &Profile,
         name: String,
-        [password, passphrase]: [Option<String>; 2],
+        [password, passphrase, proxy_password]: [Option<String>; 3],
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
@@ -574,13 +1091,46 @@ impl ConnectionForm {
         {
             *slot = password;
         }
-        if let Some(passphrase) = passphrase
-            && let Some(ssh) = config.ssh_mut()
+        if let Some(ssh) = config.ssh_mut() {
+            if let Some(passphrase) = passphrase {
+                ssh.passphrase = passphrase;
+            }
+            // A connected profile's config may hold it, filled in at connect.
+            ssh.password.clear();
+        }
+        if let Some(password) = proxy_password
+            && let Some(proxy) = config.proxy_mut()
         {
-            ssh.passphrase = passphrase;
+            proxy.password = Some(password);
         }
         let mut form = Self::new(Some(&config), window, cx);
         form.color = profile.color;
+        form.depth = profile.behaviour.depth;
+        form.startup_script.update(cx, |input, cx| {
+            input.set_value(profile.behaviour.startup_script.clone(), window, cx);
+        });
+        form.keep_alive.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .keep_alive
+                    .map(|seconds| seconds.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        form.idle_timeout.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .idle_timeout
+                    .map(|minutes| minutes.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
         form.mode = starting_mode(Some(profile.mode));
         form.shortcuts = profile.shortcuts.duplicated();
         form.folds = profile.folds.clone();
@@ -589,6 +1139,28 @@ impl ConnectionForm {
         });
         form.auto_name = default_profile_name(&config);
         form
+    }
+
+    /// What the profile does with its connection, as the form has it. Applied
+    /// by `Workspace::set_behaviour` after the profile is saved.
+    pub(crate) fn behaviour(&self, cx: &App) -> Result<Behaviour, String> {
+        Ok(Behaviour {
+            depth: self.depth,
+            startup_script: match self.target().takes_startup_script() {
+                true => self.startup_script.read(cx).value().to_string(),
+                false => String::new(),
+            },
+            keep_alive: typed_keep_alive(self.target(), &self.keep_alive.read(cx).value())?,
+            // Not read for a DuckDB in memory, whose tables close with it:
+            // text left in the row from a file is neither kept nor refused.
+            idle_timeout: match self.driver == Driver::BuiltIn
+                && self.engine == Engine::DuckDb
+                && crate::db::duckdb_in_memory(&self.path.read(cx).value())
+            {
+                true => None,
+                false => typed_idle_timeout(&self.idle_timeout.read(cx).value())?,
+            },
+        })
     }
 
     pub(crate) fn config(&self, cx: &App) -> Result<(String, ConnectionConfig), String> {
@@ -619,8 +1191,9 @@ impl ConnectionForm {
                 },
                 statement_timeout,
             ),
+            // A blank username signs in as the system login, as psql does.
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
-                server: self.server(cx)?,
+                server: self.server_requiring(&[], cx)?,
                 service: self.typed_service(cx),
             }),
             Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
@@ -636,11 +1209,34 @@ impl ConnectionForm {
                 if self.srv {
                     server.port = None;
                 }
+                // User and Password are hidden under AWS IAM and not asked
+                // for either: a password left in them, or one saved earlier,
+                // would otherwise be sent as an AWS secret key. The fields
+                // keep what they held, and the saved password is not removed.
+                let aws_iam = self.uses_aws_iam(cx);
+                let options = read(&self.options);
+                if let Some(secret) = crate::db::aws_secret_in(&options) {
+                    return Err(secret);
+                }
+                if aws_iam && server.sslmode == SslMode::Disable {
+                    return Err(crate::db::AWS_NEEDS_TLS.into());
+                }
+                if aws_iam {
+                    server.user.clear();
+                    server.password.clear();
+                }
+                // Kept only where they are consulted, as a root certificate is.
+                let aws = |input: &Entity<InputState>| match aws_iam {
+                    true => read(input),
+                    false => String::new(),
+                };
                 ConnectionConfig::MongoDb(MongoConfig {
                     server,
                     srv: self.srv,
                     login_database: self.login_database.clone(),
-                    options: read(&self.options),
+                    options,
+                    aws_profile: aws(&self.aws_profile),
+                    aws_region: aws(&self.aws_region),
                 })
             }
             // An ACL user and a password are both optional: a server with
@@ -676,19 +1272,15 @@ impl ConnectionForm {
             password: self.password.read(cx).unmask_value().to_string(),
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
+            proxy: self.proxy_tunnel(cx)?,
+            kubernetes: self.k8s_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
         })
     }
 
     fn ssm_tunnel(&self, cx: &App) -> Result<Option<SsmTunnel>, String> {
-        if !self.ssm {
+        if self.active_transport() != Transport::Ssm {
             return Ok(None);
-        }
-        if !self.target().takes_ssm_tunnel() {
-            return Err("SSM is not supported for this database driver.".into());
-        }
-        if self.ssh {
-            return Err("Choose either SSH or AWS SSM, not both.".into());
         }
         let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
         let optional = |field: &Entity<InputState>| {
@@ -710,7 +1302,7 @@ impl ConnectionForm {
     fn ssh_tunnel(&self, cx: &App) -> Result<Option<SshTunnel>, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let tunnel = ssh_tunnel(
-            self.ssh,
+            self.active_transport() == Transport::Ssh,
             self.target().reaches_socket_over_ssh(),
             [
                 read(&self.ssh_host),
@@ -720,11 +1312,182 @@ impl ConnectionForm {
                 read(&self.ssh_run_as),
             ],
         )?;
-        // Untrimmed, as the password is: a space can be part of either.
+        // Untrimmed, as the password is: a space can be part of any of them.
         Ok(tunnel.map(|ssh| SshTunnel {
             passphrase: self.ssh_passphrase.read(cx).unmask_value().to_string(),
+            password: self.ssh_password.read(cx).unmask_value().to_string(),
             ..ssh
         }))
+    }
+
+    fn proxy_tunnel(&self, cx: &App) -> Result<Option<Proxy>, String> {
+        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        proxy_tunnel(
+            self.active_transport() == Transport::Proxy,
+            self.proxy_kind,
+            [
+                read(&self.proxy_host),
+                read(&self.proxy_port),
+                read(&self.proxy_user),
+            ],
+            // Untrimmed, as the password is.
+            self.proxy_password.read(cx).unmask_value().to_string(),
+        )
+    }
+
+    pub(crate) fn k8s_tools_key(&self, cx: &App) -> K8sToolsKey {
+        (
+            self.k8s_kubeconfig.read(cx).value().trim().to_string(),
+            self.k8s_kubectl.read(cx).value().trim().to_string(),
+        )
+    }
+
+    pub(crate) fn k8s_namespace_key(&self, cx: &App) -> Option<K8sNamespaceKey> {
+        let context = self.k8s_context.read(cx).value().trim().to_string();
+        if context.is_empty() {
+            return None;
+        }
+        let (kubeconfig, kubectl) = self.k8s_tools_key(cx);
+        Some((kubeconfig, kubectl, context))
+    }
+
+    pub(crate) fn k8s_resource_key(&self, cx: &App) -> Option<K8sResourceKey> {
+        let (kubeconfig, kubectl, context) = self.k8s_namespace_key(cx)?;
+        let namespace = self.effective_k8s_namespace(cx)?;
+        Some((
+            kubeconfig,
+            kubectl,
+            context,
+            namespace,
+            self.k8s_resource_kind,
+        ))
+    }
+
+    pub(crate) fn k8s_contexts_state(
+        &self,
+        cx: &App,
+    ) -> Option<&K8sDiscovery<k8s::KubeConfigSummary>> {
+        let key = self.k8s_tools_key(cx);
+        self.k8s_contexts
+            .as_ref()
+            .filter(|cache| cache.key == key)
+            .map(|cache| &cache.state)
+    }
+
+    pub(crate) fn k8s_namespaces_state(&self, cx: &App) -> Option<&K8sDiscovery<Vec<String>>> {
+        let key = self.k8s_namespace_key(cx)?;
+        self.k8s_namespaces
+            .as_ref()
+            .filter(|cache| cache.key == key)
+            .map(|cache| &cache.state)
+    }
+
+    pub(crate) fn k8s_resources_state(
+        &self,
+        cx: &App,
+    ) -> Option<&K8sDiscovery<Vec<k8s::K8sResource>>> {
+        let key = self.k8s_resource_key(cx)?;
+        self.k8s_resources
+            .as_ref()
+            .filter(|cache| cache.key == key)
+            .map(|cache| &cache.state)
+    }
+
+    // Only explicit overrides belong in the input. A blank follows the current context.
+    pub(crate) fn k8s_default_namespace(&self, cx: &App) -> Option<&str> {
+        let context = self.k8s_context.read(cx).value();
+        let Some(K8sDiscovery::Loaded(summary)) = self.k8s_contexts_state(cx) else {
+            return None;
+        };
+        summary
+            .contexts
+            .iter()
+            .find(|ctx| ctx.name == context.trim())
+            .map(|ctx| ctx.namespace.as_deref().unwrap_or("default"))
+    }
+
+    pub(crate) fn effective_k8s_namespace(&self, cx: &App) -> Option<String> {
+        let namespace = self.k8s_namespace.read(cx).value();
+        if namespace.trim().is_empty() {
+            self.k8s_default_namespace(cx).map(str::to_owned)
+        } else {
+            Some(namespace.trim().to_owned())
+        }
+    }
+
+    pub(crate) fn k8s_exposed_ports(&self, cx: &App) -> Vec<k8s::K8sPort> {
+        let name = self.k8s_resource.read(cx).value();
+        let name = name.trim();
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let Some(K8sDiscovery::Loaded(resources)) = self.k8s_resources_state(cx) else {
+            return Vec::new();
+        };
+        resources
+            .iter()
+            .find(|resource| resource.name == name)
+            .map(|resource| resource.ports.clone())
+            .unwrap_or_default()
+    }
+
+    fn cloud_sql_tunnel(&self, cx: &App) -> Result<Option<CloudSqlTunnel>, String> {
+        if self.active_transport() != Transport::CloudSql {
+            return Ok(None);
+        }
+        let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
+        let optional = |field: &Entity<InputState>| {
+            let value = read(field);
+            (!value.is_empty()).then_some(value.into())
+        };
+        let config = CloudSqlTunnel {
+            instance: read(&self.cloud_sql_instance),
+            ip: match (&self.cloud_sql_unknown_ip, self.cloud_sql_ip) {
+                (Some(unknown), _) => unknown.clone(),
+                (None, CloudSqlIp::Public) => String::new(),
+                (None, ip) => ip.slug().to_string(),
+            },
+            proxy: optional(&self.cloud_sql_proxy),
+            gcloud: optional(&self.cloud_sql_gcloud),
+            credentials_file: optional(&self.cloud_sql_credentials),
+            impersonate: read(&self.cloud_sql_impersonate),
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
+
+    /// The gcloud path and project an instance list would be fetched for.
+    pub(crate) fn cloud_sql_list_key(&self, cx: &App) -> (String, String) {
+        (
+            self.cloud_sql_gcloud.read(cx).value().trim().to_string(),
+            self.cloud_sql_project.read(cx).value().trim().to_string(),
+        )
+    }
+
+    fn k8s_tunnel(&self, cx: &App) -> Result<Option<K8sTunnel>, String> {
+        if self.active_transport() != Transport::Kubernetes {
+            return Ok(None);
+        }
+        let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
+        let optional = |field: &Entity<InputState>| {
+            let value = read(field);
+            (!value.is_empty()).then_some(value.into())
+        };
+        let remote_port = parse_port("Container port", &read(&self.k8s_port))?
+            .ok_or_else(|| "Container port is required.".to_string())?;
+        let config = K8sTunnel {
+            context: read(&self.k8s_context),
+            namespace: self
+                .effective_k8s_namespace(cx)
+                .ok_or("Enter a namespace or wait for the context namespace.")?,
+            resource_kind: self.k8s_resource_kind,
+            resource: read(&self.k8s_resource),
+            remote_port,
+            kubeconfig: optional(&self.k8s_kubeconfig),
+            kubectl: optional(&self.k8s_kubectl),
+        };
+        config.validate()?;
+        Ok(Some(config))
     }
 
     /// What the tunnel will do to the connection string, while it is on and
@@ -732,7 +1495,20 @@ impl ConnectionForm {
     pub(crate) fn tunnel_line(&self, cx: &App) -> Option<Result<String, String>> {
         let connection = self.connection.read(cx).value();
         let connection = connection.trim();
-        ((self.ssh || self.ssm) && !connection.is_empty()).then(|| tunnel_line(connection))
+        if self.active_transport() == Transport::Direct || connection.is_empty() {
+            return None;
+        }
+        if self.active_transport() == Transport::Kubernetes {
+            return Some(
+                odbc_string::endpoint(connection)
+                    .map(|endpoint| {
+                        let keys = endpoint_keys_phrase(&endpoint.keys);
+                        format!("{keys} pointed at the Kubernetes port forward when connecting.")
+                    })
+                    .map_err(|refusal| refusal.0),
+            );
+        }
+        Some(tunnel_line(connection))
     }
 
     /// The placeholders that say what a blank field means, which is the
@@ -747,24 +1523,41 @@ impl ConnectionForm {
         {
             self.auto_host = None;
         }
+        if self.active_transport() == Transport::Kubernetes {
+            let hint = self
+                .k8s_default_namespace(cx)
+                .unwrap_or("Context namespace");
+            if hint != self.k8s_namespace_hint {
+                self.k8s_namespace_hint = hint.to_owned();
+                self.k8s_namespace.update(cx, |input, cx| {
+                    input.set_placeholder(self.k8s_namespace_hint.clone(), window, cx)
+                });
+            }
+        }
         let beside_a_service = self.typed_service(cx).is_some();
         let root_certificate = root_certificate_placeholder(self.sslmode, beside_a_service);
-        let password = password_placeholder(
-            self.typed_password_command(cx).is_some(),
-            self.editing.is_some(),
-        );
+        let from_command = self.typed_password_command(cx).is_some();
+        let secrets = SecretField::ALL.map(|field| {
+            let at = field as usize;
+            match self.saved[at] {
+                _ if field == SecretField::Password && from_command => {
+                    password_placeholder(true, true)
+                }
+                Some(true) if self.removing[at] => "Removed on save",
+                Some(true) => "Saved",
+                // Nothing saved, so a blank keeps nothing.
+                Some(false) => password_placeholder(false, false),
+                None => password_placeholder(false, self.editing.is_some()),
+            }
+        });
         let srv_name = self.host_is_srv_name();
         let written = (
             self.target(),
             beside_a_service,
             root_certificate,
-            password,
+            secrets,
             srv_name,
         );
-        if self.placeholders_for == Some(written) {
-            return;
-        }
-        self.placeholders_for = Some(written);
         let host = prefilled_host(self.target(), beside_a_service, srv_name);
         if let Some(written_host) = self.auto_host
             && written_host != host
@@ -774,6 +1567,10 @@ impl ConnectionForm {
             self.host
                 .update(cx, |input, cx| input.set_value(host, window, cx));
         }
+        if self.placeholders_for == Some(written) {
+            return;
+        }
+        self.placeholders_for = Some(written);
         let blank = if beside_a_service {
             from_the_service(placeholders(self.target()))
         } else if self.target().fields() == Fields::Server {
@@ -784,11 +1581,19 @@ impl ConnectionForm {
         } else {
             placeholders(self.target())
         };
-        let passphrase = password_placeholder(false, self.editing.is_some());
+        let client = if beside_a_service {
+            FROM_THE_SERVICE
+        } else {
+            "None"
+        };
         for (input, placeholder) in [
             (&self.root_certificate, SharedString::from(root_certificate)),
-            (&self.password, password.into()),
-            (&self.ssh_passphrase, passphrase.into()),
+            (&self.client_certificate, client.into()),
+            (&self.client_key, client.into()),
+            (&self.password, secrets[0].into()),
+            (&self.ssh_passphrase, secrets[1].into()),
+            (&self.ssh_password, secrets[2].into()),
+            (&self.proxy_password, secrets[3].into()),
             (&self.name, SharedString::from(blank.name)),
             (&self.host, blank.host.into()),
             (&self.port, blank.port.into()),
@@ -800,6 +1605,10 @@ impl ConnectionForm {
                 input.set_placeholder(placeholder, window, cx)
             });
         }
+        // A textarea, so not one of the inputs above.
+        self.startup_script.update(cx, |input, cx| {
+            input.set_placeholder(blank.startup_script, window, cx)
+        });
     }
 
     /// The service typed, where the engine has one.
@@ -813,20 +1622,58 @@ impl ConnectionForm {
         typed_command(self.target(), &self.password_command.read(cx).value())
     }
 
+    /// Whether the login is signed with credentials the AWS SDK resolves,
+    /// which is read from the Options field and nowhere else: the Authentication picker writes
+    /// the mechanism there, so a pasted URL and the picker cannot disagree.
+    pub(crate) fn uses_aws_iam(&self, cx: &App) -> bool {
+        self.target().takes_aws_iam() && crate::db::uses_aws_iam(&self.options.read(cx).value())
+    }
+
     /// Whether the root certificate field means anything for what is typed.
     pub(crate) fn shows_root_certificate(&self, cx: &App) -> bool {
         consults_root_certificate(self.sslmode, self.typed_service(cx).as_deref())
     }
 
+    /// Whether the client certificate fields mean anything for what is typed.
+    pub(crate) fn shows_client_certificate(&self) -> bool {
+        self.target().takes_client_certificate() && self.sslmode != SslMode::Disable
+    }
+
     /// What Encryption means for what is typed.
     pub(crate) fn encryption_explanation(&self, cx: &App) -> &'static str {
+        // An AWS IAM login is made over TLS or not at all.
+        match (self.uses_aws_iam(cx), self.sslmode) {
+            (true, SslMode::Disable) => {
+                return "Never encrypted, which an AWS IAM login is refused over: it sends AWS \
+                        credentials to the server. Pick another setting.";
+            }
+            (true, SslMode::Prefer) => return SslMode::Require.explanation(),
+            _ => {}
+        }
         encryption_explanation(self.sslmode, self.typed_service(cx).as_deref())
     }
 
     /// Where the form points, for the line under its title.
     pub(crate) fn summary(&self, cx: &App) -> Option<String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let tunnel = read(&self.ssh_host);
+        let transport = self.active_transport();
+        let tunnel = match transport {
+            Transport::Ssh => Some(read(&self.ssh_host)),
+            Transport::Proxy => Some(read(&self.proxy_host)),
+            Transport::Kubernetes => Some(read(&self.k8s_context)),
+            Transport::Direct | Transport::Ssm | Transport::CloudSql => None,
+        };
+        let k8s_place = match transport {
+            Transport::Kubernetes => Some(k8s::format_endpoint(
+                self.effective_k8s_namespace(cx)
+                    .as_deref()
+                    .unwrap_or_default(),
+                &read(&self.k8s_resource),
+                &read(&self.k8s_port),
+            )),
+            Transport::CloudSql => Some(read(&self.cloud_sql_instance)),
+            _ => None,
+        };
         let service = self.typed_service(cx);
         summary(
             self.target(),
@@ -836,11 +1683,16 @@ impl ConnectionForm {
                 host: &read(&self.host),
                 port: &read(&self.port),
                 database: &read(&self.database),
-                user: &read(&self.user),
+                // Hidden under AWS IAM, and not who the login is made as.
+                user: &match self.uses_aws_iam(cx) {
+                    true => String::new(),
+                    false => read(&self.user),
+                },
                 path: &read(&self.path),
                 account: &read(&self.account),
                 service: service.as_deref(),
-                tunnel: self.ssh.then_some(tunnel.as_str()),
+                tunnel: tunnel.as_deref(),
+                k8s_place: k8s_place.as_deref(),
             },
         )
     }
@@ -913,10 +1765,11 @@ impl ConnectionForm {
     /// authentication is an ordinary one there.
     fn server_requiring(&self, required: &[&str], cx: &App) -> Result<ServerConfig, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let kubernetes = self.k8s_tunnel(cx)?;
         let host = read(&self.host);
+        let port = parse_port("Port", &read(&self.port))?;
         let database = read(&self.database);
         let user = read(&self.user);
-        let port = read(&self.port);
         let service = self.typed_service(cx);
 
         // Blank database is the one the server signs the login into, which is
@@ -929,13 +1782,22 @@ impl ConnectionForm {
             }
         }
 
-        let port = parse_port("Port", &port)?;
-
         // Kept only where it is consulted. A path left behind by switching down
         // to `require` would be stored and shown as though it were in force.
         let root_certificate = consults_root_certificate(self.sslmode, service.as_deref())
             .then(|| read(&self.root_certificate))
             .filter(|path| !path.is_empty());
+        let (client_certificate, client_key) = if self.shows_client_certificate() {
+            let path =
+                |input: &Entity<InputState>| Some(read(input)).filter(|path| !path.is_empty());
+            typed_client_identity(
+                path(&self.client_certificate),
+                path(&self.client_key),
+                service.is_some(),
+            )?
+        } else {
+            (None, None)
+        };
 
         let (password, password_command) = login(
             self.password.read(cx).unmask_value().to_string(),
@@ -951,10 +1813,18 @@ impl ConnectionForm {
             password_command,
             sslmode: self.sslmode,
             root_certificate,
+            client_certificate,
+            client_key,
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
+            proxy: self.proxy_tunnel(cx)?,
+            kubernetes,
+            cloud_sql: self.cloud_sql_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
+            time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
+            properties: typed_driver_properties(self.target(), &self.properties.read(cx).value())?,
+            read_only: false,
         };
         // A blank Host beside a service is whatever the service names, which
         // may be a socket directory; connect checks the Host it resolves to.
@@ -964,10 +1834,21 @@ impl ConnectionForm {
         if server.ssm.is_some() && (server.host.starts_with('/') || server.port == Some(0)) {
             return Err("SSM requires a TCP host and a nonzero database port.".into());
         }
-        match self.target().ssh_socket_error(&server) {
-            Some(error) => Err(error),
-            None => Ok(server),
+        if let Some(error) = self.target().ssh_socket_error(&server) {
+            return Err(error);
         }
+        if server.proxy.is_some()
+            && let Some(error) = proxy::target_error(
+                &server.host,
+                server
+                    .port
+                    .or(self.engine.default_port())
+                    .unwrap_or_default(),
+            )
+        {
+            return Err(error);
+        }
+        Ok(server)
     }
 }
 
@@ -1016,6 +1897,7 @@ pub(crate) struct Placeholders {
     pub(crate) database: &'static str,
     pub(crate) user: &'static str,
     pub(crate) path: &'static str,
+    pub(crate) startup_script: &'static str,
 }
 
 /// Read against `ConnectionConfig::server`, `account` and
@@ -1046,6 +1928,7 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
             hints.user
         },
         path: hints.path,
+        startup_script: hints.startup_script,
     }
 }
 
@@ -1100,6 +1983,25 @@ pub(crate) fn consults_root_certificate(mode: SslMode, service: Option<&str>) ->
     mode.checks_certificate() || (service.is_some() && mode != SslMode::Disable)
 }
 
+/// The client certificate and key as typed: both or neither, except beside a
+/// service, which may supply the other half; the connector checks the pair
+/// the service leaves.
+fn typed_client_identity(
+    certificate: Option<String>,
+    key: Option<String>,
+    beside_a_service: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    match (certificate, key) {
+        (Some(_), None) if !beside_a_service => {
+            Err("Client key is required with a certificate.".into())
+        }
+        (None, Some(_)) if !beside_a_service => {
+            Err("Client certificate is required with a key.".into())
+        }
+        pair => Ok(pair),
+    }
+}
+
 /// The fields `summary` reads, as typed and trimmed.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Typed<'a> {
@@ -1112,12 +2014,13 @@ pub(crate) struct Typed<'a> {
     pub(crate) account: &'a str,
     /// The service, where the engine has one.
     pub(crate) service: Option<&'a str>,
-    /// The SSH host, while the tunnel is on.
+    /// The SSH or proxy host, while that one is picked.
     pub(crate) tunnel: Option<&'a str>,
+    pub(crate) k8s_place: Option<&'a str>,
 }
 
 /// Where a form points, in one line: `user@host:port/database` and the SSH
-/// host it goes through, the file for a file, the account for an account, and
+/// or proxy host it goes through, the file for a file, the account for an account, and
 /// for a connection string its DSN or the host and port a tunnel would find
 /// in it, never the string, which can carry a password until it is saved.
 /// `None` until there is somewhere: a user on its own points nowhere.
@@ -1137,6 +2040,9 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
     };
     match target.fields() {
         Fields::ConnectionString => {
+            if let Some(place) = typed.k8s_place {
+                return (!place.is_empty()).then(|| tunnelled(signed_in(place.to_string())));
+            }
             let place = match typed.connection {
                 "" => return None,
                 dsn if !dsn.contains('=') => dsn.to_string(),
@@ -1152,6 +2058,12 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
             (!typed.account.is_empty()).then(|| signed_in(database(typed.account.to_string())))
         }
         Fields::Server => {
+            if let Some(place) = typed.k8s_place {
+                if place.is_empty() {
+                    return None;
+                }
+                return Some(tunnelled(signed_in(database(place.to_string()))));
+            }
             if typed.host.is_empty() && typed.service.is_none() {
                 return None;
             }
@@ -1194,7 +2106,11 @@ fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
         return Err("DSN or connection string is required.".into());
     }
     odbc_string::storable(&config.connection).map_err(|refusal| refusal.0)?;
-    if config.ssh.is_some() || config.ssm.is_some() {
+    if config.ssh.is_some()
+        || config.ssm.is_some()
+        || config.proxy.is_some()
+        || config.kubernetes.is_some()
+    {
         odbc_string::endpoint(&config.connection).map_err(|refusal| refusal.0)?;
     }
     Ok(config)
@@ -1203,15 +2119,19 @@ fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
 /// What the tunnel will do to `connection` when connecting, or why it cannot.
 pub(crate) fn tunnel_line(connection: &str) -> Result<String, String> {
     let endpoint = odbc_string::endpoint(connection).map_err(|refusal| refusal.0)?;
-    let keys = match endpoint.keys.as_slice() {
-        [key] => format!("{key} is"),
-        [leading @ .., last] => format!("{} and {last} are", leading.join(", ")),
-        [] => unreachable!("an endpoint is found in at least one key"),
-    };
+    let keys = endpoint_keys_phrase(&endpoint.keys);
     Ok(format!(
         "The tunnel forwards to {}:{}; {keys} pointed at it when connecting.",
         endpoint.host, endpoint.port
     ))
+}
+
+fn endpoint_keys_phrase(keys: &[String]) -> String {
+    match keys {
+        [key] => format!("{key} is"),
+        [leading @ .., last] => format!("{} and {last} are", leading.join(", ")),
+        [] => unreachable!("an endpoint is found in at least one key"),
+    }
 }
 
 /// The built-in dialect the driver's reported DBMS belongs to, when it is not
@@ -1263,7 +2183,47 @@ fn ssh_tunnel(
         identity_file,
         run_as: Some(run_as).filter(|user| takes_run_as && !user.is_empty()),
         passphrase: String::new(),
+        password: String::new(),
     }))
+}
+
+/// The proxy fields' text for `proxy`, in the order `proxy_tunnel` reads it
+/// back.
+fn proxy_fields(proxy: Option<&Proxy>) -> [String; 3] {
+    let proxy = proxy.cloned().unwrap_or_default();
+    [
+        proxy.host,
+        match proxy.port {
+            0 => String::new(),
+            port => port.to_string(),
+        },
+        proxy.user,
+    ]
+}
+
+/// A blank password is none: on an edited profile, the one the Keychain
+/// keeps.
+fn proxy_tunnel(
+    on: bool,
+    kind: ProxyKind,
+    [host, port, user]: [String; 3],
+    password: String,
+) -> Result<Option<Proxy>, String> {
+    if !on {
+        return Ok(None);
+    }
+    if host.is_empty() {
+        return Err("Proxy host is required.".into());
+    }
+    let proxy = Proxy {
+        kind,
+        host,
+        port: parse_port("Proxy port", &port)?.unwrap_or_default(),
+        user,
+        password: Some(password).filter(|password| !password.is_empty()),
+    };
+    proxy.validate()?;
+    Ok(Some(proxy))
 }
 
 /// A command left typed under an engine whose login runs none is not read,
@@ -1301,6 +2261,65 @@ fn password_placeholder(from_command: bool, editing: bool) -> &'static str {
         (false, true) => "Unchanged",
         (false, false) => "Optional",
     }
+}
+
+/// What the Time zone row says, where `target` draws it. Blank is none, and a
+/// zone that fails [`check_time_zone`] is the form's error, since it is spliced
+/// into a statement on every session. Text left in the row under a target that
+/// takes none is not read.
+fn typed_time_zone(target: Target, text: &str) -> Result<Option<String>, String> {
+    let zone = text.trim();
+    if !target.takes_time_zone() || zone.is_empty() {
+        return Ok(None);
+    }
+    check_time_zone(zone)?;
+    Ok(Some(zone.to_string()))
+}
+
+/// What the Keep-alive row says, where `target` draws it. Blank and 0 are off;
+/// anything else is whole seconds from [`MIN_KEEP_ALIVE`] to
+/// [`MAX_KEEP_ALIVE`], and one that is not is the form's error. Text left in the row under a target that keeps no
+/// session is not read.
+fn typed_keep_alive(target: Target, text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if !target.keeps_alive() || text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(seconds) if (MIN_KEEP_ALIVE..=MAX_KEEP_ALIVE).contains(&seconds) => Ok(Some(seconds)),
+        _ => Err(format!(
+            "Keep-alive must be a whole number of seconds, from {MIN_KEEP_ALIVE} to {MAX_KEEP_ALIVE}."
+        )),
+    }
+}
+
+/// What the Idle timeout row says. Blank and 0 are off; anything else is whole
+/// minutes up to [`MAX_IDLE_TIMEOUT`], and one that is not is the form's error.
+/// Read for every target,
+/// since every engine's connection can be left unused.
+fn typed_idle_timeout(text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(minutes) if minutes <= MAX_IDLE_TIMEOUT => Ok(Some(minutes)),
+        _ => Err(format!(
+            "Idle timeout must be a whole number of minutes, at most {MAX_IDLE_TIMEOUT}."
+        )),
+    }
+}
+
+/// What the Driver properties row says, where `target` draws it: only a key
+/// the target lists is taken, and one it does not is refused by name. Text left
+/// in the row under a target that lists none is not read.
+fn typed_driver_properties(target: Target, text: &str) -> Result<Properties, String> {
+    if target.driver_properties().is_empty() {
+        return Ok(Properties::default());
+    }
+    Properties::from_lines(target.engine, text)
 }
 
 /// Blank is the default port.
@@ -1373,7 +2392,10 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::Oracle(server)
         | ConnectionConfig::ClickHouse(server)
         | ConnectionConfig::MongoDb(MongoConfig { server, .. }) => if server.database.is_empty() {
-            config.service().unwrap_or(&server.host)
+            config
+                .service()
+                .or_else(|| server.kubernetes.as_ref().map(|k| k.resource.as_str()))
+                .unwrap_or(&server.host)
         } else {
             server.database.as_str()
         }
@@ -1386,7 +2408,11 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::DuckDb { path, .. } => file_stem(path).to_string(),
         ConnectionConfig::Snowflake(account) => account.database.clone(),
         // A database there is a number, which names nothing.
-        ConnectionConfig::Redis(server) => server.host.clone(),
+        ConnectionConfig::Redis(server) => server
+            .kubernetes
+            .as_ref()
+            .map(|k| k.resource.clone())
+            .unwrap_or_else(|| server.host.clone()),
         ConnectionConfig::External(external) => external_name(external.plugin, external.speaks),
     }
 }
@@ -1411,6 +2437,25 @@ pub(crate) fn file_stem(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// The secrets a connection form holds, in the order the arrays over them
+/// keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretField {
+    Password,
+    SshPassphrase,
+    SshPassword,
+    ProxyPassword,
+}
+
+impl SecretField {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Password,
+        Self::SshPassphrase,
+        Self::SshPassword,
+        Self::ProxyPassword,
+    ];
+}
+
 /// Where a profile's connection details came from, which is what decides
 /// whether its password is a saved credential.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1426,6 +2471,47 @@ pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
         .ssh()
         .map(|ssh| ssh.passphrase.as_str())
         .filter(|passphrase| !passphrase.is_empty())
+}
+
+/// The tunnel whose SSH password earns a Keychain entry, if any: one typed,
+/// since blank is none. The tunnel rather than the password alone, as the
+/// entry keeps the login it was typed for.
+pub(crate) fn ssh_password_to_persist(config: &ConnectionConfig) -> Option<&SshTunnel> {
+    config.ssh().filter(|ssh| !ssh.password.is_empty())
+}
+
+/// Whether an edit from `old` to `new` leaves a saved SSH password no login to
+/// belong to: the tunnel gone, or its SSH host, port or user changed, so the
+/// password is never carried to a host it was not typed for. Only a tunnel
+/// can have had one saved, so every other edit stays clear of the Keychain,
+/// as [`drops_saved_proxy_password`] does.
+pub(crate) fn drops_saved_ssh_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.ssh()
+        .is_some_and(|old| new.ssh().is_none_or(|new| !old.same_login(new)))
+}
+
+/// The proxy password that earns a Keychain entry, if any: one typed, since
+/// blank is none.
+pub(crate) fn proxy_password_to_persist(config: &ConnectionConfig) -> Option<&str> {
+    config
+        .proxy()
+        .and_then(|proxy| proxy.password.as_deref())
+        .filter(|password| !password.is_empty())
+}
+
+/// A saved password is for a proxy with a username that was not given one
+/// typed; with no username `Proxy::validate` refuses a password.
+pub(crate) fn wants_saved_proxy_password(proxy: &Proxy) -> bool {
+    !proxy.user.is_empty() && proxy.password.as_deref().is_none_or(str::is_empty)
+}
+
+/// Whether an edit from `old` to `new` leaves a saved proxy password nothing
+/// to authenticate. Only a proxy with a username can have had one saved, so
+/// every other edit stays clear of the Keychain, which on a Linux desktop
+/// without a Secret Service fails even a delete of nothing.
+pub(crate) fn drops_saved_proxy_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.proxy().is_some_and(|proxy| !proxy.user.is_empty())
+        && new.proxy().is_none_or(|proxy| proxy.user.is_empty())
 }
 
 /// The password that earns a Keychain entry, if any.
@@ -1482,6 +2568,182 @@ mod tests {
             String::new(),
             String::new(),
         ]
+    }
+
+    #[test]
+    fn session_rows_are_asked_of_the_target() {
+        use crate::db::{Driver, Engine, Target};
+
+        for engine in Engine::ALL {
+            let takes = matches!(
+                engine,
+                Engine::Postgres
+                    | Engine::MySql
+                    | Engine::MariaDb
+                    | Engine::SqlServer
+                    | Engine::Sqlite
+                    | Engine::Turso
+                    | Engine::DuckDb
+            );
+            assert_eq!(
+                Target::built_in(engine).takes_startup_script(),
+                takes,
+                "{engine:?}"
+            );
+        }
+        let plugin = Target {
+            engine: Engine::Postgres,
+            driver: Driver::Plugin(crate::store::tests::odbc_plugin()),
+        };
+        assert!(
+            !plugin.takes_startup_script(),
+            "a plugin owns its process, whatever dialect it speaks"
+        );
+    }
+
+    #[test]
+    fn the_startup_script_placeholder_is_written_in_each_engines_own_dialect() {
+        use crate::db::Hints;
+        use crate::sql::{Mode, startup_statements};
+
+        let postgres = placeholders(Target::built_in(Engine::Postgres)).startup_script;
+        assert_eq!(postgres, "SET search_path TO app, public;");
+        for engine in Engine::ALL {
+            let target = Target::built_in(engine);
+            if !target.takes_startup_script() {
+                continue;
+            }
+            let example = placeholders(target).startup_script;
+            assert!(!example.is_empty(), "{engine:?}");
+            if engine != Engine::Postgres {
+                assert_ne!(example, postgres, "{engine:?} shows Postgres's example");
+            }
+            if example != Hints::DEFAULT.startup_script {
+                assert!(
+                    startup_statements(engine, Mode::ReadOnly, &[], example).is_ok(),
+                    "{engine:?}: {example}"
+                );
+            }
+        }
+        for engine in [Engine::Sqlite, Engine::Turso] {
+            assert_eq!(
+                placeholders(Target::built_in(engine)).startup_script,
+                Hints::DEFAULT.startup_script,
+                "{engine:?} has no statement Read-only admits"
+            );
+        }
+    }
+
+    #[test]
+    fn driver_property_lines_are_read_and_refused_by_name() {
+        let postgres = Target::built_in(Engine::Postgres);
+        let read = typed_driver_properties(
+            postgres,
+            "application_name = o'brien app\nconnect_timeout = 5",
+        )
+        .expect("both are listed on Postgres");
+        assert_eq!(read.application_name.as_deref(), Some("o'brien app"));
+        assert_eq!(read.connect_timeout, Some(5));
+
+        let message = typed_driver_properties(postgres, "foo = 1").expect_err("not listed");
+        assert!(message.contains("`foo`"), "{message}");
+        let message =
+            typed_driver_properties(postgres, "connect_timeout = 5\nfoo").expect_err("no `=`");
+        assert!(message.contains("line 2"), "{message}");
+
+        // Not read where the row is not drawn, so text left in it by another
+        // engine neither fails the save nor is stored.
+        let sqlite = Target::built_in(Engine::Sqlite);
+        assert_eq!(
+            typed_driver_properties(sqlite, "foo = 1"),
+            Ok(Properties::default())
+        );
+        let sql_server = Target::built_in(Engine::SqlServer);
+        assert!(typed_driver_properties(sql_server, "connect_timeout = 5").is_err());
+
+        for engine in Engine::ALL {
+            let target = Target::built_in(engine);
+            let listed = matches!(
+                engine,
+                Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::SqlServer
+            );
+            assert_eq!(!target.driver_properties().is_empty(), listed, "{engine:?}");
+        }
+        let plugin = Target {
+            engine: Engine::Postgres,
+            driver: crate::db::Driver::Plugin(crate::store::tests::odbc_plugin()),
+        };
+        assert!(plugin.driver_properties().is_empty());
+    }
+
+    #[test]
+    fn an_idle_timeout_that_is_not_a_whole_number_of_minutes_up_to_a_day_is_refused() {
+        assert_eq!(typed_idle_timeout(""), Ok(None));
+        assert_eq!(typed_idle_timeout("  "), Ok(None));
+        assert_eq!(typed_idle_timeout("0"), Ok(None), "0 reads as off");
+        for refused in ["half", "-5", "1.5", "4294967296"] {
+            let error = typed_idle_timeout(refused).expect_err(refused);
+            assert!(error.starts_with("Idle timeout"), "{refused}: {error}");
+        }
+        assert_eq!(typed_idle_timeout("1"), Ok(Some(1)));
+        assert_eq!(typed_idle_timeout(" 30 "), Ok(Some(30)));
+        assert_eq!(typed_idle_timeout("1440"), Ok(Some(1440)), "a day is kept");
+        let error = typed_idle_timeout("1441").expect_err("past a day");
+        assert!(error.starts_with("Idle timeout"), "{error}");
+        assert!(error.contains("1440"), "{error}");
+    }
+
+    #[test]
+    fn a_keep_alive_that_is_not_a_whole_number_of_seconds_from_ten_to_an_hour_is_refused() {
+        let postgres = Target::built_in(Engine::Postgres);
+        assert_eq!(typed_keep_alive(postgres, ""), Ok(None));
+        assert_eq!(typed_keep_alive(postgres, "  "), Ok(None));
+        assert_eq!(typed_keep_alive(postgres, "0"), Ok(None), "0 reads as off");
+        for refused in ["9", "ten", "-1", "1.5", "4294967296"] {
+            let error = typed_keep_alive(postgres, refused).expect_err(refused);
+            assert!(error.starts_with("Keep-alive"), "{refused}: {error}");
+        }
+        assert_eq!(typed_keep_alive(postgres, "10"), Ok(Some(10)));
+        assert_eq!(typed_keep_alive(postgres, " 120 "), Ok(Some(120)));
+        assert_eq!(
+            typed_keep_alive(postgres, "3600"),
+            Ok(Some(3600)),
+            "an hour is kept"
+        );
+        let error = typed_keep_alive(postgres, "3601").expect_err("past an hour");
+        assert!(error.starts_with("Keep-alive"), "{error}");
+        assert!(error.contains("10") && error.contains("3600"), "{error}");
+        // Not read where the row is not drawn, so text left in it by another
+        // engine neither fails the save nor is stored.
+        let sqlite = Target::built_in(Engine::Sqlite);
+        assert_eq!(typed_keep_alive(sqlite, "9"), Ok(None));
+        assert_eq!(typed_keep_alive(sqlite, "120"), Ok(None));
+    }
+
+    #[test]
+    fn the_time_zone_row_is_asked_of_the_target() {
+        let postgres = Target::built_in(Engine::Postgres);
+        assert_eq!(
+            typed_time_zone(postgres, " Europe/Paris "),
+            Ok(Some("Europe/Paris".to_string()))
+        );
+        assert!(typed_time_zone(postgres, "Europe/Paris'").is_err());
+        assert_eq!(typed_time_zone(postgres, "  "), Ok(None));
+        for engine in Engine::ALL {
+            let takes = matches!(
+                engine,
+                Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::ClickHouse
+            );
+            assert_eq!(
+                Target::built_in(engine).takes_time_zone(),
+                takes,
+                "{engine:?}"
+            );
+        }
+        // Not read where the row is not drawn, so text left in it by another
+        // engine neither fails the save nor is stored.
+        let sql_server = Target::built_in(Engine::SqlServer);
+        assert_eq!(typed_time_zone(sql_server, "Europe/Paris'"), Ok(None));
     }
 
     #[test]
@@ -1555,6 +2817,7 @@ mod tests {
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }))
         );
         assert_eq!(
@@ -1596,9 +2859,65 @@ mod tests {
             identity_file: Some("~/.ssh/id_ed25519".into()),
             run_as: Some("postgres".into()),
             passphrase: String::new(),
+            password: String::new(),
         };
         assert_eq!(
             ssh_tunnel(true, true, ssh_fields(Some(&saved))),
+            Ok(Some(saved))
+        );
+    }
+
+    #[test]
+    fn the_proxy_fields_are_a_proxy_only_while_it_is_picked() {
+        let typed = |host: &str, port: &str, user: &str| [host.into(), port.into(), user.into()];
+        let socks =
+            |typed, password: &str| proxy_tunnel(true, ProxyKind::Socks5, typed, password.into());
+        assert_eq!(
+            proxy_tunnel(false, ProxyKind::Socks5, typed("", "nope", ""), "x".into()),
+            Ok(None)
+        );
+        assert_eq!(
+            socks(typed("proxy", "1080", "a@b.example"), " correct horse "),
+            Ok(Some(Proxy {
+                kind: ProxyKind::Socks5,
+                host: "proxy".into(),
+                port: 1080,
+                user: "a@b.example".into(),
+                password: Some(" correct horse ".into()),
+            }))
+        );
+        assert_eq!(
+            socks(typed("", "1080", ""), ""),
+            Err("Proxy host is required.".into())
+        );
+        assert_eq!(
+            socks(typed("proxy", "", ""), ""),
+            Err("Proxy port is required.".into())
+        );
+        for port in ["0", "65536", "1080a"] {
+            assert_eq!(
+                socks(typed("proxy", port, ""), ""),
+                Err("Proxy port must be a number from 1 to 65535.".into())
+            );
+        }
+        assert_eq!(
+            socks(typed("proxy", "1080", ""), "hunter2"),
+            Err("A proxy password needs a username.".into())
+        );
+    }
+
+    #[test]
+    fn an_edited_proxy_reads_back_as_it_was_saved() {
+        let saved = Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "proxy.example".into(),
+            port: 3128,
+            user: "deploy".into(),
+            password: None,
+        };
+        // Blank on an edit: the Keychain's is kept, not replaced by none.
+        assert_eq!(
+            proxy_tunnel(true, saved.kind, proxy_fields(Some(&saved)), String::new()),
             Ok(Some(saved))
         );
     }
@@ -1737,8 +3056,7 @@ mod tests {
         let postgres = placeholders(Target::built_in(Engine::Postgres));
         assert_eq!(postgres.port, "5432");
         assert_eq!(postgres.database, "postgres");
-        // `server` asks for a user here, and `server_requiring(&[])` there.
-        assert_eq!(postgres.user, "Required");
+        assert_eq!(postgres.user, "System login name");
         let beside_a_service = from_the_service(postgres);
         assert_eq!(beside_a_service.host, "From the service");
         assert_eq!(beside_a_service.user, "From the service");
@@ -1871,10 +3189,18 @@ mod tests {
             password_command: None,
             sslmode: SslMode::default(),
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             ssh: None,
             schema: None,
+            time_zone: None,
+            properties: Properties::default(),
+            read_only: false,
         };
         let typed = ConnectionConfig::postgres(server("hunter2"));
         assert_eq!(password_to_persist(&typed, Origin::Form), Some("hunter2"));
@@ -1932,6 +3258,134 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_ssh_password_goes_to_the_keychain_and_dropping_the_tunnel_drops_it() {
+        let tunnelled = |password: &str| {
+            ConnectionConfig::MySql(ServerConfig {
+                ssm: None,
+                ssh: Some(SshTunnel {
+                    host: "bastion".into(),
+                    password: password.into(),
+                    ..SshTunnel::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let direct = ConnectionConfig::MySql(ServerConfig::default());
+        assert_eq!(
+            ssh_password_to_persist(&tunnelled("hunter2")).map(|ssh| ssh.password.as_str()),
+            Some("hunter2")
+        );
+        assert_eq!(ssh_password_to_persist(&tunnelled("")), None);
+        assert_eq!(ssh_password_to_persist(&direct), None);
+
+        assert!(drops_saved_ssh_password(&tunnelled(""), &direct));
+        let elsewhere = |field: fn(&mut SshTunnel)| {
+            let mut config = tunnelled("");
+            field(config.ssh_mut().unwrap());
+            config
+        };
+        for moved in [
+            elsewhere(|ssh| ssh.host = "other".into()),
+            elsewhere(|ssh| ssh.port = Some(2222)),
+            elsewhere(|ssh| ssh.user = "root".into()),
+        ] {
+            assert!(drops_saved_ssh_password(&tunnelled(""), &moved));
+        }
+        assert!(!drops_saved_ssh_password(
+            &tunnelled(""),
+            &elsewhere(|ssh| ssh.identity_file = Some("~/.ssh/k".into()))
+        ));
+        // Blank on the form keeps the saved one.
+        assert!(!drops_saved_ssh_password(
+            &tunnelled("hunter2"),
+            &tunnelled("")
+        ));
+        assert!(!drops_saved_ssh_password(&direct, &tunnelled("hunter2")));
+    }
+
+    #[test]
+    fn a_typed_proxy_password_goes_to_the_keychain_and_blank_is_none() {
+        let proxied = |password: Option<&str>| {
+            ConnectionConfig::MySql(ServerConfig {
+                proxy: Some(Proxy {
+                    host: "proxy".into(),
+                    port: 1080,
+                    user: "relay".into(),
+                    password: password.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        assert_eq!(
+            proxy_password_to_persist(&proxied(Some("correct horse"))),
+            Some("correct horse")
+        );
+        assert_eq!(proxy_password_to_persist(&proxied(Some(""))), None);
+        assert_eq!(proxy_password_to_persist(&proxied(None)), None);
+        assert_eq!(
+            proxy_password_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_saved_proxy_password_is_filled_only_for_a_proxy_with_a_user() {
+        let proxy = |user: &str, password: Option<&str>| Proxy {
+            host: "proxy".into(),
+            port: 1080,
+            user: user.into(),
+            password: password.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(wants_saved_proxy_password(&proxy("relay", None)));
+        assert!(wants_saved_proxy_password(&proxy("relay", Some(""))));
+        assert!(!wants_saved_proxy_password(&proxy("relay", Some("typed"))));
+        assert!(!wants_saved_proxy_password(&proxy("", None)));
+    }
+
+    #[test]
+    fn only_an_edit_that_drops_a_proxy_user_deletes_its_saved_password() {
+        let proxied = |user: &str| {
+            ConnectionConfig::MySql(ServerConfig {
+                proxy: Some(Proxy {
+                    host: "proxy".into(),
+                    port: 1080,
+                    user: user.into(),
+                    ..Default::default()
+                }),
+                ..ServerConfig::default()
+            })
+        };
+        let direct = ConnectionConfig::MySql(ServerConfig::default());
+        let ssh = ConnectionConfig::MySql(ServerConfig {
+            ssh: Some(SshTunnel {
+                host: "bastion".into(),
+                ..Default::default()
+            }),
+            ..ServerConfig::default()
+        });
+        for (old, new, drops) in [
+            (&direct, &proxied("relay"), false),
+            (&direct, &direct, false),
+            (&proxied("relay"), &ssh, true),
+            (&proxied("relay"), &direct, true),
+            (&proxied("relay"), &proxied("relay"), false),
+            (&proxied("relay"), &proxied(""), true),
+            (&proxied(""), &direct, false),
+            (&proxied(""), &proxied(""), false),
+        ] {
+            assert_eq!(
+                drops_saved_proxy_password(old, new),
+                drops,
+                "{:?} -> {:?}",
+                old.proxy(),
+                new.proxy()
+            );
+        }
+    }
+
+    #[test]
     fn a_plugin_profiles_password_goes_to_the_keychain_like_a_servers() {
         let plugin = Box::leak(Box::new(crate::db::plugin::Plugin {
             id: "odbc".into(),
@@ -1948,6 +3402,8 @@ mod tests {
                 password: password.into(),
                 statement_timeout: 0,
                 ssm: None,
+                proxy: None,
+                kubernetes: None,
                 ssh: None,
             })
         };
@@ -1978,6 +3434,8 @@ mod tests {
             statement_timeout: 0,
             ssh,
             ssm: None,
+            proxy: None,
+            kubernetes: None,
         }
     }
 
@@ -2005,6 +3463,24 @@ mod tests {
         assert_eq!(
             checked_external(odbc_config("", None)).map(|_| ()),
             Err("DSN or connection string is required.".into())
+        );
+    }
+
+    #[test]
+    fn a_connection_string_saves_through_a_proxy_only_where_its_endpoint_is_found() {
+        let proxied = |connection| ExternalConfig {
+            proxy: Some(Proxy {
+                host: "proxy".into(),
+                port: 1080,
+                ..Proxy::default()
+            }),
+            ..odbc_config(connection, None)
+        };
+        assert!(checked_external(proxied("DRIVER=Db2;HOSTNAME=h;PORT=50000")).is_ok());
+        assert!(
+            checked_external(proxied("Db2Dev"))
+                .unwrap_err()
+                .starts_with("A DSN keeps its server's address in odbc.ini")
         );
     }
 
@@ -2081,6 +3557,11 @@ mod tests {
             None
         );
         assert_eq!(
+            suggested_dialect(Engine::Generic, &reported("Oracle")),
+            Some(Engine::Oracle)
+        );
+        assert_eq!(suggested_dialect(Engine::Oracle, &reported("Oracle")), None);
+        assert_eq!(
             suggested_dialect(Engine::Generic, &reported("DB2/LINUXX8664")),
             None
         );
@@ -2143,6 +3624,23 @@ mod tests {
     }
 
     #[test]
+    fn half_a_client_certificate_is_kept_only_beside_a_service_that_may_finish_it() {
+        let half = |certificate: Option<&str>, key: Option<&str>, service| {
+            typed_client_identity(certificate.map(Into::into), key.map(Into::into), service)
+        };
+        assert!(half(Some("/c.pem"), None, false).is_err());
+        assert!(half(None, Some("/k.pem"), false).is_err());
+        assert_eq!(
+            half(Some("/c.pem"), None, true),
+            Ok((Some("/c.pem".into()), None))
+        );
+        assert_eq!(
+            half(None, Some("/k.pem"), true),
+            Ok((None, Some("/k.pem".into())))
+        );
+    }
+
+    #[test]
     fn a_root_certificate_is_kept_beside_a_service_unless_the_mode_is_disable() {
         assert!(!consults_root_certificate(SslMode::Prefer, None));
         assert!(!consults_root_certificate(SslMode::Require, None));
@@ -2201,6 +3699,93 @@ mod tests {
         assert_eq!(
             default_profile_name(&ConnectionConfig::SqlServer(server)),
             "db.example"
+        );
+    }
+
+    #[test]
+    fn kubernetes_summary_default_name_and_external_checks_use_resource() {
+        let k8s_summary = summary(
+            Target::built_in(Engine::Postgres),
+            false,
+            &Typed {
+                user: "ada",
+                database: "orders",
+                tunnel: Some("prod"),
+                k8s_place: Some("db/pg-rw:5432"),
+                ..Typed::default()
+            },
+        );
+        assert_eq!(
+            k8s_summary.as_deref(),
+            Some("ada@db/pg-rw:5432/orders via prod")
+        );
+        assert_eq!(
+            summary(
+                Target::built_in(Engine::Postgres),
+                false,
+                &Typed {
+                    user: "ada",
+                    k8s_place: Some(""),
+                    ..Typed::default()
+                }
+            ),
+            None
+        );
+
+        let k8s = k8s::test_tunnel();
+        assert_eq!(
+            default_profile_name(&ConnectionConfig::postgres(ServerConfig {
+                host: "localhost".into(),
+                kubernetes: Some(k8s.clone()),
+                ..Default::default()
+            })),
+            "pg-rw"
+        );
+        assert_eq!(
+            default_profile_name(&ConnectionConfig::Redis(ServerConfig {
+                host: "localhost".into(),
+                database: "0".into(),
+                kubernetes: Some(k8s.clone()),
+                ..Default::default()
+            })),
+            "pg-rw"
+        );
+
+        assert!(Transport::Kubernetes.offered(Target::built_in(Engine::Postgres)));
+        assert!(!Transport::Kubernetes.offered(Target::built_in(Engine::MongoDb)));
+
+        let k8s_odbc = ExternalConfig {
+            kubernetes: Some(k8s),
+            ..odbc_config("DRIVER=Db2;HOSTNAME=localhost;PORT=50000", None)
+        };
+        assert_eq!(
+            summary(
+                Target {
+                    engine: k8s_odbc.speaks,
+                    driver: Driver::Plugin(k8s_odbc.plugin)
+                },
+                false,
+                &Typed {
+                    connection: &k8s_odbc.connection,
+                    tunnel: Some("prod"),
+                    k8s_place: Some("db/db2:50001"),
+                    ..Typed::default()
+                },
+            )
+            .as_deref(),
+            Some("db/db2:50001 via prod")
+        );
+        assert!(checked_external(k8s_odbc).is_ok());
+        assert!(
+            checked_external(ExternalConfig {
+                kubernetes: Some(K8sTunnel {
+                    resource: "db2".into(),
+                    remote_port: 50000,
+                    ..k8s::test_tunnel()
+                }),
+                ..odbc_config("Db2Dev", None)
+            })
+            .is_err()
         );
     }
 }

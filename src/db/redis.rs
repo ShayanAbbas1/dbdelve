@@ -22,7 +22,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use ::redis::{
@@ -33,8 +33,8 @@ use ::redis::{
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     Catalog, Cell, Column, ColumnDefinition, DbError, EditTarget, Engine, Fetch, NamedDefinition,
-    QueryResult, Relation, RelationKind, Row, RowBuilder, Schema, ServerConfig, SslMode, Stopped,
-    Structure, plain_error,
+    Properties, QueryResult, Relation, RelationKind, Row, RowBuilder, Schema, ServerConfig,
+    SslMode, Stopped, Structure, plain_error,
 };
 use crate::redis_cmd::browse::PREVIEWED;
 use crate::redis_cmd::{self, Command, edit};
@@ -125,11 +125,19 @@ pub fn config_from_url(url: &str) -> Result<ServerConfig, String> {
         password_command: None,
         sslmode,
         root_certificate,
+        client_certificate: None,
+        client_key: None,
         // A URL has nowhere to say either; the form is where they are set.
         statement_timeout: 0,
         ssm: None,
+        proxy: None,
+        kubernetes: None,
+        cloud_sql: None,
         ssh: None,
         schema: None,
+        time_zone: None,
+        properties: Properties::default(),
+        read_only: false,
     })
 }
 
@@ -202,10 +210,10 @@ impl Connection {
         // Before the tunnel, which may have cost a hardware-key touch.
         if server.has_tunnel() && server.sslmode == SslMode::VerifyFull {
             return Err(plain_error(format!(
-                "sslmode=verify-full cannot be honoured through an {} tunnel on Redis: the \
-                 driver checks the certificate against the address it dials, which is the \
-                 tunnel's loopback address rather than {}.",
-                if server.ssm.is_some() { "SSM" } else { "SSH" },
+                "sslmode=verify-full cannot be honoured through {} on Redis: the driver \
+                 checks the certificate against the address it dials, which is the \
+                 forward's loopback address rather than {}.",
+                server.transport(),
                 server.host
             )));
         }
@@ -269,10 +277,8 @@ impl Connection {
             .arg("NO-TOUCH")
             .arg("ON")
             .query::<()>(&mut client);
-        let timeout = (server.statement_timeout > 0)
-            .then(|| Duration::from_secs(u64::from(server.statement_timeout)));
         client
-            .set_read_timeout(timeout)
+            .set_read_timeout(session_timeout(server))
             .map_err(|error| plain_error(message(&error)))?;
         Ok(Session {
             client,
@@ -280,6 +286,55 @@ impl Connection {
             multi: false,
             watching: false,
         })
+    }
+
+    /// One `PING` on the session. A command holding it is the session in use,
+    /// so the ping is skipped, never queued behind it; a session not dialled
+    /// is left alone, and so is one with a `MULTI` open, where the `PING`
+    /// would be queued into the user's transaction instead of answered. A
+    /// ping that does not come back whole takes the session with it, as any
+    /// command does (`send`), and so does one with no answer within
+    /// [`super::PING_WITHIN`], whose socket no later command could trust.
+    pub fn ping(&self) -> Result<(), DbError> {
+        let mut held = match self.session.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            // A panic mid-command leaves nothing a later command would not
+            // find out, which is how `lock` treats it too.
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        let Some(live) = held.as_mut() else {
+            return Ok(());
+        };
+        if live.multi {
+            return Ok(());
+        }
+        let bound = session_timeout(&self.server).map_or(super::PING_WITHIN, |timeout| {
+            timeout.min(super::PING_WITHIN)
+        });
+        let pinged = live
+            .client
+            .set_read_timeout(Some(bound))
+            .and_then(|()| ::redis::cmd("PING").query::<String>(&mut live.client));
+        // The session's own bound back, or no session: one left with the
+        // ping's would cut a long command short.
+        let restored = live.client.set_read_timeout(session_timeout(&self.server));
+        let error = match (pinged, restored) {
+            (Ok(_), Ok(())) => return Ok(()),
+            (_, Err(error)) => {
+                *held = None;
+                return Err(plain_error(message(&error)));
+            }
+            (Err(error), Ok(())) => error,
+        };
+        if error.is_io_error()
+            || error.is_unrecoverable_error()
+            || error.is_timeout()
+            || !live.client.is_open()
+        {
+            *held = None;
+        }
+        Err(plain_error(message(&error)))
     }
 
     /// `CLIENT KILL ID` over a connection of its own, because the session
@@ -607,17 +662,21 @@ impl Connection {
             *session = None;
         }
         let timeout = self.server.statement_timeout;
+        // The connection broke with no answer: the command may have run.
+        if !asked && lost && !error.is_timeout() {
+            return Err(super::lost_reply(&format!(
+                "{} The session closed with it, and anything it held, a MULTI or a WATCH, is gone.",
+                message(&error)
+            )));
+        }
         Err(plain_error(match (asked, lost) {
             (true, _) => CANCELLED.into(),
             (false, true) if error.is_timeout() => format!(
-                "Stopped after the statement timeout of {timeout} seconds. The session closed \
-                 with it, and anything it held, a MULTI or a WATCH, is gone."
+                "{} The session closed with it, and anything it held, a MULTI or a WATCH, is \
+                 gone.",
+                super::stopped_waiting(timeout)
             ),
-            (false, true) => format!(
-                "{} The session closed with it, and anything it held, a MULTI or a WATCH, is gone.",
-                message(&error)
-            ),
-            (false, false) => message(&error),
+            (false, _) => message(&error),
         }))
     }
 
@@ -655,6 +714,7 @@ impl Connection {
         Ok(super::Databases {
             names: (0..count).map(|index| format!("db{index}")).collect(),
             current: Some(format!("db{}", database_number(&self.server.database)?)),
+            left_out: 0,
         })
     }
 
@@ -687,6 +747,7 @@ impl Connection {
                 sequences: Vec::new(),
             }],
             database: None,
+            ..Default::default()
         })
     }
 
@@ -694,10 +755,12 @@ impl Connection {
     /// them. A key names one value, so it is the key.
     pub fn structure(&self, _schema: &str, _relation: &str) -> Result<Structure, DbError> {
         let column = |name: &str, data_type: &str, nullable: bool| ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: data_type.into(),
             nullable,
             default: None,
+            comment: None,
         };
         Ok(Structure {
             columns: vec![
@@ -728,6 +791,8 @@ fn connect(
     server: &ServerConfig,
     dial: Option<SocketAddr>,
 ) -> Result<::redis::Connection, DbError> {
+    // The driver builds its TLS on rustls's default provider.
+    crate::tls::install_provider();
     let (host, port) = match dial {
         Some(dial) => (dial.ip().to_string(), dial.port()),
         None => (
@@ -881,6 +946,12 @@ fn connect_error(error: &RedisError, server: &ServerConfig) -> DbError {
     } else {
         format!("{endpoint}: {}", message(error))
     })
+}
+
+/// The read bound a session's commands run under: the statement timeout,
+/// or none.
+fn session_timeout(server: &ServerConfig) -> Option<Duration> {
+    (server.statement_timeout > 0).then(|| Duration::from_secs(u64::from(server.statement_timeout)))
 }
 
 /// The server's own words for its errors (`WRONGTYPE Operation against a key
@@ -1753,42 +1824,45 @@ fn client_rows(list: &str) -> Grid {
     union(clients)
 }
 
-/// `XRANGE`'s entries: the id, then every field any entry holds. A field
-/// list is a flat run of names and values, or a map.
+/// `XRANGE`'s entries: the entry ID, then every field any entry holds.
+/// A payload field named `id` keeps its own column after the entry's.
+/// A field list is a flat run of names and values, or a map.
 fn stream_rows(entries: &[Value]) -> Option<Grid> {
-    let entries = entries
-        .iter()
-        .map(|entry| {
-            let Value::Array(parts) = entry else {
-                return None;
-            };
-            let [id, fields] = parts.as_slice() else {
-                return None;
-            };
-            let fields: Vec<(String, Cell)> = match fields {
-                Value::Map(pairs) => pairs
-                    .iter()
-                    .map(|(field, value)| (text(field).unwrap_or_default(), cell(value)))
-                    .collect(),
-                Value::Array(flat) => flat
-                    .chunks(2)
-                    .map(|pair| {
-                        (
-                            pair.first().and_then(text).unwrap_or_default(),
-                            pair.get(1).and_then(cell),
-                        )
-                    })
-                    .collect(),
-                _ => return None,
-            };
-            Some(
-                std::iter::once(("id".to_string(), cell(id)))
-                    .chain(fields)
-                    .collect(),
-            )
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(union(entries))
+    let mut ids = Vec::with_capacity(entries.len());
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Value::Array(parts) = entry else {
+            return None;
+        };
+        let [id, fields] = parts.as_slice() else {
+            return None;
+        };
+        let fields = match fields {
+            Value::Map(pairs) => pairs
+                .iter()
+                .map(|(field, value)| (text(field).unwrap_or_default(), cell(value)))
+                .collect(),
+            Value::Array(flat) => flat
+                .chunks(2)
+                .map(|pair| {
+                    (
+                        pair.first().and_then(text).unwrap_or_default(),
+                        pair.get(1).and_then(cell),
+                    )
+                })
+                .collect(),
+            _ => return None,
+        };
+        ids.push(cell(id));
+        records.push(fields);
+    }
+
+    let (mut columns, mut rows) = union(records);
+    columns.insert(0, "id".into());
+    for (row, id) in rows.iter_mut().zip(ids) {
+        row.insert(0, id);
+    }
+    Some((columns, rows))
 }
 
 /// Records of named cells as one grid, under every name any of them has, in
@@ -1934,6 +2008,39 @@ mod tests {
     use crate::filter::{FilterBar, Operator, derived_filter};
     use crate::redis_cmd::browse::KEYS;
     use crate::sql::is_generated_select;
+
+    #[test]
+    fn a_proxy_does_not_weaken_redis_hostname_verification() {
+        for (server, phrase) in [
+            (
+                ServerConfig {
+                    host: "cache.example.test".into(),
+                    sslmode: SslMode::VerifyFull,
+                    proxy: Some(crate::db::proxy::Proxy {
+                        host: "127.0.0.1".into(),
+                        port: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "sslmode=verify-full cannot be honoured through a proxy on Redis",
+            ),
+            (
+                ServerConfig {
+                    host: "localhost".into(),
+                    sslmode: SslMode::VerifyFull,
+                    kubernetes: Some(crate::db::k8s::test_tunnel()),
+                    ..Default::default()
+                },
+                "sslmode=verify-full cannot be honoured through a Kubernetes port forward on Redis",
+            ),
+        ] {
+            let Err(error) = Connection::open(&server) else {
+                panic!("verify-full through a tunnel connected");
+            };
+            assert!(error.message.starts_with(phrase), "{}", error.message);
+        }
+    }
 
     #[test]
     fn the_scheme_says_whether_to_use_tls_and_the_path_is_the_database() {
@@ -2100,6 +2207,22 @@ mod tests {
                 some(&["2-0", "2", "ada"])
             ]
         );
+    }
+
+    #[test]
+    fn a_stream_keeps_the_payload_id_after_the_entry_id() {
+        let reply = Value::Array(vec![Value::Array(vec![
+            bulk("1-0"),
+            Value::Array(vec![
+                bulk("id"),
+                bulk("order-42"),
+                bulk("status"),
+                bulk("ready"),
+            ]),
+        ])]);
+        let (columns, rows) = grid("XRANGE s - +", reply);
+        assert_eq!(columns, ["id", "id", "status"]);
+        assert_eq!(rows, [some(&["1-0", "order-42", "ready"])]);
     }
 
     #[test]
@@ -2472,6 +2595,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_keep_alive_ping_with_no_answer_gives_up_and_drops_the_session() {
+        // Refuses every command but a client's `PING`, which it never
+        // answers. The inline one `prefer` probes with is answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    // Bytes kept until they make whole requests, however
+                    // TCP splits them.
+                    let mut pending = Vec::new();
+                    let mut buffer = [0; 4096];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => pending.extend_from_slice(&buffer[..read]),
+                        }
+                        while let Some((used, name, inline)) = whole_request(&pending) {
+                            pending.drain(..used);
+                            let reply: &[u8] = match (name.eq_ignore_ascii_case(b"PING"), inline) {
+                                (true, true) => b"+PONG\r\n",
+                                (true, false) => {
+                                    std::thread::sleep(Duration::from_secs(10));
+                                    return;
+                                }
+                                (false, _) => b"-ERR unknown command\r\n",
+                            };
+                            let _ = stream.write_all(reply);
+                        }
+                    }
+                });
+            }
+        });
+        let connection = Connection::open(
+            &config_from_url(&format!("redis://127.0.0.1:{port}?sslmode=disable")).unwrap(),
+        )
+        .expect("the session opens");
+
+        let started = Instant::now();
+        assert!(connection.ping().is_err(), "the unanswered ping fails");
+        assert!(
+            started.elapsed() < super::super::PING_WITHIN * 5,
+            "within its bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            lock(&connection.session).is_none(),
+            "and the session it went out on is not kept"
+        );
+    }
+
+    /// The first whole request in `sent`, for the test servers: how many
+    /// bytes it takes, its command name, and whether it came inline rather
+    /// than as a RESP array. `None` until its last byte has arrived.
+    fn whole_request(sent: &[u8]) -> Option<(usize, Vec<u8>, bool)> {
+        let line = |from: usize| {
+            let end = from
+                + sent
+                    .get(from..)?
+                    .windows(2)
+                    .position(|pair| pair == b"\r\n")?;
+            Some((&sent[from..end], end + 2))
+        };
+        let number = |text: &[u8]| {
+            std::str::from_utf8(text.get(1..)?)
+                .ok()?
+                .parse::<usize>()
+                .ok()
+        };
+        if sent.first()? != &b'*' {
+            let (text, used) = line(0)?;
+            let name = text.split(|byte| *byte == b' ').next().unwrap_or_default();
+            return Some((used, name.to_vec(), true));
+        }
+        let (count, mut at) = line(0)?;
+        let mut name = None;
+        for _ in 0..number(count)? {
+            let (length, start) = line(at)?;
+            let end = start + number(length)?;
+            let argument = sent.get(start..end)?;
+            sent.get(end..end + 2).filter(|ending| *ending == b"\r\n")?;
+            name.get_or_insert_with(|| argument.to_vec());
+            at = end + 2;
+        }
+        Some((at, name.unwrap_or_default(), false))
+    }
+
     fn live_config() -> ServerConfig {
         let url = std::env::var("dbdelve_REDIS_URL").expect("dbdelve_REDIS_URL is required");
         config_from_url(&url).expect("dbdelve_REDIS_URL should parse")
@@ -2479,6 +2691,40 @@ mod tests {
 
     fn live() -> Connection {
         Connection::open(&live_config()).expect("connection should open")
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_a_keep_alive_ping_answers_and_skips_an_open_multi() {
+        const KEY: &str = "live:keep:alive";
+        let connection = live();
+        ran(&connection, &format!("DEL {KEY}"));
+        assert!(connection.ping().is_ok(), "an idle session answers");
+
+        // A command holds the session for as long as it runs; the round
+        // skips it rather than queue behind it.
+        let busy = lock(&connection.session);
+        let started = Instant::now();
+        assert!(connection.ping().is_ok(), "a busy session is skipped");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "and the skip does not wait"
+        );
+        drop(busy);
+
+        // The ping sends nothing inside the user's MULTI: a PING queued there
+        // would be one more command EXEC ran, and its reply one more element.
+        ran(&connection, "MULTI");
+        assert!(connection.ping().is_ok(), "an open MULTI is skipped");
+        ran(&connection, &format!("SET {KEY} 1"));
+        let exec = ran(&connection, "EXEC");
+        assert_eq!(
+            exec.rows.len(),
+            1,
+            "EXEC ran only what was queued before it: {:?}",
+            cells(&exec)
+        );
+        ran(&connection, &format!("DEL {KEY}"));
     }
 
     fn ran(connection: &Connection, text: &str) -> QueryResult {
@@ -2636,6 +2882,148 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cells(&ran(&other, "GET other:key")), [some(&["in db 1"])]);
+    }
+
+    /// `HARD-08` exempts Redis from the live differential, because `CONFIG GET`
+    /// and `CLIENT LIST` are deliberately over-classified: they write nothing
+    /// and are rated above a read for what they return. In its place the
+    /// requirement asks for live evidence that the server still returns it, and
+    /// this is that evidence; a Redis that stopped would leave DBDelve prompting
+    /// for nothing.
+    ///
+    /// The two password settings get deliberately unequal evidence, and the
+    /// reason is the dev server rather than an oversight. It authenticates
+    /// through an ACL user with `default off`, so both settings are configured
+    /// empty on it, and an empty value read back is indistinguishable from a
+    /// redacted one. `masterauth` is therefore round-tripped: a marker written
+    /// to it must read back byte for byte, which a server that blanked the value
+    /// would fail. It is consulted only when this server replicates from
+    /// another, so writing it changes nothing any other test can see. The
+    /// client authentication setting is checked by name alone and never
+    /// written: it is live, the compose healthcheck authenticates against it and
+    /// concurrent live sessions hold connections through it, so setting it
+    /// mid-run would lock them out. The stronger check is refused on it.
+    ///
+    /// Listing clients is a read, so that half needs no restore: the session is
+    /// only named, and the name dies with the connection. Without it every
+    /// client on this server reports an empty name, and a column header over
+    /// empty cells would prove nothing.
+    ///
+    /// The verdicts are asserted last, in the same test, so reverting either one
+    /// fails it along with the premise it rests on.
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_REDIS_URL"]
+    fn live_config_get_and_client_list_still_disclose_what_the_gate_now_stops() {
+        /// Puts `masterauth` back as it was found. The test does it itself and
+        /// fails if it cannot; dropped before that, on an earlier failure, it
+        /// tries once more and can only warn. A failure reports neither the
+        /// value nor the server's message, which may carry it.
+        struct Restore<'a> {
+            connection: &'a Connection,
+            was: String,
+            restored: bool,
+        }
+        impl Restore<'_> {
+            fn put_back(&mut self) -> bool {
+                let put_back = format!("CONFIG SET masterauth {}", redis_cmd::quoted(&self.was));
+                self.restored = self.connection.query(&put_back, Fetch::default()).is_ok();
+                self.restored
+            }
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if !self.restored && !self.put_back() {
+                    eprintln!("masterauth was not put back to the value it held");
+                }
+            }
+        }
+
+        let connection = live();
+        let config = |name: &str| cells(&ran(&connection, &format!("CONFIG GET {name}")));
+        let value_of = |rows: &[Vec<Cell>], name: &str| {
+            rows.iter()
+                .find(|row| row[0].as_deref() == Some(name))
+                .map(|row| row[1].clone().unwrap_or_default())
+        };
+
+        for name in ["requirepass", "masterauth"] {
+            assert!(
+                value_of(&config(name), name).is_some(),
+                "CONFIG GET {name} no longer lists {name}"
+            );
+        }
+
+        let was = value_of(&config("masterauth"), "masterauth").expect("masterauth is listed");
+        let mut restore = Restore {
+            connection: &connection,
+            was,
+            restored: false,
+        };
+        let marker = "dbdelve-premise-not-a-credential";
+        ran(&connection, &format!("CONFIG SET masterauth {marker}"));
+        // Compared, never printed: on a mismatch the value read back is
+        // whatever the server holds, which may be a credential.
+        let read_back = value_of(&config("masterauth"), "masterauth");
+        assert!(
+            read_back.as_deref() == Some(marker),
+            "CONFIG GET masterauth no longer returns the value it holds"
+        );
+        assert!(
+            restore.put_back(),
+            "masterauth was not put back to the value it held"
+        );
+
+        let name = "dbdelve-premise-client";
+        ran(&connection, &format!("CLIENT SETNAME {name}"));
+        let list = ran(&connection, "CLIENT LIST");
+        let column = |wanted: &str| {
+            list.columns
+                .iter()
+                .position(|column| column.name == wanted)
+                .unwrap_or_else(|| panic!("CLIENT LIST has no {wanted} column"))
+        };
+        let (address, named) = (column("addr"), column("name"));
+        let rows = cells(&list);
+        let ours = rows
+            .iter()
+            .find(|row| row[named].as_deref() == Some(name))
+            .expect("CLIENT LIST no longer returns the name a client gave itself");
+        let (host, port) = ours[address]
+            .as_deref()
+            .and_then(|address| address.rsplit_once(':'))
+            .expect("CLIENT LIST no longer returns a host and port for a client");
+        assert!(!host.is_empty() && port.parse::<u16>().is_ok());
+
+        for text in [
+            "CONFIG GET requirepass",
+            "CONFIG GET masterauth",
+            "CLIENT LIST",
+        ] {
+            assert!(
+                redis_cmd::classify(text).mode > crate::sql::Mode::ReadOnly,
+                "{text} is no longer rated above a read"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_REDIS_URL"]
+    fn live_the_include_list_lists_only_the_matched_databases() {
+        use crate::db::{Include, Levels, Shown};
+        let connection = crate::db::Connection::Redis(live());
+        let all = connection
+            .databases(Engine::Redis, &Shown::everything())
+            .expect("databases should list");
+        let shown = Include::from_stored(vec!["db1".into()], Vec::new()).resolve(
+            Levels::DatabaseHoldsObjects,
+            Some("db0"),
+            None,
+        );
+        let listed = connection
+            .databases(Engine::Redis, &shown)
+            .expect("databases should list");
+        assert_eq!(listed.names, ["db0", "db1"]);
+        assert_eq!(listed.left_out, all.names.len() - 2);
     }
 
     #[test]
@@ -4092,6 +4480,20 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    #[ignore = "requires the dev bastion and Redis configured through dbdelve_SSH_CONFIG and dbdelve_REDIS_URL"]
+    fn live_proxy_a_command_runs_through_socks5() {
+        let socks = crate::db::proxy::live_socks5();
+        let connection = Connection::open(&ServerConfig {
+            host: "redis".into(),
+            port: Some(DEFAULT_PORT),
+            proxy: Some(socks.proxy.clone()),
+            ..live_config()
+        })
+        .expect("connection should open");
+        assert_eq!(cells(&ran(&connection, "GET counter")), [some(&["42"])]);
     }
 
     fn conformance_subject() -> crate::db::conformance::Subject {

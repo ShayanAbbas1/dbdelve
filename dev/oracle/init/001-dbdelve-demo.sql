@@ -1,6 +1,7 @@
--- Runs once, as SYS in the PDB the image creates, after APP_USER (dbdelve) has
--- been made. Everything is created in dbdelve's own schema so a connection as
--- that user sees it through the ALL_* views.
+-- The image runs SQL scripts as SYSDBA. APP_USER lives in the pluggable
+-- database, so select it before creating objects in that user's schema.
+WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+ALTER SESSION SET CONTAINER = FREEPDB1;
 ALTER SESSION SET CURRENT_SCHEMA = dbdelve;
 
 CREATE TABLE accounts (

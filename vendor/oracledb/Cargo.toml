@@ -109,4 +109,3 @@ version = "1.0.8"
 
 [dependencies.whoami]
 version = "2.1.2"
-

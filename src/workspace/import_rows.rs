@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{ClipboardEntry, ClipboardItem, PathPromptOptions};
+use gpui::PathPromptOptions;
 
 use super::import_dialog::{import_blocked, new_preview, show_preview, show_preview_row};
 use super::*;
@@ -55,14 +55,10 @@ impl Workspace {
         else {
             return;
         };
-        let item = cx.read_from_clipboard();
-        let text = item.as_ref().and_then(ClipboardItem::text);
-        let metadata = item.as_ref().and_then(|item| {
-            item.entries().iter().find_map(|entry| match entry {
-                ClipboardEntry::String(string) => string.metadata.clone(),
-                _ => None,
-            })
-        });
+        let (text, metadata) = match views::read_clipboard(cx) {
+            Some((text, metadata)) => (Some(text), metadata),
+            None => (None, None),
+        };
         let documents = self.engine().takes_new_fields();
         let request = self.import_requests;
         let reading = cx.background_executor().spawn(async move {
@@ -101,6 +97,13 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn importable_object(&self, cx: &App) -> Option<&ObjectTab> {
+        let profile = self.profile()?;
+        profile.session.active_object().filter(|tab| {
+            tab.takes_imports(profile.config.target()) && profile.session.shows_table(cx)
+        })
+    }
+
     /// The table the object tab in front shows, with the database it is in
     /// when that is not the connection's own, if rows can be imported into
     /// it, or a notice saying why not.
@@ -108,22 +111,18 @@ impl Workspace {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(Option<String>, String, String)> {
-        let target = self
+        if let Some(tab) = self.importable_object(cx) {
+            return Some((tab.database.clone(), tab.schema.clone(), tab.name.clone()));
+        }
+        let message = match self
             .profile()
             .and_then(|profile| profile.session.active_object())
-            .map(|tab| {
-                (
-                    tab.database.clone(),
-                    tab.schema.clone(),
-                    tab.name.clone(),
-                    tab.takes_imports(self.target()),
-                )
-            });
-        match target {
-            None => self.note("Open a table to import rows into.".into(), cx),
-            Some((.., false)) => self.note("This view takes no imported rows.".into(), cx),
-            Some((database, schema, table, true)) => return Some((database, schema, table)),
-        }
+        {
+            Some(tab) if tab.takes_imports(self.target()) => "Switch to Table to import rows.",
+            Some(_) => "This view takes no imported rows.",
+            None => "Open a table to import rows into.",
+        };
+        self.note(message.into(), cx);
         None
     }
 
@@ -598,12 +597,15 @@ impl Workspace {
         else {
             return;
         };
+        let copy = views::copy_when_ready(cx);
         let script = cx.background_executor().spawn(async move { plan.script() });
         let profile = profile.to_string();
         cx.spawn(async move |workspace, cx| {
             let script = script.await;
             _ = workspace.update(cx, |workspace, cx| match script {
-                Ok(sql) => cx.write_to_clipboard(ClipboardItem::new_string(sql)),
+                Ok(sql) => {
+                    copy(sql, cx);
+                }
                 Err(message) => {
                     if let Some(dialog) = workspace.import_dialog_mut(&profile) {
                         dialog.error = Some(message);

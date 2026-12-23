@@ -102,7 +102,7 @@ services:
     healthcheck:
       # A row count as the app login: the listener answers before the seed has
       # run, and `type_gallery` is the last table it creates.
-      test: ["CMD-SHELL", "echo 'SELECT COUNT(*) FROM type_gallery;' | sqlplus -s dbdelve/dbdelve@//localhost:1521/FREEPDB1 | grep -q 2"]
+      test: ["CMD-SHELL", "echo 'SELECT COUNT(*) FROM type_gallery;' | sqlplus -L -s dbdelve/dbdelve@//localhost:1521/FREEPDB1 | grep -Eq '^[[:space:]]*2[[:space:]]*$$'"]
       interval: 5s
       timeout: 10s
       retries: 60
@@ -230,6 +230,22 @@ services:
       - dbdelve-postgres-socket:/var/run/postgresql
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "22"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # An HTTP proxy for the proxy feature's live tests, which reach `postgres`
+  # through it by name with CONNECT and Basic credentials. Its config is baked
+  # into the image, as clickhouse's seed is, rather than mounted.
+  http-proxy:
+    build: ./dev/proxy
+    # Loopback only, unlike the databases: ConnectPort limits CONNECT, not
+    # plain HTTP, so on every interface it would forward anywhere for anyone
+    # holding the committed login.
+    ports:
+      - "127.0.0.1:${DBDELVE_HTTP_PROXY_PORT:-58888}:8888"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8888"]
       interval: 2s
       timeout: 3s
       retries: 30

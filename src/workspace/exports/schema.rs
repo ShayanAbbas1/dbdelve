@@ -52,7 +52,7 @@ impl Workspace {
             generation,
             routed,
             path,
-            FileAs::Inserts,
+            ExportFormat::Inserts,
             request.rows,
             move |connection, read_only, path, progress| {
                 export_schema(
@@ -193,10 +193,12 @@ pub(super) fn export_schema(
         if request.rows {
             for (_, refetch, target) in &planned {
                 let sink = Sink {
-                    format: FileAs::Inserts,
+                    format: ExportFormat::Inserts,
                     engine,
                     target,
                     path,
+                    // INSERTs, which the CSV options do not shape.
+                    csv: &Delimited::default(),
                     out: Some(&mut *out),
                     writer: None,
                     progress,

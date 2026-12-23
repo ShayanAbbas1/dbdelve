@@ -11,7 +11,7 @@ mod tableplus;
 use serde::Deserialize;
 
 use crate::{
-    db::{ConnectionConfig, Engine, MongoConfig, ServerConfig, SslMode},
+    db::{ConnectionConfig, Engine, MongoConfig, ServerConfig, SslMode, Target},
     theme::ConnectionColor,
 };
 
@@ -71,6 +71,7 @@ impl Source {
             Self::DBeaver => dbeaver::read(),
             Self::TablePlus => tableplus::read(),
         }
+        .map(Report::without_aws_keys)
     }
 }
 
@@ -166,6 +167,8 @@ pub(crate) fn already_have<'a>(
                     a.host.eq_ignore_ascii_case(&b.host)
                         && ports_match
                         && (&a.database, &a.user) == (&b.database, &b.user)
+                        // Two AWS identities on one cluster are two logins.
+                        && config.aws_profile() == candidate.aws_profile()
                 }
                 _ => config.endpoint() == candidate.endpoint(),
             }
@@ -190,7 +193,58 @@ pub(super) fn root_certificate(
     None
 }
 
+/// Carried as found, a lone half included: the connector names the missing
+/// one when it connects, which says more than leaving both off would.
+pub(super) fn client_certificate(
+    target: Target,
+    server: &mut ServerConfig,
+    certificate: Option<String>,
+    key: Option<String>,
+    notes: &mut Vec<String>,
+) {
+    // A JDBC URL may already have put its own pair on the server, which
+    // must meet the same checks as a pair read from the SSL settings.
+    let (certificate, key) = if certificate.is_some() || key.is_some() {
+        (certificate, key)
+    } else {
+        (server.client_certificate.take(), server.client_key.take())
+    };
+    if certificate.is_none() && key.is_none() {
+        return;
+    }
+    if !target.takes_client_certificate() {
+        notes.push("client certificate left off: DBDelve doesn't send one".into());
+    } else if server.sslmode == SslMode::Disable {
+        notes.push("client certificate left off: SSL mode disable doesn't send one".into());
+    } else {
+        server.client_certificate = certificate;
+        server.client_key = key;
+    }
+}
+
+/// Why an AWS IAM connection is skipped when the login its source kept could
+/// not be read: imported without it, it would log in as whoever the default
+/// chain finds, which nobody chose.
+pub(super) const UNREAD_AWS_LOGIN: &str =
+    "its login couldn't be read, and an AWS IAM login isn't imported without it";
+
 impl Report {
+    /// A login made with AWS access keys is skipped, not imported without
+    /// them: DBDelve stores no AWS keys, and the default chain is somebody
+    /// else. Here, once every importer has put in the login it found.
+    fn without_aws_keys(mut self) -> Self {
+        let (keyed, imported) = std::mem::take(&mut self.imported)
+            .into_iter()
+            .partition(|imported| imported.config.aws_keys().is_some());
+        self.imported = imported;
+        self.skipped
+            .extend(keyed.into_iter().map(|imported: Imported| Skipped {
+                name: imported.name,
+                reason: "it logs in with AWS access keys, which DBDelve does not store".into(),
+            }));
+        self
+    }
+
     /// One line, because the status bar shows one.
     pub(crate) fn summary(&self, source: Source) -> String {
         let label = source.label();
@@ -248,6 +302,28 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_a_jdbc_url_left_on_the_server_meets_the_same_checks() {
+        let postgres = || crate::db::Target::built_in(crate::db::Engine::Postgres);
+        let from_url = |sslmode| ServerConfig {
+            sslmode,
+            client_certificate: Some("/c.crt".into()),
+            client_key: Some("/c.key".into()),
+            ..ServerConfig::default()
+        };
+        let mut notes = Vec::new();
+        let mut server = from_url(SslMode::Disable);
+        client_certificate(postgres(), &mut server, None, None, &mut notes);
+        assert_eq!((server.client_certificate, server.client_key), (None, None));
+        assert_eq!(notes.len(), 1);
+
+        let mut server = from_url(SslMode::Require);
+        client_certificate(postgres(), &mut server, None, None, &mut notes);
+        assert_eq!(server.client_certificate.as_deref(), Some("/c.crt"));
+        assert_eq!(server.client_key.as_deref(), Some("/c.key"));
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
     fn a_batch_counts_a_connection_it_lists_twice_once() {
         let imported = |config| Imported {
             name: "app".into(),
@@ -262,6 +338,46 @@ mod tests {
             imported(postgres("OTHER.example.com", Some(5432), "app", "alice")),
         ];
         assert_eq!(fresh_count(&[&here], &batch), 1);
+    }
+
+    #[test]
+    fn an_aws_login_is_its_own_connection_and_one_with_keys_is_skipped() {
+        let aws = |profile: &str, user: &str| {
+            let url = "mongodb+srv://cluster.example.net/?authMechanism=MONGODB-AWS";
+            let mut config = mongo_url(url, user, "").unwrap();
+            if let ConnectionConfig::MongoDb(mongo) = &mut config {
+                mongo.aws_profile = profile.into();
+            }
+            config
+        };
+        let plain = mongo_url("mongodb+srv://cluster.example.net/", "", "").unwrap();
+        assert!(already_have([&aws("", "")], &aws("", "")));
+        assert!(!already_have([&aws("dev", "")], &aws("", "")));
+        assert!(!already_have([&plain], &aws("", "")));
+
+        let imported = |name: &str, config| Imported {
+            name: name.into(),
+            config,
+            color: None,
+            notes: Vec::new(),
+        };
+        let report = Report {
+            imported: vec![
+                imported("chain", aws("", "")),
+                imported("keyed", aws("", "AKIA")),
+            ],
+            ..Report::default()
+        }
+        .without_aws_keys();
+        let names = |list: Vec<&str>| list.join(",");
+        assert_eq!(
+            names(report.imported.iter().map(|i| i.name.as_str()).collect()),
+            "chain"
+        );
+        assert_eq!(
+            names(report.skipped.iter().map(|s| s.name.as_str()).collect()),
+            "keyed"
+        );
     }
 
     #[test]

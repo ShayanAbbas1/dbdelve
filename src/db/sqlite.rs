@@ -4,7 +4,7 @@
 //! this file has to do work that one does not. There is no server, so there are
 //! no credentials and no TLS. There is no wire protocol formatting values on
 //! the way out, so every cell is rendered here rather than arriving as text.
-//! And there is no catalog, so every question about a table's shape is a
+//! And there is no catalog, so most questions about a table's shape use a
 //! `PRAGMA` — reached through SQLite's table-valued pragma functions, which is
 //! what lets the answers come back as ordinary result sets the shared
 //! assemblers in `mod.rs` already know how to read.
@@ -29,10 +29,10 @@ use sqlparser::parser::Parser;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, ColumnDefinition, DbError, EditTarget, Engine,
-    Fetch, ForeignKey, Index, IndexKind, NamedDefinition, QueryResult, Reference, RowBuilder,
-    RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
-    assemble_references, assemble_schema_graph, assemble_structure, non_utf8_error, optional_cell,
-    percent_decoded, plain_error, required_cell,
+    Fetch, ForeignKey, IncomingKey, Index, IndexKind, KeyTarget, NamedDefinition, QueryResult, Row,
+    RowBuilder, RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
+    assemble_references, assemble_schema_graph, assemble_structure, named, non_utf8_error,
+    optional_cell, percent_decoded, plain_error, required_cell,
 };
 
 /// The path out of a `sqlite:` or `file:` URL.
@@ -90,10 +90,31 @@ pub struct Connection {
     statement_timeout: Option<Duration>,
     /// The file, for [`Self::alongside`] to open again; `None` in memory.
     path: Option<String>,
+    /// The statements the profile's gated startup script came to, replayed on
+    /// every session opened beside this one. Empty until
+    /// [`Self::with_startup`] sets it.
+    startup: Arc<[String]>,
+    /// Opened with `SQLITE_OPEN_READ_ONLY`, which [`Self::alongside`] keeps.
+    read_only: bool,
 }
 
 impl Connection {
     pub fn open(path: &str, statement_timeout: u32) -> Result<Self, DbError> {
+        Self::open_with(path, statement_timeout, false)
+    }
+
+    /// Opened by the engine for reads only: any write is refused by SQLite
+    /// itself, whatever statement reaches it.
+    ///
+    /// ponytail: a read-only open of a WAL file needs its `-shm` to exist or to
+    /// be creatable beside it, so a file on a read-only directory that is not
+    /// held open by a writer is refused. The upgrade is `immutable=1`, which
+    /// would stop it seeing the user's later commits.
+    pub fn open_read_only(path: &str, statement_timeout: u32) -> Result<Self, DbError> {
+        Self::open_with(path, statement_timeout, true)
+    }
+
+    fn open_with(path: &str, statement_timeout: u32, read_only: bool) -> Result<Self, DbError> {
         let path = crate::store::home_expanded(path);
         if !path.exists() {
             return Err(plain_error(format!(
@@ -102,11 +123,17 @@ impl Connection {
             )));
         }
 
-        Ok(Self::wrap(open_file(&path)?, statement_timeout))
+        Ok(Self::wrap(
+            open_file(&path, read_only)?,
+            statement_timeout,
+            read_only,
+        ))
     }
 
-    fn wrap(connection: rusqlite::Connection, statement_timeout: u32) -> Self {
+    fn wrap(connection: rusqlite::Connection, statement_timeout: u32, read_only: bool) -> Self {
         Self {
+            startup: Arc::default(),
+            read_only,
             interrupt: Arc::new(connection.get_interrupt_handle()),
             statement_timeout: (statement_timeout > 0)
                 .then(|| Duration::from_secs(u64::from(statement_timeout))),
@@ -124,12 +151,29 @@ impl Connection {
         let path = self.path.as_deref().ok_or_else(|| {
             plain_error("An in-memory database cannot be opened a second time.".into())
         })?;
-        let connection = open_file(std::path::Path::new(path))?;
-        Ok(Self {
+        let connection = open_file(std::path::Path::new(path), self.read_only)?;
+        let beside = Self {
             interrupt: Arc::new(connection.get_interrupt_handle()),
             connection: Arc::new(Mutex::new(connection)),
             ..self.clone()
-        })
+        };
+        beside.replay()?;
+        Ok(beside)
+    }
+
+    /// Runs `statements` now, in the order written, and keeps them for every
+    /// session [`Self::alongside`] opens. The first error stops the rest.
+    pub fn with_startup(mut self, statements: Vec<String>) -> Result<Self, DbError> {
+        self.startup = statements.into();
+        self.replay()?;
+        Ok(self)
+    }
+
+    /// The startup statements on this session, rows discarded.
+    fn replay(&self) -> Result<(), DbError> {
+        self.startup
+            .iter()
+            .try_for_each(|statement| self.internal_query(statement).map(|_| ()))
     }
 
     /// Interrupting is local and immediate: there is no server to ask, so
@@ -245,6 +289,7 @@ impl Connection {
         let held = fetch.hold()?;
 
         let (mut result, probed) = ran(&connection, sql, fetch)?;
+        result.transaction_open = Some(!connection.is_autocommit());
 
         // The mutex is not reentrant and `edit_target` runs a pragma through it,
         // so the lock has to go before the question is asked.
@@ -310,7 +355,7 @@ impl Connection {
         self.schema().routines()
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         self.schema().references(schema, relation)
     }
 
@@ -322,8 +367,24 @@ impl Connection {
         self.schema().ddl(schema, relation)
     }
 
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
-        self.schema().schema_graph(schema)
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let [columns, unique_keys, foreign_keys] = self.schema().graph_results(schemas)?;
+        let mut graph = assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)?;
+        if graph.keys.is_empty() {
+            return Ok(graph);
+        }
+
+        let connection = self.connection.lock().map_err(|_| {
+            plain_error("The connection is unavailable after an earlier internal failure.".into())
+        })?;
+        apply_graph_uniqueness(
+            &connection,
+            &mut graph,
+            &columns,
+            &unique_keys,
+            &foreign_keys,
+        )?;
+        Ok(graph)
     }
 }
 
@@ -334,9 +395,16 @@ pub(super) struct Schema<F> {
 
 impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     fn argument(&self, schema: &str) -> String {
+        match self.pragma_functions_take_a_schema() {
+            true => format!(", {}", self.engine.quote_literal(schema)),
+            false => String::new(),
+        }
+    }
+
+    fn pragma_functions_take_a_schema(&self) -> bool {
         match self.engine {
-            Engine::Sqlite => format!(", {}", self.engine.quote_literal(schema)),
-            Engine::Turso => String::new(),
+            Engine::Sqlite => true,
+            Engine::Turso => false,
             Engine::Postgres
             | Engine::MySql
             | Engine::MariaDb
@@ -454,7 +522,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         &self,
         schema: &str,
         relation: &str,
-    ) -> Result<Vec<Reference>, DbError> {
+    ) -> Result<Vec<IncomingKey>, DbError> {
         let mut result = (self.run)(&format!(
             "SELECT {schema_literal} AS source_schema,
                     tables.name AS source_table,
@@ -472,14 +540,23 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
             relation = self.engine.quote_literal(relation),
         ))?;
         if result.rows.iter().any(|row| row.get(3) == Some("")) {
+            // The rows of one key come in `seq` order, which is the order of
+            // the primary key's columns it borrows.
             let key = self.primary_key(schema, relation)?;
-            let only = match key.as_slice() {
-                [only] => Some(only.as_str()),
-                _ => None,
-            };
+            let mut position = 0;
+            let mut previous: Option<(String, String)> = None;
             for row in &mut result.rows {
+                let this = (
+                    row.get(1).unwrap_or_default().to_string(),
+                    row.get(4).unwrap_or_default().to_string(),
+                );
+                position = match previous.as_ref() == Some(&this) {
+                    true => position + 1,
+                    false => 0,
+                };
+                previous = Some(this);
                 if row.get(3) == Some("") {
-                    row.replace(&[(3, only)]);
+                    row.replace(&[(3, key.get(position).map(String::as_str))]);
                 }
             }
             result.rows.retain(|row| row.get(3).is_some());
@@ -487,25 +564,52 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         assemble_references(&result)
     }
 
-    /// Three statements over `sqlite_master` joined to the pragma functions,
-    /// each one call however many tables there are. Both engines take the
-    /// join; Turso refuses the schema argument, which `argument` leaves off.
+    pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        let [columns, unique_keys, foreign_keys] = self.graph_results(schemas)?;
+        assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
+    }
+
+    /// On SQLite, three statements over `sqlite_master` joined to the pragma
+    /// functions, each one call however many tables there are. Turso reads
+    /// each table through schema-qualified `PRAGMA` statements instead
+    /// ([`Self::graph_rows_by_table`]), since its pragma functions take no
+    /// schema and resolve a name `temp` first.
     ///
     /// A key's columns are matched to the tables' own spelling of them, since
     /// SQLite folds case in names and the graph does not.
-    pub(super) fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    ///
+    /// The three are read once per schema and their rows put together, since
+    /// a schema is a database file of its own to the pragma functions.
+    fn graph_results(&self, schemas: &[String]) -> Result<[QueryResult; 3], DbError> {
+        let mut read: [QueryResult; 3] = Default::default();
+        for schema in schemas {
+            let rows = match self.pragma_functions_take_a_schema() {
+                true => self.graph_rows(schema)?,
+                false => self.graph_rows_by_table(schema)?,
+            };
+            for (all, more) in read.iter_mut().zip(rows) {
+                all.columns = more.columns;
+                all.rows.extend(more.rows);
+            }
+        }
+        Ok(read)
+    }
+
+    fn graph_rows(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
         let master = self.engine.quote_identifier(schema);
-        let filter = format!(
-            "tables.type = 'table'
-               AND tables.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'{}",
-            hidden_prefixes(self.hidden(), "tables.name")
-        );
+        let schema_literal = self.engine.quote_literal(schema);
+        let filter = self.graph_tables();
         let argument = self.argument(schema);
 
         let columns = (self.run)(&format!(
-            "SELECT tables.name AS table_name,
+            "SELECT {schema_literal} AS table_schema,
+                    tables.name AS table_name,
                     columns.name AS column_name,
                     columns.type AS data_type,
+                    CASE WHEN upper(columns.type) = 'ANY' THEN (
+                        SELECT strict FROM pragma_table_list
+                        WHERE schema = {schema_literal} AND name = tables.name
+                    ) ELSE 0 END AS strict_any,
                     CASE
                         WHEN columns.\"notnull\" THEN 'no'
                         -- The rowid alias cannot hold a null, which the pragma
@@ -536,9 +640,11 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         // The primary key from the table's own columns, because a rowid alias
         // has no index to list; every other unique key from the indexes, so a
         // `WITHOUT ROWID` primary key is not read twice. A partial index or
-        // one over an expression does not make its columns unique.
+        // one over an expression does not make its columns unique. Read each
+        // index's collation, since it can override the column's declaration.
         let unique_keys = (self.run)(&format!(
-            "SELECT table_name, constraint_name, column_name, key_kind
+            "SELECT {schema_literal} AS table_schema,
+                    table_name, constraint_name, column_name, key_kind, collation
              FROM (
                  SELECT tables.name AS table_name,
                         -- Index names are the user's, so the two kinds are
@@ -546,16 +652,21 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         'p' AS constraint_name,
                         columns.name AS column_name,
                         'primary' AS key_kind,
-                        columns.pk AS key_position
-                 FROM {master}.sqlite_master AS tables,
-                      pragma_table_info(tables.name{argument}) AS columns
+                        columns.pk AS key_position,
+                        COALESCE(part.coll, 'BINARY') AS collation
+                 FROM {master}.sqlite_master AS tables
+                 JOIN pragma_table_info(tables.name{argument}) AS columns
+                 LEFT JOIN pragma_index_list(tables.name{argument}) AS pk ON pk.origin = 'pk'
+                 LEFT JOIN pragma_index_xinfo(pk.name{argument}) AS part
+                        ON part.key = 1 AND part.cid = columns.cid
                  WHERE {filter} AND columns.pk > 0
                  UNION ALL
                  SELECT tables.name,
                         'i' || index_list.name,
                         key_column.name,
                         'unique',
-                        key_column.seqno
+                        key_column.seqno,
+                        key_column.coll
                  FROM {master}.sqlite_master AS tables,
                       pragma_index_list(tables.name{argument}) AS index_list,
                       pragma_index_xinfo(index_list.name{argument}) AS key_column
@@ -574,10 +685,13 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         ))?;
 
         // A key naming no parent column references the parent's primary key,
-        // which `pk` numbers in key order, as `seq` does the key. Turso says
-        // so with an empty `to` where SQLite says NULL.
+        // which `pk` numbers in key order, as `seq` does the key. That is a
+        // NULL `to`: an empty one names a column called so. A key whose
+        // parent has no primary key column to pair with is left out whole,
+        // rather than pointed at whatever the fallback would name.
         let foreign_keys = (self.run)(&format!(
-            "SELECT tables.name AS table_name,
+            "SELECT {schema_literal} AS table_schema,
+                    tables.name AS table_name,
                     CAST(keys.id AS text) AS constraint_name,
                     COALESCE((
                         SELECT name
@@ -594,17 +708,245 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         SELECT name
                         FROM pragma_table_xinfo(keys.\"table\"{argument})
                         WHERE CASE
-                                  WHEN COALESCE(keys.\"to\", '') = '' THEN pk = keys.seq + 1
+                                  WHEN keys.\"to\" IS NULL THEN pk = keys.seq + 1
                                   ELSE name = keys.\"to\" COLLATE NOCASE
                               END
-                    ), keys.\"to\", '') AS referenced_column
+                    ), keys.\"to\") AS referenced_column,
+                    CASE WHEN keys.\"to\" IS NULL THEN (
+                        SELECT part.coll
+                        FROM pragma_index_list(keys.\"table\"{argument}) AS pk,
+                             pragma_index_xinfo(pk.name{argument}) AS part
+                        WHERE pk.origin = 'pk' AND part.key = 1 AND part.seqno = keys.seq
+                    ) END AS referenced_index_collation
              FROM {master}.sqlite_master AS tables,
                   pragma_foreign_key_list(tables.name{argument}) AS keys
              WHERE {filter}
-             ORDER BY tables.name, keys.id, keys.seq",
-            schema_literal = self.engine.quote_literal(schema),
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM pragma_foreign_key_list(tables.name{argument}) AS implied
+                   WHERE implied.id = keys.id
+                     AND implied.\"to\" IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM pragma_table_xinfo(implied.\"table\"{argument})
+                         WHERE pk = implied.seq + 1
+                     )
+               )
+             ORDER BY tables.name, keys.id, keys.seq"
         ))?;
-        assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+        Ok([columns, unique_keys, foreign_keys])
+    }
+
+    /// The tables a graph draws, as a condition on `sqlite_master AS tables`.
+    fn graph_tables(&self) -> String {
+        format!(
+            "tables.type = 'table'
+               AND tables.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'{}",
+            hidden_prefixes(self.hidden(), "tables.name")
+        )
+    }
+
+    /// [`Self::graph_rows`] where the pragma functions take no schema
+    /// ([`Self::pragma_functions_take_a_schema`]): those resolve a name as an
+    /// unqualified one does, `temp` first, so a table that a `temp` table or
+    /// view shares a name with would be read as that one. The statement form
+    /// does take the schema but cannot be joined, so each table is read on
+    /// its own, into the rows the joined statements give.
+    fn graph_rows_by_table(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
+        let master = self.engine.quote_identifier(schema);
+        let pragma = |name: &str, argument: &str| {
+            (self.run)(&format!(
+                "PRAGMA {master}.{name}({})",
+                self.engine.quote_literal(argument)
+            ))
+        };
+        let names = (self.run)(&format!(
+            "SELECT tables.name AS table_name, tables.sql AS table_sql
+             FROM {master}.sqlite_master AS tables
+             WHERE {}
+             ORDER BY tables.name",
+            self.graph_tables()
+        ))?;
+        let mut tables = Vec::with_capacity(names.rows.len());
+        let mut definitions = Vec::with_capacity(names.rows.len());
+        for row in &names.rows {
+            let name = required_cell(&names, row, "table_name")?.to_string();
+            let columns = pragma("table_xinfo", &name)?;
+            tables.push((name, columns));
+            definitions.push(optional_cell(&names, row, "table_sql"));
+        }
+        let by_name: HashMap<String, &(String, QueryResult)> = (tables.iter())
+            .map(|table| (table.0.to_ascii_lowercase(), table))
+            .collect();
+        let cell = |result: &QueryResult, row: &Row, name: &str| {
+            optional_cell(result, row, name).map(str::to_string)
+        };
+        let number = |result: &QueryResult, row: &Row, name: &str| {
+            optional_cell(result, row, name).and_then(|value| value.parse::<i64>().ok())
+        };
+        let owned = |value: &str| Some(value.to_string());
+
+        let (mut columns, mut unique_keys, mut foreign_keys) = (Vec::new(), Vec::new(), Vec::new());
+        for ((table, info), definition) in tables.iter().zip(&definitions) {
+            let indexes = pragma("index_list", table)?;
+            let shown: Vec<&Row> = (info.rows.iter())
+                .filter(|row| number(info, row, "hidden") != Some(1))
+                .collect();
+            if shown.is_empty() {
+                columns.push(vec![owned(schema), owned(table), None, None, None]);
+            }
+            // As in `graph_rows`: the rowid alias cannot hold a null.
+            let alias = (info.rows.iter())
+                .filter(|row| number(info, row, "pk") > Some(0))
+                .count()
+                == 1
+                && !(indexes.rows.iter())
+                    .any(|row| optional_cell(&indexes, row, "origin") == Some("pk"));
+            for row in &shown {
+                let data_type = cell(info, row, "type").unwrap_or_default();
+                let nullable = match number(info, row, "notnull") != Some(0)
+                    || (alias
+                        && number(info, row, "pk") == Some(1)
+                        && data_type.eq_ignore_ascii_case("INTEGER"))
+                {
+                    true => "no",
+                    false => "yes",
+                };
+                columns.push(vec![
+                    owned(schema),
+                    owned(table),
+                    Some(required_cell(info, row, "name")?.to_string()),
+                    Some(data_type),
+                    owned(nullable),
+                ]);
+            }
+
+            let mut primary: Vec<&Row> = (info.rows.iter())
+                .filter(|row| number(info, row, "pk") > Some(0))
+                .collect();
+            primary.sort_by_key(|row| number(info, row, "pk"));
+            for row in primary {
+                unique_keys.push(vec![
+                    owned(schema),
+                    owned(table),
+                    owned("p"),
+                    Some(required_cell(info, row, "name")?.to_string()),
+                    owned("primary"),
+                ]);
+            }
+            for index in &indexes.rows {
+                if number(&indexes, index, "unique") != Some(1)
+                    || optional_cell(&indexes, index, "origin") == Some("pk")
+                    || number(&indexes, index, "partial") != Some(0)
+                {
+                    continue;
+                }
+                let name = required_cell(&indexes, index, "name")?;
+                let parts = pragma("index_xinfo", name)?;
+                // By `cid`, not name: Turso folds an automatic index's names
+                // to lower case and names an expression part after its text,
+                // so only the table's own row is the column. An expression
+                // (`cid` -1) leaves the whole index out, as `graph_rows` does.
+                let keys: Option<Vec<&Row>> = (parts.rows.iter())
+                    .filter(|row| number(&parts, row, "key") == Some(1))
+                    .map(|part| {
+                        let cid = number(&parts, part, "cid").filter(|cid| *cid >= 0)?;
+                        (info.rows.iter()).find(|row| number(info, row, "cid") == Some(cid))
+                    })
+                    .collect();
+                for row in keys.into_iter().flatten() {
+                    unique_keys.push(vec![
+                        owned(schema),
+                        owned(table),
+                        Some(format!("i{name}")),
+                        Some(required_cell(info, row, "name")?.to_string()),
+                        owned("unique"),
+                    ]);
+                }
+            }
+
+            // As in `graph_rows`: names matched to the tables' own spelling,
+            // a key naming no parent column takes the parent's primary key,
+            // and a key left without a parent column is left out whole. The
+            // keys come from the definition read with the table's name, not
+            // from `foreign_key_list`, which is read apart and gives an empty
+            // `to` for both a key naming no column and one naming `""`.
+            let spelled = |result: &QueryResult, name: &str| {
+                (result.rows.iter())
+                    .find(|row| {
+                        optional_cell(result, row, "name")
+                            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+                    })
+                    .and_then(|row| cell(result, row, "name"))
+            };
+            let declared = definition.map(super::turso::foreign_keys);
+            for (id, key) in declared.iter().flatten().enumerate() {
+                let referenced = by_name.get(&key.parent_table.to_ascii_lowercase()).copied();
+                let mut paired = Vec::with_capacity(key.child_columns.len());
+                for (seq, from) in key.child_columns.iter().enumerate() {
+                    let referenced_column = match (referenced, key.parent_columns.is_empty()) {
+                        (None, _) => None,
+                        (Some((_, parent)), false) => (key.parent_columns.get(seq))
+                            .map(|to| spelled(parent, to).unwrap_or_else(|| to.clone())),
+                        (Some((_, parent)), true) => (parent.rows.iter())
+                            .find(|row| number(parent, row, "pk") == Some(seq as i64 + 1))
+                            .map(|row| required_cell(parent, row, "name").map(str::to_string))
+                            .transpose()?,
+                    };
+                    let (Some((parent, _)), Some(referenced_column)) =
+                        (referenced, referenced_column)
+                    else {
+                        break;
+                    };
+                    paired.push(vec![
+                        owned(schema),
+                        owned(table),
+                        Some(id.to_string()),
+                        spelled(info, from).or_else(|| owned(from)),
+                        owned(schema),
+                        owned(parent),
+                        Some(referenced_column),
+                    ]);
+                }
+                if paired.len() == key.child_columns.len() {
+                    foreign_keys.extend(paired);
+                }
+            }
+        }
+        Ok([
+            named(
+                &[
+                    "table_schema",
+                    "table_name",
+                    "column_name",
+                    "data_type",
+                    "nullable",
+                ],
+                columns,
+            )?,
+            named(
+                &[
+                    "table_schema",
+                    "table_name",
+                    "constraint_name",
+                    "column_name",
+                    "key_kind",
+                ],
+                unique_keys,
+            )?,
+            named(
+                &[
+                    "table_schema",
+                    "table_name",
+                    "constraint_name",
+                    "column_name",
+                    "referenced_schema",
+                    "referenced_table",
+                    "referenced_column",
+                ],
+                foreign_keys,
+            )?,
+        ])
     }
 
     pub(super) fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
@@ -1201,6 +1543,156 @@ fn resolve_keyless_target(
     (Some(target), None)
 }
 
+/// An FK can match child values that their own unique index treats as distinct.
+fn apply_graph_uniqueness(
+    connection: &rusqlite::Connection,
+    graph: &mut SchemaGraph,
+    columns: &QueryResult,
+    unique_keys: &QueryResult,
+    foreign_keys: &QueryResult,
+) -> Result<(), DbError> {
+    let mut strict_any = HashSet::new();
+    for row in &columns.rows {
+        if optional_cell(columns, row, "strict_any") == Some("1") {
+            strict_any.insert((
+                required_cell(columns, row, "table_schema")?,
+                required_cell(columns, row, "table_name")?,
+                required_cell(columns, row, "column_name")?,
+            ));
+        }
+    }
+
+    let mut indexes: HashMap<_, HashMap<_, Vec<_>>> = HashMap::new();
+    for row in &unique_keys.rows {
+        let table = (
+            required_cell(unique_keys, row, "table_schema")?,
+            required_cell(unique_keys, row, "table_name")?,
+        );
+        indexes
+            .entry(table)
+            .or_default()
+            .entry(required_cell(unique_keys, row, "constraint_name")?)
+            .or_default()
+            .push((
+                required_cell(unique_keys, row, "column_name")?,
+                required_cell(unique_keys, row, "collation")?,
+            ));
+    }
+
+    let mut referenced_indexes: HashMap<_, Vec<_>> = HashMap::new();
+    for row in &foreign_keys.rows {
+        let key = (
+            required_cell(foreign_keys, row, "table_schema")?,
+            required_cell(foreign_keys, row, "table_name")?,
+            required_cell(foreign_keys, row, "constraint_name")?,
+        );
+        referenced_indexes
+            .entry(key)
+            .or_default()
+            .push(optional_cell(
+                foreign_keys,
+                row,
+                "referenced_index_collation",
+            ));
+    }
+
+    for key in &mut graph.keys {
+        key.child_unique = Some(false);
+        let child = &graph.tables[key.table as usize];
+        let child_table = (child.schema.as_ref(), child.name.as_ref());
+        let Some(indexes) = indexes.get(&child_table) else {
+            continue;
+        };
+        let KeyTarget::Table { table, columns } = &key.referenced else {
+            continue;
+        };
+        let parent = &graph.tables[*table as usize];
+        let implicit_collations = referenced_indexes
+            .get(&(child_table.0, child_table.1, key.name.as_ref()))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let comparisons: Vec<_> = key
+            .columns
+            .iter()
+            .zip(columns.iter().zip(implicit_collations))
+            .filter_map(|(&from, (&to, &index_collation))| {
+                let from = &child.columns[from as usize];
+                let to = &parent.columns[to as usize];
+                let child_affinity = comparison_affinity(
+                    &graph.types[from.type_label as usize],
+                    strict_any.contains(&(child_table.0, child_table.1, from.name.as_ref())),
+                );
+                let parent_affinity = comparison_affinity(
+                    &graph.types[to.type_label as usize],
+                    strict_any.contains(&(
+                        parent.schema.as_ref(),
+                        parent.name.as_ref(),
+                        to.name.as_ref(),
+                    )),
+                );
+                if parent_affinity != ComparisonAffinity::None && parent_affinity != child_affinity
+                {
+                    return None;
+                }
+
+                // REFERENCES parent without a column list uses the parent's
+                // primary-key index, including any collation on the index.
+                let collation = if let Some(collation) = index_collation {
+                    Cow::Borrowed(collation)
+                } else {
+                    let (_, collation, _, _, _) = connection
+                        .column_metadata(
+                            Some(parent.schema.as_ref()),
+                            parent.name.as_ref(),
+                            to.name.as_ref(),
+                        )
+                        .ok()?;
+                    Cow::Owned(collation?.to_str().ok()?.to_owned())
+                };
+                Some((from.name.as_ref(), collation))
+            })
+            .collect();
+
+        key.child_unique = Some(indexes.values().any(|index| {
+            index.iter().all(|(column, collation)| {
+                comparisons.iter().any(|(from, parent_collation)| {
+                    column == from
+                        && (collation.eq_ignore_ascii_case(parent_collation)
+                            || (parent_collation.eq_ignore_ascii_case("BINARY")
+                                && (collation.eq_ignore_ascii_case("NOCASE")
+                                    || collation.eq_ignore_ascii_case("RTRIM"))))
+                })
+            })
+        }));
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum ComparisonAffinity {
+    None,
+    Text,
+    Numeric,
+}
+
+fn comparison_affinity(declared: &str, strict_any: bool) -> ComparisonAffinity {
+    // SQLite tests the substrings in this order. INTEGER, REAL and NUMERIC
+    // all coerce numeric text before an FK lookup.
+    let declared = declared.to_ascii_uppercase();
+    if declared.contains("INT") {
+        ComparisonAffinity::Numeric
+    } else if ["CHAR", "CLOB", "TEXT"]
+        .iter()
+        .any(|part| declared.contains(part))
+    {
+        ComparisonAffinity::Text
+    } else if declared.is_empty() || declared.contains("BLOB") || strict_any {
+        ComparisonAffinity::None
+    } else {
+        ComparisonAffinity::Numeric
+    }
+}
+
 /// One `sqlite_master` scan per schema, aliased to the column names
 /// [`assemble_catalog`] reads rather than to SQLite's own.
 fn hidden_prefixes(hidden: &[&str], column: &str) -> String {
@@ -1346,6 +1838,7 @@ fn render<'a>(
     value: ValueRef<'a>,
     columns: &[Column],
     index: usize,
+    row: usize,
 ) -> Result<Option<Cow<'a, str>>, DbError> {
     Ok(match value {
         ValueRef::Null => None,
@@ -1353,10 +1846,10 @@ fn render<'a>(
         ValueRef::Real(real) => Some(render_real(real).into()),
         // A database whose text was written as something other than UTF-8 can
         // return bytes that are not text at all. Postgres raises the same error
-        // for the same reason, naming the column rather than the row.
+        // for the same reason, naming the column.
         ValueRef::Text(bytes) => Some(
             std::str::from_utf8(bytes)
-                .map_err(|_| non_utf8_error(columns, index))?
+                .map_err(|_| non_utf8_error(columns, index, row))?
                 .into(),
         ),
         // SQLite's own literal syntax for a blob, rather than bare hex, so a
@@ -1409,18 +1902,46 @@ fn query_error(error: &rusqlite::Error, submission: &str) -> DbError {
 /// `SQLITE_OPEN_URI` is off for the same reason: the path came out of the URL
 /// already, and leaving URI parsing on would make a path containing `?` mean
 /// something other than itself.
-fn open_file(path: &std::path::Path) -> Result<rusqlite::Connection, DbError> {
-    rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+fn open_file(path: &std::path::Path, read_only: bool) -> Result<rusqlite::Connection, DbError> {
+    let access = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    rusqlite::Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(
+        |error| {
+            plain_error(format!(
+                "Cannot open {}: {}",
+                path.display(),
+                describe(&error)
+            ))
+        },
     )
-    .map_err(|error| {
-        plain_error(format!(
-            "Cannot open {}: {}",
-            path.display(),
-            describe(&error)
-        ))
-    })
+}
+
+/// Whether the file at `path` is in WAL journal mode, read from its header:
+/// after the `SQLite format 3\0` magic, bytes 18 and 19 are the file format
+/// write and read versions, 2 and 2 for WAL and 1 and 1 for a rollback journal.
+/// `None` for a file that is missing, shorter than the fields, not a SQLite
+/// database, or carrying any other pair (a version this reader does not know),
+/// so a caller can tell "rollback" from "cannot say".
+pub(super) fn journal_is_wal(path: &str) -> Option<bool> {
+    use std::io::Read;
+
+    let mut header = Vec::with_capacity(100);
+    std::fs::File::open(crate::store::home_expanded(path))
+        .ok()?
+        .take(100)
+        .read_to_end(&mut header)
+        .ok()?;
+    if header.len() < 20 || !header.starts_with(b"SQLite format 3\0") {
+        return None;
+    }
+    match (header[18], header[19]) {
+        (1, 1) => Some(false),
+        (2, 2) => Some(true),
+        _ => None,
+    }
 }
 
 /// One submission run on a session already held: the statements, stepped as
@@ -1541,7 +2062,7 @@ fn ran(
                             _ => {}
                         }
                     }
-                    let cell = render(value, &columns, index)?;
+                    let cell = render(value, &columns, index, returned)?;
                     builder.push(cell.as_deref());
                 }
                 let cells = builder.finish()?;
@@ -1660,6 +2181,60 @@ pub(super) mod graph_fixture {
         CREATE UNIQUE INDEX \"PRIMARY KEY\" ON named (code);
     ";
 
+    /// One table's keys into a parent column named empty, into a primary key
+    /// left implied (one composite, in key order unlike table order), and into
+    /// a table with no primary key but a column named empty, which must pair
+    /// with nothing, and into a primary key shorter than the key, which pairs
+    /// its first column but not its second and so is left out whole. Column
+    /// and table constraints are mixed, so a key read as another's would
+    /// point elsewhere.
+    pub const TARGET_FIXTURE: &str = "
+        CREATE TABLE p (id INTEGER PRIMARY KEY, \"\" TEXT UNIQUE);
+        CREATE TABLE pair (a INT, b INT, PRIMARY KEY (b, a));
+        CREATE TABLE keyless (\"\" TEXT, z INT);
+        CREATE TABLE short (k INT PRIMARY KEY);
+        CREATE TABLE child (
+            named TEXT REFERENCES p (\"\"),
+            implied INT REFERENCES p,
+            stray INT REFERENCES keyless,
+            x INT, y INT, m INT, n INT,
+            FOREIGN KEY (x, y) REFERENCES pair,
+            FOREIGN KEY (m, n) REFERENCES short
+        );
+    ";
+
+    pub fn assert_target_fixture(graph: &SchemaGraph) {
+        use crate::db::graph::{KeyTarget, seed};
+
+        let mut keys: Vec<_> = (graph.keys.iter())
+            .map(|key| {
+                let KeyTarget::Table { table, columns } = &key.referenced else {
+                    panic!("{:?}", key.referenced);
+                };
+                (
+                    seed::names(graph, key.table, &key.columns),
+                    graph.tables[*table as usize].name.to_string(),
+                    seed::names(graph, *table, columns),
+                )
+            })
+            .collect();
+        keys.sort();
+        let key = |from: &[&str], table: &str, to: &[&str]| {
+            let owned = |names: &[&str]| -> Vec<String> {
+                names.iter().map(|name| name.to_string()).collect()
+            };
+            (owned(from), table.to_string(), owned(to))
+        };
+        assert_eq!(
+            keys,
+            [
+                key(&["implied"], "p", &["id"]),
+                key(&["named"], "p", &[""]),
+                key(&["x", "y"], "pair", &["b", "a"]),
+            ]
+        );
+    }
+
     pub fn assert_edge_fixture(graph: &SchemaGraph) {
         use crate::db::graph::seed;
 
@@ -1769,7 +2344,75 @@ pub(super) mod tests {
     fn memory_with_timeout(setup: &str, statement_timeout: u32) -> Connection {
         let connection = rusqlite::Connection::open_in_memory().expect("in-memory should open");
         connection.execute_batch(setup).expect("setup should apply");
-        Connection::wrap(connection, statement_timeout)
+        Connection::wrap(connection, statement_timeout, false)
+    }
+
+    /// The built-in list as the bundled build answers it: every built-in
+    /// function, the grammar-defined names, minus the engine's own deny and
+    /// egress names.
+    fn built_in_list() -> String {
+        let connection = rusqlite::Connection::open_in_memory().expect("in-memory should open");
+        let mut statement = connection
+            .prepare("SELECT DISTINCT lower(name) FROM pragma_function_list WHERE builtin = 1")
+            .expect("the catalog answers");
+        let mut names: Vec<String> = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("the catalog answers")
+            .collect::<Result<_, _>>()
+            .expect("every name is text");
+        let version: String = connection
+            .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+            .expect("the version answers");
+        assert!(
+            names.iter().any(|name| name == "lower"),
+            "the catalog answered nothing"
+        );
+        let spec = &crate::db::Engine::Sqlite.spec().sql;
+        names.extend(
+            crate::db::spec::GRAMMAR_FUNCTIONS
+                .iter()
+                .map(|name| name.to_string()),
+        );
+        // Operators and multi-word forms (`+`, `->>`, `is distinct from`) are
+        // answered as functions but are never a call's bare name.
+        names.retain(|name| {
+            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !spec.denied_functions.contains(&name.as_str())
+                && !spec.egress_functions.contains(&name.as_str())
+        });
+        names.sort();
+        names.dedup();
+        let mut list = format!(
+            "# SQLite {version} pragma_function_list WHERE builtin = 1, plus grammar-defined names, minus denied_functions and egress_functions.\n\
+             # Written by the_built_in_list_is_written_from_the_bundled_catalog.\n"
+        );
+        for name in names {
+            list.push_str(&name);
+            list.push('\n');
+        }
+        list
+    }
+
+    #[test]
+    fn the_built_in_list_is_the_bundled_catalogs_answer() {
+        let committed: Vec<&str> = include_str!("functions/sqlite.txt").lines().collect();
+        let fresh = built_in_list();
+        assert_eq!(
+            committed,
+            fresh.lines().collect::<Vec<&str>>(),
+            "src/db/functions/sqlite.txt is not what the bundled build answers; if the \
+             sqlite pin moved, run the_built_in_list_is_written_from_the_bundled_catalog"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes src/db/functions/sqlite.txt from the bundled build; run when the sqlite pin moves"]
+    fn the_built_in_list_is_written_from_the_bundled_catalog() {
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/db/functions/sqlite.txt"),
+            built_in_list(),
+        )
+        .expect("the list is written");
     }
 
     /// A step of a verified apply as `sql::draft_batch` writes it, over `birds`.
@@ -2331,9 +2974,162 @@ SELECT count(*) FROM counting
     #[test]
     fn a_schema_graph_reads_keys_through_the_pragma_functions() {
         let graph = memory(graph_fixture::GRAPH_FIXTURE)
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
         graph_fixture::assert_graph_fixture(&graph);
+    }
+
+    #[test]
+    fn a_diagram_counts_the_whole_composite_unique_key() {
+        use crate::diagram::{geometry::ChildMark, layout::schema};
+
+        let graph = memory(
+            "CREATE TABLE parent (tenant_id INTEGER, code INTEGER, PRIMARY KEY (tenant_id, code));
+             CREATE TABLE child (
+                id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, code INTEGER NOT NULL,
+                UNIQUE (code, tenant_id),
+                FOREIGN KEY (tenant_id, code) REFERENCES parent (tenant_id, code)
+             );
+             CREATE TABLE many_child (
+                id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, code INTEGER NOT NULL,
+                local_id INTEGER NOT NULL, UNIQUE (tenant_id, local_id),
+                FOREIGN KEY (tenant_id, code) REFERENCES parent (tenant_id, code)
+             );",
+        )
+        .schema_graph(&["main".into()])
+        .unwrap();
+        let layout = schema(&graph, false);
+        let child_mark = |name| {
+            let table = crate::db::graph::seed::table_index(&graph, name);
+            layout
+                .edges
+                .iter()
+                .find(|edge| graph.keys[edge.key as usize].table == table)
+                .unwrap()
+                .child_mark
+        };
+        assert_eq!(child_mark("child"), ChildMark::One);
+        assert_eq!(child_mark("many_child"), ChildMark::Many);
+    }
+
+    #[test]
+    fn a_diagram_compares_foreign_keys_like_sqlite() {
+        use crate::diagram::{geometry::ChildMark, layout::schema};
+
+        let graph = memory(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent (tenant INTEGER, code TEXT COLLATE NOCASE,
+                                  PRIMARY KEY (tenant, code));
+             CREATE TABLE binary_child (
+                tenant INTEGER, code TEXT COLLATE NOCASE,
+                FOREIGN KEY (tenant, code) REFERENCES parent (tenant, code)
+             );
+             CREATE UNIQUE INDEX binary_key ON binary_child (tenant, code COLLATE BINARY);
+             CREATE TABLE nocase_child (
+                tenant INTEGER, code TEXT,
+                FOREIGN KEY (tenant, code) REFERENCES parent (tenant, code)
+             );
+             CREATE UNIQUE INDEX nocase_key ON nocase_child (code COLLATE NOCASE, tenant);
+             CREATE TABLE implicit_parent (tenant INTEGER, code TEXT,
+                                           PRIMARY KEY (tenant, code COLLATE NOCASE));
+             CREATE TABLE implicit_child (
+                tenant INTEGER, code TEXT, UNIQUE (tenant, code),
+                FOREIGN KEY (tenant, code) REFERENCES implicit_parent
+             );
+             CREATE TABLE number_parent (tenant INTEGER, code INTEGER, PRIMARY KEY (tenant, code));
+             CREATE TABLE text_child (
+                tenant INTEGER, code TEXT, UNIQUE (tenant, code),
+                FOREIGN KEY (tenant, code) REFERENCES number_parent
+             );
+             CREATE TABLE any_child (
+                tenant INTEGER, code ANY, UNIQUE (tenant, code),
+                FOREIGN KEY (tenant, code) REFERENCES number_parent
+             ) STRICT;
+             INSERT INTO parent VALUES (1, 'a');
+             INSERT INTO binary_child VALUES (1, 'a'), (1, 'A');
+             INSERT INTO implicit_parent VALUES (1, 'a');
+             INSERT INTO implicit_child VALUES (1, 'a'), (1, 'A');
+             INSERT INTO number_parent VALUES (1, 1);
+             INSERT INTO text_child VALUES (1, '1'), (1, '01');
+             INSERT INTO any_child VALUES (1, 1), (1, '01');",
+        )
+        .schema_graph(&["main".into()])
+        .unwrap();
+        let layout = schema(&graph, false);
+        let mark = |name| {
+            let table = crate::db::graph::seed::table_index(&graph, name);
+            layout
+                .edges
+                .iter()
+                .find(|edge| graph.keys[edge.key as usize].table == table)
+                .unwrap()
+                .child_mark
+        };
+        assert_eq!(mark("binary_child"), ChildMark::Many);
+        assert_eq!(mark("nocase_child"), ChildMark::One);
+        assert_eq!(mark("implicit_child"), ChildMark::Many);
+        assert_eq!(mark("text_child"), ChildMark::Many);
+        assert_eq!(mark("any_child"), ChildMark::Many);
+    }
+
+    /// An attached database is read on its own and its rows put beside
+    /// `main`'s, so like-named tables stay apart and keep their own keys.
+    #[test]
+    fn a_graph_of_two_schemas_reads_each_through_its_own_pragmas() {
+        let graph = memory(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT);
+             ATTACH ':memory:' AS other;
+             CREATE TABLE other.t (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE other.c (t_id INT REFERENCES t (id));",
+        )
+        .schema_graph(&["main".into(), "other".into()])
+        .expect("the graph should read");
+        let tables: Vec<_> = (graph.tables.iter())
+            .map(|t| format!("{}.{}", t.schema, t.name))
+            .collect();
+        assert_eq!(tables, ["main.t", "other.c", "other.t"]);
+        assert!(!graph.tables[0].columns[1].unique);
+        assert!(graph.tables[2].columns[1].unique);
+        assert_eq!(
+            graph.keys[0].referenced,
+            crate::db::KeyTarget::Table {
+                table: 2,
+                columns: vec![0]
+            }
+        );
+    }
+
+    #[test]
+    fn a_key_names_an_empty_parent_column_or_implies_the_primary_key() {
+        let graph = memory(graph_fixture::TARGET_FIXTURE)
+            .schema_graph(&["main".into()])
+            .expect("the graph should read");
+        graph_fixture::assert_target_fixture(&graph);
+    }
+
+    /// Through the dispatcher, which is where a repeat is dropped: read twice,
+    /// a schema's keys would pair twice and `tag` would not be unique.
+    #[test]
+    fn a_schema_named_twice_is_read_once() {
+        let connection = crate::db::Connection::Sqlite(memory(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE c (p_id INT REFERENCES p (id));
+             ATTACH ':memory:' AS other;
+             CREATE TABLE other.q (id INTEGER PRIMARY KEY, tag TEXT UNIQUE);
+             CREATE TABLE other.r (q_id INT REFERENCES q);",
+        ));
+        let read = |schemas: &[&str]| {
+            let schemas: Vec<String> = schemas.iter().map(|schema| schema.to_string()).collect();
+            connection
+                .schema_graph(&schemas)
+                .expect("the graph should read")
+        };
+        let once = read(&["other", "main"]);
+        assert_eq!(read(&["other", "main", "other"]), once);
+        let schemas: Vec<&str> = once.schemas.iter().map(AsRef::as_ref).collect();
+        assert_eq!(schemas, ["other", "main"]);
+        assert_eq!(once.keys.len(), 2);
+        assert!(crate::db::graph::seed::column(&once, "q", "tag").unique);
     }
 
     #[test]
@@ -2342,7 +3138,7 @@ SELECT count(*) FROM counting
             "CREATE TABLE kept (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a, b)) WITHOUT ROWID;
              CREATE TABLE alone (a INT NOT NULL PRIMARY KEY) WITHOUT ROWID;",
         )
-        .schema_graph("main")
+        .schema_graph(&["main".into()])
         .expect("the graph should read");
         let kept = crate::db::graph::seed::column(&graph, "kept", "a");
         assert!(kept.primary && !kept.unique);
@@ -2352,7 +3148,7 @@ SELECT count(*) FROM counting
     #[test]
     fn a_graph_reads_a_descending_integer_key_as_nullable_and_a_key_beside_an_index_named_alike() {
         let graph = memory(graph_fixture::EDGE_FIXTURE)
-            .schema_graph("main")
+            .schema_graph(&["main".into()])
             .expect("the graph should read");
         graph_fixture::assert_edge_fixture(&graph);
     }
@@ -2366,7 +3162,7 @@ SELECT count(*) FROM counting
              );
              CREATE TABLE owned (owner_code TEXT REFERENCES owner (CODE));",
         )
-        .schema_graph("main")
+        .schema_graph(&["main".into()])
         .expect("the graph should read");
         assert_eq!(graph.keys.len(), 1);
     }
@@ -2415,6 +3211,33 @@ SELECT n FROM counting
             limit: Some(limit),
             reads_only,
             ..Fetch::default()
+        }
+    }
+
+    /// Why SQLite's `egress_functions` is empty: `readfile` and `writefile` are
+    /// the command-line shell's functions, not the library's, so the bundled
+    /// library has no function that reaches a file.
+    #[test]
+    fn the_bundled_library_reads_and_writes_no_files() {
+        let connection = memory("");
+        // Not registered at all, which a failing call alone would not show: a
+        // registered function can fail on a missing file too.
+        let registered = connection
+            .query(
+                "SELECT count(*) FROM pragma_function_list \
+                 WHERE name IN ('readfile', 'writefile')",
+                Fetch::default(),
+            )
+            .unwrap();
+        assert_eq!(registered.rows[0].get(0), Some("0"));
+        // And a call fails as SQLite prepares it, before anything runs.
+        for sql in ["SELECT readfile('x')", "SELECT writefile('x', 'y')"] {
+            let error = connection.query(sql, Fetch::default()).unwrap_err();
+            assert!(
+                error.message.contains("no such function"),
+                "{sql}: {}",
+                error.message
+            );
         }
     }
 
@@ -2486,7 +3309,7 @@ SELECT n FROM counting
         writer.execute_batch(ACCOUNTS).unwrap();
         // The timeout turns a read that was never stopped into a failure
         // rather than a test that never ends.
-        let connection = Connection::wrap(rusqlite::Connection::open(&path).unwrap(), 10);
+        let connection = Connection::wrap(rusqlite::Connection::open(&path).unwrap(), 10, false);
 
         let started = Instant::now();
         let result = connection
@@ -2983,6 +3806,24 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
         assert!(text.edit.is_some(), "the text row is still edited");
     }
 
+    /// SQLite stores text in whatever encoding it was handed, and the error
+    /// says which row holds the value that is not UTF-8, so it can be found.
+    #[test]
+    fn text_that_is_not_utf8_names_its_row() {
+        let connection = memory(
+            "create table notes (id integer primary key, note text);
+             insert into notes values (1, 'fine'), (2, CAST(x'636166E8' AS TEXT));",
+        );
+        let error = connection
+            .query("SELECT id, note FROM notes ORDER BY id", Fetch::default())
+            .expect_err("bytes that are not UTF-8");
+        assert_eq!(
+            error.message,
+            "The value in column note, row 2 of the rows this statement returned, is not \
+             valid UTF-8 text and cannot be displayed."
+        );
+    }
+
     /// An infinite REAL renders as `inf`, which is also a text a REAL column
     /// can hold: the predicate spelled from it would name the text row, so a
     /// result holding one is not edited by value.
@@ -3169,22 +4010,28 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                 // Not nullable, though the pragma reports it as such: this is
                 // the rowid alias, and the query knows it.
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "id".into(),
                     data_type: "INTEGER".into(),
                     nullable: false,
                     default: None,
+                    comment: None,
                 },
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "label".into(),
                     data_type: "TEXT".into(),
                     nullable: false,
                     default: Some("'none'".into()),
+                    comment: None,
                 },
                 ColumnDefinition {
+                    choices: Vec::new(),
                     name: "note".into(),
                     data_type: "TEXT".into(),
                     nullable: true,
                     default: None,
+                    comment: None,
                 },
             ]
         );
@@ -3330,7 +4177,7 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
     }
 
     #[test]
-    fn a_relation_lists_the_single_column_keys_that_point_at_it() {
+    fn a_relation_lists_every_key_that_points_at_it_whole() {
         let connection = memory(
             "CREATE TABLE parent (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, UNIQUE (a, b));
              CREATE TABLE named (parent_id INTEGER REFERENCES parent (id));
@@ -3339,15 +4186,19 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
              CREATE TABLE unrelated (id INTEGER PRIMARY KEY);",
         );
 
-        let reference = |table: &str| Reference {
+        let key = |table: &str, columns: &[&str], referenced: &[&str]| IncomingKey {
             schema: "main".into(),
             table: table.into(),
-            column: "parent_id".into(),
-            referenced_column: "id".into(),
+            columns: columns.iter().map(|column| column.to_string()).collect(),
+            referenced_columns: referenced.iter().map(|column| column.to_string()).collect(),
         };
         assert_eq!(
             connection.references("main", "parent").expect("references"),
-            vec![reference("implicit"), reference("named")]
+            vec![
+                key("implicit", &["parent_id"], &["id"]),
+                key("named", &["parent_id"], &["id"]),
+                key("pair", &["x", "y"], &["a", "b"]),
+            ]
         );
         assert!(
             connection
@@ -3387,6 +4238,15 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                     referenced_column: "b".into(),
                 },
             ]
+        );
+        assert_eq!(
+            connection.references("main", "parent").expect("references"),
+            vec![IncomingKey {
+                schema: "main".into(),
+                table: "child".into(),
+                columns: vec!["x".into(), "y".into()],
+                referenced_columns: vec!["a".into(), "b".into()],
+            }]
         );
     }
 
@@ -3590,7 +4450,9 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
     fn live_a_schema_graph_reads_the_seeds_keys_back() {
         use crate::db::graph::seed;
 
-        let graph = live().schema_graph("main").expect("the graph should read");
+        let graph = live()
+            .schema_graph(&["main".into()])
+            .expect("the graph should read");
 
         assert!(
             graph
@@ -3623,7 +4485,7 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
             .internal_query(FOREVER)
             .expect_err("the statement should be interrupted");
         assert!(error.message.contains("interrupt"), "{}", error.message);
-        assert!(side.schema_graph("main").is_ok());
+        assert!(side.schema_graph(&["main".into()]).is_ok());
     }
 
     #[test]
@@ -3679,6 +4541,91 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
             }),
             _guard: None,
         }
+    }
+
+    #[test]
+    fn a_files_journal_mode_is_read_from_its_header() {
+        let dir = std::env::temp_dir().join(format!("dbdelve-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = dir.join("wal.db");
+        let rollback = dir.join("rollback.db");
+        let empty = dir.join("empty.db");
+        let text = dir.join("text.db");
+        for path in [&wal, &rollback, &empty, &text] {
+            let _ = std::fs::remove_file(path);
+        }
+        rusqlite::Connection::open(&wal)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER);")
+            .unwrap();
+        rusqlite::Connection::open(&rollback)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (id INTEGER);")
+            .unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(
+            &text,
+            "this is a text file that is longer than a header's magic and version bytes",
+        )
+        .unwrap();
+        let read = |path: &std::path::Path| journal_is_wal(&path.to_string_lossy());
+        assert_eq!(read(&wal), Some(true));
+        assert_eq!(read(&rollback), Some(false));
+        assert_eq!(read(&empty), None);
+        assert_eq!(read(&text), None);
+        assert_eq!(read(&dir.join("missing.db")), None);
+        // A header with a version pair this reader does not know says nothing.
+        for pair in [[1u8, 2], [2, 1], [3, 3], [0, 0]] {
+            let mut header = std::fs::read(&wal).unwrap();
+            header[18..20].copy_from_slice(&pair);
+            std::fs::write(&text, &header).unwrap();
+            assert_eq!(read(&text), None, "{pair:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_agent_open_reads_committed_rows_and_refuses_a_write() {
+        let dir = std::env::temp_dir().join(format!("dbdelve-agent-sqlite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.db");
+        let _ = std::fs::remove_file(&path);
+        // WAL, the mode a file the user keeps open is likely to be in.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let user = crate::db::Connection::Sqlite(Connection::open(&path, 0).unwrap());
+        let config = crate::db::ConnectionConfig::Sqlite {
+            path,
+            statement_timeout: 0,
+        };
+        let refusal = crate::db::assert_agent_open_reads_and_refuses_a_write(config.clone(), &user);
+        assert!(refusal.contains("readonly"), "{refusal}");
+
+        // An agent connection left open sees a row the user commits after it
+        // opened.
+        let run = |connection: &crate::db::Connection, sql: &str| {
+            connection
+                .query(sql, &crate::db::CancelToken::default(), Fetch::default())
+                .expect("the statement runs")
+        };
+        let count = |connection: &crate::db::Connection| {
+            run(connection, "SELECT count(*) FROM t").rows[0]
+                .get(0)
+                .expect("a cell")
+                .to_string()
+        };
+        let agent = crate::db::Connection::open_for_agent(config).expect("the agent opens");
+        assert_eq!(count(&agent), "1");
+        run(&user, "INSERT INTO t VALUES (2)");
+        assert_eq!(count(&agent), "2");
+        drop(agent);
+        drop(user);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     crate::db::conformance::suite!(

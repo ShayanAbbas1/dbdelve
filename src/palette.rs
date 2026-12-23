@@ -4,12 +4,11 @@
 //! its tables and routines, its saved queries, the statements it has run and
 //! the other connections -- and the scope pills narrow it to one of those.
 //! `cmd+p` opens on Objects, `cmd+shift+p` on Commands, and the titlebar's
-//! connection name on Connections, a tree of every project and the
+//! Connections button on Connections, a tree of every project and the
 //! connections in it; `tab` moves between scopes, and so do `left` and
 //! `right` once the caret is at the field's edge. The pickers a command opens (themes, fonts, databases,
-//! schemas, columns, projects) are the same card over a list of their own,
-//! and so is what can be done to one connection or one project, which
-//! `shift-enter` puts up from its row.
+//! schemas, columns, projects) are the same card over a list of their own.
+//! `shift-enter` opens a menu beside the row without replacing the list.
 //!
 //! The command scope offers only the verbs that apply to what is on screen: a
 //! Run on a tab with no buffer is a row to read past.
@@ -33,6 +32,7 @@ use gpui::{
 use gpui_component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
+    menu::{PopupMenu, PopupMenuItem},
     v_virtual_list,
 };
 
@@ -48,17 +48,17 @@ use crate::{
     diagram_view::DiagramFile,
     explorer::ROW_LIMITS,
     explorer::{ExplorerTarget, ObjectKind},
-    export::{ClipboardFormat, FileAs, Format, RowsAs},
+    export::{ExportFormat, FixedCopy},
     fuzzy::{Fuzzy, Query},
     icons::{icon, saved_query_icon},
     import::Source,
     session::{
-        CatalogState, ObjectBody, Profile, QueryState, RowCount, Session, StructureState, Tab,
-        routine_name,
+        CatalogState, ObjectBody, Profile, QueryState, ResultView, RowCount, Session,
+        StructureState, Tab, routine_name,
     },
     sidebar::{
-        ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, node_actions,
-        selection_header,
+        ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, connection_row,
+        count_text, node_actions, scoped_row, selection_header,
     },
     sql,
     store::{HistoryEntry, StoredProject},
@@ -69,8 +69,8 @@ use crate::{
     },
     ui::{
         Control, Tone, chord_for, group_thousands, highlighted, icon_button, key_chip,
-        keycap_parts, keycaps, kind_color, object_icon, one_line, raised_card, row_icon_tinted,
-        search_field, status_dot,
+        keycap_parts, keycaps, kind_color, object_icon, one_line, raised_card, row_icon,
+        row_icon_tinted, search_field, status_dot,
     },
     update,
     workspace::{ReferenceSource, opacity_for},
@@ -162,6 +162,8 @@ pub enum Mode {
     /// Every theme one app has on this machine, or one side's, previewed as
     /// the theme list previews, and imported when confirmed.
     ImportTheme(user::Source, Option<Appearance>),
+    NameTheme(&'static str),
+    LinkPalette,
     /// The databases on the active profile's server, as last fetched.
     Database,
     /// The schemas in the active profile's catalog, for what the pick is for.
@@ -175,16 +177,12 @@ pub enum Mode {
     RowLimit,
     /// Every engine, to pick the connection form's.
     Engine,
+    K8s(K8sPicker),
     /// Where the connections an import is asking about go.
     ImportProject,
     /// The relations holding rows that reference the key in the active cell,
     /// as the arrow on it lists them.
     References,
-    /// What can be done to one connection, by index into the profiles, and to
-    /// the project it is in.
-    ConnectionActions(usize),
-    /// What can be done to one project, by index into the projects.
-    ProjectActions(usize),
     /// The projects one connection can move into, and No project.
     MoveToProject(usize),
     /// The field takes a project's name, and the one row confirms it: a new
@@ -197,6 +195,20 @@ pub enum Mode {
     /// The one row that removes a connection or deletes a project, so a
     /// keystroke aimed at something else never does.
     Confirm(Target),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum K8sPicker {
+    Context,
+    Namespace,
+    Resource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum K8sChoice {
+    Context(String),
+    Namespace(String),
+    Resource { name: String, port: Option<u16> },
 }
 
 /// What a confirmation is about, by index into the profiles, the projects or
@@ -230,15 +242,19 @@ impl Mode {
             Mode::Theme(Some(Appearance::Light)) => "Pick a light theme…",
             Mode::Theme(Some(Appearance::Dark)) => "Pick a dark theme…",
             Mode::ImportTheme(..) => "Import a theme…",
+            Mode::NameTheme(_) => "Rename the theme…",
+            Mode::LinkPalette => "Choose how to use the palette…",
             Mode::Database => "Switch database…",
             Mode::Schema(SchemaPick::Activate) => "Switch schema…",
             Mode::Schema(SchemaPick::Export) => "Export a schema…",
             Mode::Columns => "Go to a column…",
             Mode::RowLimit => "Set the row limit…",
             Mode::Engine => "Pick an engine…",
+            Mode::K8s(K8sPicker::Context) => "Pick a kube context…",
+            Mode::K8s(K8sPicker::Namespace) => "Pick a namespace…",
+            Mode::K8s(K8sPicker::Resource) => "Explore resources and ports…",
             Mode::ImportProject => "Choose the project they join…",
             Mode::References => "Open a referencing table…",
-            Mode::ConnectionActions(_) | Mode::ProjectActions(_) => "Pick an action…",
             Mode::MoveToProject(_) => "Move to a project…",
             Mode::NameProject(None) => "Name the new project…",
             Mode::NameProject(Some(_)) => "Rename the project…",
@@ -262,16 +278,19 @@ impl Mode {
             Mode::Theme(None) => "Themes",
             Mode::Theme(Some(side)) => side.theme_label(),
             Mode::ImportTheme(..) => "Import theme",
+            Mode::NameTheme(_) => "Rename theme",
+            Mode::LinkPalette => "Link palette file",
             Mode::Database => "Databases",
             Mode::Schema(_) => "Schemas",
             Mode::Columns => "Columns",
             Mode::RowLimit => "Row limit",
             Mode::Engine => "Engines",
+            Mode::K8s(K8sPicker::Context) => "Kube contexts",
+            Mode::K8s(K8sPicker::Namespace) => "Namespaces",
+            Mode::K8s(K8sPicker::Resource) => "Kubernetes resources",
             Mode::ImportProject => "Project",
             Mode::References => "Referenced by",
             Mode::DeleteQuery => "Delete query",
-            Mode::ConnectionActions(_) => "Connection",
-            Mode::ProjectActions(_) => "Project",
             Mode::MoveToProject(_) => "Move to project",
             Mode::NameProject(None) => "New project",
             Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => "Rename project",
@@ -285,14 +304,12 @@ impl Mode {
     /// What `enter` does to the row, for the footer.
     fn verb(self) -> &'static str {
         match self {
-            Mode::Search(Scope::Commands)
-            | Mode::ConnectionActions(_)
-            | Mode::ProjectActions(_) => "Run",
+            Mode::Search(Scope::Commands) => "Run",
             Mode::Search(Scope::Connections) => "Switch",
             Mode::Search(_) | Mode::Columns | Mode::References => "Open",
             Mode::MoveToProject(_) => "Move",
             Mode::NameProject(None) => "Create",
-            Mode::NameProject(Some(_)) => "Rename",
+            Mode::NameProject(Some(_)) | Mode::NameTheme(_) => "Rename",
             Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
             Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
             _ => "Select",
@@ -309,8 +326,10 @@ impl Mode {
 pub enum Command {
     OpenObject(ExplorerTarget),
     /// A schema's ER diagram, by name, showing the neighbourhood of `centre`
-    /// where one is named.
+    /// where one is named. The schema is `database`'s, the connection's own
+    /// where none is named.
     ShowDiagram {
+        database: Option<String>,
         schema: String,
         centre: Option<String>,
     },
@@ -320,6 +339,7 @@ pub enum Command {
     /// Pick a folder and move every saved query into it.
     MoveSavedQueries,
     SetTarget(crate::db::Target),
+    SetK8s(K8sChoice),
     OpenScratch,
     NewQuery,
     RunQuery,
@@ -344,6 +364,7 @@ pub enum Command {
     /// Put a statement that has already been run back in the buffer.
     RecallStatement(String),
     ShowStructure(bool),
+    ToggleKeyTree(bool),
     RefreshRelation(u64),
     /// Run the relation's `COUNT(*)` under its filter: the status bar's Count.
     CountRows(u64),
@@ -374,29 +395,30 @@ pub enum Command {
     DiscardEdits,
     NextEdit,
     PreviousEdit,
-    /// The format here only picks the extension the save dialog suggests. What
-    /// the file is written as is read back off the path the user confirmed, so
-    /// these rows are one code path — see `export::FileAs::for_path`.
-    ExportResults(FileAs),
+    /// Write the result in front to a file, in the format its tab has selected.
+    ExportResults,
+    /// Select the format the tab in front writes its result in.
+    SetExportFormat(ExportFormat),
+    /// Open the dialog over how every CSV and TSV file is written.
+    CsvExportOptions,
     /// Write the diagram in front to a file, as its toolbar's Export menu does.
     ExportDiagram(DiagramFile),
     CopyDiagramMermaid,
     /// Stop the export of every row this connection is running.
     CancelExport,
     CopyRow,
-    CopyResults(ClipboardFormat),
+    /// The result in front on the clipboard: in the tab's selected format, or
+    /// in the one named, which is what the `copy_results` binding fixes.
+    CopyResults(Option<ExportFormat>),
     SwitchProfile(usize),
     /// Narrow the palette to the Connections scope.
     SwitchConnection,
     /// Close the connection in front and go to the welcome surface.
     Disconnect,
-    /// Put the palette back up over what can be done to this connection.
-    ConnectionActions(usize),
+    ShowSsmCleanup,
     /// Fold or unfold a project's connections in the Connections scope. The
     /// one row the palette stays up for, since it changes only the list.
     ToggleProject(usize),
-    /// Put the palette back up over what can be done to this project.
-    ProjectActions(usize),
     /// A project's sidebar: its own choice, or with `None` the global setting.
     SetProjectViewMode(usize, Option<ViewMode>),
     /// A project's listing scope: its own choice, or with `None` the global
@@ -404,6 +426,20 @@ pub enum Command {
     SetProjectListing(usize, Option<ListingScope>),
     EditConnection(usize),
     DuplicateConnection(usize),
+    /// Open the dialog that makes this connection visible to agents. Changes
+    /// nothing itself: the dialog's own button does.
+    ShowToAgents(usize),
+    /// Hide this connection from agents, at once and with no dialog.
+    HideFromAgents(usize),
+    /// Open the socket agents reach DBDelve on, and keep access on across
+    /// launches.
+    TurnOnAgentAccess,
+    /// The kill switch: answer every waiting call `rejected`, close every
+    /// agent connection, and turn access off across launches.
+    DisconnectAgents,
+    /// Copy the `claude mcp add` line that registers this DBDelve with Claude
+    /// Code. Runs nothing: the user pastes it.
+    CopyAgentRegistration,
     /// Put the palette back up over the projects this connection can join.
     ChooseProject(usize),
     /// `None` is No project.
@@ -436,19 +472,33 @@ pub enum Command {
     SelectTheme,
     /// For the side a light or dark theme list was opened for, if any.
     SetTheme(Option<Appearance>, Box<Theme>),
+    MatchSystemColors,
     /// Put the palette back up over the themes an app has, to import one.
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
     ImportTheme(user::Source, usize, Option<Appearance>),
+    NameTheme(user::ThemeFile),
+    RenameTheme(user::ThemeFile, String),
+    LinkPalette,
+    AddTheme(user::Add),
+    OpenThemesFolder,
+    RemoveTheme(user::ThemeFile),
     /// Fetch the server's databases and put the palette back up over them.
     SelectDatabase,
+    /// Open the filter picker over the front connection's databases.
+    FilterDatabases,
+    /// Open the filter picker over the tables of the schema the front
+    /// connection is in.
+    FilterTables,
     SetDatabase(String),
     /// Put the palette back up over the catalog's schemas.
     SelectSchema,
     SetSchema(String),
     /// Put the palette back up over the catalog's schemas, to export one.
     PickSchemaToExport,
-    ExportSchema(String),
+    /// The schema, and the database the list was of where the connections
+    /// tree names one, so a switch that landed meanwhile is refused.
+    ExportSchema(Option<String>, String),
     /// Put the palette back up over the font list for this slot.
     PickFont(FontSlot),
     SetFont(FontSlot, String),
@@ -460,6 +510,9 @@ pub enum Command {
     ToggleResults,
     ToggleRowPanel,
     ToggleRowEdit,
+    /// Show the result in front as the view the row names, even if a chord
+    /// flipped it while the palette was up.
+    ShowResults(ResultView),
     ResetEditorZoom,
     OpenSettings,
     /// Pick data files to open in DuckDB.
@@ -477,6 +530,8 @@ pub enum Command {
     ResetConfirmations,
     OpenLogsFolder,
     CopyDiagnostics,
+    CheckForUpdates,
+    About,
     /// The cell menu's column verbs, on the active cell's column.
     HideColumn,
     TogglePinColumn,
@@ -500,7 +555,7 @@ pub enum Command {
     /// of [`crate::sidebar::selection_actions`], acting on the rows selected
     /// when it is confirmed.
     SelectionAction(SelectionAction),
-    CopyRows(RowsAs),
+    CopyRows(FixedCopy),
     FollowForeignKey,
     /// Add a filter bar and put the cursor in it.
     AddFilter,
@@ -533,15 +588,16 @@ pub enum Command {
     RestartIntoUpdate(std::path::PathBuf),
 }
 
-struct Item {
+pub(crate) struct Item {
     /// What the matcher scores, and what the row reads as. One string for both,
     /// so nothing can be found by text that is not on screen.
-    label: String,
+    pub(crate) label: String,
     /// What else the matcher scores, each on its own, for a row also found by
     /// what is drawn beside it: a connection by its host, which its detail
     /// shows. Built once per open.
     also: Vec<String>,
-    /// Muted and monospaced, inline after the label: where a connection points.
+    /// Muted and monospaced, after the label and any agent marker: where a
+    /// connection points. The first part of the row to give way when it runs out.
     detail: Option<SharedString>,
     /// Muted, at the far end: what kind of object this is, or which row is the
     /// one in force.
@@ -558,6 +614,8 @@ struct Item {
     mono: bool,
     /// A label drawn muted: a connection this build cannot open.
     muted: bool,
+    /// A connection an agent may reach, marked after its name.
+    agent_visible: bool,
     scope: Scope,
     /// Listed under All as well as in its own scope.
     in_all: bool,
@@ -709,6 +767,7 @@ impl Item {
             status: None,
             mono: false,
             muted: false,
+            agent_visible: false,
             scope: Scope::Commands,
             in_all: true,
             group: Group::Bare,
@@ -765,6 +824,13 @@ impl Item {
     fn status(mut self, profile: usize) -> Self {
         self.status = Some(profile);
         self
+    }
+
+    fn agent_visible(self, visible: bool) -> Self {
+        Self {
+            agent_visible: visible,
+            ..self
+        }
     }
 
     fn beyond_all(mut self) -> Self {
@@ -1085,6 +1151,12 @@ pub fn remembered(scope: Scope, command: &Command) -> bool {
                 | Command::RemoveConnection(_)
                 | Command::RemoveUnavailable(_)
                 | Command::DeleteProject(_)
+                // A trust change is never one `enter` from a list the user
+                // did not open for it.
+                | Command::ShowToAgents(_)
+                | Command::HideFromAgents(_)
+                | Command::TurnOnAgentAccess
+                | Command::DisconnectAgents
         )
 }
 
@@ -1097,8 +1169,6 @@ pub fn waits_for_import(scope: Scope, command: &Command) -> bool {
         || matches!(
             command,
             Command::SwitchConnection
-                | Command::ConnectionActions(_)
-                | Command::ProjectActions(_)
                 | Command::SetProjectViewMode(..)
                 | Command::SetProjectListing(..)
                 | Command::ChooseProject(_)
@@ -1174,9 +1244,8 @@ pub enum PaletteEvent {
     Dismiss,
 }
 
-/// What the name field of [`Mode::NameProject`] is checked against.
+/// Renaming must allow the current name through the duplicate check.
 struct Naming {
-    /// The project's name as it was, on a rename.
     renaming: Option<String>,
     taken: Vec<String>,
     /// Why what is typed cannot be the name, drawn where the row would be.
@@ -1208,14 +1277,20 @@ pub struct Palette {
     /// on from last time would hide runs from someone who forgot setting it.
     history: HistoryView,
     naming: Option<Naming>,
+    pub(crate) rename_file: Option<user::ThemeFile>,
+    row_menu: Option<(usize, Entity<PopupMenu>, Subscription)>,
     /// The mode the palette opened in, for [`stroke`].
     opened: Mode,
     /// Where each connection row reads its state from as it is drawn.
     workspace: WeakEntity<Workspace>,
+    // Query and history rows belong to the active profile, while connection
+    // and project commands address their whole list by index.
+    search_origin: Option<(Option<usize>, Vec<String>, Vec<String>)>,
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
     catalog_loading: bool,
+    k8s_status: Option<(String, String)>,
     /// Whether an import was asking where its connections go as the palette
     /// opened, which leaves the Connections scope empty.
     import_pending: bool,
@@ -1224,6 +1299,7 @@ pub struct Palette {
     /// The theme in force when a theme list opened, for a filter that
     /// matches nothing, or a row that is not a theme, to fall back to.
     unpreviewed: Option<Theme>,
+    system_colors_preview: Theme,
     /// Opacity per theme as of opening, so a previewed theme paints at its own.
     theme_opacity: HashMap<String, f32>,
     fallback_opacity: f32,
@@ -1234,7 +1310,12 @@ impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Focusable for Palette {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+        // Workspace restores the modal's focus on every render. While its
+        // menu is open, arrows and Escape belong to the menu.
+        match &self.row_menu {
+            Some((_, menu, _)) => menu.focus_handle(cx),
+            None => self.input.focus_handle(cx),
+        }
     }
 }
 
@@ -1247,14 +1328,27 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut items = match (mode, workspace.profile()) {
-            (Mode::Theme(side), _) => theme_items(side, picked_theme(workspace, side, cx)),
+            (Mode::Theme(side), _) => theme_items(
+                side,
+                picked_theme(workspace, side, cx),
+                workspace.matches_system_colors(),
+            ),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
-            (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
-            (Mode::ProjectActions(at), _) => workspace
-                .projects
-                .get(at)
-                .map(|project| project_action_items(at, project, Group::Bare))
-                .unwrap_or_default(),
+            (Mode::NameTheme(_), _) => Vec::new(),
+            (Mode::LinkPalette, _) => vec![
+                Item::new(
+                    "Full palette",
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Full),
+                )
+                .hint("Use the palette colours"),
+                Item::new(
+                    "Glass accent",
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Glass),
+                )
+                .hint("Keep glass surfaces"),
+            ],
             (Mode::MoveToProject(index), _) => workspace
                 .profiles
                 .get(index)
@@ -1272,6 +1366,7 @@ impl Palette {
             (Mode::RowLimit, Some(profile)) => row_limit_items(&profile.session),
             (Mode::Search(_), None) => welcome_items(workspace),
             (Mode::Engine, _) => engine_items(workspace),
+            (Mode::K8s(picker), _) => k8s_items(picker, workspace, cx),
             (Mode::ImportProject, _) => import_project_items(workspace),
             (Mode::References, _) => reference_items(workspace),
             (_, None) => Vec::new(),
@@ -1281,6 +1376,14 @@ impl Palette {
             items.retain(|item| !waits_for_import(item.scope, &item.command));
         }
         let naming = match mode {
+            Mode::NameTheme(name) => Some(Naming {
+                renaming: Some(name.to_string()),
+                taken: Theme::all()
+                    .into_iter()
+                    .map(|t| t.name.to_string())
+                    .collect(),
+                refusal: None,
+            }),
             Mode::NameProject(renaming) => Some(Naming {
                 renaming: renaming
                     .and_then(|at| workspace.projects.get(at))
@@ -1328,15 +1431,26 @@ impl Palette {
             .map(|id| chord_for(id, &workspace.settings.custom_keybindings)),
             history: HistoryView::default(),
             naming,
+            rename_file: None,
+            row_menu: None,
             opened: mode,
             workspace: handle,
+            search_origin: matches!(mode, Mode::Search(_)).then(|| {
+                (
+                    workspace.active,
+                    workspace.profiles.iter().map(|p| p.id.clone()).collect(),
+                    workspace.projects.iter().map(|p| p.name.clone()).collect(),
+                )
+            }),
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
+            k8s_status: k8s_status_for(mode, workspace, cx),
             import_pending,
             input,
             scroll: VirtualListScrollHandle::new(),
             unpreviewed: matches!(mode, Mode::Theme(_) | Mode::ImportTheme(..)).then(|| *theme(cx)),
+            system_colors_preview: workspace.system_colors_preview(*theme(cx)),
             theme_opacity: workspace.settings.theme_opacity.clone(),
             fallback_opacity: workspace.settings.opacity,
             _input_events: input_events,
@@ -1351,10 +1465,28 @@ impl Palette {
     /// The name field's one row for what is typed, or why there is none.
     fn name_row(&mut self, typed: &str) {
         if let Some(naming) = &mut self.naming {
-            let (items, refusal) = naming_items(typed, naming);
+            let (items, refusal) = match self.mode {
+                Mode::NameTheme(_) => match &self.rename_file {
+                    Some(file) => theme_name_items(file, typed.trim(), naming),
+                    None => (Vec::new(), None),
+                },
+                _ => naming_items(typed, naming),
+            };
             self.items = items;
             naming.refusal = refusal;
         }
+    }
+
+    pub(crate) fn can_resume(&self, workspace: &Workspace) -> bool {
+        self.search_origin
+            .as_ref()
+            .is_none_or(|(active, ids, projects)| {
+                *active == workspace.active
+                    && ids.iter().eq(workspace.profiles.iter().map(|p| &p.id))
+                    && projects
+                        .iter()
+                        .eq(workspace.projects.iter().map(|p| &p.name))
+            })
     }
 
     pub fn mode(&self) -> Mode {
@@ -1378,6 +1510,33 @@ impl Palette {
         cx.notify();
     }
 
+    pub fn k8s_changed(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
+        let Mode::K8s(picker) = self.mode else {
+            return;
+        };
+        let selected = self.selected.and_then(|row| match self.rows.get(row) {
+            Some(&Row::Item(index)) => Some(self.items[index].label.clone()),
+            _ => None,
+        });
+        self.items = k8s_items(picker, workspace, cx);
+        self.k8s_status = k8s_status_for(self.mode, workspace, cx);
+        self.rearrange();
+        let index = match selected {
+            Some(label) => {
+                self.selected = None;
+                self.items.iter().position(|item| item.label == label)
+            }
+            None => configured_k8s_item(workspace, picker, &self.items, cx),
+        };
+        if let Some(index) = index
+            && let Some(row) = self.rows.iter().position(|row| *row == Row::Item(index))
+        {
+            self.selected = Some(row);
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
     /// Put the selection on an item, by its index in the order it was built.
     pub fn select_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.iter().position(|row| *row == Row::Item(index)) {
@@ -1394,6 +1553,7 @@ impl Palette {
     /// The rows for what is typed, leaving the selection and the scroll to
     /// the caller. Returns the row the list would open on.
     fn rebuild(&mut self) -> Option<usize> {
+        self.row_menu = None;
         // The name field is not a filter: what is typed is the name.
         let Arranged { rows, lead } = if self.naming.is_some() {
             let rows: Vec<Row> = (0..self.items.len()).map(Row::Item).collect();
@@ -1539,12 +1699,32 @@ impl Palette {
         self.items.iter().map(|item| item.label.as_str()).collect()
     }
 
+    #[cfg(test)]
+    pub fn matched_labels(&self) -> Vec<&str> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Item(index) => Some(self.items[*index].label.as_str()),
+                Row::Header(_) => None,
+            })
+            .collect()
+    }
+
     /// Each row's label with the detail drawn beside it.
     #[cfg(test)]
     pub fn labels_with_details(&self) -> Vec<(&str, Option<&str>)> {
         self.items
             .iter()
             .map(|item| (item.label.as_str(), item.detail.as_deref()))
+            .collect()
+    }
+
+    /// Each row's label with the hint drawn at its end, empty where it has none.
+    #[cfg(test)]
+    pub fn labels_with_hints(&self) -> Vec<(&str, &str)> {
+        self.items
+            .iter()
+            .map(|item| (item.label.as_str(), item.hint.as_ref()))
             .collect()
     }
 
@@ -1609,50 +1789,84 @@ impl Palette {
         }
     }
 
-    /// A row's secondary action, if it has one.
-    fn action_at(&self, row: usize) -> Option<Command> {
-        if !matches!(self.mode, Mode::Search(_)) {
-            return None;
-        }
+    fn action_at(&self, row: usize) -> Option<&Item> {
         let &Row::Item(index) = self.rows.get(row)? else {
             return None;
         };
-        match self.items[index].command {
-            Command::SwitchProfile(profile) => Some(Command::ConnectionActions(profile)),
-            Command::ToggleProject(at) => Some(Command::ProjectActions(at)),
+        let item = &self.items[index];
+        match &item.command {
+            Command::SetTheme(_, theme) if user::is_imported(theme.name) => Some(item),
+            Command::SwitchProfile(_) | Command::ToggleProject(_)
+                if matches!(self.mode, Mode::Search(_)) =>
+            {
+                Some(item)
+            }
             _ => None,
         }
     }
 
-    fn row_action(&self) -> Option<Command> {
-        self.action_at(self.selected?)
-    }
-
-    fn act_on(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(command) = self.action_at(row) else {
+    fn act_on(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.action_at(row) else {
             return;
         };
-        let &Row::Item(index) = &self.rows[row] else {
+        let scope = item.scope;
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let scope = self.items[index].scope;
-        cx.emit(PaletteEvent::Act { command, scope });
+        let items = match &item.command {
+            Command::SetTheme(_, theme) => theme_action_items(theme.name),
+            Command::SwitchProfile(index) => connection_action_items(workspace.read(cx), *index),
+            Command::ToggleProject(at) => workspace
+                .read(cx)
+                .projects
+                .get(*at)
+                .map(|project| project_action_items(*at, project, Group::Bare))
+                .unwrap_or_default(),
+            _ => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        let focus = self.input.focus_handle(cx);
+        let palette = cx.weak_entity();
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+            action_menu(
+                menu.action_context(focus),
+                items,
+                window,
+                cx,
+                move |command, _, cx| {
+                    _ = palette.update(cx, |_, cx| cx.emit(PaletteEvent::Act { command, scope }));
+                },
+            )
+        });
+        let dismissed = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+            this.row_menu = None;
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.row_menu = Some((row, menu, dismissed));
+        cx.notify();
     }
 
-    /// `shift-enter` on a row with no actions, and in the name field, is the
-    /// `enter` the field would have taken it for.
-    fn act(&mut self, cx: &mut Context<Self>) {
+    fn act(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected.filter(|&row| self.action_at(row).is_some()) {
-            Some(row) => self.act_on(row, cx),
+            Some(row) => self.act_on(row, window, cx),
             None => self.confirm(self.selected, cx),
         }
     }
 
-    /// The system changed side under an open theme list, so a row that is not
-    /// a theme falls back to the theme for the side it is on now.
-    pub fn set_unpreviewed(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
+    /// Refresh the themes the picker previews and restores after live changes.
+    pub fn set_theme_previews(
+        &mut self,
+        theme: Theme,
+        system_colors: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.unpreviewed.is_some() {
             self.unpreviewed = Some(theme);
+            self.system_colors_preview = system_colors;
             self.preview(window, cx);
         }
     }
@@ -1672,6 +1886,7 @@ impl Palette {
                 .filter(|candidate| on_side(*side, candidate))
                 .or(Some(unpreviewed)),
             Some(Command::ImportTheme(source, index, _)) => source.theme(*index),
+            Some(Command::MatchSystemColors) => Some(self.system_colors_preview),
             _ => Some(unpreviewed),
         };
         if let Some(previewed) = previewed {
@@ -1719,6 +1934,11 @@ impl Palette {
         let ranges = self.highlights(index);
         let selected = self.selected == Some(at);
         let acts = self.action_at(at).is_some();
+        let menu = self
+            .row_menu
+            .as_ref()
+            .filter(|(row, ..)| *row == at)
+            .map(|(_, menu, _)| menu.clone());
         let item = &self.items[index];
         let tree = self.mode == Mode::Search(Scope::Connections);
         // Only drawn in the Connections scope: under All the same rows are a
@@ -1810,11 +2030,13 @@ impl Palette {
                             // The name keeps its width and the detail gives
                             // way first: a long host otherwise squeezes the
                             // name to nothing, and the name is what tells two
-                            // connections on similar hosts apart.
+                            // connections on similar hosts apart. The detail
+                            // takes only the room left over, so the name gives
+                            // way only to keep the agent marker in view.
+                            .debug_selector(move || format!("palette-row-text-{at}"))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .max_w_full()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .text_color(if item.muted { t.text_muted } else { t.text })
@@ -1825,14 +2047,27 @@ impl Palette {
                                     .debug_selector(|| format!("palette-label-{}", item.label))
                                     .child(highlighted(item.label.clone(), &ranges, t)),
                             )
+                            // Muted and still, like the hint: it says what is
+                            // true, it does not ask for attention.
+                            .children(item.agent_visible.then(|| {
+                                div()
+                                    .flex_shrink_0()
+                                    .debug_selector(move || format!("palette-row-marker-{at}"))
+                                    .child(row_icon(t, icon::AGENT_VISIBLE))
+                            }))
+                            // An endpoint can be a file path longer than the row, and
+                            // the name and the marker are what the row is for, so the
+                            // endpoint gives way first.
                             .children(item.detail.clone().map(|detail| {
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .font_family(mono.clone())
                                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                                     .text_color(t.text_faint)
+                                    .debug_selector(move || format!("palette-row-detail-{at}"))
                                     .child(detail)
                             })),
                     )
@@ -1862,8 +2097,10 @@ impl Palette {
                     .when(acts, |row| {
                         row.child(
                             div()
+                                .debug_selector(|| format!("palette-actions-{}", item.label))
                                 .flex_shrink_0()
-                                .when(!selected, |more| {
+                                .relative()
+                                .when(!selected && menu.is_none(), |more| {
                                     more.opacity(0.)
                                         .group_hover(ROW_GROUP, |style| style.opacity(1.))
                                 })
@@ -1877,12 +2114,32 @@ impl Palette {
                                     )
                                     .tooltip("Actions")
                                     .on_click(cx.listener(
-                                        move |palette, _: &ClickEvent, _, cx| {
+                                        move |palette, _: &ClickEvent, window, cx| {
                                             cx.stop_propagation();
-                                            palette.act_on(at, cx);
+                                            palette.act_on(at, window, cx);
                                         },
                                     )),
-                                ),
+                                )
+                                .children(menu.map(|menu| {
+                                    div()
+                                        .absolute()
+                                        .left_full()
+                                        .top_0()
+                                        .ml(px(layout::SPACE_XS))
+                                        .child(
+                                            gpui::deferred(
+                                                gpui::anchored().child(
+                                                    div()
+                                                        .occlude()
+                                                        .debug_selector(|| {
+                                                            "palette-row-menu".into()
+                                                        })
+                                                        .child(menu),
+                                                ),
+                                            )
+                                            .with_priority(gpui_base::POPUP_PRIORITY),
+                                        )
+                                })),
                         )
                     }),
             )
@@ -1894,6 +2151,7 @@ impl Palette {
                 // nor over the row that removes something, which a click only
                 // selects while it is not selected.
                 if palette.selected != Some(at)
+                    && palette.row_menu.is_none()
                     && palette.unpreviewed.is_none()
                     && !matches!(palette.mode, Mode::Confirm(_))
                 {
@@ -1903,9 +2161,9 @@ impl Palette {
             .when(acts, |row| {
                 row.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |palette, _, _, cx| {
+                    cx.listener(move |palette, _, window, cx| {
                         cx.stop_propagation();
-                        palette.act_on(at, cx);
+                        palette.act_on(at, window, cx);
                     }),
                 )
             })
@@ -2020,13 +2278,20 @@ impl Palette {
 
     fn render_empty(&self, t: Theme) -> impl IntoElement {
         let (title, line) = match self.mode {
-            Mode::NameProject(_) => match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
-                Some(refusal) => ("Pick another name".to_string(), refusal),
-                None => (
-                    "Name the project".to_string(),
-                    "Type its name, then press Enter.".to_string(),
-                ),
-            },
+            Mode::NameProject(_) | Mode::NameTheme(_) => {
+                match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
+                    Some(refusal) => ("Pick another name".to_string(), refusal),
+                    None => (
+                        if matches!(self.mode, Mode::NameTheme(_)) {
+                            "Name the theme"
+                        } else {
+                            "Name the project"
+                        }
+                        .to_string(),
+                        "Type its name, then press Enter.".to_string(),
+                    ),
+                }
+            }
             Mode::ImportTheme(source, side) if self.items.is_empty() => (
                 "No themes found".to_string(),
                 match side {
@@ -2038,6 +2303,12 @@ impl Palette {
                     None => format!("{} has no themes on this machine.", source.name()),
                 },
             ),
+            Mode::K8s(_) if self.items.is_empty() => self.k8s_status.clone().unwrap_or_else(|| {
+                (
+                    "No results".to_string(),
+                    "Type a value in the form directly.".to_string(),
+                )
+            }),
             Mode::Search(Scope::Objects) if self.catalog_loading => (
                 "Loading database objects…".to_string(),
                 "They are listed here as soon as they arrive.".to_string(),
@@ -2122,9 +2393,10 @@ impl Palette {
                     .gap(px(layout::SPACE_LG))
                     .child(footer_hint(&[previous, next], "Navigate", t))
                     .child(footer_hint(&[Some("enter")], self.verb(), t))
-                    .when(self.row_action().is_some(), |hints| {
-                        hints.child(footer_hint(&[actions], "Actions", t))
-                    })
+                    .when(
+                        self.selected.and_then(|row| self.action_at(row)).is_some(),
+                        |hints| hints.child(footer_hint(&[actions], "Actions", t)),
+                    )
                     .when(matches!(self.mode, Mode::Search(_)), |hints| {
                         hints.child(footer_hint(&[left, right], "Scope", t))
                     })
@@ -2141,6 +2413,7 @@ impl Palette {
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = popup_theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
         let viewport = window.viewport_size();
         let top = layout::TITLEBAR_HEIGHT * 2.;
         let width = layout::PALETTE_WIDTH
@@ -2173,6 +2446,17 @@ impl Render for Palette {
                         "palette-rows",
                         self.sizes.clone(),
                         |palette, range, _, cx| {
+                            // GPUI first requests 0..1 to measure the list. Only the
+                            // viewport pass can unmount the menu without a DismissEvent.
+                            if range != (0..1)
+                                && palette
+                                    .row_menu
+                                    .as_ref()
+                                    .is_some_and(|(row, _, _)| !range.contains(row))
+                            {
+                                palette.row_menu = None;
+                                cx.notify();
+                            }
                             range
                                 .map(|at| palette.render_row(at, cx))
                                 .collect::<Vec<_>>()
@@ -2190,6 +2474,10 @@ impl Render for Palette {
             .inset_0()
             .occlude()
             .bg(t.scrim())
+            .rounded_tl(window_radii.top_left)
+            .rounded_tr(window_radii.top_right)
+            .rounded_bl(window_radii.bottom_left)
+            .rounded_br(window_radii.bottom_right)
             .backdrop_blur(px(layout::SCRIM_BLUR))
             .flex()
             .justify_center()
@@ -2246,7 +2534,9 @@ impl Render for Palette {
                     .on_action(cx.listener(|palette, _: &PaletteScopeRight, window, cx| {
                         palette.arrow(1, window, cx)
                     }))
-                    .on_action(cx.listener(|palette, _: &PaletteRowActions, _, cx| palette.act(cx)))
+                    .on_action(cx.listener(|palette, _: &PaletteRowActions, window, cx| {
+                        palette.act(window, cx)
+                    }))
                     .on_action(cx.listener(|palette, _: &PaletteHistoryFilter, _, cx| {
                         palette.cycle_history(
                             |view| HistoryView {
@@ -2491,17 +2781,15 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
         Mode::Theme(_)
         | Mode::ImportTheme(..)
         | Mode::Engine
+        | Mode::NameTheme(_)
+        | Mode::LinkPalette
+        | Mode::K8s(_)
         | Mode::Font(_)
         | Mode::ImportProject => Some(mode),
         Mode::Search(Scope::Commands | Scope::All | Scope::Connections) if profiles => Some(mode),
         Mode::Search(_) if profiles || unavailable => Some(Mode::Search(Scope::Connections)),
         Mode::Search(Scope::Commands | Scope::All) => Some(mode),
-        Mode::ConnectionActions(_)
-        | Mode::ProjectActions(_)
-        | Mode::MoveToProject(_)
-        | Mode::Projects(_)
-        | Mode::NameProject(_)
-        | Mode::Confirm(_)
+        Mode::MoveToProject(_) | Mode::Projects(_) | Mode::NameProject(_) | Mode::Confirm(_)
             if profiles =>
         {
             Some(mode)
@@ -2526,6 +2814,8 @@ struct Listed<'a> {
     endpoint: String,
     logo: &'static str,
     color: Option<ConnectionColor>,
+    /// Whether an agent may reach it. Never true for one this build cannot open.
+    agent_visible: bool,
     /// A connection this build cannot open, by index into
     /// `Workspace::unavailable`, and why.
     unavailable: Option<(usize, String)>,
@@ -2549,6 +2839,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
             endpoint: profile.config.listed_endpoint(),
             logo: profile.config.target().logo(),
             color: profile.color,
+            agent_visible: profile.agent_visible,
             unavailable: None,
         })
         .chain(
@@ -2563,6 +2854,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
                     endpoint: String::new(),
                     logo: icon::DATABASE,
                     color: None,
+                    agent_visible: false,
                     unavailable: Some((
                         at,
                         crate::workspace::unavailable_reason(gone, &workspace.plugins),
@@ -2680,6 +2972,7 @@ fn listed_connections(
             )
             .detail(connection.endpoint.clone())
             .tint(connection.color)
+            .agent_visible(connection.agent_visible)
             .status(index)
             .hint(if Some(index) == active { "current" } else { "" })
             .also(vec![connection.host.clone()])
@@ -2708,6 +3001,42 @@ fn listed_connections(
         }
     }
     items
+}
+
+fn action_menu(
+    mut menu: PopupMenu,
+    items: Vec<Item>,
+    window: &Window,
+    cx: &App,
+    run: impl Fn(Command, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let t = popup_theme(cx);
+    // PopupMenu reserves a scrollbar even when every item fits.
+    let limit = (window.viewport_size().height * 0.5).min(px(450.));
+    menu = menu.scrollable(px(layout::CONTROL_HEIGHT * items.len() as f32) > limit);
+    let mut group = None;
+    for item in items {
+        if group
+            .as_ref()
+            .is_some_and(|previous| previous != &item.group)
+        {
+            menu = menu.separator();
+        }
+        group = Some(item.group);
+        let run = run.clone();
+        let command = item.command;
+        let glyph = icon(item.icon).when(item.icon == icon::DELETE, |i| i.text_color(t.danger));
+        menu = menu.item(
+            PopupMenuItem::new(item.label)
+                .icon(glyph)
+                .checked(matches!(item.hint.as_ref(), "current" | "active"))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    run(command.clone(), window, cx);
+                }),
+        );
+    }
+    menu
 }
 
 /// Everything that can be done to one connection, then to the project it is
@@ -2748,6 +3077,21 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
         Command::DuplicateConnection(index),
         CONNECTION,
     ));
+    items.push(if profile.agent_visible {
+        row(
+            format!("Hide {name} from agents"),
+            icon::AGENT_VISIBLE,
+            Command::HideFromAgents(index),
+            CONNECTION,
+        )
+    } else {
+        row(
+            format!("Make {name} visible to agents…"),
+            icon::AGENT_VISIBLE,
+            Command::ShowToAgents(index),
+            CONNECTION,
+        )
+    });
     if !workspace.projects.is_empty() {
         items.push(row(
             format!("Move {name} to a project…"),
@@ -3234,12 +3578,31 @@ pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Th
 /// Every theme [`listed_themes`] lists, the one picked marked the way the
 /// font list marks its family. The ways to import one follow under their own
 /// header, so the list opens on a theme and reads as themes first.
-fn theme_items(side: Option<Appearance>, picked: &str) -> Vec<Item> {
+fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> Vec<Item> {
+    let automatic = Item::new(
+        crate::theme::system::LABEL,
+        icon::THEME,
+        Command::MatchSystemColors,
+    )
+    .hint(if system_colors {
+        "current"
+    } else {
+        "Use the desktop accent"
+    })
+    .group(Group::Named("Themes"));
+    let files = user::files();
     let themes = listed_themes(side).map(|candidate| {
-        let hint = if candidate.name == picked {
-            "current"
-        } else {
-            ""
+        let current = !system_colors && candidate.name == picked;
+        let file = files
+            .iter()
+            .find(|file| file.name == candidate.name && user::is_imported(candidate.name));
+        let hint = match (file.map(user::ThemeFile::linked), current) {
+            (Some(true), true) => "Linked · current",
+            (Some(true), false) => "Linked",
+            (Some(false), true) => "Local · current",
+            (Some(false), false) => "Local",
+            (None, true) => "current",
+            (None, false) => "",
         };
         Item::new(
             candidate.name,
@@ -3257,7 +3620,90 @@ fn theme_items(side: Option<Appearance>, picked: &str) -> Vec<Item> {
         )
         .group(Group::Named("Import"))
     });
-    themes.chain(imports).collect()
+    let actions = [
+        Item::new(
+            "Import theme file…",
+            icon::PLUS,
+            Command::AddTheme(user::Add::Import),
+        )
+        .hint("Copy JSON or TOML"),
+        Item::new("Link palette file…", icon::LINK, Command::LinkPalette)
+            .hint("Follow a TOML file"),
+        Item::new(
+            "Open themes folder",
+            icon::FOLDER,
+            Command::OpenThemesFolder,
+        ),
+    ];
+    std::iter::once(automatic)
+        .chain(themes)
+        .chain(imports)
+        .chain(
+            actions
+                .into_iter()
+                .map(|item| item.group(Group::Named("Import"))),
+        )
+        .collect()
+}
+
+fn theme_action_items(name: &'static str) -> Vec<Item> {
+    let Some(file) = user::files().into_iter().find(|file| file.name == name) else {
+        return vec![Item::new(
+            "Open themes folder",
+            icon::FOLDER,
+            Command::OpenThemesFolder,
+        )];
+    };
+    let mut items = Vec::new();
+    if file.can_rename() {
+        items.push(Item::new(
+            "Rename…",
+            icon::RENAME,
+            Command::NameTheme(file.clone()),
+        ));
+    }
+    let (label, icon) = if file.linked() {
+        ("Unlink…", icon::LINK)
+    } else {
+        ("Remove…", icon::DELETE)
+    };
+    items.push(Item::new(label, icon, Command::RemoveTheme(file)).tint(Some(ConnectionColor::Red)));
+    items
+}
+
+fn theme_name_items(
+    file: &user::ThemeFile,
+    name: &str,
+    naming: &Naming,
+) -> (Vec<Item>, Option<String>) {
+    if name.is_empty() {
+        return (Vec::new(), None);
+    }
+    if let Err(reason) = file.validate_name(name) {
+        return (Vec::new(), Some(reason));
+    }
+    let old = file.name;
+    if name == old {
+        return (Vec::new(), Some(format!("Type a new name for {old}.")));
+    }
+    if naming
+        .taken
+        .iter()
+        .any(|taken| taken != old && taken.eq_ignore_ascii_case(name))
+    {
+        return (
+            Vec::new(),
+            Some(format!("A theme named {name} already exists.")),
+        );
+    }
+    (
+        vec![Item::new(
+            format!("Rename {old} to {name}"),
+            icon::RENAME,
+            Command::RenameTheme(file.clone(), name.to_string()),
+        )],
+        None,
+    )
 }
 
 pub(crate) fn listed_imports(
@@ -3295,6 +3741,9 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
         })
         .collect()
 }
+
+mod crumb;
+pub(crate) use crumb::{Crumb, CrumbPicker};
 
 /// The server's databases in the order it listed them, its own after the
 /// user's, the one this connection is in marked the way the theme list marks
@@ -3344,6 +3793,227 @@ pub(crate) fn active_engine_row(workspace: &Workspace) -> Option<usize> {
         .position(|item| item.hint.as_ref() == "current")
 }
 
+fn k8s_empty_status<T>(
+    state: Option<&crate::connection_form::K8sDiscovery<T>>,
+    loading: (String, String),
+    fail_title: String,
+    empty: (String, String),
+    is_empty: impl FnOnce(&T) -> bool,
+) -> Option<(String, String)> {
+    use crate::connection_form::K8sDiscovery;
+    match state {
+        None | Some(K8sDiscovery::Loading) => Some(loading),
+        Some(K8sDiscovery::Failed(error)) => Some((fail_title, error.clone())),
+        Some(K8sDiscovery::Loaded(value)) if is_empty(value) => Some(empty),
+        Some(K8sDiscovery::Loaded(_)) => None,
+    }
+}
+
+fn k8s_status_for(mode: Mode, workspace: &Workspace, cx: &App) -> Option<(String, String)> {
+    let Mode::K8s(picker) = mode else {
+        return None;
+    };
+    let form = workspace.form.as_ref()?;
+    if picker != K8sPicker::Context && form.k8s_namespace_key(cx).is_none() {
+        return Some((
+            "Cluster Required".into(),
+            "Select or type a kube context in Cluster.".into(),
+        ));
+    }
+    match picker {
+        K8sPicker::Context => k8s_empty_status(
+            form.k8s_contexts_state(cx),
+            (
+                "Loading kube contexts…".into(),
+                "Reading your kubeconfig.".into(),
+            ),
+            "Could not load kube contexts".into(),
+            (
+                "No kube contexts found".into(),
+                "Check your kubeconfig or type a context directly.".into(),
+            ),
+            |summary| summary.contexts.is_empty(),
+        ),
+        K8sPicker::Namespace => k8s_empty_status(
+            form.k8s_namespaces_state(cx),
+            (
+                "Loading namespaces…".into(),
+                "Asking the cluster for namespaces.".into(),
+            ),
+            "Could not list namespaces".into(),
+            (
+                "No namespaces found".into(),
+                "Type a namespace in the form directly.".into(),
+            ),
+            Vec::is_empty,
+        ),
+        K8sPicker::Resource => {
+            let noun = format!("{}s", form.k8s_resource_kind.prefix());
+            k8s_empty_status(
+                form.k8s_resources_state(cx),
+                (
+                    format!("Loading {noun}…"),
+                    "Fetching resources and exposed ports.".into(),
+                ),
+                format!("Could not list {noun}"),
+                (
+                    format!("No {noun} found"),
+                    "Type a resource name in the form directly.".into(),
+                ),
+                Vec::is_empty,
+            )
+        }
+    }
+}
+
+fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
+    use crate::connection_form::K8sDiscovery;
+    let Some(form) = workspace.form.as_ref() else {
+        return Vec::new();
+    };
+    match picker {
+        K8sPicker::Context => {
+            let Some(K8sDiscovery::Loaded(summary)) = form.k8s_contexts_state(cx) else {
+                return Vec::new();
+            };
+            summary
+                .contexts
+                .iter()
+                .map(|ctx| {
+                    let current = summary.current_context.as_deref() == Some(ctx.name.as_str());
+                    let mut hint_parts = Vec::new();
+                    if current {
+                        hint_parts.push("current");
+                    }
+                    if let Some(ns) = &ctx.namespace {
+                        hint_parts.push(ns.as_str());
+                    }
+                    if !ctx.cluster.is_empty() && ctx.cluster != ctx.name {
+                        hint_parts.push(ctx.cluster.as_str());
+                    }
+                    let also = (!ctx.cluster.is_empty())
+                        .then(|| ctx.cluster.clone())
+                        .into_iter()
+                        .collect();
+                    Item::new(
+                        ctx.name.clone(),
+                        icon::PARTITIONED_TABLE,
+                        Command::SetK8s(K8sChoice::Context(ctx.name.clone())),
+                    )
+                    .hint(hint_parts.join(" · "))
+                    .also(also)
+                })
+                .collect()
+        }
+        K8sPicker::Namespace => {
+            let Some(K8sDiscovery::Loaded(namespaces)) = form.k8s_namespaces_state(cx) else {
+                return Vec::new();
+            };
+            let context_ns = form.k8s_default_namespace(cx);
+            namespaces
+                .iter()
+                .map(|ns| {
+                    let hint = if context_ns == Some(ns.as_str()) {
+                        "context default"
+                    } else {
+                        ""
+                    };
+                    Item::new(
+                        ns.clone(),
+                        icon::SCHEMA,
+                        Command::SetK8s(K8sChoice::Namespace(ns.clone())),
+                    )
+                    .hint(hint)
+                })
+                .collect()
+        }
+        K8sPicker::Resource => {
+            let Some(K8sDiscovery::Loaded(resources)) = form.k8s_resources_state(cx) else {
+                return Vec::new();
+            };
+            let mut items = Vec::new();
+            for resource in resources {
+                if resource.ports.is_empty() {
+                    items.push(
+                        Item::new(
+                            resource.name.clone(),
+                            icon::DIAGRAM,
+                            Command::SetK8s(K8sChoice::Resource {
+                                name: resource.name.clone(),
+                                port: None,
+                            }),
+                        )
+                        .hint("no declared ports"),
+                    );
+                    continue;
+                }
+                for port in &resource.ports {
+                    let mut also = vec![port.port.to_string()];
+                    if let Some(name) = &port.name {
+                        also.push(name.clone());
+                    }
+                    items.push(
+                        Item::new(
+                            format!("{} : {}", resource.name, port.port),
+                            icon::DIAGRAM,
+                            Command::SetK8s(K8sChoice::Resource {
+                                name: resource.name.clone(),
+                                port: Some(port.port),
+                            }),
+                        )
+                        .hint(port.name.as_deref().unwrap_or(""))
+                        .also(also),
+                    );
+                }
+            }
+            items
+        }
+    }
+}
+
+pub(crate) fn active_k8s_row(workspace: &Workspace, picker: K8sPicker, cx: &App) -> Option<usize> {
+    configured_k8s_item(workspace, picker, &k8s_items(picker, workspace, cx), cx)
+}
+
+fn configured_k8s_item(
+    workspace: &Workspace,
+    picker: K8sPicker,
+    items: &[Item],
+    cx: &App,
+) -> Option<usize> {
+    let form = workspace.form.as_ref()?;
+    match picker {
+        K8sPicker::Context => {
+            let current = form.k8s_context.read(cx).value();
+            items.iter().position(|item| item.label == current.trim())
+        }
+        K8sPicker::Namespace => {
+            let current = form.effective_k8s_namespace(cx)?;
+            items.iter().position(|item| item.label == current)
+        }
+        K8sPicker::Resource => {
+            let resource = form.k8s_resource.read(cx).value();
+            let resource = resource.trim();
+            let port = form.k8s_port.read(cx).value().trim().parse::<u16>().ok();
+            let mut first = None;
+            for (index, item) in items.iter().enumerate() {
+                if let Command::SetK8s(K8sChoice::Resource {
+                    name,
+                    port: exposed,
+                }) = &item.command
+                    && name == resource
+                {
+                    if *exposed == port {
+                        return Some(index);
+                    }
+                    first.get_or_insert(index);
+                }
+            }
+            first
+        }
+    }
+}
+
 /// Where [`schema_items`] lists the active schema, for the palette to open on.
 pub(crate) fn active_schema_row(profile: &Profile, pick: SchemaPick) -> Option<usize> {
     schema_items(profile, pick)
@@ -3361,12 +4031,19 @@ fn schema_items(profile: &Profile, pick: SchemaPick) -> Vec<Item> {
         .by_name()
         .into_iter()
         .map(|(_, schema)| &schema.name);
-    schema_items_from(names, profile.schema_in().as_deref(), pick)
+    let database = profile.listed_database();
+    schema_items_from(
+        names,
+        profile.schema_in().as_deref(),
+        database.as_deref(),
+        pick,
+    )
 }
 
 fn schema_items_from<'a>(
     names: impl Iterator<Item = &'a String>,
     active: Option<&str>,
+    database: Option<&str>,
     pick: SchemaPick,
 ) -> Vec<Item> {
     names
@@ -3378,7 +4055,9 @@ fn schema_items_from<'a>(
             };
             let command = match pick {
                 SchemaPick::Activate => Command::SetSchema(name.clone()),
-                SchemaPick::Export => Command::ExportSchema(name.clone()),
+                SchemaPick::Export => {
+                    Command::ExportSchema(database.map(str::to_string), name.clone())
+                }
             };
             Item::new(name.clone(), icon::SCHEMA, command).hint(hint)
         })
@@ -3459,6 +4138,7 @@ fn welcome_items(workspace: &Workspace) -> Vec<Item> {
     let overrides = &workspace.settings.custom_keybindings;
     let mut items = starting_items(workspace);
     items.extend(appearance_items(overrides));
+    items.extend(agent_items(workspace));
     items.extend(workspace.update.iter().flat_map(update_items));
     items.extend(move_queries_item(workspace));
     if !workspace.profiles.is_empty() || !workspace.unavailable.is_empty() {
@@ -3478,6 +4158,46 @@ fn move_queries_item(workspace: &Workspace) -> Option<Item> {
             QUERY,
         )
     })
+}
+
+/// The agent rows: the one that governs access, turning it on while this window
+/// is not listening and the kill switch while it is, and the one that copies the
+/// line registering DBDelve with Claude Code. Nothing on an OS the socket
+/// does not run on, where there is nothing to turn on. `cfg!`, not `#[cfg]`,
+/// so the row's code builds and is checked everywhere.
+pub(crate) fn agent_items(workspace: &Workspace) -> Vec<Item> {
+    if !cfg!(unix) {
+        return Vec::new();
+    }
+    let overrides = &workspace.settings.custom_keybindings;
+    let access = if workspace.agent.bridge.is_none() {
+        command(
+            "Turn agent access on",
+            icon::AGENT_VISIBLE,
+            Command::TurnOnAgentAccess,
+            AGENTS,
+        )
+    } else {
+        with_chord(
+            command(
+                "Disconnect agents and turn access off",
+                icon::AGENT_VISIBLE,
+                Command::DisconnectAgents,
+                AGENTS,
+            ),
+            "disconnect_agents",
+            overrides,
+        )
+    };
+    vec![
+        access,
+        command(
+            "Copy Claude Code registration",
+            icon::COPY,
+            Command::CopyAgentRegistration,
+            AGENTS,
+        ),
+    ]
 }
 
 /// The update's rows, as its pill offers them.
@@ -3573,6 +4293,14 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
             CONNECTION,
         ));
     }
+    if workspace.pending_cleanup_count() > 0 {
+        items.push(command(
+            "Show pending AWS session cleanup",
+            icon::REFRESH,
+            Command::ShowSsmCleanup,
+            CONNECTION,
+        ));
+    }
     items.extend(import_connection_items(overrides));
     items
 }
@@ -3607,7 +4335,8 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     .collect()
 }
 
-/// The theme and font lists, Settings, and the Help menu's two.
+/// The theme and font lists, Settings, the CSV options and the Help menu's
+/// commands: the app-wide rows, listed with a connection in front or none.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     let mut items = vec![with_chord(
         command(
@@ -3636,6 +4365,13 @@ fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         "open_settings",
         overrides,
     ));
+    // Set before there is anything to export, so never only over a result.
+    items.push(command(
+        "Export: CSV Options…",
+        icon::SAVE,
+        Command::CsvExportOptions,
+        RESULTS,
+    ));
     items.extend(help_items(overrides));
     items
 }
@@ -3648,6 +4384,7 @@ const RESULTS: &str = "Results";
 const TAB: &str = "Tab";
 const SIDEBAR: &str = "Sidebar";
 const CONNECTION: &str = "Connection";
+const AGENTS: &str = "Agents";
 const PROJECT: &str = "Project";
 const APPEARANCE: &str = "Appearance";
 const WINDOW: &str = "Window";
@@ -3683,6 +4420,32 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
             )
             .also(words()),
             "open_logs_folder",
+            overrides,
+        ),
+        with_chord(
+            command(
+                "Check for updates",
+                icon::REFRESH,
+                Command::CheckForUpdates,
+                HELP,
+            )
+            .also(
+                ["help", "update", "upgrade", "release", "version"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            "check_for_updates",
+            overrides,
+        ),
+        with_chord(
+            command(
+                &format!("About {}", Channel::current().display_name()),
+                icon::INFO,
+                Command::About,
+                HELP,
+            )
+            .also(["help", "version", "info"].map(String::from).to_vec()),
+            "about",
             overrides,
         ),
     ]
@@ -3816,7 +4579,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 ROWS,
             ));
         }
-        if profile.config.target().edits_query_rows() && workspace.has_nameable_row(cx) {
+        if profile.config.target().edits_query_rows() && workspace.nameable_rows(cx) == 1 {
             items.push(command(
                 "Delete row…",
                 icon::DELETE,
@@ -3970,10 +4733,10 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     ROWS,
                 ));
             }
-            if tab.takes_inserts(profile.config.target()) {
+            if tab.takes_inserts(profile.config.target()) && session.shows_table(cx) {
                 items.push(command("Insert…", icon::PLUS, Command::NewRow, ROWS));
             }
-            if tab.takes_imports(profile.config.target()) {
+            if workspace.importable_object(cx).is_some() {
                 items.push(command(
                     &format!("Import Rows into {}…", tab.name),
                     icon::PLUS,
@@ -4001,13 +4764,15 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     Command::DeleteRow,
                     ROWS,
                 ));
-            } else if workspace.has_nameable_row(cx) {
-                items.push(command(
-                    "Delete row…",
-                    icon::DELETE,
-                    Command::DeleteRow,
-                    ROWS,
-                ));
+            } else {
+                let label = match workspace.nameable_rows(cx) {
+                    0 => None,
+                    1 => Some("Delete row…".to_string()),
+                    n => Some(format!("Delete {n} rows…")),
+                };
+                if let Some(label) = label {
+                    items.push(command(&label, icon::DELETE, Command::DeleteRow, ROWS));
+                }
             }
         }
         if let Some(ObjectKind::Relation(kind)) = tab.kind
@@ -4024,6 +4789,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 &format!("Show {} in diagram", tab.name),
                 icon::DIAGRAM,
                 Command::ShowDiagram {
+                    database: tab.database.clone(),
                     schema: tab.schema.clone(),
                     centre: Some(tab.name.clone()),
                 },
@@ -4086,21 +4852,32 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 }),
         );
     } else if let Some(node) = workspace.selected_node(cx)
-        && let Some(target) = workspace
+        && let Some((target, filterable)) = workspace
             .profiles
             .iter()
             .find(|found| found.id == node.profile)
-            .map(|found| found.config.target())
+            .map(|found| (found.config.target(), found.offers_filter()))
     {
         items.extend(
             node_actions(node.kind, &node.name, target)
                 .into_iter()
+                // The profile's own `Filter databases…` runs the same
+                // command where the node is the profile in front: listed
+                // once, as that one, which carries the count.
+                .filter(|action| match action {
+                    NodeAction::FilterDatabases => filterable && node.profile != profile.id,
+                    NodeAction::FilterTables => workspace.table_scope_of(&node).is_some(),
+                    _ => true,
+                })
                 .map(|action| {
                     let icon = match action {
                         NodeAction::NewQueryHere => icon::PLUS,
-                        NodeAction::CopyName(_) => icon::COPY,
+                        NodeAction::CopyName(_) | NodeAction::CopyDdl => icon::COPY,
                         NodeAction::ShowDdl => icon::STRUCTURE,
+                        NodeAction::ShowGrants => icon::SHIELD,
                         NodeAction::Refresh => icon::REFRESH,
+                        NodeAction::FilterDatabases => icon::DATABASE,
+                        NodeAction::FilterTables => icon::TABLE,
                     };
                     command(
                         action.label(),
@@ -4169,39 +4946,37 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "go_to_column",
         ));
         items.push(command(
-            "Export results as CSV…",
+            "Export results to file…",
             icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Csv)),
+            Command::ExportResults,
             RESULTS,
         ));
         items.push(command(
-            "Export results as JSON…",
-            icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Json)),
+            "Copy results to clipboard",
+            icon::COPY,
+            Command::CopyResults(None),
             RESULTS,
         ));
-        if profile.config.engine().syntax() == Syntax::Sql {
-            items.push(command(
-                "Export results as SQL…",
-                icon::SAVE,
-                Command::ExportResults(FileAs::Inserts),
-                RESULTS,
-            ));
-        }
         items.push(bound(
             command(
                 "Copy results as TSV",
                 icon::COPY,
-                Command::CopyResults(ClipboardFormat::Tsv),
+                Command::CopyResults(Some(ExportFormat::Tsv)),
                 RESULTS,
             ),
             "copy_results",
         ));
-        for format in ClipboardFormat::ALL.into_iter().skip(1) {
+        let engine = profile.config.engine();
+        let target = workspace.insert_target(cx);
+        let selected = session.export_format().effective(engine, &target);
+        for format in ExportFormat::ALL
+            .into_iter()
+            .filter(|format| format.offered_on(engine, &target) && *format != selected)
+        {
             items.push(command(
-                &format!("Copy results as {}", format.label()),
-                icon::COPY,
-                Command::CopyResults(format),
+                &format!("Export as: {}", format.label()),
+                icon::SAVE,
+                Command::SetExportFormat(format),
                 RESULTS,
             ));
         }
@@ -4262,21 +5037,21 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         && let Some((row, col)) = grid.active()
         && let Some(name) = grid.columns().get(col).map(|column| column.name.clone())
     {
-        let rows = match grid.selected_row_indices().len() {
+        let rows = match grid.copied_row_count() {
             0 | 1 => "row",
             _ => "rows",
         };
         let engine = profile.config.engine();
-        for kind in RowsAs::ALL
+        for kind in FixedCopy::ALL
             .into_iter()
             .filter(|kind| kind.offered_on(engine))
         {
             let (shape, id) = match kind {
-                RowsAs::Text => ("text", "copy_rows_text"),
-                RowsAs::Csv => ("CSV", "copy_rows_csv"),
-                RowsAs::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
-                RowsAs::Json => ("JSON", "copy_rows_json"),
-                RowsAs::InsertSql => ("INSERT SQL", "copy_rows_insert"),
+                FixedCopy::Text => ("text", "copy_rows_text"),
+                FixedCopy::Csv => ("CSV", "copy_rows_csv"),
+                FixedCopy::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
+                FixedCopy::Json => ("JSON", "copy_rows_json"),
+                FixedCopy::InsertSql => ("INSERT SQL", "copy_rows_insert"),
             };
             items.push(bound(
                 command(
@@ -4499,6 +5274,21 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         Command::DuplicateConnection(active),
         CONNECTION,
     ));
+    items.push(if profile.agent_visible {
+        command(
+            "Hide connection from agents",
+            icon::AGENT_VISIBLE,
+            Command::HideFromAgents(active),
+            CONNECTION,
+        )
+    } else {
+        command(
+            "Make connection visible to agents…",
+            icon::AGENT_VISIBLE,
+            Command::ShowToAgents(active),
+            CONNECTION,
+        )
+    });
     if !workspace.projects.is_empty() {
         items.push(command(
             "Move connection to a project…",
@@ -4602,11 +5392,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         items.extend(
             Workspace::diagram_schemas(profile)
                 .into_iter()
-                .map(|schema| {
+                .map(|(database, schema)| {
+                    let label = match &database {
+                        Some(database) => format!("Show diagram of {schema} in {database}"),
+                        None => format!("Show diagram of {schema}"),
+                    };
                     command(
-                        &format!("Show diagram of {schema}"),
+                        &label,
                         icon::DIAGRAM,
                         Command::ShowDiagram {
+                            database,
                             schema,
                             centre: None,
                         },
@@ -4614,6 +5409,62 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     )
                 }),
         );
+    }
+    // Offered where there are databases to choose between, and omitted rather
+    // than disabled where there are none.
+    if profile.offers_filter() {
+        // Only the count the tree draws, which simple mode and Show counts
+        // off both leave out.
+        let row = connection_row(&profile.id);
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
+            .then(|| {
+                let shown = workspace.connections.counts.get(&row)?;
+                let total = workspace.connections.totals.get(&row)?;
+                Some(count_text(*shown, Some(*total)))
+            })
+            .flatten();
+        let item = command(
+            "Filter databases…",
+            icon::DATABASE,
+            Command::FilterDatabases,
+            CONNECTION,
+        );
+        items.push(match counted {
+            Some(count) => item.hint(count),
+            None => item,
+        });
+    }
+    if let Some(scope) = workspace.front_table_scope() {
+        // The schema row's count, as the tree draws it.
+        // Under the database row only where the shape has schemas inside a
+        // database.
+        let under = (profile.config.target().levels() == crate::db::Levels::DatabaseThenSchema)
+            .then_some(scope.database.as_deref())
+            .flatten();
+        let row = scoped_row(
+            &profile.id,
+            under,
+            &crate::explorer::schema_row(&scope.schema),
+        );
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
+            .then(|| {
+                let shown = workspace.connections.counts.get(&row)?;
+                let total = workspace.connections.totals.get(&row)?;
+                Some(count_text(*shown, Some(*total)))
+            })
+            .flatten();
+        let item = command(
+            "Filter tables…",
+            icon::TABLE,
+            Command::FilterTables,
+            CONNECTION,
+        );
+        items.push(match counted {
+            Some(count) => item.hint(count),
+            None => item,
+        });
     }
     if profile.config.target().picks_schema() {
         items.push(command(
@@ -4632,6 +5483,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
     }
     items.extend(appearance_items(overrides));
+    items.extend(agent_items(workspace));
     items.extend(workspace.update.iter().flat_map(update_items));
     if !profile.session.strip_tabs().is_empty() {
         items.push(bound(
@@ -4719,6 +5571,27 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ),
         "toggle_row_edit",
     ));
+    if session.offers_result_views(cx) {
+        let shown = session.shown_view(cx);
+        for view in ResultView::ALL {
+            let Some(binding) = view.binding().filter(|_| session.offers(view, cx)) else {
+                continue;
+            };
+            let to = match shown == view {
+                true => ResultView::Table,
+                false => view,
+            };
+            items.push(bound(
+                command(
+                    &format!("Show results {}", to.phrase()),
+                    to.icon(),
+                    Command::ShowResults(to),
+                    WINDOW,
+                ),
+                binding,
+            ));
+        }
+    }
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(
             command(
@@ -4760,6 +5633,7 @@ fn beside_import(command: &Command) -> bool {
             | Command::SelectTheme
             | Command::PickFont(_)
             | Command::OpenSettings
+            | Command::ShowSsmCleanup
             | Command::ToggleSidebar
             | Command::CollapseAllSchemas
             | Command::ExpandAllSchemas
@@ -4768,9 +5642,13 @@ fn beside_import(command: &Command) -> bool {
             | Command::ResetConfirmations
             | Command::OpenLogsFolder
             | Command::CopyDiagnostics
+            | Command::CheckForUpdates
+            | Command::About
             | Command::DownloadUpdate(_)
             | Command::InstallUpdate
             | Command::RestartIntoUpdate(_)
+            // The kill switch is never out of reach.
+            | Command::DisconnectAgents
     )
 }
 
@@ -4824,6 +5702,11 @@ mod tests {
     // `Failed` holds the platform's installer, which a test cannot build
     // here; `Ready` is the same row as a retry without the download.
     #[test]
+    fn the_kill_switch_stays_beside_an_import() {
+        assert!(beside_import(&Command::DisconnectAgents));
+    }
+
+    #[test]
     fn an_update_installed_elsewhere_offers_a_restart_into_it() {
         let installed = std::path::PathBuf::from("/home/me/.local/bin/dbdelve");
         let items = update_items(&update_in(update::State::Superseded(installed.clone())));
@@ -4863,6 +5746,16 @@ mod tests {
             assert!(found.contains(&"Copy diagnostics".to_string()), "{query}");
             assert!(found.contains(&"Open logs folder".to_string()), "{query}");
         }
+        let about = format!(
+            "About {}",
+            crate::channel::Channel::current().display_name()
+        );
+        for query in ["update", "version"] {
+            let found = arranged(&items, None, query, &[]);
+            assert!(found.contains(&"Check for updates".to_string()), "{query}");
+        }
+        assert!(arranged(&items, None, "version", &[]).contains(&about));
+        assert!(arranged(&items, None, "about", &[]).contains(&about));
     }
 
     fn arranged(
@@ -5068,14 +5961,16 @@ mod tests {
     #[test]
     fn a_side_list_holds_that_side_and_imports_for_it() {
         let light = Some(Appearance::Light);
-        let items = theme_items(light, "GitHub Light");
-        for item in &items {
+        let items = theme_items(light, "GitHub Light", false);
+        assert!(matches!(items[0].command, Command::MatchSystemColors));
+        for item in &items[1..] {
             match &item.command {
                 Command::SetTheme(side, candidate) => {
                     assert_eq!(*side, light);
                     assert_eq!(candidate.appearance, Appearance::Light);
                 }
                 Command::BrowseThemes(_, side) => assert_eq!(*side, light),
+                Command::AddTheme(_) | Command::LinkPalette | Command::OpenThemesFolder => {}
                 _ => panic!("{} is neither a theme nor an import", item.label),
             }
         }
@@ -5085,6 +5980,9 @@ mod tests {
             .map(|item| item.label.as_str())
             .collect();
         assert_eq!(picked, ["GitHub Light"]);
+        let matching = theme_items(light, "GitHub Light", true);
+        assert_eq!(matching[0].hint.as_ref(), "current");
+        assert_eq!(hint_of(&matching, "GitHub Light"), "");
     }
 
     #[test]
@@ -5310,6 +6208,18 @@ mod tests {
     }
 
     #[test]
+    fn the_csv_options_are_listed_with_a_connection_or_none_and_a_result_or_none() {
+        // Both the welcome palette and a connection's list every app-wide row,
+        // whether or not a result is in front.
+        let labels: Vec<_> = appearance_items(&HashMap::new())
+            .into_iter()
+            .filter(|item| matches!(item.command, Command::CsvExportOptions))
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(labels, ["Export: CSV Options…"]);
+    }
+
+    #[test]
     fn the_filter_rows_are_found_by_the_word_the_user_would_type() {
         // A palette row nobody can find by typing the obvious word is a row
         // that is not in the palette.
@@ -5332,6 +6242,7 @@ mod tests {
             endpoint: host.to_string(),
             logo: Engine::Postgres.logo(),
             color: None,
+            agent_visible: false,
             unavailable: None,
         }
     }
@@ -5392,6 +6303,42 @@ mod tests {
     }
 
     #[test]
+    fn a_visible_connection_row_carries_the_agent_marker() {
+        let (mut rows, projects) = with_unavailable();
+        rows[1] = Listed {
+            agent_visible: true,
+            ..listed("scratch", "Scratch", "localhost")
+        };
+        let items = listed_connections(&rows, &projects, Some(0));
+        let marked = |label: &str| {
+            items
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap()
+                .agent_visible
+        };
+        assert!(marked("Scratch"));
+        assert!(!marked("Orders"));
+        assert!(!marked("Oracle"));
+    }
+
+    #[test]
+    fn a_visibility_command_is_never_remembered() {
+        for scope in [Scope::Commands, Scope::Connections] {
+            assert!(!remembered(scope, &Command::ShowToAgents(0)));
+            assert!(!remembered(scope, &Command::HideFromAgents(0)));
+        }
+    }
+
+    #[test]
+    fn agent_access_rows_are_never_remembered() {
+        for scope in [Scope::Commands, Scope::Connections] {
+            assert!(!remembered(scope, &Command::TurnOnAgentAccess));
+            assert!(!remembered(scope, &Command::DisconnectAgents));
+        }
+    }
+
+    #[test]
     fn enter_on_an_unavailable_row_says_remove() {
         let (rows, projects) = with_unavailable();
         let items = listed_connections(&rows, &projects, Some(0));
@@ -5441,9 +6388,12 @@ mod tests {
     #[test]
     fn the_schema_list_exports_or_activates_as_it_was_opened_for() {
         let names = ["main".to_string(), "sales".to_string()];
-        let rows = |pick| schema_items_from(names.iter(), Some("sales"), pick);
+        let rows = |pick| schema_items_from(names.iter(), Some("sales"), Some("shop"), pick);
         let exporting = rows(SchemaPick::Export);
-        assert!(matches!(&exporting[1].command, Command::ExportSchema(name) if name == "sales"));
+        assert!(matches!(
+            &exporting[1].command,
+            Command::ExportSchema(Some(database), name) if database == "shop" && name == "sales"
+        ));
         assert_eq!(exporting[1].hint.as_ref(), "active");
         let activating = rows(SchemaPick::Activate);
         assert!(matches!(&activating[0].command, Command::SetSchema(name) if name == "main"));
@@ -5573,8 +6523,6 @@ mod tests {
             assert!(open(Mode::Search(scope)) == Some(Mode::Search(Scope::Connections)));
         }
         for mode in [
-            Mode::ConnectionActions(0),
-            Mode::ProjectActions(0),
             Mode::MoveToProject(0),
             Mode::Confirm(Target::Connection(0)),
             Mode::NameProject(None),
@@ -5784,10 +6732,11 @@ mod tests {
                 "Connections in Billing: every project",
             ]
         );
-        assert!(waits_for_import(
-            Scope::Commands,
-            &Command::ProjectActions(0)
-        ));
+        assert!(
+            project_action_items(0, &project("Billing", &[]), Group::Bare)
+                .iter()
+                .all(|item| waits_for_import(Scope::Commands, &item.command))
+        );
     }
 
     #[test]

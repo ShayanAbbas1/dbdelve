@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError, RwLock};
 
+mod files;
+pub use files::{Add, ThemeFile, add, directory, files};
+
 use super::{Theme, vscode, zed};
 use crate::store;
 
@@ -27,6 +30,7 @@ struct Read {
     path: PathBuf,
     hash: u64,
     themes: Vec<Theme>,
+    owns_row: bool,
 }
 
 /// Contents rather than metadata: a replace of the same length inside the
@@ -132,14 +136,15 @@ pub(crate) fn reload() {
     if !reread(&directory, &mut read) {
         return;
     }
-    let mut themes: Vec<Theme> = read
-        .iter()
-        .flat_map(|file| file.themes.iter().copied())
-        .collect();
-    zed::keep_untaken(
-        &mut themes,
-        &mut Theme::built_in().map(|theme| theme.name).to_vec(),
-    );
+    let mut taken = Theme::built_in().map(|theme| theme.name).to_vec();
+    let mut themes = Vec::new();
+    for file in read.iter_mut() {
+        let mut visible = file.themes.clone();
+        zed::keep_untaken(&mut visible, &mut taken);
+        // A hidden file must never supply actions for a winning family.
+        file.owns_row = file.themes.len() == 1 && !visible.is_empty();
+        themes.extend(visible);
+    }
     let mut listed = USER_THEMES.write().unwrap_or_else(PoisonError::into_inner);
     if *listed == themes {
         return;
@@ -147,6 +152,45 @@ pub(crate) fn reload() {
     tracing::info!(count = themes.len(), "user themes loaded");
     *listed = themes;
     REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A stalled producer must not hold the scan lock, the shared blocking pool
+/// or another palette's refresh. A replacement target can load while the old one is still blocked.
+pub(crate) fn poll() {
+    static READING: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+    reload();
+    let Ok(directory) = store::theme_directory() else {
+        return;
+    };
+    let Ok(paths) = theme_files(&directory) else {
+        return;
+    };
+    for path in paths {
+        if path.extension().is_none_or(|ext| ext != "toml") {
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(&path) else {
+            continue;
+        };
+        let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (path, target);
+        if reading.contains(&key) {
+            continue;
+        }
+        reading.push(key.clone());
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _ = files::refresh_link(&key.0, &key.1);
+                READING
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|p| *p != key);
+            })
+            .is_err()
+        {
+            reading.pop();
+        }
+    }
 }
 
 /// Which [`reload`] the listed themes are from.
@@ -160,7 +204,7 @@ pub(crate) fn revision() -> u64 {
 /// theme on screen never falls back while it is being saved. A file that does
 /// not read is left as it was, to be read again on the next pass.
 fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
-    let paths = match json_files(directory) {
+    let paths = match theme_files(directory) {
         Ok(paths) => paths,
         // Unlisted is not empty: every theme stays until a pass lists again.
         Err(error) => {
@@ -175,7 +219,14 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
             .iter()
             .position(|file| file.path == path)
             .map(|index| read.swap_remove(index));
-        let bytes = match std::fs::read(&path) {
+        // Only the app's last valid copy is read at startup or under READ.
+        let linked = path.extension().is_some_and(|e| e == "toml") && path.is_symlink();
+        let source = if linked {
+            files::cache(&path)
+        } else {
+            path.clone()
+        };
+        let bytes = match std::fs::read(source) {
             Ok(bytes) => bytes,
             Err(error) => {
                 // Not at warn: a file that stays unreadable is retried, and
@@ -192,7 +243,13 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
                 changed = true;
                 let parsed = String::from_utf8(bytes)
                     .map_err(|error| error.to_string())
-                    .and_then(|text| zed::parse_own(&text));
+                    .and_then(|text| {
+                        if path.extension().is_some_and(|ext| ext == "toml") {
+                            super::palette::parse(&path, &text).map(|theme| vec![theme])
+                        } else {
+                            zed::parse_own(&text)
+                        }
+                    });
                 let themes = match parsed {
                     Ok(themes) => themes,
                     Err(error) => {
@@ -200,7 +257,12 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
                         held.map(|held| held.themes).unwrap_or_default()
                     }
                 };
-                next.push(Read { path, hash, themes });
+                next.push(Read {
+                    path,
+                    hash,
+                    themes,
+                    owns_row: false,
+                });
             }
         }
     }
@@ -210,9 +272,9 @@ fn reread(directory: &Path, read: &mut Vec<Read>) -> bool {
     changed
 }
 
-/// [`zed::json_files`], failing rather than empty when the listing breaks; a
-/// directory that is not there is one with no files.
-fn json_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+/// A failed listing keeps the last themes. A directory that is not there
+/// is one with no files.
+fn theme_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(directory) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries?,
@@ -222,7 +284,7 @@ fn json_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.retain(|path| {
         path.extension()
-            .is_some_and(|extension| extension == "json")
+            .is_some_and(|extension| extension == "json" || extension == "toml")
     });
     paths.sort();
     Ok(paths)
@@ -315,6 +377,120 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_family_hides_the_actions_of_a_shadowed_file() {
+        store::tests::with_home(|| {
+            let directory = directory().unwrap();
+            store::write_file(
+                &directory.join("a.json"),
+                r#"{"themes":[{"name":"Forest"},{"name":"Lake"}]}"#,
+            )
+            .unwrap();
+            store::write_file(&directory.join("b.json"), r#"{"name":"forest"}"#).unwrap();
+            reload();
+            assert!(is_imported("Forest"));
+            assert!(files().is_empty());
+            std::fs::remove_file(directory.join("a.json")).unwrap();
+            reload();
+            assert_eq!(files()[0].name, "forest");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_rename_publishes_the_cache_only_after_the_move() {
+        store::tests::with_home(|| {
+            let directory = directory().unwrap();
+            let source = directory.parent().unwrap().join("Lake.toml");
+            store::write_file(
+                &source,
+                "background = '#101010'\nforeground = '#eee'\naccent = '#3bc754'",
+            )
+            .unwrap();
+            reload();
+            add(&source, Add::Full).unwrap();
+            let file = files().pop().unwrap();
+            let other = directory.join("Pond.toml");
+            store::write_file(&other, "incomplete").unwrap();
+            assert!(file.rename("Pond").is_err());
+            assert!(!files::cache(&other).exists());
+            assert_eq!(file.rename("lake").unwrap().name, "lake");
+            let renamed = files().pop().unwrap();
+            assert!(files::cache(&renamed.path).exists());
+            renamed.remove().unwrap();
+            assert!(!files::cache(&renamed.path).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_link_can_be_unlinked_but_not_renamed() {
+        store::tests::with_home(|| {
+            let directory = directory().unwrap();
+            let source = directory.parent().unwrap().join("Lake.toml");
+            store::write_file(
+                &source,
+                "background = '#101010'\nforeground = '#eee'\naccent = '#3bc754'",
+            )
+            .unwrap();
+            reload();
+            let theme = add(&source, Add::Full).unwrap();
+            let file = files()
+                .into_iter()
+                .find(|file| file.name == theme.name)
+                .unwrap();
+            store::write_file(&source, "accent = ").unwrap();
+            assert!(file.rename("Pond").is_err());
+            assert!(file.path.is_symlink());
+            assert!(!directory.join("Pond.toml").exists());
+            std::fs::remove_file(&source).unwrap();
+            assert!(file.rename("Pond").is_err());
+            file.remove().unwrap();
+            assert!(!file.path.is_symlink());
+            assert!(!files::cache(&file.path).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_palette_link_follows_its_target_through_replacement_and_a_missing_file() {
+        store::tests::with_home(|| {
+            let directory = store::theme_directory().unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
+            let target = directory.parent().unwrap().join("colors.toml");
+            let link = directory.join("Desktop.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let dark =
+                "mode = 'dark'\nbackground = '#101010'\nforeground = '#eee'\naccent = '#3bc754'";
+            let light =
+                "mode = 'light'\nbackground = '#fafafa'\nforeground = '#222'\naccent = '#3333aa'";
+            let mut read = Vec::new();
+            store::write_file(&target, dark).unwrap();
+            files::refresh_link(&link, &target).unwrap();
+            assert!(reread(&directory, &mut read));
+            let first = read[0].themes[0];
+            assert_eq!(first.name, "Desktop");
+            assert_eq!(first.appearance, super::super::Appearance::Dark);
+            assert!(!reread(&directory, &mut read));
+            std::fs::remove_file(&target).unwrap();
+            assert!(!reread(&directory, &mut read));
+            assert_eq!(read[0].themes[0], first);
+            assert!(files::refresh_link(&link, &target).is_err());
+            read.clear();
+            assert!(reread(&directory, &mut read));
+            assert_eq!(read[0].themes[0], first);
+            store::write_file(&target, light).unwrap();
+            files::refresh_link(&link, &target).unwrap();
+            assert!(reread(&directory, &mut read));
+            let second = read[0].themes[0];
+            assert_eq!(second.name, first.name);
+            assert_eq!(second.appearance, super::super::Appearance::Light);
+            assert_ne!(second.accent, first.accent);
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read_to_string(target).unwrap(), light);
+        });
+    }
 
     #[test]
     fn an_import_overwrites_only_the_file_holding_its_own_name() {

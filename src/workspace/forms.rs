@@ -9,26 +9,46 @@ use std::time::Duration;
 use gpui::{Animation, AnimationExt, Div, PathPromptOptions, StyledText, ease_out_quint};
 use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
+use gpui_component::input::Textarea;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Sizable};
 
+use super::agent::{approval_facts, visibility_facts};
 use super::folders::{DragLabel, DragShortcut};
 use super::welcome::{self, Part, Pose};
 use super::*;
 use crate::actions::{ConfirmDialog, NextDialogButton, PreviousDialogButton, TickDialogBox};
-use crate::connection_form::{ConnectionTest, Reported, dialects, suggested_dialect};
+use crate::agent::result::Total;
+use crate::connection_form::{
+    ConnectionTest, K8sCache, K8sDiscovery, Reported, SecretField, Transport, dialects,
+    suggested_dialect,
+};
+use crate::db::proxy::ProxyKind;
+use crate::db::{CloudSqlIp, K8sResourceKind, SslMode};
 use crate::explorer::{
     ExplorerLeaf, FILES_GROUP, FilesOrder, Landing, Member, PINNED_GROUP, Pin, Shortcut,
     ShortcutDatabase, Shortcuts, is_schema_row, landing, relation_copies, saved_query,
 };
 use crate::icons::{queries_group_icon, saved_query_icon};
+use crate::palette::{Crumb, K8sPicker};
 use crate::scroller::{SmoothScrollable, smooth_scoped};
-use crate::session::PendingDelete;
+use crate::session::{Depth, PendingDelete};
 use crate::sidebar::{NodeAction, NodeKind, SelectedNode, SelectionAction, node_actions};
 use crate::sql::{Destructive, Stop};
-use crate::ui::{Status, code_lines, dot, raised_card, row_icon_tinted};
+use crate::ui::{
+    Status, button_inked, code_lines, code_lines_visible, dot, raised_card, row_icon_tinted,
+    size_fact,
+};
+
+struct K8sLoad<K, T> {
+    key_now: fn(&crate::connection_form::ConnectionForm, &App) -> Option<K>,
+    cache: fn(&mut crate::connection_form::ConnectionForm) -> &mut Option<K8sCache<K, T>>,
+    fetch: fn(&K) -> Result<T, String>,
+    on_loaded: fn(&mut Workspace, &mut Window, &mut Context<Workspace>),
+}
 
 impl Workspace {
     pub(crate) fn render_connection_form(
@@ -109,7 +129,7 @@ impl Workspace {
                                         scope,
                                         cx,
                                     ))
-                                    .child(self.render_form_sections(t, cx)),
+                                    .child(self.render_form_sections(t, window, cx)),
                             )
                             .child(self.render_form_footer(t, cx)),
                     ),
@@ -217,6 +237,7 @@ impl Workspace {
             )
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "close-connection".into())
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -224,7 +245,12 @@ impl Workspace {
 
     /// Where the connection goes, how it gets there safely, and what it may
     /// do once there: each a well of rows.
-    fn render_form_sections(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form_sections(
+        &self,
+        t: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let form = self.form.as_ref().expect("drawn only on the form");
         let mono = fonts(cx).family(FontSlot::Editor).clone();
         let mono_field = |input: &Entity<InputState>| bare(input).font_family(mono.clone());
@@ -320,6 +346,7 @@ impl Workspace {
                                         if form.srv && form.port.focus_handle(cx).is_focused(window) {
                                             form.needs_focus = Some(form.host.clone());
                                         }
+                                        form.error = None;
                                         form.test = None;
                                         cx.notify();
                                     }
@@ -334,22 +361,78 @@ impl Workspace {
                 let password_input = if from_command {
                     bare(&form.password).disabled(true)
                 } else {
-                    bare(&form.password).mask_toggle()
+                    secret_field(form, SecretField::Password, t, cx)
                 };
-                connection.extend(
-                    [
-                        field_row(
-                            "database",
-                            "Database",
-                            &form.database,
-                            bare(&form.database),
-                            t,
-                        ),
-                        field_row("user", "User", &form.user, bare(&form.user), t),
-                        field_row("password", "Password", &form.password, password_input, t),
-                    ]
-                    .map(IntoElement::into_any_element),
+                connection.push(
+                    field_row(
+                        "database",
+                        "Database",
+                        &form.database,
+                        bare(&form.database),
+                        t,
+                    )
+                    .into_any_element(),
                 );
+                let aws_iam = form.uses_aws_iam(cx);
+                if form.target().takes_aws_iam() {
+                    connection.push(
+                        ui::option_row(
+                            "Authentication",
+                            Some(
+                                match aws_iam {
+                                    true => {
+                                        "Signed with AWS credentials, which the AWS SDK \
+                                         resolves at each login. DBDelve stores none."
+                                    }
+                                    false => {
+                                        "A user and password, or whatever mechanism Options \
+                                         names."
+                                    }
+                                }
+                                .into(),
+                            ),
+                            self.authentication_dropdown(aws_iam, cx),
+                            t,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                if aws_iam {
+                    if form.aws_profiles.is_none() && !form.aws_profiles_loading {
+                        let workspace = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = workspace
+                                .update(cx, |workspace, cx| workspace.load_aws_profiles(cx));
+                        });
+                    }
+                    connection.extend([
+                        field_row(
+                            "aws-profile",
+                            "AWS profile",
+                            &form.aws_profile,
+                            bare(&form.aws_profile),
+                            t,
+                        )
+                        .child(self.aws_profile_picker(t, cx))
+                        .into_any_element(),
+                        field_row(
+                            "aws-region",
+                            "AWS region",
+                            &form.aws_region,
+                            bare(&form.aws_region),
+                            t,
+                        )
+                        .into_any_element(),
+                    ]);
+                } else {
+                    connection.extend(
+                        [
+                            field_row("user", "User", &form.user, bare(&form.user), t),
+                            field_row("password", "Password", &form.password, password_input, t),
+                        ]
+                        .map(IntoElement::into_any_element),
+                    );
+                }
                 // Shown for every engine that takes one rather than only once
                 // typed, so no row leaves the screen with the focus in it.
                 if form.target().takes_password_command() {
@@ -433,7 +516,7 @@ impl Workspace {
                             "password",
                             "Password",
                             &form.password,
-                            bare(&form.password).mask_toggle(),
+                            secret_field(form, SecretField::Password, t, cx),
                             t,
                         ),
                     ]
@@ -491,6 +574,28 @@ impl Workspace {
                     .into_any_element(),
                 );
             }
+            if form.shows_client_certificate() {
+                for (id, browse, label, input) in [
+                    (
+                        "client-certificate",
+                        "browse-client-certificate",
+                        "Client certificate",
+                        &form.client_certificate,
+                    ),
+                    (
+                        "client-key",
+                        "browse-client-key",
+                        "Client key",
+                        &form.client_key,
+                    ),
+                ] {
+                    security.push(
+                        field_row(id, label, input, mono_field(input), t)
+                            .child(browse_button(browse, input, t, cx))
+                            .into_any_element(),
+                    );
+                }
+            }
         }
         // A connection string's TLS is the driver's, in its own keys, so it
         // has the tunnel and no Encryption row.
@@ -498,14 +603,31 @@ impl Workspace {
             // Host and Port are the far end of the forward, which is easy to
             // read as this machine's view of the network.
             let socket = form.target().reaches_socket_over_ssh();
-            let hint = if form.ssm {
-                "Connect through an AWS managed instance. Database host and port are as that \
-                 instance sees them. AWS credentials come from the CLI; sign in first when using SSO."
-            } else if form.ssh {
-                "Connect through an SSH host. Database host and port are as the SSH host sees \
-                 them; localhost refers to the SSH host itself."
-            } else {
-                "Connect directly to the database."
+            let hint = match form.active_transport() {
+                Transport::Ssm => {
+                    "Connect through an AWS managed instance. Database host and port are as that \
+                     instance sees them. AWS credentials come from the CLI; sign in first when \
+                     using SSO."
+                }
+                Transport::Ssh => {
+                    "Connect through an SSH host. Database host and port are as the SSH host sees \
+                     them; localhost refers to the SSH host itself."
+                }
+                Transport::Proxy => {
+                    "Connect through a SOCKS5 or HTTP proxy. Database host and port are as the \
+                     proxy sees them, and the host name is resolved by the proxy, not here."
+                }
+                Transport::Kubernetes => {
+                    "Forward a local ephemeral port to a Kubernetes resource through kubectl. \
+                     Host and Port identify the database for login and TLS."
+                }
+                Transport::CloudSql => {
+                    "Connect through Google's Cloud SQL Auth Proxy on a local port. The proxy \
+                     signs in with gcloud auth application-default login or a credentials file; \
+                     Explore uses gcloud auth login. Host and Port identify the database for \
+                     login and TLS."
+                }
+                Transport::Direct => "Connect directly to the database.",
             };
             let help = |text: &'static str| {
                 div()
@@ -515,21 +637,16 @@ impl Workspace {
                     .text_color(t.text_muted)
                     .child(text)
             };
-            let selected = if form.ssm {
-                2
-            } else if form.ssh {
-                1
-            } else {
-                0
-            };
-            let choices = ["None", "SSH", "AWS SSM"]
+            let choices = Transport::ALL
                 .into_iter()
                 .enumerate()
-                .filter(|(index, _)| *index != 2 || form.target().takes_ssm_tunnel())
-                .map(|(index, label)| {
-                    ui::segmented_choice(("tunnel-kind", index), label, selected == index, true, t)
+                .filter(|(_, transport)| transport.offered(form.target()))
+                .map(|(index, transport)| {
+                    let label = transport.label();
+                    let selected = form.active_transport() == transport;
+                    ui::segmented_choice(("tunnel-kind", index), label, selected, true, t)
                         .debug_selector(move || {
-                            if index == 1 {
+                            if transport == Transport::Ssh {
                                 "ssh-tunnel".into()
                             } else {
                                 format!("tunnel-kind-{index}")
@@ -537,15 +654,26 @@ impl Workspace {
                         })
                         .on_click(cx.listener(move |workspace, _, _, cx| {
                             if let Some(form) = &mut workspace.form {
-                                form.ssh = index == 1;
-                                form.ssm = index == 2;
+                                let prev = form.active_transport();
+                                form.transport = transport;
+                                form.error = None;
                                 form.test = None;
-                                form.needs_focus = Some(match index {
-                                    1 => form.ssh_host.clone(),
-                                    2 => form.ssm_target.clone(),
-                                    _ => {
+                                form.needs_focus = Some(match transport {
+                                    Transport::Ssh => form.ssh_host.clone(),
+                                    Transport::Ssm => form.ssm_target.clone(),
+                                    Transport::Proxy => form.proxy_host.clone(),
+                                    Transport::Kubernetes => form.k8s_context.clone(),
+                                    Transport::CloudSql => form.cloud_sql_instance.clone(),
+                                    Transport::Direct => {
                                         if form.target().fields() == Fields::Server {
-                                            form.password.clone()
+                                            if matches!(
+                                                prev,
+                                                Transport::Kubernetes | Transport::CloudSql
+                                            ) {
+                                                form.host.clone()
+                                            } else {
+                                                form.password.clone()
+                                            }
                                         } else {
                                             form.connection.clone()
                                         }
@@ -568,7 +696,7 @@ impl Workspace {
                     .child(help(hint))
                     .into_any_element(),
             );
-            if form.ssm {
+            if form.active_transport() == Transport::Ssm {
                 if form.ssm_dependencies.is_none() && !form.ssm_checking {
                     let workspace = cx.entity().downgrade();
                     cx.defer(move |cx| {
@@ -656,7 +784,8 @@ impl Workspace {
                             Some(Status::Found(path)) => format!("Detected: {}", path.display()),
                             Some(Status::Missing) => "Not detected".to_owned(),
                             Some(Status::WrongExecutable(_)) => "Wrong executable".to_owned(),
-                            Some(Status::Unavailable(_)) => "Couldn’t run executable".to_owned(),
+                            // Unavailable, and any status a newer ssm-tunnel adds.
+                            Some(_) => "Couldn’t run executable".to_owned(),
                         };
                         let row = row.child(
                             div()
@@ -679,7 +808,7 @@ impl Workspace {
                     security.push(help("Paths are optional. Leave blank to use PATH. After installing, choose the executable here if the desktop app cannot find it.").pt(px(layout::SPACE_MD)).into_any_element());
                 }
             }
-            if form.ssh {
+            if form.active_transport() == Transport::Ssh {
                 let reveal = !cx.reduce_motion();
                 let nested = |id: &'static str,
                               label: &'static str,
@@ -691,6 +820,12 @@ impl Workspace {
                     nested("ssh-host", "SSH host", &form.ssh_host, bare(&form.ssh_host))
                         .child(port_field(&form.ssh_port, t)),
                     nested("ssh-user", "SSH user", &form.ssh_user, bare(&form.ssh_user)),
+                    nested(
+                        "ssh-password",
+                        "SSH password",
+                        &form.ssh_password,
+                        secret_field(form, SecretField::SshPassword, t, cx),
+                    ),
                     nested(
                         "identity-file",
                         "Identity file",
@@ -707,7 +842,7 @@ impl Workspace {
                         "ssh-passphrase",
                         "Key passphrase",
                         &form.ssh_passphrase,
-                        bare(&form.ssh_passphrase).mask_toggle(),
+                        secret_field(form, SecretField::SshPassphrase, t, cx),
                     ),
                 ];
                 if socket {
@@ -731,6 +866,475 @@ impl Workspace {
                         .map(|(index, row)| revealed(row, "ssh-reveal", index, reveal)),
                 );
             }
+            if form.active_transport() == Transport::Proxy {
+                let kinds = [
+                    (ProxyKind::Socks5, "SOCKS5"),
+                    (ProxyKind::HttpConnect, "HTTP"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (kind, label))| {
+                    ui::segmented_choice(
+                        ("proxy-kind", index),
+                        label,
+                        form.proxy_kind == kind,
+                        true,
+                        t,
+                    )
+                    .debug_selector(move || format!("proxy-kind-{index}"))
+                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                        if let Some(form) = &mut workspace.form {
+                            form.proxy_kind = kind;
+                            form.error = None;
+                            form.test = None;
+                            cx.notify();
+                        }
+                    }))
+                });
+                let nested = |id: &'static str,
+                              label: &'static str,
+                              input: &Entity<InputState>,
+                              control: Input| {
+                    nested_field_row(layout::SPACE_MD, id, label, input, control, t)
+                };
+                // Laid out as the field rows under it, since it has no input
+                // for `nested_field_row` to focus.
+                let kind_row = div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(layout::chrome(layout::FORM_ROW_HEIGHT)))
+                    .px(px(layout::SPACE_LG))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(layout::FORM_LABEL_WIDTH))
+                            .pl(px(layout::SPACE_MD))
+                            .text_color(t.text_muted)
+                            .child("Proxy type"),
+                    )
+                    .child(ui::segmented(t).children(kinds));
+                let rows = [
+                    kind_row,
+                    nested(
+                        "proxy-host",
+                        "Proxy host",
+                        &form.proxy_host,
+                        bare(&form.proxy_host),
+                    )
+                    .child(port_field(&form.proxy_port, t)),
+                    nested(
+                        "proxy-user",
+                        "Proxy user",
+                        &form.proxy_user,
+                        bare(&form.proxy_user),
+                    ),
+                    nested(
+                        "proxy-password",
+                        "Proxy password",
+                        &form.proxy_password,
+                        secret_field(form, SecretField::ProxyPassword, t, cx),
+                    ),
+                ];
+                let reveal = !cx.reduce_motion();
+                security.extend(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(index, row)| revealed(row, "proxy-reveal", index, reveal)),
+                );
+            }
+            if form.active_transport() == Transport::Kubernetes {
+                let need_contexts = form.k8s_contexts_state(cx).is_none();
+                let need_namespaces =
+                    form.k8s_namespace_key(cx).is_some() && form.k8s_namespaces_state(cx).is_none();
+                let need_resources =
+                    form.k8s_resource_key(cx).is_some() && form.k8s_resources_state(cx).is_none();
+                if need_contexts || need_namespaces || need_resources {
+                    cx.defer_in(window, |workspace, window, cx| {
+                        workspace.sync_k8s_discovery(true, None, window, cx);
+                    });
+                }
+
+                let reveal = !cx.reduce_motion();
+                let nested = |id: &'static str,
+                              label: &'static str,
+                              input: &Entity<InputState>,
+                              control: Input| {
+                    nested_field_row(layout::SPACE_MD, id, label, input, control, t)
+                };
+
+                let context_row = nested(
+                    "k8s-context",
+                    "Cluster",
+                    &form.k8s_context,
+                    bare(&form.k8s_context),
+                )
+                .child(
+                    icon_button(
+                        "k8s-pick-context",
+                        icon::CHEVRON_DOWN,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .ml(px(layout::SPACE_SM))
+                    .tooltip("Choose kube context")
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.sync_k8s_discovery(false, Some(K8sPicker::Context), window, cx);
+                        workspace.open_palette(PaletteMode::K8s(K8sPicker::Context), window, cx);
+                    })),
+                );
+
+                let namespace_row = nested(
+                    "k8s-namespace",
+                    "Namespace",
+                    &form.k8s_namespace,
+                    bare(&form.k8s_namespace),
+                )
+                .child(
+                    icon_button(
+                        "k8s-pick-namespace",
+                        icon::CHEVRON_DOWN,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .ml(px(layout::SPACE_SM))
+                    .tooltip("Choose namespace")
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.sync_k8s_discovery(false, Some(K8sPicker::Namespace), window, cx);
+                        workspace.open_palette(PaletteMode::K8s(K8sPicker::Namespace), window, cx);
+                    })),
+                );
+
+                let kinds = K8sResourceKind::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, kind)| {
+                        ui::segmented_choice(
+                            ("k8s-kind", index),
+                            kind.label(),
+                            form.k8s_resource_kind == kind,
+                            true,
+                            t,
+                        )
+                        .debug_selector(move || format!("k8s-kind-{index}"))
+                        .on_click(cx.listener(
+                            move |workspace, _, window, cx| {
+                                let changed = if let Some(form) = &mut workspace.form
+                                    && form.k8s_resource_kind != kind
+                                {
+                                    form.k8s_resource_kind = kind;
+                                    form.error = None;
+                                    form.test = None;
+                                    true
+                                } else {
+                                    false
+                                };
+                                if changed {
+                                    workspace.sync_k8s_discovery(false, None, window, cx);
+                                }
+                                cx.notify();
+                            },
+                        ))
+                    });
+                let kind_row = div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(layout::chrome(layout::FORM_ROW_HEIGHT)))
+                    .px(px(layout::SPACE_LG))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(layout::FORM_LABEL_WIDTH))
+                            .pl(px(layout::SPACE_MD))
+                            .text_color(t.text_muted)
+                            .child("Resource type"),
+                    )
+                    .child(ui::segmented(t).children(kinds));
+
+                let resource_row = nested(
+                    "k8s-resource",
+                    form.k8s_resource_kind.label(),
+                    &form.k8s_resource,
+                    bare(&form.k8s_resource),
+                )
+                .child(
+                    div()
+                        .ml(px(layout::SPACE_SM))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            button(
+                                "k8s-explore-resources",
+                                "Explore…",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "k8s-explore-resources".into())
+                            .on_click(cx.listener(
+                                |workspace, _, window, cx| {
+                                    workspace.sync_k8s_discovery(
+                                        false,
+                                        Some(K8sPicker::Resource),
+                                        window,
+                                        cx,
+                                    );
+                                    workspace.open_palette(
+                                        PaletteMode::K8s(K8sPicker::Resource),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                );
+
+                let exposed_ports = form.k8s_exposed_ports(cx);
+                let typed_port = form.k8s_port.read(cx).value();
+                let typed_port = typed_port.trim();
+                let mut port_row = div().flex().flex_col().child(nested(
+                    "k8s-port",
+                    "Container port",
+                    &form.k8s_port,
+                    bare(&form.k8s_port),
+                ));
+                if !exposed_ports.is_empty() {
+                    let exact_match = !typed_port.is_empty()
+                        && exposed_ports
+                            .iter()
+                            .any(|port| port.port.to_string() == typed_port);
+                    let typed_lower = typed_port.to_ascii_lowercase();
+                    let matching_ports: Vec<_> = exposed_ports
+                        .iter()
+                        .filter(|port| {
+                            typed_port.is_empty()
+                                || exact_match
+                                || port.port.to_string().contains(typed_port)
+                                || port.name.as_deref().is_some_and(|name| {
+                                    name.to_ascii_lowercase().contains(&typed_lower)
+                                })
+                        })
+                        .collect();
+                    if !matching_ports.is_empty() {
+                        let chips = matching_ports.into_iter().enumerate().map(|(index, port)| {
+                            let port_num = port.port;
+                            let selected = typed_port == port_num.to_string();
+                            let label = match &port.name {
+                                Some(name) => format!("{port_num} ({name})"),
+                                None => port_num.to_string(),
+                            };
+                            div()
+                                .rounded(px(layout::RADIUS_CONTROL))
+                                .border_1()
+                                .border_color(if selected {
+                                    t.accent.opaque()
+                                } else {
+                                    t.border
+                                })
+                                .when(selected, |chip| chip.bg(t.element_active))
+                                .child(
+                                    button(
+                                        ("k8s-port-chip", index),
+                                        label,
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(move || format!("k8s-port-chip-{index}"))
+                                    .on_click(cx.listener(
+                                        move |workspace, _, window, cx| {
+                                            if let Some(form) = &mut workspace.form {
+                                                form.k8s_port.update(cx, |input, cx| {
+                                                    input.set_value(
+                                                        port_num.to_string(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                                form.needs_focus = Some(form.k8s_port.clone());
+                                                form.error = None;
+                                                form.test = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                        });
+                        port_row = port_row.child(
+                            div()
+                                .px(px(layout::SPACE_LG))
+                                .pl(px(layout::SPACE_LG + layout::FORM_LABEL_WIDTH))
+                                .pb(px(layout::SPACE_SM))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(layout::SPACE_XS))
+                                .children(chips),
+                        );
+                    }
+                }
+
+                let mut rows = vec![context_row, namespace_row, kind_row, resource_row, port_row];
+                rows.push(
+                    div()
+                        .flex()
+                        .px(px(layout::SPACE_LG))
+                        .py(px(layout::SPACE_SM))
+                        .child(
+                            button(
+                                "k8s-advanced",
+                                if form.k8s_advanced {
+                                    "▾ Advanced"
+                                } else {
+                                    "▸ Advanced"
+                                },
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .px(px(layout::SPACE_XS))
+                            .debug_selector(|| "k8s-advanced".into())
+                            .on_click(cx.listener(
+                                |workspace, _, _, cx| {
+                                    if let Some(form) = &mut workspace.form {
+                                        form.k8s_advanced = !form.k8s_advanced;
+                                        if !form.k8s_advanced {
+                                            form.needs_focus = Some(form.k8s_context.clone());
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        ),
+                );
+                if form.k8s_advanced {
+                    rows.push(
+                        nested(
+                            "k8s-kubeconfig",
+                            "Kubeconfig",
+                            &form.k8s_kubeconfig,
+                            mono_field(&form.k8s_kubeconfig),
+                        )
+                        .child(browse_button(
+                            "browse-k8s-kubeconfig",
+                            &form.k8s_kubeconfig,
+                            t,
+                            cx,
+                        )),
+                    );
+                    rows.push(
+                        nested(
+                            "k8s-kubectl",
+                            "kubectl path",
+                            &form.k8s_kubectl,
+                            mono_field(&form.k8s_kubectl),
+                        )
+                        .child(browse_button(
+                            "browse-k8s-kubectl",
+                            &form.k8s_kubectl,
+                            t,
+                            cx,
+                        )),
+                    );
+                    rows.push(
+                        help(
+                            "Paths are optional. Leave blank to use KUBECONFIG and kubectl on \
+                             PATH.",
+                        )
+                        .pt(px(layout::SPACE_MD)),
+                    );
+                }
+                security.extend(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(index, row)| revealed(row, "k8s-reveal", index, reveal)),
+                );
+            }
+            if form.active_transport() == Transport::CloudSql {
+                security.extend(self.render_cloud_sql_rows(t, mono.clone(), cx));
+            }
+        }
+
+        let mut session = Vec::new();
+        // The target decides, as it does for the rows above: a plugin's
+        // process and an engine with no session to set draw none.
+        if form.target().takes_time_zone() {
+            session.push(
+                ui::option_row(
+                    "Time zone",
+                    Some(
+                        "Applied as the session default on every session of this \
+                         connection. A name such as Europe/Paris or an offset such as \
+                         +02:00; blank leaves the server's own."
+                            .into(),
+                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .w(px(layout::chrome(layout::FORM_TIMEOUT_WIDTH * 2.0)))
+                        .h(px(Control::Compact.height()))
+                        .px(px(layout::SPACE_SM))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(gpui_component::Sizable::small(bare(&form.time_zone))),
+                        ),
+                    t,
+                )
+                .debug_selector(|| "form-time-zone".into())
+                .into_any_element(),
+            );
+        }
+        if form.target().takes_startup_script() {
+            session.push(
+                ui::stacked_option_row(
+                    "Startup script",
+                    Some(
+                        "Runs on every session DBDelve opens for this connection, checked \
+                         against its access mode first. Stored in profiles.toml as plain \
+                         text."
+                            .into(),
+                    ),
+                    div()
+                        .w_full()
+                        .child(Textarea::new(&form.startup_script).font_family(mono.clone())),
+                    t,
+                )
+                .into_any_element(),
+            );
+        }
+
+        let listed = form.target().driver_properties();
+        if !listed.is_empty() {
+            let keys = listed
+                .iter()
+                .map(|property| property.key())
+                .collect::<Vec<_>>()
+                .join(", ");
+            session.push(
+                ui::stacked_option_row(
+                    "Driver properties",
+                    Some(
+                        format!(
+                            "One key = value per line; only {keys} are taken. Applied to \
+                             every session of this connection."
+                        )
+                        .into(),
+                    ),
+                    div()
+                        .w_full()
+                        .child(Textarea::new(&form.properties).font_family(mono.clone())),
+                    t,
+                )
+                .debug_selector(|| "form-driver-properties".into())
+                .into_any_element(),
+            );
         }
 
         let mut behaviour = Vec::new();
@@ -744,6 +1348,7 @@ impl Workspace {
                         if let Some(form) = &mut workspace.form {
                             form.mode = mode;
                             // A pass without the Read-only hold did not test it.
+                            form.error = None;
                             form.test = None;
                             cx.notify();
                         }
@@ -795,6 +1400,66 @@ impl Workspace {
             )
             .into_any_element(),
         );
+        // Asked of the target, so the engines that keep a session open gain the
+        // row by turning the fact on, with no change here.
+        if form.target().keeps_alive() {
+            behaviour.push(
+                ui::option_row(
+                    "Keep-alive",
+                    Some(
+                        "Pings the connection's open sessions this often so an idle cut-off \
+                         between here and the server does not close them. Off when blank."
+                            .into(),
+                    ),
+                    seconds_field(&form.keep_alive, t),
+                    t,
+                )
+                .into_any_element(),
+            );
+        }
+        // Every engine's connection can be left unused, so every target draws it.
+        behaviour.push(
+            ui::option_row(
+                "Idle timeout",
+                Some(
+                    "Closes this connection's sessions after this long without use, never \
+                     while work is unfinished. Off when blank."
+                        .into(),
+                ),
+                number_field(&form.idle_timeout, "min", t),
+                t,
+            )
+            .into_any_element(),
+        );
+        // Every target's connect runs the loads this chooses among.
+        let depths = Depth::ALL.into_iter().enumerate().map(|(index, depth)| {
+            ui::segmented_choice(
+                ("introspection", index),
+                depth.label(),
+                depth == form.depth,
+                true,
+                t,
+            )
+            .on_click(cx.listener(move |workspace, _, _, cx| {
+                if let Some(form) = &mut workspace.form {
+                    form.depth = depth;
+                    cx.notify();
+                }
+            }))
+        });
+        behaviour.push(
+            ui::option_row(
+                "Introspection",
+                Some(
+                    "What a connect reads before the tree is drawn: relations always, then \
+                     routines and sequences, then table sizes while Show sizes is on."
+                        .into(),
+                ),
+                ui::segmented(t).children(depths),
+                t,
+            )
+            .into_any_element(),
+        );
 
         let section = |label: &'static str, rows: Vec<AnyElement>| {
             div()
@@ -817,6 +1482,9 @@ impl Workspace {
             .child(section("Connection", connection))
             .when(!security.is_empty(), |body| {
                 body.child(section("Security", security))
+            })
+            .when(!session.is_empty(), |body| {
+                body.child(section("Session", session))
             })
             .child(section("Behaviour", behaviour))
     }
@@ -872,12 +1540,13 @@ impl Workspace {
                                     } else {
                                         t.text_muted
                                     })
-                                    .child(text),
+                                    .children(ui::lines(&text)),
                             )
                     })),
             )
             .child(
                 button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
+                    .debug_selector(|| "cancel-connection".into())
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .child(
@@ -899,15 +1568,155 @@ impl Workspace {
             |mode| mode.label().into(),
             |_| None,
             |form, mode| {
-                // Stepping down from a verifying mode unmounts the
-                // certificate field, which may be the one holding focus.
-                if form.sslmode.checks_certificate() && !mode.checks_certificate() {
-                    form.needs_focus = Some(form.password.clone());
-                }
-                form.sslmode = mode;
+                form.sslmode_picked = true;
+                form.sslmode_before_aws = None;
+                form.set_sslmode(mode)
             },
             cx,
         )
+    }
+
+    /// How the login proves who it is. The choice is the mechanism in the
+    /// Options field, read from there and written there, so it is shown once
+    /// and what a pasted URL said is what the picker says.
+    fn authentication_dropdown(&self, aws_iam: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = popup_theme(cx);
+        let label = |aws_iam: &bool| match aws_iam {
+            true => "AWS IAM (MONGODB-AWS)".into(),
+            // Not "User and password": Options may name X.509 or another.
+            false => "Default".into(),
+        };
+        let trigger = ui::picker("authentication", label(&aws_iam), t)
+            .border_1()
+            .border_color(t.border);
+        Self::with_menu(
+            trigger,
+            aws_iam,
+            vec![vec![false, true]],
+            label,
+            |_| None,
+            Self::pick_authentication,
+            cx,
+        )
+    }
+
+    pub(crate) fn pick_authentication(
+        &mut self,
+        aws_iam: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        // The checked entry can be chosen again, which changes nothing.
+        if aws_iam == form.uses_aws_iam(cx) {
+            return;
+        }
+        let options = form.options.read(cx).value().to_string();
+        let before = form.options_before_aws.take();
+        let rewritten = match (aws_iam, before) {
+            (true, _) => {
+                form.options_before_aws = Some(options.clone());
+                crate::db::with_aws_iam(&options, true)
+            }
+            (false, Some(before)) if crate::db::with_aws_iam(&before, true) == options => before,
+            (false, _) => crate::db::with_aws_iam(&options, false),
+        };
+        // The row with the focus may be one this takes away.
+        form.needs_focus = Some(match aws_iam {
+            true => form.aws_profile.clone(),
+            false => form.user.clone(),
+        });
+        form.follow_aws_iam(aws_iam);
+        form.options
+            .update(cx, |input, cx| input.set_value(rewritten, window, cx));
+        form.error = None;
+        form.test = None;
+    }
+
+    /// The profiles the AWS config files name, to put one in the field beside
+    /// it. Narrowed to what is typed there while that is not yet one of them,
+    /// which is the search; the field itself takes a name the files do not
+    /// list.
+    fn aws_profile_picker(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let form = self.form.as_ref().expect("drawn only on the form");
+        let typed = form.aws_profile.read(cx).value().trim().to_string();
+        let known = form.aws_profiles.clone().unwrap_or_default();
+        let sought = typed.to_lowercase();
+        let listed: Vec<String> = match known.contains(&typed) {
+            true => known,
+            false => known
+                .into_iter()
+                .filter(|name| name.to_lowercase().contains(&sought))
+                .collect(),
+        };
+        let trigger = icon_button(
+            "aws-profiles",
+            icon::CHEVRON_DOWN,
+            Tone::Quiet,
+            Control::Compact,
+            t,
+        )
+        .ml(px(layout::SPACE_SM))
+        .tooltip("Choose an AWS profile");
+        Self::with_menu(
+            trigger,
+            typed,
+            vec![vec![String::new()], listed],
+            |name| match name.as_str() {
+                "" => "Default credential chain".into(),
+                name => name.to_string().into(),
+            },
+            |_| None,
+            Self::pick_aws_profile,
+            cx,
+        )
+    }
+
+    pub(crate) fn pick_aws_profile(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.aws_profile
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        // `set_value` emits no change, so the last test would stand for an
+        // identity it never tried.
+        form.error = None;
+        form.test = None;
+    }
+
+    /// Read the AWS profile names once per form, off the UI thread: the files
+    /// may sit on a slow home directory.
+    fn load_aws_profiles(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        if form.aws_profiles.is_some() || form.aws_profiles_loading {
+            return;
+        }
+        form.aws_profiles_loading = true;
+        let asked = form.aws_profile.clone();
+        let profiles = spawn_blocking(cx.background_executor(), crate::db::aws_profiles);
+        cx.spawn(async move |workspace, cx| {
+            let profiles = profiles.await;
+            _ = workspace.update(cx, |workspace, cx| {
+                // Only the form that asked: another may have opened since.
+                if let Some(form) = &mut workspace.form
+                    && form.aws_profile == asked
+                {
+                    form.aws_profiles_loading = false;
+                    form.aws_profiles = Some(profiles);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn dialect_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -983,7 +1792,7 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        if !form.ssm || form.ssm_checking {
+        if form.active_transport() != Transport::Ssm || form.ssm_checking {
             return;
         }
         form.ssm_checking = true;
@@ -1005,7 +1814,7 @@ impl Workspace {
                     if form.ssm_aws_cli != input {
                         return false;
                     }
-                    if !form.ssm
+                    if form.active_transport() != Transport::Ssm
                         || form.ssm_aws_cli.read(cx).value().trim() != paths[0]
                         || form.ssm_plugin.read(cx).value().trim() != paths[1]
                     {
@@ -1046,6 +1855,619 @@ impl Workspace {
         cx.notify();
     }
 
+    fn spawn_k8s_load<K, T>(
+        &mut self,
+        key: K,
+        debounce: bool,
+        spec: K8sLoad<K, T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        K: Clone + PartialEq + Send + 'static,
+        T: Send + 'static,
+    {
+        let K8sLoad {
+            key_now,
+            cache,
+            fetch,
+            on_loaded,
+        } = spec;
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        // A key can recur (Pod → Service → Pod) while its first fetch is still in flight.
+        let request = Rc::new(());
+        let slot = cache(form);
+        if let Some(entry) = slot
+            && entry.key == key
+        {
+            entry.pending = Some(request.clone());
+            if matches!(entry.state, K8sDiscovery::Failed(_)) {
+                entry.state = K8sDiscovery::Loading;
+            }
+        } else {
+            *slot = Some(K8sCache {
+                key: key.clone(),
+                state: K8sDiscovery::Loading,
+                pending: Some(request.clone()),
+            });
+        }
+        let executor = cx.background_executor().clone();
+        let task_key = key.clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let current = |workspace: &mut Workspace, cx: &mut Context<Workspace>| {
+                let Some(form) = &mut workspace.form else {
+                    return false;
+                };
+                if !cache(form)
+                    .as_ref()
+                    .and_then(|entry| entry.pending.as_ref())
+                    .is_some_and(|id| Rc::ptr_eq(id, &request))
+                {
+                    return false;
+                }
+                if form.active_transport() != Transport::Kubernetes
+                    || key_now(form, cx).as_ref() != Some(&key)
+                {
+                    *cache(form) = None;
+                    cx.notify();
+                    return false;
+                }
+                true
+            };
+            if debounce {
+                executor.timer(Duration::from_millis(400)).await;
+                if !workspace.update(cx, current).unwrap_or(false) {
+                    return;
+                }
+            }
+            let result = spawn_blocking(&executor, move || fetch(&task_key)).await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                if !current(workspace, cx) {
+                    return;
+                }
+                let Some(form) = &mut workspace.form else {
+                    return;
+                };
+                let namespace = form.effective_k8s_namespace(cx);
+                let ok = result.is_ok();
+                let state = match result {
+                    Ok(value) => K8sDiscovery::Loaded(value),
+                    Err(error) => K8sDiscovery::Failed(error),
+                };
+                *cache(form) = Some(K8sCache {
+                    key: key.clone(),
+                    state,
+                    pending: None,
+                });
+                if namespace != form.effective_k8s_namespace(cx) {
+                    form.test = None;
+                    workspace.sync_k8s_discovery(false, None, window, cx);
+                }
+                if ok {
+                    on_loaded(workspace, window, cx);
+                }
+                workspace.refresh_k8s_palette(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_cloud_sql_rows(
+        &self,
+        t: Theme,
+        mono: gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mono_field = |input: &Entity<InputState>| bare(input).font_family(mono.clone());
+        let Some(form) = &self.form else {
+            return Vec::new();
+        };
+        let reveal = !cx.reduce_motion();
+        let nested =
+            |id: &'static str, label: &'static str, input: &Entity<InputState>, control: Input| {
+                nested_field_row(layout::SPACE_MD, id, label, input, control, t)
+            };
+        let help = |text: String| {
+            div()
+                .px(px(layout::SPACE_LG))
+                .py(px(layout::SPACE_SM))
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_muted)
+                .child(text)
+        };
+
+        let project_row = nested(
+            "cloud-sql-project",
+            "Project",
+            &form.cloud_sql_project,
+            bare(&form.cloud_sql_project),
+        );
+        let instance_row = nested(
+            "cloud-sql-instance",
+            "Instance",
+            &form.cloud_sql_instance,
+            mono_field(&form.cloud_sql_instance),
+        )
+        .child(
+            div()
+                .ml(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    button(
+                        "cloud-sql-explore",
+                        "Explore…",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "cloud-sql-explore".into())
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.explore_cloud_sql(window, cx);
+                    })),
+                ),
+        );
+        let mut instance_block = div().flex().flex_col().child(instance_row);
+        let family = form.target().cloud_sql_family();
+        let typed = form.cloud_sql_instance.read(cx).value().trim().to_string();
+        // A list fetched for another project or gcloud is not this one's.
+        let list_key = form.cloud_sql_list_key(cx);
+        let listed = form
+            .cloud_sql_instances
+            .as_ref()
+            .filter(|cache| cache.pending.is_some() || cache.key == list_key);
+        match listed.map(|cache| &cache.state) {
+            Some(K8sDiscovery::Loading) => {
+                instance_block = instance_block.child(help("Listing instances…".into()));
+            }
+            Some(K8sDiscovery::Failed(error)) => {
+                instance_block = instance_block.child(help(error.clone()));
+            }
+            Some(K8sDiscovery::Loaded(instances)) if instances.is_empty() => {
+                instance_block =
+                    instance_block.child(help("No Cloud SQL instances in this project.".into()));
+            }
+            Some(K8sDiscovery::Loaded(instances)) => {
+                let mut sorted = instances.clone();
+                sorted.sort_by_key(|instance| !family.is_some_and(|family| instance.runs(family)));
+                let chips = sorted.into_iter().enumerate().map(|(index, instance)| {
+                    let fits = family.is_some_and(|family| instance.runs(family));
+                    let selected = typed == instance.connection_name;
+                    let state = if instance.state == "RUNNABLE" {
+                        String::new()
+                    } else {
+                        format!(", {}", instance.state.to_lowercase())
+                    };
+                    let label = format!(
+                        "{} ({}{state})",
+                        instance.connection_name,
+                        instance.version_label()
+                    );
+                    div()
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(if selected {
+                            t.accent.opaque()
+                        } else {
+                            t.border
+                        })
+                        .when(selected, |chip| chip.bg(t.element_active))
+                        .when(!fits, |chip| chip.opacity(0.5))
+                        .child(
+                            button(
+                                ("cloud-sql-instance-chip", index),
+                                label,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || format!("cloud-sql-instance-chip-{index}"))
+                            .on_click(cx.listener(
+                                move |workspace, _, window, cx| {
+                                    if let Some(form) = &mut workspace.form {
+                                        let name = instance.connection_name.clone();
+                                        form.cloud_sql_instance.update(cx, |input, cx| {
+                                            input.set_value(name, window, cx)
+                                        });
+                                        // An IP type from a newer build stays until one is picked.
+                                        if form.cloud_sql_unknown_ip.is_none()
+                                            && !instance.ips.contains(&form.cloud_sql_ip)
+                                            && let Some(ip) = instance.ips.first()
+                                        {
+                                            form.cloud_sql_ip = *ip;
+                                        }
+                                        form.needs_focus = Some(form.cloud_sql_instance.clone());
+                                        form.error = None;
+                                        form.test = None;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                });
+                instance_block = instance_block.child(
+                    div()
+                        .px(px(layout::SPACE_LG))
+                        .pl(px(layout::SPACE_LG + layout::FORM_LABEL_WIDTH))
+                        .pb(px(layout::SPACE_SM))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(layout::SPACE_XS))
+                        .children(chips),
+                );
+            }
+            None => {}
+        }
+
+        let ips = CloudSqlIp::ALL.into_iter().enumerate().map(|(index, ip)| {
+            ui::segmented_choice(
+                ("cloud-sql-ip", index),
+                ip.label(),
+                form.cloud_sql_unknown_ip.is_none() && form.cloud_sql_ip == ip,
+                true,
+                t,
+            )
+            .debug_selector(move || format!("cloud-sql-ip-{index}"))
+            .on_click(cx.listener(move |workspace, _, _, cx| {
+                if let Some(form) = &mut workspace.form {
+                    form.cloud_sql_ip = ip;
+                    form.cloud_sql_unknown_ip = None;
+                    form.error = None;
+                    form.test = None;
+                    cx.notify();
+                }
+            }))
+        });
+        let ip_row = div()
+            .flex()
+            .items_center()
+            .px(px(layout::SPACE_LG))
+            .py(px(layout::SPACE_SM))
+            .child(
+                div()
+                    .w(px(layout::FORM_LABEL_WIDTH))
+                    .pl(px(layout::SPACE_MD))
+                    .text_color(t.text_muted)
+                    .child("IP"),
+            )
+            .child(ui::segmented(t).children(ips));
+
+        let mut rows = vec![project_row, instance_block, ip_row];
+        rows.push(
+            div()
+                .flex()
+                .px(px(layout::SPACE_LG))
+                .py(px(layout::SPACE_SM))
+                .child(
+                    button(
+                        "cloud-sql-advanced",
+                        if form.cloud_sql_advanced {
+                            "▾ Advanced"
+                        } else {
+                            "▸ Advanced"
+                        },
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .px(px(layout::SPACE_XS))
+                    .debug_selector(|| "cloud-sql-advanced".into())
+                    .on_click(cx.listener(|workspace, _, _, cx| {
+                        if let Some(form) = &mut workspace.form {
+                            form.cloud_sql_advanced = !form.cloud_sql_advanced;
+                            if !form.cloud_sql_advanced {
+                                form.needs_focus = Some(form.cloud_sql_instance.clone());
+                            }
+                            cx.notify();
+                        }
+                    })),
+                ),
+        );
+        if form.cloud_sql_advanced {
+            for (id, browse, label, input) in [
+                (
+                    "cloud-sql-proxy-path",
+                    "browse-cloud-sql-proxy",
+                    "Auth Proxy path",
+                    &form.cloud_sql_proxy,
+                ),
+                (
+                    "cloud-sql-gcloud-path",
+                    "browse-cloud-sql-gcloud",
+                    "gcloud path",
+                    &form.cloud_sql_gcloud,
+                ),
+                (
+                    "cloud-sql-credentials",
+                    "browse-cloud-sql-credentials",
+                    "Credentials file",
+                    &form.cloud_sql_credentials,
+                ),
+            ] {
+                rows.push(
+                    nested(id, label, input, mono_field(input))
+                        .child(browse_button(browse, input, t, cx)),
+                );
+            }
+            rows.push(nested(
+                "cloud-sql-impersonate",
+                "Impersonate",
+                &form.cloud_sql_impersonate,
+                mono_field(&form.cloud_sql_impersonate),
+            ));
+            let paths = "Paths are optional. Leave blank to use cloud-sql-proxy and gcloud on \
+                 PATH and Application Default Credentials.";
+            rows.push(help(if form.target().takes_cloud_sql_iam_login() {
+                format!(
+                    "{paths} For IAM login, set Password command to gcloud sql generate-login-token."
+                )
+            } else {
+                paths.into()
+            }));
+        }
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, row)| revealed(row, "cloud-sql-reveal", index, reveal))
+            .collect()
+    }
+
+    /// Lists the typed project's instances, first filling the project from
+    /// gcloud's own configuration when it is blank.
+    pub(crate) fn explore_cloud_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        let (gcloud, project) = form.cloud_sql_list_key(cx);
+        let request = Rc::new(());
+        form.cloud_sql_instances = Some(K8sCache {
+            key: (gcloud.clone(), project.clone()),
+            state: K8sDiscovery::Loading,
+            pending: Some(request.clone()),
+        });
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let gcloud_path = (!gcloud.is_empty()).then(|| std::path::PathBuf::from(&gcloud));
+            let listed = spawn_blocking(&executor, move || {
+                let project = if project.is_empty() {
+                    crate::db::cloudsql::active_project(gcloud_path.as_deref())?.ok_or_else(
+                        || "Type a project, or set one with gcloud config set project.".to_string(),
+                    )?
+                } else {
+                    project
+                };
+                crate::db::cloudsql::list_instances(gcloud_path.as_deref(), &project)
+                    .map(|instances| (project, instances))
+            })
+            .await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                let Some(form) = &mut workspace.form else {
+                    return;
+                };
+                let gcloud_now = form.cloud_sql_list_key(cx).0;
+                let Some(cache) = &mut form.cloud_sql_instances else {
+                    return;
+                };
+                if !cache
+                    .pending
+                    .as_ref()
+                    .is_some_and(|id| Rc::ptr_eq(id, &request))
+                {
+                    return;
+                }
+                cache.pending = None;
+                // gcloud changed while it ran: its project is not the new one's.
+                if gcloud_now != cache.key.0 {
+                    form.cloud_sql_instances = None;
+                    cx.notify();
+                    return;
+                }
+                match listed {
+                    Ok((project, instances)) => {
+                        let started_blank = cache.key.1.is_empty();
+                        cache.key.1 = project.clone();
+                        cache.state = K8sDiscovery::Loaded(instances);
+                        if started_blank
+                            && form.cloud_sql_project.read(cx).value().trim().is_empty()
+                        {
+                            form.cloud_sql_project
+                                .update(cx, |input, cx| input.set_value(project, window, cx));
+                        }
+                    }
+                    Err(error) => cache.state = K8sDiscovery::Failed(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_k8s_discovery(
+        &mut self,
+        debounce: bool,
+        refresh: Option<K8sPicker>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &self.form else {
+            return;
+        };
+        if form.active_transport() != Transport::Kubernetes {
+            return;
+        }
+        fn stale<K: PartialEq, T>(cache: &Option<K8sCache<K, T>>, key: &K, refresh: bool) -> bool {
+            cache
+                .as_ref()
+                .is_none_or(|entry| entry.key != *key || (refresh && entry.pending.is_none()))
+        }
+        let tools_key = form.k8s_tools_key(cx);
+        let ns_key = form.k8s_namespace_key(cx);
+        let res_key = form.k8s_resource_key(cx);
+        let load_contexts = stale(
+            &form.k8s_contexts,
+            &tools_key,
+            refresh == Some(K8sPicker::Context),
+        );
+        let load_namespaces = ns_key.as_ref().is_some_and(|key| {
+            stale(
+                &form.k8s_namespaces,
+                key,
+                refresh == Some(K8sPicker::Namespace),
+            )
+        });
+        let load_resources = res_key.as_ref().is_some_and(|key| {
+            stale(
+                &form.k8s_resources,
+                key,
+                refresh == Some(K8sPicker::Resource),
+            )
+        });
+
+        if load_contexts {
+            self.spawn_k8s_load(
+                tools_key,
+                debounce,
+                K8sLoad {
+                    key_now: |form: &crate::connection_form::ConnectionForm, cx: &App| {
+                        Some(form.k8s_tools_key(cx))
+                    },
+                    cache: |form| &mut form.k8s_contexts,
+                    fetch: |(kubeconfig, kubectl)| {
+                        crate::db::k8s::list_contexts(
+                            (!kubectl.is_empty()).then(|| Path::new(kubectl)),
+                            (!kubeconfig.is_empty()).then(|| Path::new(kubeconfig)),
+                        )
+                    },
+                    on_loaded: |workspace, window, cx| {
+                        let Some(form) = &mut workspace.form else {
+                            return;
+                        };
+                        if !form.k8s_context.read(cx).value().trim().is_empty() {
+                            return;
+                        }
+                        let Some(K8sDiscovery::Loaded(summary)) = form.k8s_contexts_state(cx)
+                        else {
+                            return;
+                        };
+                        let Some(picked) = summary
+                            .current_context
+                            .clone()
+                            .or_else(|| summary.contexts.first().map(|c| c.name.clone()))
+                        else {
+                            return;
+                        };
+                        form.k8s_context
+                            .update(cx, |input, cx| input.set_value(picked, window, cx));
+                        workspace.sync_k8s_discovery(false, None, window, cx);
+                    },
+                },
+                window,
+                cx,
+            );
+        }
+        if load_namespaces && let Some(ns_key) = ns_key {
+            self.spawn_k8s_load(
+                ns_key,
+                debounce,
+                K8sLoad {
+                    key_now: crate::connection_form::ConnectionForm::k8s_namespace_key,
+                    cache: |form| &mut form.k8s_namespaces,
+                    fetch: |(kubeconfig, kubectl, context)| {
+                        crate::db::k8s::list_namespaces(
+                            (!kubectl.is_empty()).then(|| Path::new(kubectl)),
+                            (!kubeconfig.is_empty()).then(|| Path::new(kubeconfig)),
+                            context,
+                        )
+                    },
+                    on_loaded: |_, _, _| {},
+                },
+                window,
+                cx,
+            );
+        }
+        if load_resources && let Some(res_key) = res_key {
+            self.spawn_k8s_load(
+                res_key,
+                debounce,
+                K8sLoad {
+                    key_now: crate::connection_form::ConnectionForm::k8s_resource_key,
+                    cache: |form| &mut form.k8s_resources,
+                    fetch: |(kubeconfig, kubectl, context, namespace, kind)| {
+                        crate::db::k8s::list_resources(
+                            (!kubectl.is_empty()).then(|| Path::new(kubectl)),
+                            (!kubeconfig.is_empty()).then(|| Path::new(kubeconfig)),
+                            context,
+                            namespace,
+                            *kind,
+                        )
+                    },
+                    on_loaded: |_, _, _| {},
+                },
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn pick_k8s_context(
+        &mut self,
+        context: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.k8s_context
+            .update(cx, |input, cx| input.set_value(context, window, cx));
+        form.error = None;
+        form.test = None;
+        self.sync_k8s_discovery(false, None, window, cx);
+    }
+
+    pub(crate) fn pick_k8s_namespace(
+        &mut self,
+        namespace: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.k8s_namespace
+            .update(cx, |input, cx| input.set_value(namespace, window, cx));
+        form.error = None;
+        form.test = None;
+        self.sync_k8s_discovery(false, None, window, cx);
+    }
+
+    pub(crate) fn pick_k8s_resource(
+        &mut self,
+        resource: String,
+        port: Option<u16>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.k8s_resource
+            .update(cx, |input, cx| input.set_value(resource, window, cx));
+        if let Some(port) = port {
+            form.k8s_port.update(cx, |input, cx| {
+                input.set_value(port.to_string(), window, cx)
+            });
+        }
+        form.error = None;
+        form.test = None;
+        cx.notify();
+    }
+
     fn render_ssm_setup(&self, t: Theme, cx: &mut Context<Self>) -> Div {
         use crate::db::ssm::dependencies::Status as ToolStatus;
         let form = self.form.as_ref().expect("form is open");
@@ -1066,7 +2488,8 @@ impl Workspace {
                 Some(ToolStatus::Found(_)) => "Found",
                 Some(ToolStatus::Missing) => "Missing",
                 Some(ToolStatus::WrongExecutable(_)) => "Wrong executable",
-                Some(ToolStatus::Unavailable(_)) => "Couldn’t run",
+                // Unavailable, and any status a newer ssm-tunnel adds.
+                Some(_) => "Couldn’t run",
                 None => "Checking…",
             };
             let mut row = div().flex().flex_col().gap(px(layout::SPACE_XS))
@@ -1163,6 +2586,7 @@ impl Workspace {
                     input.update(cx, |input, cx| input.set_value(path, window, cx));
                     form.needs_focus = Some(input);
                     // A pass was for the file that was there before.
+                    form.error = None;
                     form.test = None;
                     cx.notify();
                 }
@@ -1173,10 +2597,22 @@ impl Workspace {
         .detach();
     }
 
-    /// Closes the form without saving, from its × or its Cancel.
+    /// Closes the form without saving, from its ×, Cancel or Escape.
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
-        self.form = None;
-        self.refocus_front();
+        if let Some(list) = self
+            .form
+            .take()
+            .and_then(|form| form.return_palette)
+            .filter(|list| list.read(cx).can_resume(self))
+        {
+            // A catalog may have finished loading while the search was suspended.
+            if let Some(profile) = self.profile() {
+                list.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
+            }
+            self.palette = Some(list);
+        } else {
+            self.refocus_front();
+        }
         cx.notify();
     }
 
@@ -1227,21 +2663,77 @@ impl Workspace {
         if behind.is_none() && !self.dialog_focus.contains_focused(window, cx) {
             self.focus_before_dialog.replace(window.focused(cx));
         }
+        // The palette and MCP popover draw over dialogs without changing which
+        // one is in front, so an approval under either is not being shown.
+        let covered = self.palette.is_some() || self.agent_popover_open;
+        // An approval's Approve counts its wait from when the person can see the
+        // dialog: raised to the front, a different call come to the front, or
+        // the palette over it gone.
+        if front == Some("agent-approval")
+            && let Some(id) = self.front_approval_id()
+        {
+            if covered {
+                // Forgotten, so it is revealed afresh once the palette goes;
+                // the window still asks for attention once, as it may be
+                // behind another application.
+                if self.agent.revealed.is_some() || self.agent.attended != Some(id) {
+                    cx.on_next_frame(window, move |workspace, window, cx| {
+                        if workspace.agent.attended != Some(id) {
+                            workspace.reveal_approval(window, cx);
+                        }
+                        workspace.agent.revealed = None;
+                    });
+                }
+            } else if raised || self.agent.revealed != Some(id) {
+                cx.on_next_frame(window, |workspace, window, cx| {
+                    workspace.reveal_approval(window, cx)
+                });
+            }
+        }
+        // An Approve is live only while its own dialog is the one in front and
+        // nothing covers it: a dialog or the palette raised over it, or another
+        // call in front of it, ends the arm, so what is shown again is armed
+        // afresh.
+        if self.agent.armed.is_some()
+            && (covered
+                || front != Some("agent-approval")
+                || self.front_approval_id() != self.agent.armed)
+        {
+            cx.on_next_frame(window, |workspace, _, cx| {
+                if workspace.palette.is_some()
+                    || workspace.agent_popover_open
+                    || workspace.dialog_in_front.get() != Some("agent-approval")
+                    || workspace.front_approval_id() != workspace.agent.armed
+                {
+                    workspace.agent.armed = None;
+                    cx.notify();
+                }
+            });
+        }
         if raised {
-            // Every dialog opens on its primary button, as a native one does.
-            // The ring is drawn by the dialogs above, before this ran.
-            self.dialog_choice.set(0);
+            // Every dialog opens on its primary button, as a native one does,
+            // except the one that ends the user's transaction and the one that
+            // widens what an agent may reach: they open on Cancel, so an `enter`
+            // held or repeated from the click that raised them cancels rather
+            // than commits, discards or grants. The ring is drawn by the dialogs
+            // above, before this ran.
+            let first = match front {
+                // Cancel, wherever a failed transaction's missing Commit puts it.
+                Some("end-transaction") => self.dialog_buttons().saturating_sub(1),
+                _ => first_choice(front),
+            };
+            self.dialog_choice.set(first);
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
         // The palette is stacked over the dialogs and holds the keyboard
         // itself. A field inside the dialog in front keeps it, but not one in
         // a dialog another has just gone up over, or come down off with the
         // focused button in it.
-        if self.palette.is_none() && (raised || !self.dialog_focus.contains_focused(window, cx)) {
+        if self.palette.is_none() && (raised || !self.dialogs_hold_keyboard(window, cx)) {
             self.dialog_focus.focus(window, cx);
         }
         Some(
-            div()
+            Self::dialog_steps(div(), cx)
                 .absolute()
                 .inset_0()
                 .track_focus(&self.dialog_focus)
@@ -1254,14 +2746,6 @@ impl Workspace {
                         true => workspace.confirm_dialog(&ConfirmDialog, window, cx),
                         false => cx.propagate(),
                     }
-                }))
-                .on_action(
-                    cx.listener(|workspace, _: &PreviousDialogButton, window, cx| {
-                        workspace.step_dialog_button(true, window, cx);
-                    }),
-                )
-                .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
-                    workspace.step_dialog_button(false, window, cx);
                 }))
                 .children(dialogs)
                 .into_any_element(),
@@ -1316,9 +2800,29 @@ impl Workspace {
                     .is_some_and(|pending| pending.every_row.is_ok());
                 if all { 3 } else { 2 }
             }
+            Some("extension-mismatch") => 2,
             Some("stable-import") => self.stable_import_buttons(),
             Some("unsaved") => 3,
-            Some("import-rows" | "schema-export") | None => 0,
+            Some("about") => 4,
+            // Forms with fields and a list of their own, which Tab moves the
+            // keyboard through and whose buttons act through their own handlers.
+            // The role form's Tab reaches its buttons (`step_role_form`).
+            Some(
+                "import-rows" | "schema-export" | "csv-options" | "filter-picker" | "role-form",
+            )
+            | None => 0,
+            Some("show-grants") => 1,
+            // Deny alone: Approve is click-only and never a stop.
+            Some("agent-approval") => 1,
+            Some("agent-audit") => 1,
+            // Commit is not offered over a failed transaction.
+            Some("end-transaction") => match self
+                .profile()
+                .is_some_and(crate::session::Profile::transaction_failed)
+            {
+                true => 2,
+                false => 3,
+            },
             Some(_) => 2 + checkbox,
         }
     }
@@ -1347,7 +2851,31 @@ impl Workspace {
         }
     }
 
+    /// Whether the keyboard is somewhere the dialogs' Tab order reaches: in
+    /// the dialogs, or in a cleanup notice shown above them.
+    fn dialogs_hold_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.dialog_focus.contains_focused(window, cx)
+            || self.cleanup_focus.contains_focused(window, cx)
+    }
+
+    /// `tab` and `shift-tab` through the dialogs, on anything in their Tab order.
+    pub(super) fn dialog_steps(element: Div, cx: &mut Context<Self>) -> Div {
+        element
+            .on_action(
+                cx.listener(|workspace, _: &PreviousDialogButton, window, cx| {
+                    workspace.step_dialog_button(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|workspace, _: &NextDialogButton, window, cx| {
+                workspace.step_dialog_button(false, window, cx)
+            }))
+    }
+
     fn step_dialog_button(&mut self, leftward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_in_front.get() == Some("role-form") {
+            self.step_role_form(leftward, window, cx);
+            return;
+        }
         let buttons = self.dialog_buttons();
         if buttons == 0 {
             self.step_dialog_focus(leftward, window, cx);
@@ -1382,7 +2910,7 @@ impl Workspace {
                 false => window.focus_next(cx),
             }
             let focused = window.focused(cx);
-            let landed = self.dialog_focus.contains_focused(window, cx)
+            let landed = self.dialogs_hold_keyboard(window, cx)
                 && !passed_over
                     .iter()
                     .any(|handle| handle.contains_focused(window, cx));
@@ -1438,6 +2966,7 @@ impl Workspace {
                 cx.notify();
             }
             ("stable-import", choice) => self.answer_stable_import(choice, cx),
+            ("about", choice) => self.answer_about(choice, window, cx),
             ("stale-edit", 3) if editing => self.toggle_stale_dont_ask(cx),
             ("stale-edit", 0) if editing => self.edit_stale_anyway(window, cx),
             ("stale-edit", 0) => self.refresh_stale(window, cx),
@@ -1449,12 +2978,27 @@ impl Workspace {
             ("pending-export", 0) => self.answer_pending_export(every_row, cx),
             ("pending-export", 1) if every_row => self.answer_pending_export(false, cx),
             ("pending-export", _) => _ = self.cancel_pending_export(cx),
+            ("extension-mismatch", 0) => self.answer_extension_warning(false, cx),
+            ("extension-mismatch", _) => self.answer_extension_warning(true, cx),
             ("pending-run", 0) => self.approve_pending_run(cx),
             ("pending-run", _) => self.cancel_pending_run(cx),
+            ("agent-visibility", 0) => self.confirm_agent_visibility(cx),
+            ("agent-visibility", _) => _ = self.cancel_agent_visibility(cx),
+            ("agent-writes-auto", 0) => self.confirm_agent_writes_auto(cx),
+            ("agent-writes-auto", _) => _ = self.cancel_agent_writes_auto(cx),
+            // Every index denies: no key approves an agent's call.
+            ("agent-approval", _) => _ = self.deny_front_approval(cx),
+            ("agent-audit", _) => _ = self.close_agent_audit(cx),
             ("discard", 0) => self.confirm_discard_close(window, cx),
             ("discard", _) => _ = self.cancel_discard_close(cx),
+            ("quit", 0) => self.confirm_quit(cx),
+            ("quit", _) => _ = self.cancel_quit(cx),
             ("forget-file", 0) => self.confirm_forget_file(cx),
             ("forget-file", _) => _ = self.cancel_forget_file(cx),
+            ("end-transaction", choice) => match self.end_transaction_choice(choice) {
+                Some(verb) => self.end_transaction_for_auto(verb, window, cx),
+                None => _ = self.cancel_auto_commit_prompt(cx),
+            },
             ("delete", 0) => match deleting {
                 Some(PendingDelete::Query(name)) => self.delete_saved_query(name, window, cx),
                 Some(PendingDelete::Folder(name, _)) => self.delete_folder(name, cx),
@@ -1465,6 +3009,11 @@ impl Workspace {
             ("apply-review", 0) if !running => self.run_apply_review(cx),
             ("apply-review", 1) => _ = self.close_apply_review(cx),
             ("show-ddl", 0) => _ = self.close_ddl_view(cx),
+            ("show-grants", _) => _ = self.close_grants_view(cx),
+            // Apply, which does nothing while the options are not valid.
+            ("csv-options", _) => self.apply_csv_options(cx),
+            ("role-form", 0) => self.submit_role_form(window, cx),
+            ("role-form", _) => _ = self.close_role_form(cx),
             ("show-ddl", _) => self.copy_shown_ddl(cx),
             _ => {}
         }
@@ -2086,6 +3635,1445 @@ impl Workspace {
         )
     }
 
+    /// What Quit asks while a transaction is open: quitting ends every
+    /// session, and the server rolls back what an open transaction ran.
+    pub(crate) fn render_quit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.quit_prompt {
+            return None;
+        }
+        let open = self.open_transactions();
+        if open.is_empty() {
+            return None;
+        }
+        Some(self.question(
+            "quit",
+            "Quit",
+            format!(
+                "A transaction is open on {}. Quitting ends it, and the server rolls back \
+                 everything it ran.",
+                open.join(", ")
+            ),
+            [
+                ("cancel-quit", "Cancel", Tone::Quiet, |workspace, _, cx| {
+                    workspace.cancel_quit(cx);
+                }),
+                ("confirm-quit", "Quit", Tone::Danger, |workspace, _, cx| {
+                    workspace.confirm_quit(cx)
+                }),
+            ],
+            cx,
+        ))
+    }
+
+    /// What the Auto dialog's button `choice`, counted from the right, ends
+    /// the transaction with; `None` for Cancel. Commit is not offered over a
+    /// failed transaction, which moves the others one to the right.
+    fn end_transaction_choice(&self, choice: usize) -> Option<&'static str> {
+        let failed = self
+            .profile()
+            .is_some_and(crate::session::Profile::transaction_failed);
+        let verbs: &[&'static str] = match failed {
+            true => &["ROLLBACK"],
+            false => &["COMMIT", "ROLLBACK"],
+        };
+        verbs.get(choice).copied()
+    }
+
+    /// What turning auto-commit back on asks while a transaction is open:
+    /// commit it, roll it back, or leave it, with the statements it has run
+    /// behind a toggle. Drawn only while the transaction is still open under
+    /// a switch still reading Manual, so one that ended under the prompt
+    /// draws nothing.
+    pub(crate) fn render_end_transaction(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let profile = self.profile()?;
+        let prompt = profile.session.auto_commit_prompt.as_ref()?;
+        if !profile.in_transaction || profile.auto_commit {
+            return None;
+        }
+        let syntax = profile.config.engine().syntax();
+        let statements = &profile.transaction_statements;
+        let shown = prompt.statements_shown;
+        // A failed transaction only rolls back: a `COMMIT` would roll it back
+        // under a button that said otherwise.
+        let failed = profile.transaction_failed();
+        let at = |verb| {
+            (0..3)
+                .find(|choice| self.end_transaction_choice(*choice) == verb)
+                .unwrap_or_default()
+        };
+        let highlight = cx.theme().highlight_theme.clone();
+        let code = fonts(cx).editor.clone();
+        let cancel = cx.entity().downgrade();
+        let rollback = cancel.clone();
+        let commit = cancel.clone();
+        let toggle = cancel.clone();
+
+        let list = shown.then(|| {
+            div()
+                .id("end-transaction-statement-list")
+                .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .p(px(layout::SPACE_SM))
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .bg(t.surface)
+                .font_family(code)
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text)
+                .children(statements.iter().enumerate().map(|(i, statement)| {
+                    div()
+                        .debug_selector(move || format!("end-transaction-statement-{i}"))
+                        .children(
+                            code_lines(statement, syntax, &highlight)
+                                .into_iter()
+                                .map(|line| div().child(line)),
+                        )
+                }))
+        });
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    dialog(t)
+                        .child(section_label(t, "Auto-commit"))
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(match failed {
+                                    true => {
+                                        "The transaction open on this connection's own session \
+                                         failed, so it can only be rolled back. Turning \
+                                         auto-commit on ends it."
+                                    }
+                                    false => {
+                                        "A transaction is open on this connection's own \
+                                         session. Turning auto-commit on ends it: commit what \
+                                         it ran, or roll it back."
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("end-transaction-statements")
+                                .debug_selector(|| "end-transaction-statements".into())
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_XS))
+                                .cursor_pointer()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(row_icon(
+                                    t,
+                                    match shown {
+                                        true => icon::CHEVRON_DOWN,
+                                        false => icon::CHEVRON_RIGHT,
+                                    },
+                                ))
+                                .child(format!(
+                                    "Statements in this transaction ({})",
+                                    statements.len()
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    _ = toggle.update(cx, |workspace, cx| {
+                                        workspace.toggle_auto_commit_statements(cx);
+                                    });
+                                }),
+                        )
+                        .children(list)
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    self.choice(
+                                        "end-transaction",
+                                        at(None),
+                                        button(
+                                            "cancel-end-transaction",
+                                            "Cancel",
+                                            Tone::Quiet,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = cancel.update(cx, |workspace, cx| {
+                                                    workspace.cancel_auto_commit_prompt(cx);
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                )
+                                .child(
+                                    self.choice(
+                                        "end-transaction",
+                                        at(Some("ROLLBACK")),
+                                        button(
+                                            "rollback-end-transaction",
+                                            "Roll back",
+                                            Tone::Danger,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                _ = rollback.update(cx, |workspace, cx| {
+                                                    workspace.end_transaction_for_auto(
+                                                        "ROLLBACK", window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                )
+                                .children((!failed).then(|| {
+                                    self.choice(
+                                        "end-transaction",
+                                        at(Some("COMMIT")),
+                                        button(
+                                            "commit-end-transaction",
+                                            "Commit",
+                                            Tone::Primary,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                _ = commit.update(cx, |workspace, cx| {
+                                                    workspace.end_transaction_for_auto(
+                                                        "COMMIT", window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    )
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// What making a connection visible to agents asks first: which hold the
+    /// engine has while the profile is Read-only, and that rows an agent reads
+    /// leave this machine. Nothing here asks a server; the facts are static.
+    /// Nothing is drawn unless the prompt's profile is still in the list.
+    pub(crate) fn render_agent_visibility(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let id = self.agent_visibility_prompt.as_deref()?;
+        let profile = self.profiles.iter().find(|profile| profile.id == id)?;
+        let facts = visibility_facts(
+            profile.config.engine(),
+            profile.config.agent_reads_are_held(),
+            self.agent_mode(profile),
+            self.agent_visibility_blocks_commits,
+            self.agent_privileged_warning(profile).is_some(),
+        );
+        let cancel_workspace = cx.entity().downgrade();
+        let confirm_workspace = cancel_workspace.clone();
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    dialog(t)
+                        .child(section_label(t, "Agent access"))
+                        // Not in the label: it is upper-cased there, and a
+                        // connection's name is spelt the way its owner wrote it.
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text)
+                                .child(format!("Make {} visible to agents", profile.name)),
+                        )
+                        .children(facts.into_iter().map(|fact| {
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(fact)
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    self.choice(
+                                        "agent-visibility",
+                                        1,
+                                        button(
+                                            "cancel-agent-visibility",
+                                            "Cancel",
+                                            Tone::Quiet,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = cancel_workspace.update(cx, |workspace, cx| {
+                                                    workspace.cancel_agent_visibility(cx);
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                )
+                                .child(
+                                    self.choice(
+                                        "agent-visibility",
+                                        0,
+                                        button(
+                                            "confirm-agent-visibility",
+                                            "Make visible",
+                                            Tone::Primary,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = confirm_workspace.update(
+                                                    cx,
+                                                    |workspace, cx| {
+                                                        workspace.confirm_agent_visibility(cx);
+                                                    },
+                                                );
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Confirmation before switching `execute_sql` writes to Auto. Cancel is
+    /// the default choice so a held Enter never grants automatic writes.
+    pub(crate) fn render_agent_writes_auto(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.agent_writes_auto_prompt {
+            return None;
+        }
+        let t = popup_theme(cx);
+        let cancel_workspace = cx.entity().downgrade();
+        let confirm_workspace = cancel_workspace.clone();
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    dialog(t)
+                        .child(section_label(t, "AI Features"))
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text)
+                                .child("Allow automatic writes?"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(
+                                    "Agents will be able to change data without asking for your \
+                                     approval first.",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(
+                                    "Read-only connections still refuse writes, and DROP, \
+                                     TRUNCATE, and any DELETE remain refused.",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    self.choice(
+                                        "agent-writes-auto",
+                                        1,
+                                        button(
+                                            "cancel-agent-writes-auto",
+                                            "Cancel",
+                                            Tone::Quiet,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = cancel_workspace.update(cx, |workspace, cx| {
+                                                    workspace.cancel_agent_writes_auto(cx);
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                )
+                                .child(
+                                    self.choice(
+                                        "agent-writes-auto",
+                                        0,
+                                        button(
+                                            "confirm-agent-writes-auto",
+                                            "Allow automatic writes",
+                                            Tone::Danger,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = confirm_workspace.update(
+                                                    cx,
+                                                    |workspace, cx| {
+                                                        workspace.confirm_agent_writes_auto(cx);
+                                                    },
+                                                );
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// One AI Features policy row: its label and a choice of its levels, in the
+    /// titlebar popover and in Settings alike. `id` keeps the two surfaces'
+    /// buttons apart; the debug selectors are the popover's.
+    pub(crate) fn render_policy_row(
+        &self,
+        row: crate::agent::policy::PolicyRow,
+        indented: bool,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = popup_theme(cx);
+        let current = self.settings.agent_policy.get(row);
+        let choices = row.choices();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(layout::SPACE_SM))
+            .when(indented, |el| el.pl(px(layout::SPACE_MD)))
+            .child(
+                div()
+                    .font_family(fonts(cx).chrome.clone())
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(if indented { t.text_muted } else { t.text })
+                    .child(row.label()),
+            )
+            .child(
+                ui::segmented(t).children(choices.iter().copied().map(|level| {
+                    let selected = level == current;
+                    let selector = format!("{id}-{}-{}", row.slug(), level.slug())
+                        .replace("agent-policy-", "policy-");
+                    div().debug_selector(move || selector.clone()).child(
+                        ui::segmented_choice(
+                            (id, row as usize * 3 + level as usize),
+                            level.label(),
+                            selected,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &gpui::ClickEvent, _, cx| {
+                                workspace.set_agent_policy(row, level, cx);
+                            },
+                        )),
+                    )
+                })),
+            )
+    }
+
+    /// The titlebar MCP popover: status, waiting calls with Review, per-tool
+    /// and per-class policy rows, registration command, Activity log, AI
+    /// settings and Disconnect agents.
+    pub(crate) fn render_agent_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::agent::policy::PolicyRow;
+
+        if !self.agent_popover_open {
+            return None;
+        }
+        let mark = self.agent_mark_state()?;
+        let t = popup_theme(cx);
+        let mono = fonts(cx).editor.clone();
+        let waiting = self.agent.calls.len();
+        let status_label = match mark {
+            ui::AgentMark::Listening => "MCP server listening",
+            ui::AgentMark::Connected { .. } => "MCP server connected",
+        };
+        let reachable: Vec<String> = self
+            .agent_reachable_profiles()
+            .map(|profile| profile.name.clone())
+            .collect();
+        let reachable_text = if reachable.is_empty() {
+            "Reachable: none".to_string()
+        } else {
+            format!("Reachable: {}", reachable.join(", "))
+        };
+        let command = self
+            .agent_registration_command()
+            .unwrap_or_else(|| "claude mcp add dbdelve -- dbdelve mcp".to_string());
+
+        let policy_row_el = |row: PolicyRow, indented: bool, cx: &mut Context<Self>| {
+            self.render_policy_row(row, indented, "agent-policy", cx)
+        };
+
+        let schema_rows: Vec<_> = [PolicyRow::Schema]
+            .into_iter()
+            .map(|row| policy_row_el(row, false, cx))
+            .collect();
+        let sql_rows: Vec<_> = PolicyRow::SQL_CLASSES
+            .into_iter()
+            .map(|row| policy_row_el(row, true, cx))
+            .collect();
+        let workspace_rows: Vec<_> = [PolicyRow::ReadQueryTab, PolicyRow::OpenTabs]
+            .into_iter()
+            .map(|row| policy_row_el(row, false, cx))
+            .collect();
+
+        Some(
+            div()
+                .id("agent-popover-backdrop")
+                .absolute()
+                .top(px(layout::TITLEBAR_HEIGHT))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|workspace, _, _, cx| {
+                        workspace.close_agent_popover(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("agent-popover")
+                        .debug_selector(|| "agent-popover".into())
+                        .absolute()
+                        .top(px(layout::SPACE_XS))
+                        .right(px(layout::SPACE_MD))
+                        .w(px(380.))
+                        .max_h(gpui::relative(0.92))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .rounded(px(layout::RADIUS_CARD))
+                        .map(|card| ui::raised_card(card, t))
+                        .p(px(layout::SPACE_MD))
+                        .flex()
+                        .flex_col()
+                        .gap(px(layout::SPACE_SM))
+                        // Stop clicks inside the card from dismissing it via
+                        // the backdrop handler.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_SM))
+                                        .child(
+                                            icon(icon::AGENT_MARK)
+                                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                                .text_color(t.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_MD)))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text)
+                                                .child("AI Features"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(layout::SPACE_SM))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(t.surface)
+                                        .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                        .text_color(t.accent)
+                                        .child(format!("\u{2022} {status_label}")),
+                                ),
+                        )
+                        .when(waiting > 0, |card| {
+                            let label = if waiting == 1 {
+                                "Claude Code is attached \u{b7} 1 call waiting for you".to_string()
+                            } else {
+                                format!(
+                                    "Claude Code is attached \u{b7} {waiting} calls waiting for you"
+                                )
+                            };
+                            card.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(layout::SPACE_SM))
+                                    .px(px(layout::SPACE_SM))
+                                    .py(px(layout::SPACE_SM))
+                                    .rounded(px(layout::RADIUS_CONTROL))
+                                    .bg(t.surface)
+                                    .border_1()
+                                    .border_color(t.accent)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                            .text_color(t.text)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        button(
+                                            "agent-popover-review",
+                                            "Review",
+                                            Tone::Primary,
+                                            Control::Compact,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|workspace, _, _, cx| {
+                                                workspace.close_agent_popover(cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                        .text_color(t.text_muted)
+                                        .child(reachable_text),
+                                )
+                                .child(
+                                    button(
+                                        "agent-popover-manage",
+                                        "Manage in Settings",
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| {
+                                            workspace.open_ai_settings(window, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        // Scrollable middle: keeps header and footer (including
+                        // the Disconnect agents kill switch) pinned and clickable
+                        // regardless of how many tool policy rows are shown.
+                        .child(
+                            div()
+                                .id("agent-popover-body")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(layout::SPACE_MD))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(layout::SPACE_XS))
+                                        .pt(px(layout::SPACE_XS))
+                                        .border_t_1()
+                                        .border_color(t.border)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(section_label(t, "Tools"))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text_faint)
+                                                        .child("Deny \u{b7} Ask first \u{b7} Auto"),
+                                                ),
+                                        )
+                                        .children(schema_rows)
+                                        .child(
+                                            div()
+                                                .pt(px(layout::SPACE_XS))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text)
+                                                        .child("execute_sql"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text_faint)
+                                                        .child(
+                                                            "Sorted by what each statement does. Writes \
+                                                             ask by default; Auto needs your confirmation.",
+                                                        ),
+                                                ),
+                                        )
+                                        .children(sql_rows)
+                                        .child(
+                                            div()
+                                                .pt(px(layout::SPACE_SM))
+                                                .mt(px(layout::SPACE_XS))
+                                                .border_t_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(section_label(t, "Workspace"))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text_faint)
+                                                        .child(
+                                                            "See your query tabs and open new tabs. \
+                                                             Never changes an open tab.",
+                                                        ),
+                                                ),
+                                        )
+                                        .children(workspace_rows),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(layout::SPACE_XS))
+                                        .pt(px(layout::SPACE_XS))
+                                        .border_t_1()
+                                        .border_color(t.border)
+                                        .child(section_label(t, "Connect an agent"))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(layout::SPACE_XS))
+                                                .p(px(layout::SEGMENT_INSET))
+                                                .rounded(px(
+                                                    layout::RADIUS_CONTROL + layout::SEGMENT_INSET,
+                                                ))
+                                                .bg(t.element_hover)
+                                                .children(crate::agent::shim::AgentClient::ALL.map(
+                                                    |choice| {
+                                                        let selector = format!(
+                                                            "popover-connect-{}",
+                                                            choice.slug()
+                                                        );
+                                                        div()
+                                                            .debug_selector(move || {
+                                                                selector.clone()
+                                                            })
+                                                            .child(
+                                                                ui::segmented_icon_choice(
+                                                                    (
+                                                                        "popover-agent-client",
+                                                                        choice as usize,
+                                                                    ),
+                                                                    choice.icon(),
+                                                                    choice.label(),
+                                                                    choice == self.agent_client,
+                                                                    true,
+                                                                    t,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |workspace, _, _, cx| {
+                                                                        workspace.set_agent_client(
+                                                                            choice, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .gap(px(layout::SPACE_SM))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px(px(layout::SPACE_SM))
+                                                        .py(px(layout::SPACE_XS))
+                                                        .rounded(px(layout::RADIUS_CONTROL))
+                                                        .bg(t.surface)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .font_family(mono)
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(t.text)
+                                                        .child(command),
+                                                )
+                                                .child(
+                                                    button(
+                                                        "agent-popover-copy",
+                                                        "Copy",
+                                                        Tone::Quiet,
+                                                        Control::Compact,
+                                                        t,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |workspace, _, _, cx| {
+                                                            workspace.copy_agent_registration(cx);
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                .text_color(t.text_faint)
+                                                .child(self.agent_client.note()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(layout::SPACE_SM))
+                                .pt(px(layout::SPACE_XS))
+                                .border_t_1()
+                                .border_color(t.border)
+                                .child(
+                                    button(
+                                        "agent-popover-activity",
+                                        "Activity log",
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, _, cx| {
+                                            workspace.agent_popover_open = false;
+                                            workspace.show_agent_activity(cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_SM))
+                                        .child(
+                                            button(
+                                                "agent-popover-settings",
+                                                "AI settings",
+                                                Tone::Quiet,
+                                                Control::Compact,
+                                                t,
+                                            )
+                                            .on_click(
+                                                cx.listener(|workspace, _, window, cx| {
+                                                    workspace.open_ai_settings(window, cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "agent-popover-disconnect".into()
+                                                })
+                                                .child(
+                                                    button(
+                                                        "agent-popover-disconnect",
+                                                        "Disconnect agents",
+                                                        Tone::Danger,
+                                                        Control::Compact,
+                                                        t,
+                                                    )
+                                                    .on_click(cx.listener(|workspace, _, _, cx| {
+                                                        workspace.agent_popover_open = false;
+                                                        workspace.disconnect_agents(cx);
+                                                    })),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// What agents did this session, newest first: one block per call with its
+    /// tool, connection, verdict, row counts, time and statement, and the full
+    /// error of a call that failed. Never a row. Drawn below the titlebar, as
+    /// an approval is, so the mark stays reachable.
+    ///
+    /// ponytail: every entry is laid out while the dialog is open. The upgrade
+    /// is a virtual list, if five hundred entries ever prove slow.
+    pub(crate) fn render_agent_audit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.agent_audit_open {
+            return None;
+        }
+        let t = popup_theme(cx);
+        let code = fonts(cx).editor.clone();
+        let now = agent::unix_millis();
+        let text_size = px(layout::chrome(layout::TEXT_SM));
+        let close_workspace = cx.entity().downgrade();
+        let entries: Vec<Div> = self
+            .agent
+            .log
+            .iter()
+            .map(|entry| {
+                let mut lines = vec![
+                    div()
+                        .text_color(t.text)
+                        .child(super::agent_log_label(entry, now)),
+                ];
+                if let Some(verdict) = &entry.verdict {
+                    lines.push(div().text_color(t.text_muted).child(verdict.line()));
+                }
+                if let (Some(shown), Some(total)) = (entry.shown, entry.total) {
+                    let of = match total {
+                        Total::Exact(total) => total.to_string(),
+                        Total::AtLeast(total) => format!("at least {total}"),
+                    };
+                    let capped = if entry.capped() { ", capped" } else { "" };
+                    lines.push(div().text_color(t.text_muted).child(format!(
+                        "{shown} rows shown of {of}{capped}, {} ms",
+                        entry.elapsed_ms
+                    )));
+                } else {
+                    lines.push(
+                        div()
+                            .text_color(t.text_muted)
+                            .child(format!("{} ms", entry.elapsed_ms)),
+                    );
+                }
+                if let Some(sql) = &entry.sql {
+                    lines.push(
+                        div()
+                            .debug_selector(|| "agent-audit-sql".into())
+                            .font_family(code.clone())
+                            .text_color(t.text_muted)
+                            .child(sql.clone()),
+                    );
+                }
+                if let Some(error) = &entry.error {
+                    lines.push(div().text_color(t.text_muted).child(error.clone()));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(layout::SPACE_XS))
+                    .children(lines)
+            })
+            .collect();
+
+        Some(
+            div()
+                .absolute()
+                .top(px(layout::TITLEBAR_HEIGHT))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    dialog(t)
+                        .child(section_label(t, "Agent activity"))
+                        .child(
+                            div()
+                                .id("agent-audit-list")
+                                .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(layout::SPACE_MD))
+                                .text_size(text_size)
+                                .when(entries.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .debug_selector(|| "agent-audit-empty".into())
+                                            .text_color(t.text_muted)
+                                            .child("No agent calls in this session."),
+                                    )
+                                })
+                                .children(entries),
+                        )
+                        .child(
+                            div().flex().justify_end().child(
+                                self.choice(
+                                    "agent-audit",
+                                    0,
+                                    button(
+                                        "close-agent-audit",
+                                        "Close",
+                                        Tone::Quiet,
+                                        Control::Standard,
+                                        t,
+                                    )
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            _ = close_workspace.update(cx, |workspace, cx| {
+                                                workspace.close_agent_audit(cx);
+                                            });
+                                        },
+                                    ),
+                                    t,
+                                ),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// What an agent asks to run: the connection by the profile's own name, the
+    /// facts the gate and the profile give, and the statement exactly as the
+    /// agent sent it, in a block that scrolls. Deny is the ring's only stop;
+    /// Approve is a click, off until [`agent::ARM_DELAY`] has passed since this
+    /// was drawn, and never a stop for a key. The profile is read by id, never
+    /// by anything the agent sent. Nothing is drawn unless the oldest waiting
+    /// call still has its profile.
+    pub(crate) fn render_agent_approval(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let call = self.front_approval()?;
+        let id = call.id;
+        let tool = call.tool;
+        let profile = call.profile_id.as_deref().and_then(|profile_id| {
+            self.profiles
+                .iter()
+                .find(|profile| profile.id == profile_id)
+        });
+        if call.profile_id.is_some() && profile.is_none() {
+            return None;
+        }
+        let source_key = match &call.approval {
+            agent::Approval::Sql(approval) => approval.sql.clone(),
+            agent::Approval::Tool(approval) => agent::tool_approval_source(tool, &approval.args),
+        };
+        // What Approve will compare the pending call with: the source string,
+        // never the marked text drawn from it. Written only on a change, so a
+        // frame costs one comparison.
+        {
+            let mut shown = self.approval_shown.borrow_mut();
+            if shown
+                .as_ref()
+                .is_none_or(|(shown_id, src)| *shown_id != id || *src != source_key)
+            {
+                *shown = Some((id, source_key));
+            }
+        }
+        // The block's scroll offset, fresh for each call.
+        let scroll = {
+            let mut kept = self.approval_scroll.borrow_mut();
+            match kept.as_ref() {
+                Some((kept_id, handle)) if *kept_id == id => handle.clone(),
+                _ => {
+                    let handle = gpui::ScrollHandle::new();
+                    *kept = Some((id, handle.clone()));
+                    handle
+                }
+            }
+        };
+        let code = fonts(cx).editor.clone();
+        let marker = approval_marker(t);
+        let fixed = || div().flex_shrink_0();
+        let waiting = self.agent.calls.len().saturating_sub(1);
+        let deny_workspace = cx.entity().downgrade();
+        let approve_workspace = deny_workspace.clone();
+        let armed = self.agent.armed == Some(id);
+
+        let (header_row, facts_el, body_label, body_block, footer_size): (
+            gpui::Div,
+            gpui::Div,
+            &'static str,
+            AnyElement,
+            Option<String>,
+        ) = match &call.approval {
+            agent::Approval::Sql(approval) => {
+                let profile = profile?;
+                let engine = profile.config.engine();
+                let lines = code_lines_visible(
+                    &approval.sql,
+                    engine.syntax(),
+                    &cx.theme().highlight_theme,
+                    marker,
+                );
+                let size = size_fact(&approval.sql);
+                let facts = approval_facts(
+                    engine,
+                    &approval.verdict,
+                    &approval.sql,
+                    approval.locks_the_file,
+                    approval.config.agent_reads_are_held(),
+                )
+                .into_iter()
+                .filter(|fact| *fact != size)
+                .map(|fact| div().child(fact));
+                // A count of none usually means a WHERE that misses, so it is
+                // drawn as a warning rather than one more fact.
+                let matched = approval.matched.map(|matched| {
+                    let line = div().child(matched.fact());
+                    if matched == agent::Matched::Rows(0) {
+                        line.text_color(t.danger)
+                    } else {
+                        line
+                    }
+                });
+                let reason = approval.reason.clone().map(|reason| {
+                    div()
+                        .debug_selector(|| "agent-approval-reason".into())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_color(t.text_muted)
+                                .child("The agent's note, not checked"),
+                        )
+                        .child(div().text_color(t.text).child(reason))
+                });
+                let database = approval.config.database_name();
+                let header = fixed()
+                    .flex()
+                    .gap(px(layout::SPACE_SM))
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .child(div().text_color(t.text).child(profile.name.clone()))
+                    .child(div().text_color(t.text_muted).child(engine.label()))
+                    .children(
+                        database.map(|database| div().text_color(t.text_muted).child(database)),
+                    )
+                    .children(approval.client.clone().map(|client| {
+                        div()
+                            .debug_selector(|| "agent-approval-client".into())
+                            .text_color(t.text_muted)
+                            .child(format!("from {client}"))
+                    }));
+                let facts_div = fixed()
+                    .debug_selector(|| "agent-approval-facts".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(layout::SPACE_XS))
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .children(reason)
+                    .children(facts)
+                    .children(matched);
+                let block = div()
+                    .id("agent-approval-sql")
+                    .debug_selector(|| "agent-approval-sql".into())
+                    .track_scroll(&scroll)
+                    .overflow_y_scroll()
+                    .min_h(px(0.))
+                    .p(px(layout::SPACE_SM))
+                    .rounded(px(layout::RADIUS_CONTROL))
+                    .bg(t.surface)
+                    .font_family(code)
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text)
+                    .children(lines.into_iter().enumerate().map(|(index, line)| {
+                        div()
+                            .debug_selector(move || format!("agent-approval-line-{index}"))
+                            .child(line)
+                    }));
+                (
+                    header,
+                    facts_div,
+                    "Statement from the agent, exactly as sent",
+                    block.into_any_element(),
+                    Some(size),
+                )
+            }
+            agent::Approval::Tool(approval) => {
+                let header = match profile {
+                    Some(profile) => fixed()
+                        .flex()
+                        .gap(px(layout::SPACE_SM))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(div().text_color(t.text).child(profile.name.clone()))
+                        .child(
+                            div()
+                                .text_color(t.text_muted)
+                                .child(profile.config.engine().label()),
+                        ),
+                    None => fixed()
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text)
+                        .child("Visible connections"),
+                };
+                let extra_fact = match tool {
+                    crate::agent::tools::Tool::OpenQueryTab => Some(
+                        "Opens a new untitled query tab without modifying existing buffers or \
+                         running the SQL.",
+                    ),
+                    crate::agent::tools::Tool::ReadQueryTab => {
+                        Some("Reads the SQL text of the named open query tab.")
+                    }
+                    crate::agent::tools::Tool::OpenTable => {
+                        Some("Opens a new tab and brings it to the front. Nothing is run.")
+                    }
+                    _ => None,
+                };
+                let facts_div = fixed()
+                    .debug_selector(|| "agent-approval-facts".into())
+                    .flex()
+                    .flex_col()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(format!("Tool: {}", tool.name()))
+                    .child("Held because this tool's AI Features policy is set to Ask.")
+                    .when_some(extra_fact, |col, fact| col.child(fact));
+                let arg_rows = agent::tool_approval_args(tool, &approval.args);
+                let block = div()
+                    .id("agent-approval-sql")
+                    .debug_selector(|| "agent-approval-tool-args".into())
+                    .track_scroll(&scroll)
+                    .overflow_y_scroll()
+                    .min_h(px(0.))
+                    .p(px(layout::SPACE_SM))
+                    .rounded(px(layout::RADIUS_CONTROL))
+                    .bg(t.surface)
+                    .font_family(code)
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text)
+                    .flex()
+                    .flex_col()
+                    .gap(px(layout::SPACE_XS))
+                    .when(arg_rows.is_empty(), |box_el| {
+                        box_el.child(div().text_color(t.text_muted).child("(no arguments)"))
+                    })
+                    .children(arg_rows.into_iter().map(|(label, value)| {
+                        div()
+                            .flex()
+                            .gap(px(layout::SPACE_SM))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(t.text_muted)
+                                    .child(format!("{label}:")),
+                            )
+                            .child(div().min_w_0().child(ui::visible(&value).display))
+                    }));
+                (
+                    header,
+                    facts_div,
+                    "Tool arguments from the agent",
+                    block.into_any_element(),
+                    None,
+                )
+            }
+        };
+
+        Some(
+            div()
+                // Below the titlebar rather than over it: the agent mark's
+                // waiting count and its turn-off item must stay clickable
+                // while an approval waits, and the window controls live in
+                // that strip too.
+                .absolute()
+                .top(px(layout::TITLEBAR_HEIGHT))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .py(px(layout::SPACE_LG))
+                .child(
+                    dialog(t)
+                        .w(px(layout::APPROVAL_DIALOG_WIDTH))
+                        .max_w(gpui::relative(0.9))
+                        .max_h_full()
+                        .child(fixed().child(section_label(t, "Agent")))
+                        .child(header_row)
+                        .child(facts_el)
+                        .child(
+                            fixed()
+                                .debug_selector(|| "agent-approval-label".into())
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(body_label),
+                        )
+                        // Nothing on this surface moves on its own, so the block
+                        // has no smooth-scroll modifier and its scrollbar is
+                        // always drawn rather than faded in: a statement that
+                        // goes on below the fold shows that it does. One
+                        // element per line, so none is left out of a long
+                        // statement.
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .min_h(px(0.))
+                                .max_h(px(layout::APPROVAL_TEXT_MAX_HEIGHT))
+                                .child(body_block)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .debug_selector(|| "agent-approval-scrollbar".into())
+                                        .child(
+                                            Scrollbar::vertical(&scroll)
+                                                .id(("agent-approval-scrollbar", id.0))
+                                                .mode(ScrollbarMode::Always),
+                                        ),
+                                ),
+                        )
+                        .when_some(footer_size, |card, size| {
+                            card.child(
+                                fixed()
+                                    .debug_selector(|| "agent-approval-size".into())
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .text_color(t.text_muted)
+                                    .child(size),
+                            )
+                        })
+                        .when(waiting > 0, |card| {
+                            card.child(
+                                fixed()
+                                    .debug_selector(|| "agent-approval-waiting".into())
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .text_color(t.text_muted)
+                                    .child(format!("{waiting} more waiting")),
+                            )
+                        })
+                        .child(
+                            fixed()
+                                .flex()
+                                .justify_end()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    self.choice(
+                                        "agent-approval",
+                                        0,
+                                        button(
+                                            "deny-agent-approval",
+                                            "Deny",
+                                            Tone::Quiet,
+                                            Control::Standard,
+                                            t,
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                _ = deny_workspace.update(cx, |workspace, cx| {
+                                                    workspace.deny_call(id, cx);
+                                                });
+                                            },
+                                        ),
+                                        t,
+                                    ),
+                                )
+                                // Outside the ring, and with an id of this call
+                                // alone: a press that began on one call's button
+                                // cannot finish on the next call's.
+                                .child(
+                                    div()
+                                        .debug_selector(|| "agent-approval-approve".into())
+                                        .child(
+                                            button_inked(
+                                                format!("approve-write-{}", id.0),
+                                                "Approve",
+                                                Tone::Quiet,
+                                                Control::Standard,
+                                                approve_ink(t, armed),
+                                            )
+                                            // A key cannot move onto it, so a key
+                                            // cannot press it.
+                                            .tab_stop(false)
+                                            .disabled(!armed)
+                                            .on_click(
+                                                move |event, _, cx| {
+                                                    if !approves(event) {
+                                                        return;
+                                                    }
+                                                    _ = approve_workspace.update(
+                                                        cx,
+                                                        |workspace, cx| {
+                                                            workspace.approve_call(id, cx);
+                                                        },
+                                                    );
+                                                },
+                                            ),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// What Delete asks before a saved query's file goes, since nothing
     /// brings it back, or before a folder holding anything goes.
     pub(crate) fn render_delete_confirmation(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2535,7 +5523,8 @@ impl Workspace {
         let refresh_sql = profile
             .session
             .active_query_tab()
-            .and_then(|tab| tab.last_query.as_deref())
+            .and_then(|tab| tab.snapshot_refresh(profile.config.engine(), cx))
+            .map(|(_, sql)| sql)
             .map(|sql| {
                 code_lines(
                     sql,
@@ -2724,17 +5713,25 @@ impl Workspace {
         // (`ApplyReview::error`); a target that clears the grid ends the tab in
         // `Failed`, and the batch is the only thing this tab can have run while
         // the panel is open, so that failure is this batch's.
+        //
+        // A grant review runs on sessions of its own and never through the
+        // tab: what that tab's own statement came to is not its failure, nor
+        // is its running the review's.
+        let grants = review.grants.as_ref();
         let error = review
             .error
             .clone()
             .or_else(|| match profile.session.active_query() {
-                Some(QueryState::Failed(error)) => Some(error.message.clone()),
+                Some(QueryState::Failed(error)) if grants.is_none() => Some(error.message.clone()),
                 _ => None,
             });
-        let running = matches!(
-            profile.session.active_query(),
-            Some(QueryState::Running { .. })
-        );
+        let running = match grants {
+            Some(run) => run.running.is_some(),
+            None => matches!(
+                profile.session.active_query(),
+                Some(QueryState::Running { .. })
+            ),
+        };
         let lines = code_lines(
             &review.sql,
             profile.config.engine().syntax(),
@@ -2822,7 +5819,11 @@ impl Workspace {
                                         0,
                                         button(
                                             "run-apply",
-                                            "Run",
+                                            if running && grants.is_some() {
+                                                "Running…"
+                                            } else {
+                                                "Run"
+                                            },
                                             if running { Tone::Quiet } else { Tone::Primary },
                                             Control::Standard,
                                             t,
@@ -2844,10 +5845,8 @@ impl Workspace {
         )
     }
 
-    /// The titlebar's project and connection, the first steps of its path,
-    /// each of which opens the palette over every connection. It is the one
-    /// place the connection is named, so it stays reachable with the sidebar
-    /// folded.
+    /// The one place that always names the connection, so it stays reachable
+    /// even with the sidebar folded.
     pub(crate) fn render_connection_name(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *theme(cx);
         let active_name = self
@@ -2869,14 +5868,19 @@ impl Workspace {
             }
             None => row_icon(t, icon::DATABASE).into_any_element(),
         };
+        // A hidden connection is drawn exactly as it always was; only a visible
+        // one gains the marker, beside the logo that leads its name.
+        let active_logo = match self.profile() {
+            Some(profile) if profile.agent_visible => div()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+                .child(active_logo)
+                .child(row_icon(t, icon::AGENT_VISIBLE))
+                .into_any_element(),
+            _ => active_logo,
+        };
         let project_name = self.current_group().map(str::to_string);
-        let open_from_project = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-        let open_from_connection = cx.listener(|workspace, _, window, cx| {
-            workspace.open_connections(window, cx);
-        });
-
         div()
             .flex_shrink_0()
             .flex()
@@ -2894,7 +5898,7 @@ impl Workspace {
                         false,
                         layout::SIDEBAR_DEFAULT_WIDTH / 2.,
                     )
-                    .on_click(open_from_project),
+                    .map(|button| Crumb::Project.picker(button, self, cx)),
                 )
                 .child(crumb_separator(t))
             })
@@ -2913,7 +5917,7 @@ impl Workspace {
                     active_color.filter(|_| !self.settings.color_titlebar),
                     |pill, color| pill.bg(color.chip(t)),
                 )
-                .on_click(open_from_connection),
+                .map(|button| Crumb::Connection.picker(button, self, cx)),
             )
             .into_any_element()
     }
@@ -2945,9 +5949,7 @@ impl Workspace {
             steps.push(separator());
             steps.push(
                 segment("database-switcher", database, false)
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.select_database(&SelectDatabase, window, cx);
-                    }))
+                    .map(|button| Crumb::Database.picker(button, self, cx))
                     .into_any_element(),
             );
         }
@@ -2960,9 +5962,7 @@ impl Workspace {
                     schema.unwrap_or("Schema").to_string(),
                     schema.is_none(),
                 )
-                .on_click(cx.listener(|workspace, _, window, cx| {
-                    workspace.select_schema(window, cx);
-                }))
+                .map(|button| Crumb::Schema.picker(button, self, cx))
                 .into_any_element(),
             );
         }
@@ -3079,6 +6079,7 @@ impl Workspace {
         let leaves = profile.session.explorer_leaves.clone();
         let highlights = profile.session.explorer_highlights.clone();
         let shortcuts = profile.session.explorer_shortcuts.clone();
+        let category_sizes = profile.session.explorer_category_sizes.clone();
         let menu_shortcuts = shortcuts.clone();
         let profile_id = profile.id.clone();
         let menu_leaves = leaves.clone();
@@ -3086,6 +6087,10 @@ impl Workspace {
         let syntax = profile.config.engine().syntax();
         let active_schema = profile.active_schema().map(gpui::SharedString::from);
         let menu_profile = profile.id.clone();
+        // The database the rows are drawn from, which the connections tree's
+        // rows name as theirs, so an export the menu offers is refused once a
+        // switch has moved the connection.
+        let menu_database = profile.listed_database();
         let drop_line = self.explorer_drop.clone();
         let open_queries: HashSet<String> = profile
             .session
@@ -3105,9 +6110,13 @@ impl Workspace {
         let message = match &profile.catalog {
             CatalogState::Loading => Some(("Loading database objects…".to_string(), t.text_muted)),
             CatalogState::Failed(message) => Some((message.clone(), t.danger)),
-            CatalogState::Loaded(catalog, _) if catalog.schemas.is_empty() => {
-                Some(("No database objects found.".to_string(), t.text_muted))
-            }
+            CatalogState::Loaded(catalog, _) if catalog.schemas.is_empty() => Some((
+                crate::sidebar::empty_catalog_line(
+                    profile.config.target().levels(),
+                    catalog.left_out,
+                ),
+                t.text_muted,
+            )),
             CatalogState::Loaded(..) => None,
         };
         let lists_schemas = matches!(
@@ -3124,6 +6133,10 @@ impl Workspace {
                     let leaf = leaves.get(id).copied();
                     let shortcut = shortcuts.get(id);
                     let missing = matches!(shortcut, Some(Shortcut::Member { missing: true, .. }));
+                    let hidden = matches!(shortcut, Some(Shortcut::Member { hidden: true, .. }));
+                    let hidden_relation = shortcut
+                        .and_then(Shortcut::hidden_relation)
+                        .map(|(object, kind)| (object.clone(), kind));
                     let query = saved_query(id)
                         .or_else(|| shortcut.and_then(Shortcut::query))
                         .map(str::to_string);
@@ -3177,6 +6190,7 @@ impl Workspace {
                         ),
                         _ if query.is_some()
                             || file.is_some()
+                            || hidden_relation.is_some()
                             || matches!(shortcut, Some(Shortcut::Folder(_))) =>
                         {
                             (
@@ -3283,7 +6297,8 @@ impl Workspace {
                                 })
                                 .when_some(
                                     crate::sidebar::shown_size(
-                                        leaf.and_then(|leaf| leaf.size),
+                                        leaf.and_then(|leaf| leaf.size)
+                                            .or_else(|| category_sizes.get(id).copied()),
                                         show_sizes,
                                     ),
                                     |row, size| {
@@ -3342,6 +6357,11 @@ impl Workspace {
                         .when_some(file.clone(), |row, path| {
                             row.tooltip(move |window, cx| {
                                 Tooltip::new(path.display().to_string()).build(window, cx)
+                            })
+                        })
+                        .when(hidden, |row| {
+                            row.tooltip(|window, cx| {
+                                Tooltip::new(super::sidebar::HIDDEN_BY_FILTER).build(window, cx)
                             })
                         });
                     // A drag that starts while the database is not known
@@ -3409,6 +6429,14 @@ impl Workspace {
                             });
                         });
                     }
+                    if let Some((object, kind)) = hidden_relation {
+                        let workspace = workspace.clone();
+                        return row.on_click(move |_, window, cx| {
+                            _ = workspace.update(cx, |workspace, cx| {
+                                workspace.open_hidden_relation(&object, kind, window, cx);
+                            });
+                        });
+                    }
                     let Some(leaf) = leaf else {
                         return row;
                     };
@@ -3461,6 +6489,7 @@ impl Workspace {
                         id,
                         profile: menu_profile.clone(),
                         database: None,
+                        listed: menu_database.clone(),
                         shortcut,
                     },
                     &menu_workspace,
@@ -3570,6 +6599,10 @@ pub(super) struct MenuRow {
     pub(super) profile: String,
     /// The database the connections tree lists the row under.
     pub(super) database: Option<String>,
+    /// The database the row was drawn from, which an export of it checks the
+    /// connection is still on: `database` in the connections tree, and in
+    /// simple mode, whose rows name none, the one its catalog is of.
+    pub(super) listed: Option<String>,
     /// What the row opens, if it is an object.
     pub(super) leaf: Option<ExplorerLeaf>,
     pub(super) shortcut: Option<Shortcut>,
@@ -3608,8 +6641,8 @@ pub(super) fn explorer_menu(
         .database
         .clone()
         .filter(|database| profile.active_database().as_deref() != Some(database.as_str()));
-    // A diagram reads the connection's own database, so another one draws none.
-    let draws_diagrams = elsewhere.is_none() && profile.draws_diagrams();
+    // A diagram is of the row's database, read on a session of its own there.
+    let draws_diagrams = profile.draws_diagrams();
     let node = state.row_node(&row.profile, row.database.as_deref(), &row.id, row.leaf);
     let Some(leaf) = row.leaf else {
         let Some(node) = node else {
@@ -3619,12 +6652,12 @@ pub(super) fn explorer_menu(
         // First, where it was before the node actions came.
         if draws_diagrams && is_schema_row(&row.id) {
             let (workspace, profile_id) = (workspace.clone(), row.profile.clone());
-            let schema = row.label.to_string();
+            let (schema, database) = (row.label.to_string(), row.database.clone());
             menu = menu.item(
                 PopupMenuItem::new("Show Diagram").on_click(move |_, window, cx| {
-                    let schema = schema.clone();
+                    let (schema, database) = (schema.clone(), database.clone());
                     on_profile(&workspace, &profile_id, cx, |workspace, cx| {
-                        workspace.open_diagram(schema, None, window, cx);
+                        workspace.open_diagram(database, schema, None, window, cx);
                     });
                 }),
             );
@@ -3649,7 +6682,10 @@ pub(super) fn explorer_menu(
                     }),
             );
         }
-        let actions = node_actions(node.kind, &node.name, target);
+        let mut actions = node_actions(node.kind, &node.name, target);
+        actions.retain(|action| {
+            *action != NodeAction::FilterTables || state.table_scope_of(&node).is_some()
+        });
         let menu = node_items(menu, &node, actions, workspace);
         // Last, below the node's own actions. The export reads the
         // connection's own database, so another one's schemas offer none.
@@ -3657,14 +6693,14 @@ pub(super) fn explorer_menu(
             return menu;
         }
         let (workspace, profile_id) = (workspace.clone(), row.profile.clone());
-        let schema = row.label.to_string();
+        let (schema, database) = (row.label.to_string(), row.listed.clone());
         return menu
             .separator()
             .item(
                 PopupMenuItem::new("Export Schema as SQL…").on_click(move |_, _, cx| {
-                    let schema = schema.clone();
+                    let (schema, database) = (schema.clone(), database.clone());
                     on_profile(&workspace, &profile_id, cx, |workspace, cx| {
-                        workspace.open_schema_export(schema, cx);
+                        workspace.open_schema_export(database, schema, cx);
                     });
                 }),
             );
@@ -3704,7 +6740,7 @@ pub(super) fn explorer_menu(
     let engine = target.engine;
     let copy = |label: &'static str, text: String| {
         PopupMenuItem::new(label).on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            views::copy_to_clipboard(ClipboardItem::new_string(text.clone()), cx);
         })
     };
     let ddl_names = (schema.clone(), relation.clone());
@@ -3725,39 +6761,46 @@ pub(super) fn explorer_menu(
     // tree hands over its own.
     let (export_workspace, export_names, export_profile) = (
         workspace.clone(),
-        (schema.clone(), relation.clone()),
+        (row.listed.clone(), schema.clone(), relation.clone()),
         row.profile.clone(),
     );
     let exports = PopupMenu::build(window, cx, move |submenu, _, _| {
-        let export = |label: &'static str, format: FileAs| {
+        let export = |label: &'static str, format: ExportFormat| {
             let (workspace, profile) = (export_workspace.clone(), export_profile.clone());
-            let (schema, relation) = export_names.clone();
+            let (database, schema, relation) = export_names.clone();
             PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                let (schema, relation) = (schema.clone(), relation.clone());
+                let (database, schema, relation) =
+                    (database.clone(), schema.clone(), relation.clone());
                 on_profile(&workspace, &profile, cx, |workspace, cx| {
-                    workspace.export_relation(format, schema, relation, cx);
+                    workspace.export_relation(format, database, schema, relation, cx);
                 });
             })
         };
-        let submenu = submenu
-            .item(export("CSV", FileAs::Rows(Format::Csv)))
-            .item(export("JSON", FileAs::Rows(Format::Json)));
-        match engine.syntax() {
-            db::Syntax::Sql => submenu.item(export("SQL", FileAs::Inserts)),
-            _ => submenu,
-        }
+        // The same list the selector beside Export offers, for the relation
+        // this row names.
+        let target = InsertTarget {
+            relation: Some((export_names.1.clone(), export_names.2.clone())),
+            ..InsertTarget::default()
+        };
+        ExportFormat::ALL
+            .into_iter()
+            .filter(|format| format.offered_on(engine, &target))
+            .fold(submenu, |submenu, format| {
+                submenu.item(export(format.label(), format))
+            })
     });
     let mut menu = menu
         .item(open("Open Data", false))
         .item(open("Open Structure", true));
     if draws_diagrams && super::drawn_in_diagrams(kind) {
         let (workspace, profile) = (workspace.clone(), row.profile.clone());
-        let (schema, relation) = (schema.clone(), relation.clone());
+        let (schema, relation, database) = (schema.clone(), relation.clone(), row.database.clone());
         menu = menu.item(
             PopupMenuItem::new("Show in Diagram").on_click(move |_, window, cx| {
-                let (schema, relation) = (schema.clone(), relation.clone());
+                let (schema, relation, database) =
+                    (schema.clone(), relation.clone(), database.clone());
                 on_profile(&workspace, &profile, cx, |workspace, cx| {
-                    workspace.open_diagram(schema, Some(relation), window, cx);
+                    workspace.open_diagram(database, schema, Some(relation), window, cx);
                 });
             }),
         );
@@ -3794,6 +6837,7 @@ pub(super) fn explorer_menu(
                             ddl_names.clone(),
                         );
                         let (show_workspace, show_node) = (workspace.clone(), node.clone());
+                        let (grants_workspace, grants_node) = (workspace.clone(), node.clone());
                         menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                             let (schema, relation) = names.clone();
                             let database = database.clone();
@@ -3801,21 +6845,34 @@ pub(super) fn explorer_menu(
                                 workspace.copy_ddl(database, schema, relation, kind, cx);
                             });
                         }))
-                        .item(
-                            PopupMenuItem::new(NodeAction::ShowDdl.label()).on_click(
+                        .item(PopupMenuItem::new(NodeAction::ShowDdl.label()).on_click(
+                            move |_, window, cx| {
+                                let node = show_node.clone();
+                                _ = show_workspace.update(cx, |workspace, cx| {
+                                    workspace.run_node_action(
+                                        &node,
+                                        NodeAction::ShowDdl,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            },
+                        ))
+                        .when(target.lists_roles(), |menu| {
+                            menu.item(PopupMenuItem::new(NodeAction::ShowGrants.label()).on_click(
                                 move |_, window, cx| {
-                                    let node = show_node.clone();
-                                    _ = show_workspace.update(cx, |workspace, cx| {
+                                    let node = grants_node.clone();
+                                    _ = grants_workspace.update(cx, |workspace, cx| {
                                         workspace.run_node_action(
                                             &node,
-                                            NodeAction::ShowDdl,
+                                            NodeAction::ShowGrants,
                                             window,
                                             cx,
                                         )
                                     });
                                 },
-                            ),
-                        )
+                            ))
+                        })
                     }
                 })
         });
@@ -3823,11 +6880,16 @@ pub(super) fn explorer_menu(
 }
 
 /// Whether `id` is a row [`shortcut_row_menu`] draws the menu of: a saved
-/// query, a folder, the Pinned group or a pin whose object is gone.
+/// query, a folder, the Pinned group, or a pin whose object is gone or the
+/// connection's filter hides.
 pub(super) fn is_shortcut_row(id: &str, shortcut: Option<&Shortcut>) -> bool {
     matches!(
         shortcut,
-        Some(Shortcut::Folder(_) | Shortcut::Member { missing: true, .. })
+        Some(
+            Shortcut::Folder(_)
+                | Shortcut::Member { missing: true, .. }
+                | Shortcut::Member { hidden: true, .. }
+        )
     ) || id == PINNED_GROUP
         || saved_query(id)
             .or_else(|| shortcut.and_then(Shortcut::query))
@@ -3863,6 +6925,11 @@ pub(super) fn shortcut_row_menu(
         Some(Shortcut::Member {
             member,
             missing: true,
+            ..
+        })
+        | Some(Shortcut::Member {
+            member,
+            hidden: true,
             ..
         }) => {
             return removal_items(menu, member, held_in, shortcuts, profile, workspace);
@@ -4431,10 +7498,11 @@ fn crumb(
     label: impl Into<gpui::SharedString>,
     placeholder: bool,
     max_width: f32,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
+) -> Button {
+    let label = label.into();
+    ui::control(id, Tone::Quiet, Control::Compact)
+        .debug_selector(move || id.into())
+        .accessibility_label(label.clone())
         .flex_shrink_0()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -4444,7 +7512,6 @@ fn crumb(
         .text_size(px(layout::chrome(layout::TEXT_SM)))
         .text_color(t.text)
         .font_weight(FontWeight::MEDIUM)
-        .hover(|style| style.bg(t.element_hover))
         .children(marker)
         .child(
             div()
@@ -4453,7 +7520,7 @@ fn crumb(
                 .text_ellipsis()
                 .whitespace_nowrap()
                 .when(placeholder, |label| label.italic())
-                .child(label.into()),
+                .child(label),
         )
         .child(row_icon(t, icon::CHEVRON_DOWN))
 }
@@ -4499,6 +7566,7 @@ fn nested_field_row(
         .child(
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .flex_shrink_0()
                 .w(px(layout::FORM_LABEL_WIDTH))
                 .pl(px(indent))
@@ -4518,6 +7586,11 @@ fn nested_field_row(
 
 /// A small boxed field for a number of seconds, its unit after it.
 fn seconds_field(input: &Entity<InputState>, t: Theme) -> gpui::Div {
+    number_field(input, "s", t)
+}
+
+/// A small boxed field for a whole number of `unit`, the unit after it.
+fn number_field(input: &Entity<InputState>, unit: &'static str, t: Theme) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -4538,7 +7611,7 @@ fn seconds_field(input: &Entity<InputState>, t: Theme) -> gpui::Div {
             div()
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.text_faint)
-                .child("s"),
+                .child(unit),
         )
 }
 
@@ -4558,15 +7631,65 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
             if fields == Fields::Server && form.shows_root_certificate(cx) {
                 shown.push(&form.root_certificate);
             }
-            if form.ssh {
+            if fields == Fields::Server && form.shows_client_certificate() {
+                shown.extend([&form.client_certificate, &form.client_key]);
+            }
+            if form.active_transport() == Transport::Ssh {
                 shown.push(&form.ssh_identity_file);
             }
-            if form.ssm && form.ssm_advanced {
+            if form.active_transport() == Transport::Ssm && form.ssm_advanced {
                 shown.extend([&form.ssm_aws_cli, &form.ssm_plugin]);
+            }
+            if form.active_transport() == Transport::Kubernetes && form.k8s_advanced {
+                shown.extend([&form.k8s_kubeconfig, &form.k8s_kubectl]);
+            }
+            if form.active_transport() == Transport::CloudSql && form.cloud_sql_advanced {
+                shown.extend([
+                    &form.cloud_sql_proxy,
+                    &form.cloud_sql_gcloud,
+                    &form.cloud_sql_credentials,
+                ]);
             }
             shown
         }
     }
+}
+
+/// A secret's field, masked. On an edit whose profile has one saved and
+/// nothing typed over it, it ends in a button that marks the saved one to be
+/// removed on save, and back: the way to remove a secret the field never
+/// shows.
+fn secret_field(
+    form: &crate::connection_form::ConnectionForm,
+    field: SecretField,
+    t: Theme,
+    cx: &Context<Workspace>,
+) -> Input {
+    let input = bare(form.secret_input(field)).mask_toggle();
+    if !form.offers_removal(field, cx) {
+        return input;
+    }
+    let id = match field {
+        SecretField::Password => "remove-password",
+        SecretField::SshPassphrase => "remove-ssh-passphrase",
+        SecretField::SshPassword => "remove-ssh-password",
+        SecretField::ProxyPassword => "remove-proxy-password",
+    };
+    let (icon, tooltip) = if form.is_removing(field) {
+        (icon::RESET, "Keep the saved one")
+    } else {
+        (icon::DELETE, "Remove the saved one")
+    };
+    input.suffix(
+        icon_button(id, icon, Tone::Quiet, Control::Compact, t)
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |workspace, _, window, cx| {
+                if let Some(form) = &mut workspace.form {
+                    form.toggle_removing(field, window, cx);
+                }
+                cx.notify();
+            })),
+    )
 }
 
 fn browse_button(
@@ -4637,10 +7760,10 @@ fn footer_status(
     test: Option<&ConnectionTest>,
 ) -> Option<(Status, String)> {
     if let Some((status, message)) = notice {
-        return Some((*status, one_line(message)));
+        return Some((*status, message.clone()));
     }
     match (error, test) {
-        (Some(error), _) => Some((Status::Failed, one_line(error))),
+        (Some(error), _) => Some((Status::Failed, error.clone())),
         (None, Some(ConnectionTest::Running(_, _))) => {
             Some((Status::Connecting, "Testing connection…".to_string()))
         }
@@ -4650,7 +7773,7 @@ fn footer_status(
                 .as_ref()
                 .map_or_else(|| "Connection succeeded.".to_string(), Reported::sentence),
         )),
-        (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, one_line(message))),
+        (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, message.clone())),
         (None, None) => None,
     }
 }
@@ -4658,9 +7781,106 @@ fn footer_status(
 /// What a dialog button does when pressed.
 type DialogAnswer = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
 
+/// The button the ring starts on when `dialog` goes up, counted from the right:
+/// Cancel for the one that ends the user's transaction and the one that widens
+/// what an agent may reach, the primary for every other.
+fn first_choice(dialog: Option<&str>) -> usize {
+    match dialog {
+        // Cancel, so an `enter` held or repeated from the palette row or click
+        // that raised it cancels rather than grants.
+        Some("agent-visibility" | "agent-writes-auto") => 1,
+        // Commit and Roll back cannot be undone, so an `enter` held or
+        // repeated from the click that raised it opens nothing it should not.
+        Some("end-transaction") => 2,
+        // Quitting rolls the transaction back.
+        Some("quit") => 1,
+        _ => 0,
+    }
+}
+
+/// How a `[U+XXXX]` marker in the approval's statement is drawn: DBDelve's own,
+/// on the accent so it cannot pass for the statement's text, in the ink every
+/// other label on the accent wears.
+fn approval_marker(t: Theme) -> gpui::HighlightStyle {
+    gpui::HighlightStyle {
+        color: Some(t.on_accent.into()),
+        background_color: Some(t.accent.into()),
+        ..Default::default()
+    }
+}
+
+/// The ink of Approve's label: the faint one until it arms, so the one redraw
+/// the arm causes is a change the person can see, and the quiet tone's once it
+/// has. A change of state, never a countdown (D-09).
+fn approve_ink(t: Theme, armed: bool) -> theme::color::Srgb {
+    if armed {
+        Tone::Quiet.ink(t)
+    } else {
+        t.text_faint
+    }
+}
+
+/// Whether a click is one Approve answers: a single mouse click that is not the
+/// one that brought the window forward. Refused, each for its own reason:
+/// - a double click, whose second press may land on a button that appeared
+///   under the pointer after the first;
+/// - the activating click, which was aimed at the window and not at Approve;
+/// - a key, which must never approve (the button is not a tab stop, and
+///   `enter` on the dialog is Deny);
+/// - a touch, which has no place on a desktop dialog.
+fn approves(event: &gpui::ClickEvent) -> bool {
+    matches!(event, gpui::ClickEvent::Mouse(_)) && event.click_count() == 1 && !event.first_focus()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marker_wears_the_ink_drawn_on_the_accent() {
+        for theme in theme::Theme::built_in() {
+            let t = theme.for_popup();
+            let marker = approval_marker(t);
+            assert_eq!(marker.color, Some(t.on_accent.into()));
+            assert_eq!(marker.background_color, Some(t.accent.into()));
+        }
+    }
+
+    #[test]
+    fn approve_is_drawn_dimmer_until_it_arms_on_every_theme() {
+        for theme in theme::Theme::built_in() {
+            let t = theme.for_popup();
+            assert_eq!(approve_ink(t, true), Tone::Quiet.ink(t));
+            assert_ne!(approve_ink(t, false), approve_ink(t, true));
+        }
+    }
+
+    #[test]
+    fn approve_takes_only_a_single_ordinary_mouse_click() {
+        use gpui::{ClickEvent, MouseClickEvent, MouseDownEvent, MouseUpEvent};
+
+        let mouse = |count, first_mouse| {
+            ClickEvent::Mouse(MouseClickEvent {
+                down: MouseDownEvent {
+                    click_count: count,
+                    first_mouse,
+                    ..Default::default()
+                },
+                up: MouseUpEvent {
+                    click_count: count,
+                    ..Default::default()
+                },
+            })
+        };
+        assert!(approves(&mouse(1, false)), "a plain click");
+        assert!(!approves(&mouse(2, false)), "a double click");
+        assert!(!approves(&mouse(1, true)), "the click that woke the window");
+        assert!(
+            !approves(&ClickEvent::Keyboard(Default::default())),
+            "a key"
+        );
+        assert!(!approves(&ClickEvent::Touch(Default::default())), "a touch");
+    }
 
     #[test]
     fn a_help_notice_covers_the_form_status_without_replacing_it() {
@@ -4682,6 +7902,18 @@ mod tests {
         assert_eq!(
             footer_status(None, None, Some(&failed)),
             Some((Status::Failed, "timed out".into()))
+        );
+    }
+
+    #[test]
+    fn a_tunnels_reason_keeps_its_own_line_in_the_footer() {
+        // The shape `proxy::Tunnel::explain` and `ssh::Tunnel::explain` build.
+        let message = "Connection reset by peer (os error 54)\n\
+                       The HTTP proxy 127.0.0.1:58888 refused the username and password (401).";
+        let failed = ConnectionTest::Failed(message.into());
+        assert_eq!(
+            footer_status(None, None, Some(&failed)),
+            Some((Status::Failed, message.into()))
         );
     }
 }

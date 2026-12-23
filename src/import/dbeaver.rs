@@ -11,9 +11,14 @@ use std::{
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use serde_json::Value;
 
-use super::{Imported, Report, Skipped, mongo, mongo_url, port, root_certificate};
+use super::{
+    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
+};
 use crate::{
-    db::{ConnectionConfig, Engine, ServerConfig, SshTunnel, SslMode},
+    db::{
+        ConnectionConfig, Engine, ServerConfig, SshTunnel, SslMode,
+        proxy::{Proxy, ProxyKind},
+    },
     store,
     theme::ConnectionColor,
 };
@@ -96,12 +101,12 @@ fn entries(directory: &Path) -> Result<Vec<PathBuf>, String> {
 /// connections: those still come in, and the report says why they have none.
 fn read_project_file(data_sources: &Path, credentials: &Path, report: &mut Report) {
     let credentials = match fs::read(credentials) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Value::Null),
         read => match read
             .map_err(|error| error.to_string())
             .and_then(|bytes| decrypt(&bytes))
         {
-            Ok(credentials) => credentials,
+            Ok(credentials) => Some(credentials),
             Err(_) => {
                 if !report
                     .notes
@@ -110,7 +115,7 @@ fn read_project_file(data_sources: &Path, credentials: &Path, report: &mut Repor
                 {
                     report.notes.push(UNREADABLE_CREDENTIALS.to_string());
                 }
-                Value::Null
+                None
             }
         },
     };
@@ -120,7 +125,7 @@ fn read_project_file(data_sources: &Path, credentials: &Path, report: &mut Repor
             serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
         });
     match document {
-        Ok(document) => read_connections(&document, &credentials, report),
+        Ok(document) => read_connections(&document, credentials.as_ref(), report),
         Err(error) => report.skipped.push(Skipped {
             name: data_sources.display().to_string(),
             reason: format!("could not be read: {error}"),
@@ -142,13 +147,21 @@ fn decrypt(bytes: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(plaintext).map_err(|error| error.to_string())
 }
 
-fn read_connections(document: &Value, credentials: &Value, report: &mut Report) {
+/// `credentials` is `None` when the file that holds them could not be read.
+fn read_connections(document: &Value, credentials: Option<&Value>, report: &mut Report) {
     let Some(connections) = document.get("connections").and_then(Value::as_object) else {
         return;
     };
     for (id, connection) in connections {
         let name = text(connection.get("name")).unwrap_or_else(|| id.clone());
-        match import(name.clone(), connection, credentials.get(id)) {
+        let login = credentials.and_then(|credentials| credentials.get(id));
+        match import(name.clone(), connection, login) {
+            Ok(imported) if credentials.is_none() && imported.config.signs_with_aws() => {
+                report.skipped.push(Skipped {
+                    name,
+                    reason: super::UNREAD_AWS_LOGIN.into(),
+                });
+            }
             Ok(imported) => report.imported.push(imported),
             Err(reason) => report.skipped.push(Skipped { name, reason }),
         }
@@ -256,6 +269,7 @@ fn import(
                 // spells them, is unverified, so none are carried over.
                 notes.push("driver properties left off".into());
             }
+            let target = config.target();
             if let Some(server) = config.server_mut() {
                 let ssh_login =
                     credentials.and_then(|credentials| credentials.get("network/ssh_tunnel"));
@@ -264,9 +278,29 @@ fn import(
                     ssh_login,
                     &mut notes,
                 );
-                if let Some((sslmode, ca)) = ssl(configuration, microsoft, clickhouse, &mut notes) {
+                let proxy_login =
+                    credentials.and_then(|credentials| credentials.get("network/socks_proxy"));
+                server.proxy = proxy(
+                    &configuration["handlers"],
+                    proxy_login,
+                    server.ssh.is_some(),
+                    &mut notes,
+                );
+                if let Some(profile) = field("config-profile") {
+                    // Its handlers are DBeaver's to resolve at connect, and
+                    // may hold the tunnel or proxy this connection goes
+                    // through.
+                    notes.push(format!(
+                        "network profile {profile} left off: any SSH tunnel or proxy in it \
+                         didn't come in"
+                    ));
+                }
+                if let Some((sslmode, ca, [certificate, key])) =
+                    ssl(configuration, microsoft, clickhouse, &mut notes)
+                {
                     server.sslmode = sslmode;
                     server.root_certificate = root_certificate(sslmode, ca, &mut notes);
+                    client_certificate(target, server, certificate, key, &mut notes);
                 }
             }
             config
@@ -382,9 +416,88 @@ fn ssh(handler: &Value, login: Option<&Value>, notes: &mut Vec<String>) -> Optio
         identity_file,
         run_as: None,
         passphrase: String::new(),
+        password: String::new(),
     })
 }
 
+/// DBeaver's one proxy handler, `socks_proxy`, goes through Java's SOCKS
+/// client, which speaks SOCKS5 and falls back to SOCKS4 for a proxy that
+/// answers only that; DBeaver keeps no setting for which. It comes in as
+/// SOCKS5, so a SOCKS4-only proxy fails at connect saying it isn't one, never
+/// connecting around it.
+fn proxy(
+    handlers: &Value,
+    login: Option<&Value>,
+    ssh_imported: bool,
+    notes: &mut Vec<String>,
+) -> Option<Proxy> {
+    for (id, handler) in handlers.as_object().into_iter().flatten() {
+        if !enabled(handler) {
+            continue;
+        }
+        match (text(handler.get("type")).as_deref(), id.as_str()) {
+            (Some("PROXY"), "socks_proxy") | (Some("TUNNEL"), "ssh_tunnel") => {}
+            (Some("PROXY"), _) => notes.push(format!(
+                "proxy {id} left off: DBDelve reads DBeaver's SOCKS proxy only"
+            )),
+            (Some("TUNNEL"), _) => notes.push(format!(
+                "tunnel {id} left off: DBDelve reads DBeaver's SSH tunnel only"
+            )),
+            _ => {}
+        }
+    }
+    let handler = &handlers["socks_proxy"];
+    if !enabled(handler) {
+        return None;
+    }
+    let mut left_off = |reason: &str| {
+        notes.push(format!("proxy left off: {reason}"));
+        None
+    };
+    if enabled(&handlers["ssh_tunnel"]) {
+        // Left off either way: DBeaver's route went through the SSH host, so a
+        // proxy alone would dial the database from a different place.
+        return left_off(if ssh_imported {
+            "DBDelve takes an SSH tunnel or a proxy, not both; a ProxyCommand in ~/.ssh/config \
+             can take ssh through it"
+        } else {
+            "it goes with an SSH tunnel that didn't come in"
+        });
+    }
+    let properties = &handler["properties"];
+    // DBeaver goes direct without a host or with a zero port; the 1080 its
+    // dialog shows is only what the field starts at, never read back.
+    let Some(host) = text(properties.get("socks-host")) else {
+        return left_off("it has no host");
+    };
+    let port = match text(properties.get("socks-port")) {
+        None => return left_off("it has no port"),
+        Some(port) => match port.parse::<u16>() {
+            Ok(0) => return left_off("it has no port"),
+            Ok(port) => port,
+            Err(_) => return left_off("its port isn't valid"),
+        },
+    };
+    let login = |key: &str| {
+        text(login.and_then(|login| login.get(key)))
+            .or_else(|| text(handler.get(key)))
+            .unwrap_or_default()
+    };
+    let user = login("user");
+    // Without a user there is nothing for a password to log in as.
+    let password =
+        Some(login("password")).filter(|password| !user.is_empty() && !password.is_empty());
+    Some(Proxy {
+        kind: ProxyKind::Socks5,
+        host,
+        port,
+        user,
+        password,
+    })
+}
+
+/// The mode, CA certificate, and client certificate and key.
+///
 /// The SSL tab first, then the driver properties, then what Microsoft's driver
 /// does unasked; `None` where nothing says, leaving a URL's own `sslmode`.
 /// Postgres's tab says `sslMode`; MySQL's says only whether to require TLS and
@@ -396,7 +509,7 @@ fn ssl(
     microsoft: bool,
     clickhouse: bool,
     notes: &mut Vec<String>,
-) -> Option<(SslMode, Option<String>)> {
+) -> Option<(SslMode, Option<String>, [Option<String>; 2])> {
     let handler = configuration["handlers"].as_object().and_then(|handlers| {
         handlers
             .iter()
@@ -419,9 +532,6 @@ fn ssl(
             .and_then(|(_, value)| text(Some(value)))
     };
 
-    if tab("ssl.client.cert").is_some() || tab("ssl.client.key").is_some() {
-        notes.push("client certificate left off: DBDelve doesn't send one".into());
-    }
     let read: &[&str] = if clickhouse {
         &["ssl", "sslmode", "sslrootcert"]
     } else if microsoft {
@@ -502,6 +612,7 @@ fn ssl(
     Some((
         sslmode,
         tab("ssl.ca.cert").or_else(|| driver("sslrootcert")),
+        [tab("ssl.client.cert"), tab("ssl.client.key")],
     ))
 }
 
@@ -602,6 +713,23 @@ mod tests {
         );
         assert!(!config.srv);
         assert!(mongo.notes.is_empty(), "{:?}", mongo.notes);
+    }
+
+    #[test]
+    fn an_aws_connection_is_skipped_when_the_credentials_could_not_be_read() {
+        let url = json!({
+            "url": "mongodb+srv://cluster.example.net/?authMechanism=MONGODB-AWS",
+            "configurationType": "URL",
+        });
+        let document = json!({ "connections": { "a": connection("mongodb", "mongo", url) } });
+        let read = |credentials: Option<&Value>| {
+            let mut report = Report::default();
+            read_connections(&document, credentials, &mut report);
+            (report.imported.len(), report.skipped.len())
+        };
+        // No credentials file is a login that has none.
+        assert_eq!(read(Some(&Value::Null)), (1, 0));
+        assert_eq!(read(None), (0, 1));
     }
 
     #[test]
@@ -870,6 +998,7 @@ mod tests {
                     identity_file: Some("~/.ssh/id_ed25519".into()),
                     run_as: None,
                     passphrase: String::new(),
+                    password: String::new(),
                 }),
                 vec![]
             )
@@ -884,6 +1013,7 @@ mod tests {
                     identity_file: None,
                     run_as: None,
                     passphrase: String::new(),
+                    password: String::new(),
                 }),
                 vec![]
             )
@@ -921,6 +1051,131 @@ mod tests {
     }
 
     #[test]
+    fn a_socks_proxy_comes_in_or_is_said_to_be_left_off() {
+        let proxied = |handlers: Value, credentials: Value| {
+            let imported = imported(with_handlers(handlers), Some(credentials)).unwrap();
+            (server(&imported).proxy.clone(), imported.notes)
+        };
+        let socks = |properties: Value| json!({ "socks_proxy": { "type": "PROXY", "enabled": true, "properties": properties } });
+        let login = json!({ "network/socks_proxy": { "user": "ada@corp", "password": "s3cret" } });
+        let expected = |user: &str, password: Option<&str>| Proxy {
+            kind: ProxyKind::Socks5,
+            host: "proxy.corp".into(),
+            port: 1080,
+            user: user.into(),
+            password: password.map(str::to_owned),
+        };
+
+        assert_eq!(
+            proxied(
+                socks(json!({ "socks-host": "proxy.corp", "socks-port": 1080 })),
+                login.clone()
+            ),
+            (Some(expected("ada@corp", Some("s3cret"))), vec![])
+        );
+        let mut in_the_handler = socks(json!({ "socks-host": "proxy.corp", "socks-port": "1080" }));
+        in_the_handler["socks_proxy"]["user"] = json!("grace");
+        assert_eq!(
+            proxied(in_the_handler, json!({})),
+            (Some(expected("grace", None)), vec![])
+        );
+        assert_eq!(
+            proxied(
+                socks(json!({ "socks-host": "proxy.corp", "socks-port": 1080 })),
+                json!({ "network/socks_proxy": { "password": "s3cret" } })
+            ),
+            (Some(expected("", None)), vec![])
+        );
+
+        let mut disabled = socks(json!({ "socks-host": "proxy.corp", "socks-port": 1080 }));
+        disabled["socks_proxy"]["enabled"] = json!(false);
+        assert_eq!(proxied(disabled, login.clone()), (None, vec![]));
+        for (properties, reason) in [
+            (json!({ "socks-port": 1080 }), "it has no host"),
+            (json!({ "socks-host": "proxy.corp" }), "it has no port"),
+            (
+                json!({ "socks-host": "proxy.corp", "socks-port": 0 }),
+                "it has no port",
+            ),
+            (
+                json!({ "socks-host": "proxy.corp", "socks-port": 70000 }),
+                "its port isn't valid",
+            ),
+            (
+                json!({ "socks-host": "proxy.corp", "socks-port": "abc" }),
+                "its port isn't valid",
+            ),
+        ] {
+            assert_eq!(
+                proxied(socks(properties), login.clone()),
+                (None, vec![format!("proxy left off: {reason}")])
+            );
+        }
+
+        let mut with_ssh = socks(json!({ "socks-host": "proxy.corp", "socks-port": 1080 }));
+        with_ssh["ssh_tunnel"] = json!({
+            "enabled": true,
+            "properties": { "host": "bastion", "authType": "AGENT" }
+        });
+        let both = imported(with_handlers(with_ssh), Some(login.clone())).unwrap();
+        assert_eq!(server(&both).proxy, None);
+        assert_eq!(
+            server(&both).ssh.as_ref().map(|ssh| ssh.host.as_str()),
+            Some("bastion")
+        );
+        assert_eq!(
+            both.notes,
+            vec![
+                "proxy left off: DBDelve takes an SSH tunnel or a proxy, not both; a \
+                 ProxyCommand in ~/.ssh/config can take ssh through it"
+                    .to_string()
+            ]
+        );
+
+        let mut ssh_off = socks(json!({ "socks-host": "proxy.corp", "socks-port": 1080 }));
+        ssh_off["ssh_tunnel"] = json!({
+            "enabled": true,
+            "properties": { "host": "bastion", "authType": "PASSWORD" }
+        });
+        assert_eq!(
+            imported(with_handlers(ssh_off), Some(login.clone()))
+                .unwrap()
+                .notes,
+            vec![
+                "SSH tunnel left off: it logs in with a password".to_string(),
+                "proxy left off: it goes with an SSH tunnel that didn't come in".to_string()
+            ]
+        );
+
+        let unknown = json!({
+            "http_proxy": { "type": "PROXY", "enabled": true, "properties": {} },
+            "kubernetes": { "type": "TUNNEL", "enabled": true, "properties": {} }
+        });
+        assert_eq!(
+            proxied(unknown, json!({})),
+            (
+                None,
+                vec![
+                    "proxy http_proxy left off: DBDelve reads DBeaver's SOCKS proxy only"
+                        .to_string(),
+                    "tunnel kubernetes left off: DBDelve reads DBeaver's SSH tunnel only"
+                        .to_string()
+                ]
+            )
+        );
+
+        let mut profiled = with_handlers(json!({}));
+        profiled["configuration"]["config-profile"] = json!("office");
+        assert_eq!(
+            imported(profiled, None).unwrap().notes,
+            vec![
+                "network profile office left off: any SSH tunnel or proxy in it didn't come in"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn ssl_handlers_never_ask_for_less_than_dbeaver_did() {
         let ssl = |properties: Value| {
             let imported = imported(
@@ -950,16 +1205,21 @@ mod tests {
                 vec!["CA certificate left off: SSL mode require doesn't check one".to_string()]
             )
         );
+        let client = imported(
+            with_handlers(json!({ "postgre_ssl": { "enabled": true, "properties": {
+                "sslMode": "verify-ca", "ssl.client.cert": "/c.pem", "ssl.client.key": "/k.pem"
+            } } })),
+            None,
+        )
+        .unwrap();
         assert_eq!(
-            ssl(
-                json!({ "sslMode": "verify-ca", "ssl.client.cert": "/c.pem", "ssl.client.key": "/k.pem" })
-            ),
             (
-                SslMode::VerifyCa,
-                None,
-                vec!["client certificate left off: DBDelve doesn't send one".to_string()]
-            )
+                server(&client).client_certificate.as_deref(),
+                server(&client).client_key.as_deref(),
+            ),
+            (Some("/c.pem"), Some("/k.pem"))
         );
+        assert!(client.notes.is_empty(), "{:?}", client.notes);
         assert_eq!(
             ssl(json!({ "ssl.verify.server": "true" })).0,
             SslMode::VerifyCa

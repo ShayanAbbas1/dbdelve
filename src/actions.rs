@@ -8,7 +8,8 @@ use gpui::{Action, actions};
 use serde::Deserialize;
 
 use crate::{
-    db::ExplainMode, export::RowsAs, filter::Operator, import::Source, session::EditMode, sql::Mode,
+    db::ExplainMode, export::FixedCopy, filter::Operator, import::Source, session::EditMode,
+    sql::Mode,
 };
 
 /// A header click. The column is the one in the grid; which statement it
@@ -70,7 +71,7 @@ pub(crate) struct RemoveFilter {
 #[derive(Clone, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = dbdelve, no_json)]
 pub(crate) struct CopyRows {
-    pub(crate) kind: RowsAs,
+    pub(crate) kind: FixedCopy,
 }
 
 /// The arrow on a key cell: find which relations hold rows that reference the
@@ -224,6 +225,9 @@ actions!(
         // input is open; no key binds it. The grid does not know the view's edit
         // mode, so the workspace decides what the edge does.
         StepPastEdge,
+        ToggleAutoCommit,
+        CommitTransaction,
+        RollbackTransaction,
         FollowForeignKey,
         DeleteRow,
         ApplyEdits,
@@ -249,9 +253,13 @@ actions!(
         CloseTab,
         CloseAllTabs,
         ToggleSidebar,
+        DisconnectAgents,
+        ShowAgentActivity,
         ToggleResults,
         ToggleRowPanel,
         ToggleRowEdit,
+        ToggleJsonResults,
+        ToggleMapResults,
         ToggleStructure,
         ToggleResultsFocus,
         FocusSidebar,
@@ -263,9 +271,14 @@ actions!(
         ResetConfirmations,
         OpenLogsFolder,
         CopyDiagnostics,
+        CheckForUpdates,
+        About,
         SubmitConnection,
         Quit,
         Minimize,
+        Hide,
+        HideOthers,
+        ShowAll,
         OpenDiagramTable,
         OpenDiagramStructure,
         FindInDiagram,
@@ -276,5 +289,9 @@ actions!(
         DiagramFocusRight,
         DiagramFocusUp,
         DiagramFocusDown,
+        UsersListPrevious,
+        UsersListNext,
+        UsersListFirst,
+        UsersListLast,
     ]
 );

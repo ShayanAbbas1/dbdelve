@@ -13,15 +13,21 @@ use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
 };
-use gpui_component::{Disableable, Sizable, input::Input, tooltip::Tooltip};
+use gpui_component::{
+    Disableable, Sizable,
+    input::Input,
+    menu::{DropdownMenu, PopupMenuItem},
+    tooltip::Tooltip,
+};
 
 use crate::{
     Workspace,
-    actions::LimitTarget,
+    actions::{CheckForUpdates, LimitTarget},
     channel::Channel,
     fuzzy::{Fuzzy, Query},
     icons::icon,
     keybindings::{self, KeybindingSpec},
+    map::tiles::MapTiles,
     palette::Mode as PaletteMode,
     scroller::{SmoothScrollable, smooth},
     session::EditMode,
@@ -32,8 +38,8 @@ use crate::{
     },
     ui::{
         Control, Tone, button, button_label, chord_hint, highlighted, icon_button, keycap_text,
-        keycaps, option_row, picker, raised_card, segmented, segmented_choice, stacked_option_row,
-        switch, well,
+        keycaps, option_row, picker, raised_card, segmented, segmented_choice,
+        segmented_icon_choice, stacked_option_row, switch, well,
     },
     views::row_limit_menu,
     workspace::{FONT_SIZE_STEP, Settings, font_size_range, opacity_percent},
@@ -49,10 +55,17 @@ pub(crate) enum SettingsTab {
     Appearance,
     Fonts,
     Keyboard,
+    AiFeatures,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Fonts, Self::Keyboard];
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Fonts,
+        Self::Keyboard,
+        Self::AiFeatures,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -60,6 +73,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::Fonts => "Fonts",
             Self::Keyboard => "Keyboard",
+            Self::AiFeatures => "AI Features",
         }
     }
 
@@ -69,6 +83,7 @@ impl SettingsTab {
             Self::Appearance => icon::THEME,
             Self::Fonts => icon::FONT,
             Self::Keyboard => icon::KEYBOARD,
+            Self::AiFeatures => icon::AGENT_VISIBLE,
         }
     }
 
@@ -78,6 +93,7 @@ impl SettingsTab {
             Self::Appearance => "Theme, glass and titlebar",
             Self::Fonts => "Faces and sizes",
             Self::Keyboard => "Shortcuts",
+            Self::AiFeatures => "AI Features",
         }
     }
 
@@ -96,6 +112,10 @@ impl SettingsTab {
                 "Every action you can bind. A change takes effect the next \
                  time DBDelve starts."
             }
+            Self::AiFeatures => {
+                "Let an agent such as Claude Code read your databases over MCP. Off by \
+                 default; every connection stays hidden until you share it."
+            }
         }
     }
 
@@ -112,10 +132,14 @@ enum SettingId {
     RowLimit,
     DefaultSorting,
     DefaultEditMode,
+    ShowColumnTypes,
+    StreetMap,
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
     CheckForUpdates,
+    /// This build's, with a check run now.
+    Version,
     VerboseLogging,
     ImportFromStable,
     MatchSystemAppearance,
@@ -128,9 +152,15 @@ enum SettingId {
     SidebarDensity,
     SidebarShowHost,
     SidebarShowSizes,
+    SidebarShowCounts,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
+    AiFeatures,
+    McpServer,
+    AiConnections,
+    AgentPolicy,
+    ConnectClaudeCode,
 }
 
 /// A row the search found, and the characters of its title it matched.
@@ -197,6 +227,35 @@ fn setting_rows() -> Vec<SettingRow> {
              left or saved, with no dialog. Tabs already open keep theirs; \
              each can be switched from its status bar.",
             &["edit", "row", "draft", "classic", "save"],
+        ),
+        row(
+            SettingId::ShowColumnTypes,
+            SettingsTab::General,
+            "Results",
+            "Show column types",
+            "Column headers show each column's type beside its name.",
+            &["data type", "header", "grid", "label", "hide"],
+        ),
+        row(
+            SettingId::StreetMap,
+            SettingsTab::General,
+            "Results",
+            "Street map",
+            "Shows a street map under a geometry or geography value in the row \
+             panel. Tiles load from openstreetmap.org, which sees your address \
+             and the area you look at. Nothing is requested until this is on.",
+            &[
+                "map",
+                "tiles",
+                "openstreetmap",
+                "osm",
+                "spatial",
+                "geometry",
+                "geography",
+                "postgis",
+                "privacy",
+                "network",
+            ],
         ),
         row(
             SettingId::QualifyCompletions,
@@ -295,6 +354,16 @@ fn setting_rows() -> Vec<SettingRow> {
             &["sidebar", "tree", "bytes", "disk", "statistics"],
         ),
         row(
+            SettingId::SidebarShowCounts,
+            SettingsTab::General,
+            "Sidebar",
+            "Show counts",
+            "Rows in the connections tree show how many items they hold, in \
+             parentheses after the name, as (3 of 10) where a filter hides \
+             some.",
+            &["sidebar", "tree", "number", "total", "filter"],
+        ),
+        row(
             SettingId::CheckForUpdates,
             SettingsTab::General,
             "Updates",
@@ -303,6 +372,15 @@ fn setting_rows() -> Vec<SettingRow> {
              exists. Nothing is sent about you or your databases.",
             &["update", "release", "version", "github"],
         ),
+        // Described by the build it is on, which no `&'static str` can say.
+        SettingRow {
+            id: SettingId::Version,
+            tab: SettingsTab::General,
+            group: "Updates",
+            title: "Version",
+            description: None,
+            keywords: &["update", "release", "about", "check", "build"],
+        },
         row(
             SettingId::VerboseLogging,
             SettingsTab::General,
@@ -440,6 +518,62 @@ fn setting_rows() -> Vec<SettingRow> {
                 }),
         );
     }
+    rows.extend([
+        row(
+            SettingId::AiFeatures,
+            SettingsTab::AiFeatures,
+            "",
+            "AI Features",
+            "Off. No server runs and no agent can reach a connection.",
+            &["ai", "agent", "mcp", "claude", "features"],
+        ),
+        row(
+            SettingId::McpServer,
+            SettingsTab::AiFeatures,
+            "",
+            "MCP server",
+            "Listening. Claude Code can attach.",
+            &["ai", "agent", "mcp", "server", "bridge", "claude"],
+        ),
+        row(
+            SettingId::AiConnections,
+            SettingsTab::AiFeatures,
+            "Connections agents can reach",
+            "Connections agents can reach",
+            "Hidden until switched on. The connection's mode still limits what runs.",
+            &["ai", "agent", "mcp", "connections", "share", "visible"],
+        ),
+        row(
+            SettingId::AgentPolicy,
+            SettingsTab::AiFeatures,
+            "What agents may do",
+            "What agents may do",
+            "Which calls run, which wait for your approval, and which are refused.",
+            &[
+                "ai", "agent", "mcp", "policy", "approve", "approval", "ask", "deny", "auto",
+            ],
+        ),
+        row(
+            SettingId::ConnectClaudeCode,
+            SettingsTab::AiFeatures,
+            "Connect an agent",
+            "Connect an agent",
+            "DBDelve cannot register an agent for you. Run this once in your terminal.",
+            &[
+                "ai",
+                "agent",
+                "mcp",
+                "claude",
+                "codex",
+                "openai",
+                "antigravity",
+                "agy",
+                "command",
+                "copy",
+                "register",
+            ],
+        ),
+    ]);
     rows
 }
 
@@ -550,6 +684,10 @@ fn applies(id: SettingId, settings: &Settings) -> bool {
         SettingId::Theme => !settings.match_system_appearance,
         SettingId::SystemTheme(_) => settings.match_system_appearance,
         SettingId::ImportFromStable => Channel::current() == Channel::Nightly,
+        SettingId::McpServer
+        | SettingId::AiConnections
+        | SettingId::AgentPolicy
+        | SettingId::ConnectClaudeCode => settings.ai_features,
         _ => true,
     }
 }
@@ -836,22 +974,33 @@ fn render_section(
 fn render_group(workspace: &Workspace, rows: &[Shown], cx: &mut Context<Workspace>) -> AnyElement {
     let t = popup_theme(cx);
     let label = rows[0].row.group;
-    let rows: Vec<AnyElement> = rows
-        .iter()
-        .map(|row| render_row(workspace, row.row, row.matched, cx))
-        .collect();
+    let content = if rows.len() == 1 && rows[0].row.id == SettingId::AiConnections {
+        render_ai_connections(workspace, t, cx)
+    } else if rows.len() == 1 && rows[0].row.id == SettingId::AgentPolicy {
+        render_agent_policy(workspace, t, cx)
+    } else if rows.len() == 1 && rows[0].row.id == SettingId::ConnectClaudeCode {
+        render_connect_claude_code(workspace, t, cx)
+    } else {
+        let rows: Vec<AnyElement> = rows
+            .iter()
+            .map(|row| render_row(workspace, row.row, row.matched, cx))
+            .collect();
+        well(t, rows).into_any_element()
+    };
     div()
         .flex()
         .flex_col()
         .gap(px(layout::SPACE_SM))
-        .child(
-            div()
-                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_muted)
-                .child(label),
-        )
-        .child(well(t, rows))
+        .when(!label.is_empty(), |group| {
+            group.child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_muted)
+                    .child(label),
+            )
+        })
+        .child(content)
         .into_any_element()
 }
 
@@ -865,17 +1014,34 @@ fn render_row(
     let glass_only = row.id == SettingId::Opacity && !t.is_glass;
     let nothing_to_import =
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
-    let description = row.description.map(|description| {
-        if glass_only {
-            SharedString::from(format!("{description} Glass themes only."))
-        } else if nothing_to_import {
-            SharedString::from(format!(
-                "{description} DBDelve has no connections on this computer."
-            ))
+    let description = match row.id {
+        SettingId::Version => Some(SharedString::from(format!(
+            "{} {}",
+            Channel::current().display_name(),
+            crate::channel::VERSION
+        ))),
+        SettingId::AiFeatures => Some(SharedString::from(if workspace.settings.ai_features {
+            "On. Agents can reach the connections you share below."
         } else {
-            SharedString::from(description)
-        }
-    });
+            "Off. No server runs and no agent can reach a connection."
+        })),
+        SettingId::McpServer => Some(SharedString::from(if workspace.agent.bridge.is_some() {
+            "Listening. Claude Code can attach."
+        } else {
+            "Off. No server is listening."
+        })),
+        _ => row.description.map(|description| {
+            if glass_only {
+                SharedString::from(format!("{description} Glass themes only."))
+            } else if nothing_to_import {
+                SharedString::from(format!(
+                    "{description} DBDelve has no connections on this computer."
+                ))
+            } else {
+                SharedString::from(description)
+            }
+        }),
+    };
     let title = highlighted(row.title, matched, t);
     let control = render_control(workspace, row.id, t, cx);
     if matches!(row.id, SettingId::Font(_)) {
@@ -967,6 +1133,12 @@ fn render_control(
             workspace.import_from_stable(cx);
         }))
         .into_any_element(),
+        SettingId::Version => button("check-now", "Check now", Tone::Quiet, Control::Compact, t)
+            .disabled(workspace.manual_check.is_some())
+            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                workspace.check_now(&CheckForUpdates, window, cx);
+            }))
+            .into_any_element(),
         SettingId::QualifyCompletions => {
             switch("qualify-completions", settings.qualify_completions, t)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
@@ -975,6 +1147,28 @@ fn render_control(
                 }))
                 .into_any_element()
         }
+        SettingId::ShowColumnTypes => switch("show-column-types", settings.show_column_types, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_column_types;
+                workspace.set_show_column_types(show, cx);
+            }))
+            .into_any_element(),
+        SettingId::StreetMap => switch(
+            "street-map",
+            workspace.tiles.read(cx).consent() == MapTiles::Allowed,
+            t,
+        )
+        .debug_selector(|| "street-map".into())
+        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+            workspace.tiles.update(cx, |tiles, cx| {
+                let choice = match tiles.consent() {
+                    MapTiles::Allowed => MapTiles::Declined,
+                    MapTiles::Unasked | MapTiles::Declined => MapTiles::Allowed,
+                };
+                tiles.set_consent(choice, cx);
+            });
+        }))
+        .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let alias = !workspace.settings.alias_completions;
@@ -1060,6 +1254,12 @@ fn render_control(
                 workspace.set_show_sizes(show, cx);
             }))
             .into_any_element(),
+        SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_counts;
+                workspace.set_show_counts(show, cx);
+            }))
+            .into_any_element(),
         SettingId::MatchSystemAppearance => switch(
             "match-system-appearance",
             settings.match_system_appearance,
@@ -1093,7 +1293,332 @@ fn render_control(
             Some(spec) => render_keybinding(workspace, spec, t, cx),
             None => div().into_any_element(),
         },
+        SettingId::AiFeatures => div()
+            .debug_selector(|| "settings-ai-features".into())
+            .flex_shrink_0()
+            .child(
+                switch("ai-features", settings.ai_features, t).on_click(cx.listener(
+                    |workspace, _: &ClickEvent, _, cx| {
+                        let on = !workspace.settings.ai_features;
+                        workspace.set_ai_features(on, cx);
+                    },
+                )),
+            )
+            .into_any_element(),
+        SettingId::McpServer => {
+            let listening = workspace.agent.bridge.is_some();
+            segmented(t)
+                .children(
+                    [
+                        (true, "On", "settings-mcp-on"),
+                        (false, "Off", "settings-mcp-off"),
+                    ]
+                    .map(|(on, label, selector)| {
+                        div().debug_selector(move || selector.into()).child(
+                            segmented_choice(
+                                ("mcp-server", on as usize),
+                                label,
+                                on == listening,
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |workspace, _: &ClickEvent, _, cx| {
+                                    if on {
+                                        workspace.turn_on_agent_access(cx);
+                                    } else {
+                                        workspace.disconnect_agents(cx);
+                                    }
+                                },
+                            )),
+                        )
+                    }),
+                )
+                .into_any_element()
+        }
+        SettingId::AiConnections | SettingId::AgentPolicy | SettingId::ConnectClaudeCode => {
+            div().into_any_element()
+        }
     }
+}
+
+/// The six policy rows, the same ones the titlebar's MCP popover shows: the
+/// catalog tools, `execute_sql` by kind of statement, and the window tools.
+fn render_agent_policy(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> AnyElement {
+    use crate::agent::policy::PolicyRow;
+
+    let rows: Vec<AnyElement> = [PolicyRow::Schema]
+        .into_iter()
+        .map(|row| (row, false))
+        .chain(PolicyRow::SQL_CLASSES.into_iter().map(|row| (row, true)))
+        .chain([
+            (PolicyRow::ReadQueryTab, false),
+            (PolicyRow::OpenTabs, false),
+        ])
+        .map(|(row, indented)| {
+            div()
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_SM))
+                .child(workspace.render_policy_row(row, indented, "settings-policy", cx))
+                .into_any_element()
+        })
+        .collect();
+    well(t, rows).into_any_element()
+}
+
+fn render_ai_connections(
+    workspace: &Workspace,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (index, profile) in workspace.profiles.iter().enumerate() {
+        if !profile.agent_visible && !workspace.ai_listed_profiles.contains(&profile.id) {
+            continue;
+        }
+        let id = profile.id.clone();
+        let remove_id = id.clone();
+        let visible = profile.agent_visible;
+        let subtitle = format!(
+            "{} \u{b7} {}",
+            profile.config.engine().label(),
+            profile.mode.label()
+        );
+        let privileged_warning = workspace.agent_privileged_warning(profile);
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_MD))
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(layout::chrome(layout::CONTROL_HEIGHT)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .bg(t.surface)
+                        .child(
+                            icon(icon::DATABASE)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(t.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text)
+                                .truncate()
+                                .child(profile.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                .text_color(t.text_muted)
+                                .truncate()
+                                .child(subtitle),
+                        )
+                        .when_some(privileged_warning, |col, warning| {
+                            col.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("settings-ai-conn-warning-{index}")
+                                    })
+                                    .mt(px(2.0))
+                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                    .text_color(t.danger)
+                                    .child(warning),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("settings-ai-conn-switch-{index}"))
+                        .flex_shrink_0()
+                        .child(switch(("ai-conn-switch", index), visible, t).on_click(
+                            cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+                                if visible {
+                                    workspace.ai_listed_profiles.insert(id.clone());
+                                    workspace.set_agent_visible(&id, false, cx);
+                                } else {
+                                    workspace.open_agent_visibility(index, cx);
+                                }
+                            }),
+                        )),
+                )
+                .child(
+                    icon_button(
+                        ("ai-conn-remove", index),
+                        icon::CLOSE,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .tooltip("Remove from list")
+                    .on_click(cx.listener(
+                        move |workspace, _: &ClickEvent, _, cx| {
+                            workspace.ai_listed_profiles.remove(&remove_id);
+                            workspace.set_agent_visible(&remove_id, false, cx);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let addable: Vec<(usize, String)> = workspace
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| !profile.agent_visible)
+        .map(|(index, profile)| (index, profile.name.clone()))
+        .collect();
+    let entity = cx.entity().downgrade();
+    let add_button = button(
+        "settings-ai-add-connection",
+        "Add connection",
+        Tone::Quiet,
+        Control::Compact,
+        t,
+    )
+    .disabled(addable.is_empty())
+    .dropdown_menu(move |mut menu, _, _| {
+        for (index, name) in &addable {
+            let entity = entity.clone();
+            let index = *index;
+            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                _ = entity.update(cx, |workspace, cx| {
+                    workspace.open_agent_visibility(index, cx);
+                });
+            }));
+        }
+        menu
+    });
+
+    rows.push(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_MD))
+            .px(px(layout::SPACE_MD))
+            .py(px(layout::SPACE_SM))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(t.text_muted)
+                    .child(
+                        "Hidden until switched on. The connection's mode still limits what runs.",
+                    ),
+            )
+            .child(add_button)
+            .into_any_element(),
+    );
+
+    well(t, rows).into_any_element()
+}
+
+fn render_connect_claude_code(
+    workspace: &Workspace,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    use crate::agent::shim::AgentClient;
+
+    let mono = fonts(cx).family(FontSlot::Editor).clone();
+    let client = workspace.agent_client;
+    let command = workspace
+        .agent_registration_command()
+        .unwrap_or_else(|| "claude mcp add dbdelve -- dbdelve mcp".to_string());
+    let row = div()
+        .flex()
+        .flex_col()
+        .gap(px(layout::SPACE_SM))
+        .p(px(layout::SPACE_MD))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+                .p(px(layout::SEGMENT_INSET))
+                .rounded(px(layout::RADIUS_CONTROL + layout::SEGMENT_INSET))
+                .bg(t.element_hover)
+                .children(AgentClient::ALL.map(|choice| {
+                    let selector = format!("settings-connect-{}", choice.slug());
+                    div().debug_selector(move || selector.clone()).child(
+                        segmented_icon_choice(
+                            ("settings-agent-client", choice as usize),
+                            choice.icon(),
+                            choice.label(),
+                            choice == client,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &ClickEvent, _, cx| {
+                                workspace.set_agent_client(choice, cx);
+                            },
+                        )),
+                    )
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(layout::SPACE_SM))
+                        .py(px(layout::SPACE_SM))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border)
+                        .font_family(mono)
+                        .text_size(px(layout::chrome(layout::TEXT_XS)))
+                        .text_color(t.text)
+                        .child(command),
+                )
+                .child(
+                    button(
+                        "settings-copy-mcp",
+                        "Copy",
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        |workspace, _: &ClickEvent, _, cx| {
+                            workspace.copy_agent_registration(cx);
+                        },
+                    )),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                .text_color(t.text_muted)
+                .child(client.note()),
+        )
+        .into_any_element();
+    well(t, vec![row]).into_any_element()
 }
 
 fn render_opacity(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> AnyElement {
@@ -1331,6 +1856,14 @@ mod tests {
         assert!(found("density").contains(&SettingId::SidebarDensity));
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
+        assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+    }
+
+    #[test]
+    fn the_column_types_setting_is_found_by_its_words() {
+        for word in ["types", "data type", "header"] {
+            assert!(found(word).contains(&SettingId::ShowColumnTypes), "{word}");
+        }
     }
 
     #[test]
@@ -1350,6 +1883,8 @@ mod tests {
         assert!(found("unparseable").contains(&SettingId::RunUnreadable));
         assert!(found("transparency").contains(&SettingId::Opacity));
         assert!(found("updates").contains(&SettingId::CheckForUpdates));
+        assert!(found("version").contains(&SettingId::Version));
+        assert!(found("about").contains(&SettingId::Version));
         assert!(found("auto").contains(&SettingId::MatchSystemAppearance));
     }
 
@@ -1406,7 +1941,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 23);
+        assert_eq!(found("!keyboard").len(), 32);
     }
 
     #[test]

@@ -29,6 +29,7 @@
 //-----------------------------------------------------------------------------
 
 use crate::constants;
+use crate::error::Error;
 
 pub(crate) struct Packet {
     pub(crate) packet_type: u8,
@@ -56,14 +57,14 @@ impl Packet {
         }
     }
 
-    /// Returns a boolean indicating if the packet refers to a marker packet
-    /// containing a reset marker type.
-    pub(crate) fn has_reset_marker(&self) -> bool {
-        if self.packet_type == constants::PACKET_TYPE_MARKER {
-            self.buf[2] == constants::MARKER_TYPE_RESET
-        } else {
-            false
+    // dbdelve patch: cancellation checks packets before the marker
+    // decoder runs. A truncated marker must fail recovery here too.
+    pub(crate) fn has_reset_marker(&self) -> Result<bool, Error> {
+        if self.packet_type != constants::PACKET_TYPE_MARKER {
+            return Ok(false);
         }
+        let kind = self.buf.get(2).ok_or_else(Error::out_of_data)?;
+        Ok(*kind == constants::MARKER_TYPE_RESET)
     }
 
     /// Returns the size of the header. Data packets are 10 bytes (because they
@@ -83,5 +84,30 @@ impl Packet {
             buf = &data[10..];
         }
         Packet { packet_type, packet_flags, data_flags, buf: buf.into() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_marker_can_signal_a_reset() {
+        let mut packet = Packet {
+            packet_type: constants::PACKET_TYPE_DATA,
+            packet_flags: 0,
+            data_flags: 0,
+            buf: Vec::new(),
+        };
+        assert!(!packet.has_reset_marker().unwrap());
+        packet.packet_type = constants::PACKET_TYPE_MARKER;
+        for len in 0..3 {
+            packet.buf.resize(len, 0);
+            assert!(packet.has_reset_marker().unwrap_err().is_out_of_data());
+        }
+        packet.buf.push(constants::MARKER_TYPE_INTERRUPT);
+        assert!(!packet.has_reset_marker().unwrap());
+        packet.buf[2] = constants::MARKER_TYPE_RESET;
+        assert!(packet.has_reset_marker().unwrap());
     }
 }

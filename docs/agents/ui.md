@@ -58,9 +58,9 @@ substring in a fixed layout. Both are ours: `src/fuzzy.rs` is the one matcher
 the palette and its pickers (the connection form's engine among them), completions, the explorer's filter, the connections filter over the complex sidebar (`explorer::Builder`, over every loaded subtree and the connection, database and project names; it never connects or loads anything, and a connection that has not loaded is kept only by its own name) and the settings search -- so a query that finds something in one finds it in the others, and
 each draws the matched characters with `ui::highlighted`. The connections tree's `Loading…` row is static text, not a spinner: nothing new moves. A palette row carries a `Command`; `Workspace::run_command` routes every one into
 the method its button or keystroke already calls, so the palette is never a
-second implementation of anything. What a sidebar node offers is one list, `sidebar::node_actions` (New Query Here, Copy Name, Show DDL, Refresh, as its kind and target allow): both trees' menus and the Commands scope's rows for the selected node read it, as `explorer::relation_copies` is the one list of a relation's copies. A node row carries the node it was built for, and `run_node_action` brings that connection forward before it acts. Show DDL is a read-only dialog, never a buffer, and no node action sends a statement dbdelve writes. The connections tree (complex mode only; simple mode keeps one selected row) also keeps a selection of several rows: a Cmd-click (Ctrl elsewhere) adds or removes a row and a Shift-click selects every showing row from the last one clicked, while a plain click is the one row again. The set is DBDelve's (`ConnectionsSidebar.selection`, by row id, kept across rebuilds and dropping rows that no longer exist): `TreeState` selects one row, which is the anchor. With several selected, the menu and the Commands scope offer what `sidebar::selection_actions` says applies to every row (Open All, Copy Names, Copy DDL, Show DDL, Pin, Refresh), under `N tables selected`; Show DDL lists each definition in the one dialog and no selection action sends a statement dbdelve writes. `cmd+p` (`FuzzyOpen`, "Go to Object")
-opens it on Objects, `cmd+shift+p` on Commands, `SearchEverything` (no default chord) on All and the titlebar's project or
-connection on Connections; the stroke that opened it, or the one for the scope it
+second implementation of anything. What a sidebar node offers is one list, `sidebar::node_actions` (New Query Here, Copy Name, Show DDL, Refresh, Filter Databases on a connection whose target is not `Flat`, and Filter Tables on the row that directly holds the relation categories -- a schema row on every shape, and on a target whose database is its one schema the database row -- as its kind and target allow; the gates sit with the callers, `Workspace::table_scope_of`, so a row whose catalog is not loaded or has no relations offers none): both trees' menus and the Commands scope's rows for the selected node read it, as `explorer::relation_copies` is the one list of a relation's copies. A node row carries the node it was built for, and `run_node_action` brings that connection forward before it acts. Show DDL is a read-only dialog, never a buffer, and no node action sends a statement dbdelve writes. The connections tree (complex mode only; simple mode keeps one selected row) also keeps a selection of several rows: a Cmd-click (Ctrl elsewhere) adds or removes a row and a Shift-click selects every showing row from the last one clicked, while a plain click is the one row again. The set is DBDelve's (`ConnectionsSidebar.selection`, by row id, kept across rebuilds and dropping rows that no longer exist): `TreeState` selects one row, which is the anchor. With several selected, the menu and the Commands scope offer what `sidebar::selection_actions` says applies to every row (Open All, Copy Names, Copy DDL, Show DDL, Pin, Refresh), under `N tables selected`; Show DDL lists each definition in the one dialog and no selection action sends a statement dbdelve writes. `cmd+p` (`FuzzyOpen`, "Go to Object")
+opens it on Objects, `cmd+shift+p` on Commands, `SearchEverything` (no default chord) on All and the titlebar's All
+connections button on Connections. The stroke that opened it, or the one for the scope it
 shows, closes it, and another scope's stroke moves it there (`palette::stroke`).
 `tab` and `shift-tab` step through the scopes, and so do `right` and `left`
 once the caret sits bare at the end or the start of the field, an empty one
@@ -72,6 +72,10 @@ objects in when they land (`Workspace::catalog_landed`). One opened from the
 settings panel, or put up by a row confirmed there, hands the keyboard back to
 the panel's search when it is dismissed or a theme or font is picked from it;
 any other row it confirms leaves focus where its command put it.
+
+Filter Databases (the connection menu's entry, and the palette's `Filter databases…`, which carries the tree's `{shown} of {total}` as its hint; neither is offered on a `Flat` target) opens the filter picker, a dialog that edits one profile's include lists (`workspace/filter_picker.rs`). It reads, unfiltered on open, the databases the tree draws (`Connection::catalog_databases`): on MySQL and MariaDB that is every database but the system ones, the connection's own kept; on ClickHouse it leaves out the system databases and any database holding no relation, so its `Showing {n} of {total}` total is the connection row's, and a name typed into the pattern field still covers a database the list leaves out. It also reads the own database's schemas on a target with both levels, so a name the filter hides can be ticked again. Each list is one set of entries: the ticked names, then the typed patterns of the comma-separated field, written as one list. The rows and the `Showing {n} of {total}` preview ask the stored rule's own matcher (`Include::resolve`), so a name a typed pattern admits draws checked and fixed with `by pattern` before anything is saved; the search box above each list narrows the drawn rows through the one fuzzy matcher and never reaches the stored rule. Select Names and Clear Names act on the rows the search leaves and never touch the field. Save Filter writes the profile and reads the catalog again; it never reconnects, because the lists are not part of the connection. It closes each session opened only for the tree to read a database it now hides (`Profile::release_hidden_sessions`), keeping one a tab or an import is bound to or that holds a transaction or a changed setting. A list that could not be read says so with Retry Listing and leaves its field and Save usable, since patterns need no names. The dialog always says the filter is not an access boundary: it changes what is listed, not what a statement can read, though completion and Go to Object offer only what is listed. The Select and Clear buttons sit under the search box, not in the section header, so `tab` meets them right after it.
+
+Filter Tables (a schema row's menu entry, the database row's where it holds the objects, and the palette's `Filter tables…` for the schema the front connection is in -- on a database-is-schema target the active database -- carrying that schema row's `{shown} of {total}` as its hint in the complex sidebar, as `Filter databases…` does) puts the same dialog up in a tables mode for one key, `(database, schema)` (`TableScope`, `workspace/filter_picker.rs`): one section, `Tables`, with the same search, tick list, pattern field, Select and Clear Names, `Showing {n} of {total} tables in {schema}` preview, Remove Filter, Save Filter, Discard Changes, Escape and `tab` order, and a boundary sentence naming a hidden table. It lists every relation of the schema (tables, views, materialized views, foreign tables, dictionaries; a view or the like says so in the row) from the catalog the tree holds: the shown relations plus the names the list left out (`Catalog::relations_of`), so it reads nothing, has no Loading or Retry state, and is not offered for a schema whose catalog has not loaded. Save writes only that key (`Include::set_tables`; an empty list removes it, and the database and schema lists are left as they were), saves the profile and reads the affected catalog again without reconnecting: the own one through the refresh, which a read under way hands over to the one that lands, another database's over its own session (`Workspace::reload_database`). The own database being unknown on a shape that keys lists by database means no list applies, so the entry is not offered.
 
 It also does **not** ship the icons its `IconName` names: those are Lucide file
 paths with no files behind them. `src/icons.rs` is DBDelve's `AssetSource`: it
@@ -97,9 +101,9 @@ accept a library default appearance; map it to our theme tokens.
 
 A connection row in the complex sidebar reads, left to right, logo (in the
 connection's colour; an uncoloured connection's logo wears its engine's
-brand), name, host (`ConnectionConfig::endpoint()`, which gives way first: it
-takes only the width the name leaves and shortens with an ellipsis down to
-nothing before the name shortens), count and status dot, with a coloured
+brand), name, count, host (`ConnectionConfig::endpoint()`, which gives way first: it
+takes only the width the name and count leave and shortens with an ellipsis down to
+nothing before the name shortens), size and status dot, with a coloured
 connection's whole row filled with `ConnectionColor::fill()` under the
 selection and hover `ListItem` draws over it. The dot is the connection's own
 state (`ProfileState`). `a_tinted_sidebar_row_reads_in_every_theme` holds the
@@ -108,22 +112,69 @@ on some surfaces untinted, so the host and the count are held to what a tint
 takes from them instead. While the filter has text, a line under the tree
 counts the listed connections that have not loaded, which it could not search.
 
-Settings > General > Sidebar carries three display settings, stored in
-`[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`, each
-absent when never set). Density (Compact, Standard, Comfortable: row height and
+Every row of the connections tree that counts what it holds (connection, database, schema, category, folder, project group, the Pinned group, Users and roles and its groups) draws the count right after its name, in parentheses, faint and small, as a note on the name (`sidebar::count_label`): `(286)`, or `(3 of 10)` only when the profile's filter left something out and the sidebar search box is empty. The right-hand column is the sizes' alone (and the connection's dot), so a header's total lines up with its rows' sizes. The count comes before the host because it describes the name, and the host gives way first; the count never shortens, so on a narrow sidebar the name ellipsizes with its count still after it. The palette's Filter databases… and Filter tables… hints read the same count bare (`sidebar::count_text`), and only while the tree draws it. `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
+
+Settings > General > Sidebar carries four display settings, stored in
+`[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`,
+`sidebar_show_counts`, each absent when never set, which reads as on). Density (Compact, Standard, Comfortable: row height and
 indent step 22/12, 26/14 and 30/16 px) is the connections tree's alone: the
 simple explorer keeps its own rows whatever it is, since no density reproduces
-its row exactly (its indent step is 12 px, Compact's, but not its height). Show host drops the host from connection rows. Show sizes off
+its row exactly (its indent step is 12 px, Compact's, but not its height). Show host drops the host from connection rows. Show counts off drops every count from the connections tree (the simple explorer draws none) and reads nothing less: the counts come from what the tree already holds. Show sizes off
 draws no size in either tree and means no read: `load_sizes` and the database
 sizes step return before sending `sizes()`, and turning it on again reads every
 connected profile and loaded database (`sidebar::shown_size` decides the slot;
-the agent's own catalog read is not part of it).
+the agent's own catalog read is not part of it). A relation category header (Tables, Partitioned Tables, Materialized Views) shows the total of its direct rows' known sizes; it follows the filter, is computed in the model (`total_size` in `explorer.rs`) and is hidden by the same `shown_size` gate.
+
+## The Users and roles tab
+
+`users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.
+
+The tab, the connections tree's Users and roles row and Show Grants on a relation are offered where the target lists roles (`Target::lists_roles`: Postgres, MySQL, MariaDB); everything that writes (New User…, New Role…, Edit…, Reset Password…, Deactivate…, Reactivate…, Allow Login…, grant Edit mode) only where it manages them (`Target::manages_roles`, Postgres). A login that may not list accounts (`Roles::denied`) is read, not failed: its message stands in the tab's list and as the tree row's one notice row (`RolesListing::Denied`), with no Reports, and nothing reads it again but Refresh.
+
+What a row offers is one list, `users_view::role_actions(role, edits)` (Edit…, Reset Password… on a login, Show Grants, Deactivate…, Reactivate… or Allow Login… as the buttons' conditions say, and Copy DROP ROLE; where roles are only listed, Show Grants and Copy DROP USER on a login or Copy DROP ROLE on a role), and `new_actions(edits)` (New User…, New Role…, or nothing) for the Users and roles row and its Logins and Roles rows: the detail panel's buttons, a right click on a row of the tab, and a right click on the connections tree's Users and roles rows (`sidebar::role_node_actions`, read where the menu opens) all read them. Each is a `UsersEvent`, so every change still goes through the review and `sql::is_generated_role_change`; a sidebar row's action goes through `Workspace::run_role_action`, which brings its connection forward and opens the tab first, as `run_node_action` does. Copy DROP ROLE and Copy DROP USER (`db::roles::drop_text`, spelled by the profile's `Engine`) put the statement on the clipboard and send nothing; on Postgres (`drop_role_text`) that is `REASSIGN OWNED BY`, `DROP OWNED BY` and `DROP ROLE`, as the explorer's Copy DROP is: the connection's user is offered to take over what the role owns (a marked placeholder when unknown or the role itself), the databases the profile already lists go in the note, and the connected role or a superuser gets a warning line, never a refusal. Role rows do not feed the palette: `selected_node` has no node for them.
+
+Show Grants of a role (`Workspace::show_role_grants`) lists what the role can do in every database of the server it can `CONNECT` to, not only the connected one: `pg_class`, `pg_namespace` and their ACLs are per database, so one read of the connected database says nothing of the others. `db::roles::database_access_sql` reads the cluster-wide part once (`pg_database`, with `has_database_privilege` for what is effective and the ACL, or `acldefault` where `datacl` is NULL, for where it comes from: owner, direct, through a role, PUBLIC, superuser). `grants::RoleView::plan` then decides what is read inside each database: only one the role can connect to (`datallowconn` and an effective `CONNECT`) and that the profile's database filter shows (`Shown::shows_database`), at most `MAX_DATABASES_READ`, and not for a superuser; every other database is still a row, saying why it was not read (no CONNECT, hidden by the filter, over the limit). Each database read is `Postgres::role_grants` (schemas with `USAGE`/`CREATE` and their sources, the relation and column ACLs, ownership and predefined roles, the default-privilege rules that name the role), one after another: the connected database on the tab's side session, any other over its bound session (`route_in` and `run_routed`, as the sidebar reads that database's catalog) on a connection of its own (`apart`), so a failure lands in that database's section only and never touches a tab's transaction. Each answer carries the dialog's request number and is dropped, and the reading ends, once the dialog was closed or asked again. Sources come from the role's `held` set (itself, then each role it inherits from: per membership by `inherit_option` from Postgres 16, by the member's `rolinherit` before) plus PUBLIC (grantee 0); a grant in a schema the role has no `USAGE` on is listed and marked blocked, because it reaches nothing. What a predefined role (`pg_read_all_data`) or the database owner gives without any ACL entry is named as such, and is read from the server's own `has_*_privilege`, which counts them. What it does not read: `pg_hba.conf`, connection limits and `ALTER ROLE ... SET`, so CONNECT is the privilege, not proof a login gets in. Where the access read already says what is inside each database (`DatabaseAccess::inside`, MySQL's and MariaDB's `SHOW GRANTS`), `plan` lands it at once, hidden databases still skipped, nothing pending and nothing counted against the limit; a `flat` database lists its relations straight under it, with no schema row and no `USAGE` note, and the privileges over the server itself (`RoleAccess::server`) are note rows over every database. On an object, no owner row where the engine records none and no PUBLIC row where it has none (`ObjectGrants::public`); a grantee's line says where a grant is written when not on the object (`on shop.*`) and lists the grants no column shows, a column grant's.
+
+Show Grants has an Edit mode where the target manages roles
+(`Target::manages_roles`, Postgres only, which is also where
+`sql::is_generated_grant_change` admits anything): a View and Edit switch
+takes the header's place of the `Read-only` chip, which stays everywhere
+else. Edit mode lives in `workspace/grant_edits.rs`, its drawing in
+`grants_dialog.rs`. A role view lists every privilege as a column in it
+(`grants::role_columns(view, true)`), so one nothing holds yet can be granted.
+A click on a cell stages its change in `GrantsView::staged`
+(`grants::Staged::toggle`) or takes it back; every cell takes the click, and
+one that cannot change (an owner's, a superuser's, PUBLIC's, a privilege the
+object does not take) stages nothing and says why in the strip over the
+footer. Every cell's tooltip says what a click does or why it does nothing
+(`grants::edit_tooltip`); one held only through a role or PUBLIC says that
+hold is not changed and a click grants it directly. A staged cell is drawn in
+the mark's place, a grant as `+` in an added row's wash and a revoke as `−` in
+a deleted row's, each outlined dashed so neither reads as held. The strip
+counts what is staged and has Discard and Review changes…, which puts every
+statement in the apply review; nothing runs before its Run (gates.md, "Grant
+changes have their own gate"). Back to View drops what was staged, and so
+does closing the dialog, with no prompt: nothing has run, and the review is
+the confirmation. After a successful Run the dialog stays in Edit mode on the
+grants read again. A role view edits only what it lists: a grant on a
+relation the role holds nothing on is made from that relation's own Show
+Grants, whose Edit mode has Grant to…, a menu of the roles not listed
+(`grants::grant_candidates`), the one picked listed holding nothing
+(`GrantsView::added`).
+
+Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch off, it acts only through membership and grants. Delete…/DROP ROLE is not offered (AGENTS.md, hard rule 1).
 
 ## Titlebar and appearance
 
 - **Titlebar**: macOS and Windows get DBDelve's own strip over a transparent
   system titlebar (`ui::CLIENT_TITLEBAR`); Windows draws no buttons into it, so
   `ui::titlebar` draws them. Linux keeps the system bar.
+- **Window frame (Linux client-side decorations)**: `Theme::apply_to_components`
+  maps the frame's `window_border` token to the theme's `border` flattened onto
+  its `surface`, because the frame has no surface of its own behind it. The
+  token reaches the frame only through the vendored `window_border.rs` patch: a
+  gpui-component bump that drops the patch brings the library's hard-coded greys
+  back and keeps the token's test green.
 - **Appearance**: with Match system appearance on, the window wears
   `Settings::light_theme` or `dark_theme` by the system's side, switched by
   `cx.observe_window_appearance` (`follow_system_appearance`). All three
@@ -135,6 +186,22 @@ the agent's own catalog read is not part of it).
   only offered themes of its own appearance and the theme picked is the theme
   shown. A change that lands while a theme list is previewing goes into
   `theme_before_preview` and the palette's fallback, never over the preview.
+- **Match system colors**: the desktop's accent over the chosen theme
+  (`theme::system::apply`), every other colour the theme's own. The accent
+  moves in lightness until it reads on every plane and under the theme's
+  `on_accent`, or matches the luminance, and so the contrast, of the theme's
+  own accent; the selection is held to the contrast the theme's own reaches.
+  `system_color_base` is the theme underneath, the name that is saved, and what
+  a lost accent puts back. `theme::system::watch` runs only while the accent is
+  worn or a theme list is open. Linux subscribes to the portal and asks again
+  when the portal stops or starts. Windows and macOS poll once a second
+  (`THEME_RECHECK`), as the user themes' reload does.
+- **TOML palettes** take their name from the file in the themes directory.
+  Keep that path when reading a symlink so replacing its target preserves
+  the user's choice. Link only a file the user chose. Never look for a
+  desktop's private files. The palette follows the same reload and preview
+  rules as JSON themes. Unlinking removes only the directory entry so the
+  program that supplies the palette keeps its file.
 - **User themes reload**: `Workspace::reload_themes` polls
   `store::theme_directory` every second (`theme::user::reload`): a read and a
   hash per file, and a parse only for a file whose bytes moved; metadata is
@@ -149,6 +216,13 @@ the agent's own catalog read is not part of it).
   (`theme::user::current`), so a list opened before a write never installs the
   old colours. Nothing is saved. Names are interned (`theme::user::intern`),
   so rereads leak nothing new.
+- **Window frame radius**: a client-decorated window (GNOME under Wayland)
+  rounds at 10px on every edge not tiled against, and every surface whose
+  background reaches a window corner rounds the same corner: `Root`'s
+  surface, a colour-tinted titlebar, the status bar and notice line, a
+  full-height view with no status bar below it, and a full-window scrim (the
+  palette's and Show Grants'). GPUI clips children to a rectangle, not to the
+  radius, so a square child background paints over the frame's curve.
 
 ## Painting by hand: the ER diagram
 
@@ -157,7 +231,7 @@ A thousand cards as divs would be a thousand layouts a frame, so the diagram
 the model for any other that must.
 
 - **One `canvas()`**, whose paint closure draws everything in the pane: dots,
-  edges, cards, rows, text. Cards and rows are quads, edges are tessellated
+  schema frames, edges, cards, rows, text. Cards and rows are quads, edges are tessellated
   meshes cached per edge and look, and zoom is our own transform over world
   coordinates, never a scaled element.
 - **Few paths, few draw orders.** gpui batches primitives of one kind only
@@ -172,6 +246,15 @@ the model for any other that must.
   edge segment in a uniform grid in world space; a frame asks it for
   `visible(world, zoom)` and paints only that, and a mouse move looks in one or
   two cells rather than scanning. Dragging or resizing refiles the one card.
+  Schema frames (`Layout::groups`, a graph of several schemas only) are few
+  and never hit-tested, so they are not filed. During a drag or resize,
+  `Scene::reshape` grows the frame around just the changed card and its edges.
+  Refit the frame on release and each frame once after restoring placements
+  so a mouse move never scans every table in a schema. The paint skips
+  frames off screen. Schema frames
+  and table headers share an accent in multi-schema diagrams, including the
+  tables in Across schemas. The mixed frame and external stubs keep their
+  neutral tones. SVG and PNG use the same swatches.
 - **Shape text once.** `ShapedLine`s are cached by text, size step and ink
   role, and the whole cache is dropped when the theme, opacity or font
   changes (`Stamp`), since each line holds its colour and family. Sizes are
@@ -199,6 +282,88 @@ the model for any other that must.
   caches, the paint. `workspace/diagrams.rs` reads the schema graph and
   persists the arrangement. Put new geometry in `diagram/` with a test, and keep
   the view to drawing it.
+
+## The map
+
+A geometry or geography value in the row panel draws on a map above its text
+(`map_view.rs`, one `MapView` per spatial field of the selected row, held in
+`RowPanel::maps`). `db::is_spatial_type` says which columns, so the panel never
+names an engine. Postgres renders PostGIS to WKT at its boundary; the map reads
+the grid's whole cell (`cell()`), never the clipped `Field::value`.
+
+The result pane's Map view (`workspace/result_map.rs`) is the same `MapView`
+over every fetched row of one spatial column, in the grid's place beside the
+row panel. The switch offers Map only while the result has a spatial column;
+with several, the picker beside the switch on the bar above the pane picks
+one by place and name: the place tells
+apart two of one name (`select a.geom, b.geom`), the name finds it after a run
+moves it.
+
+- **One layer, one view.** A value in the row panel is a one-row `map::Layer`
+  whose row is the selected one, so both maps share the paint, the tiles, the
+  consent strip and the attribution. A layer is projected once; each feature
+  keeps its row.
+- **The selection is the grid's.** A click on a shape selects its row through
+  `set_selected_row`, as a click on the row would; the selected row draws in
+  the accent and on top, every other quieter, and a selected point a size up
+  and filled, so it is found in a dense cloud. `map::hit` picks in paint order:
+  points over lines over polygons, later rows over earlier, the selected row
+  over its kind.
+- **One crs a layer.** Degrees when every value drawn reads as degrees on its
+  own, else a plane (`map::column_layer`). SRIDs are not reconciled: on a
+  `geography` column 4326 and 4269 both read as degrees and draw together on
+  the street map.
+- **Parsed off the frame thread** (`spawn_blocking`), once per grid, column and
+  fetched revision; a newer result drops the parse it outdated. Thinned
+  vertices are kept per feature at the scale in front, so a pan reuses them and
+  a zoom thins afresh. A line or polygon too small to thin into a ring draws,
+  and is picked, as a point at its middle (`Shape::drawn`). A new layer over
+  the same ground in the same crs, as a sort in memory gives, keeps the pan
+  and zoom; any other is fitted afresh.
+- **Strokes share paths, fills do not.** A pass's strokes go into as few paths
+  as lyon's `u16` vertex index allows, which took a quarter off a frame of
+  3,000 polygons; one fill path of many rings measured five times slower than a
+  path apiece, so fills stay one per polygon. Only the selected row gets a
+  halo. Measured on 3,000 nine-vertex polygons all in view, a whole-window
+  frame costs about 12 ms with the crate optimized, 10,000 points about 2 ms.
+- **Rows as fetched.** Like JSON, Map does not open over a staged edit, an
+  open input or a row being sent, and a new run returns the pane to Table.
+  The row panel's Edit is the table's: opening JSON or Map stages what it
+  holds and leaves it, the panel offers no pencil over the map, and turning
+  Edit on chooses Table, so the map never trades places with the grid on its
+  own (`Workspace::set_result_view`).
+
+- **What lives where.** `map.rs` is pure: WKT parsing (the `wkt` crate), the shape
+  model, Web Mercator, fitting a viewport, which tiles and graticule lines lie
+  under it. `map/tiles.rs` is the one app-wide tile cache. `map_view.rs` owns the
+  pointer and the paint, on the pattern of "Painting by hand". Put new geometry
+  in `map.rs` with a test.
+- **Degrees or plane.** Geography is degrees. Geometry is degrees in SRID
+  4326 and a plane in any other; the Postgres render leads the WKT with
+  `SRID=n;`, as `ST_AsEWKT` does, for every SRID but 4326 and none. With no
+  SRID it is degrees while every coordinate fits +-180/+-90, else a plane.
+  Only degrees get tiles; a plane gets a plain grid.
+- **Tiles are opt-in.** `MapTiles` is `Unasked` by default, and nothing leaves the
+  machine until it is `Allowed`. The map asks once in a strip (Allow / No thanks)
+  and Settings flips it. The cache (`Tiles::consent`) is the one owner of the
+  answer: both set it there, and its `Answered` event is how the workspace
+  saves it. A load restores it without the event.
+- **The tile server's usage policy is the shape of `map/tiles.rs`.** Two requests
+  at a time, a User-Agent naming the app and its repository, only tiles the pane
+  is showing (a pan drops what it left behind, and a fetch starts only from a
+  map's `request` after the cache last notified, so a map hidden while still
+  held has nothing more fetched for it), nothing prefetched, a week on
+  disk under `store::tile_directory`, and no retry loop: a failed tile leaves
+  the graticule and is asked for again after five minutes. "© OpenStreetMap
+  contributors" shows whenever the street map is on. No tile coordinates in the
+  log.
+- **Dark themes** draw tiles in greyscale under a veil of the panel's tone.
+- **The wheel zooms only with the secondary key**, as the diagram's does; a
+  plain wheel keeps scrolling the row panel. Drag pans, pinch zooms, a
+  double-click refits.
+- **Nothing animates, takes focus or binds a key.** In the Map view the switch
+  row holds the keyboard, as it does for Table, so the window's chords
+  (`secondary-shift-m` back to Table among them) keep working.
 
 ## Animation hazards
 
@@ -231,6 +396,8 @@ curves, and hover states are instant. These things move:
   an unmeasured ceiling, not a solved problem. One case is not transient: a
   preview tab in `QueryState::Idle` shows the same spinner, so a preview that
   never runs spins forever.
+- **The map** (`map_view.rs`) animates nothing: a frame is drawn when a gesture or
+  an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
@@ -250,9 +417,24 @@ curves, and hover states are instant. These things move:
   clock and curve (`Part::Form`, read off `ConnectionForm::opened`), over the
   same contours, which fade in only when the welcome surface was not already
   showing them (`ConnectionForm::backdrop_shown`). It stops asking for frames
-  at `form_entrance_ms`, and `reduce_motion` skips it. Its SSH and AWS SSM rows settle in
-  once over 220ms when the tunnel is switched on (`revealed`, keyed by the
-  transport and row, so switching transports replays the entrance). Neither repeats.
+  at `form_entrance_ms`, and `reduce_motion` skips it. Its tunnel rows (SSH,
+  AWS SSM, Proxy, Kubernetes, Cloud SQL) settle in once over 220ms when a transport is picked
+  (`revealed`, keyed by transport and row, so switching transports replays
+  the entrance). Neither repeats.
+
+- **The approval surface moves nothing.** An agent's approval dialog has no
+  animation, no smooth scroll and no countdown: the statement is read where it
+  stands, and a timer that counted down on screen would be a clock to beat.
+  The statement block's scrollbar is always drawn, never faded in, and on a
+  window too short for the whole card the block gives up its height first so
+  Deny and Approve stay on screen.
+  Approve's arm is a one-shot timer (`ARM_DELAY`), not an animation, and ends
+  in one redraw, which takes Approve's label from the faint ink to the quiet
+  one: the library's disabled style dims only a fill, and a ghost has none. The dialog asks the OS for attention once per call, when it is
+  first drawn (`Window::request_attention`): a single dock bounce or taskbar
+  flash that never takes focus from another application and never raises the
+  window, and nothing at all on Wayland, where the mark's waiting count is the
+  signal.
 
 Anything else that moves needs raising first, and a second repeating animation
 means building the shared throttled clock and moving both onto it.

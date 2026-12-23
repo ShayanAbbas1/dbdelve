@@ -6,10 +6,10 @@
 use super::*;
 use crate::actions::StepPastEdge;
 use crate::db::{StepKind, VerifiedStep};
-use crate::result_grid::DraftRow;
+use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, ReviewSlot, StaleEdit, StaleResume, Verification,
-    insert_placeholder, refreshing,
+    APPLY_IN_TRANSACTION, AfterEdits, ParkedRefresh, Refresh, ReviewSlot, StaleEdit, StaleResume,
+    Verification, insert_placeholder, refreshing,
 };
 
 impl Workspace {
@@ -37,6 +37,13 @@ impl Workspace {
         if self.import_covers() {
             return;
         }
+        if self
+            .profile()
+            .is_some_and(|profile| !profile.session.shows_table(cx))
+        {
+            self.note("Switch to Table to add a row.".into(), cx);
+            return;
+        }
         // Does not route through `editable`: an insert has no existing row to
         // check a column of, so the mode is asked outright -- but not on a
         // structure tab, which has no row to add and only needs pointing back.
@@ -52,6 +59,8 @@ impl Workspace {
             return;
         }
         self.clear_notice();
+        // The form is drawn in the results pane, so a form opened or focused
+        // below brings a hidden pane back; a refusal leaves it as it was.
         let engine = self.engine();
         let Some(profile) = self.profile() else {
             return;
@@ -84,7 +93,8 @@ impl Workspace {
                     } => (structure, results),
                     ObjectBody::Structure { .. }
                     | ObjectBody::Routine(_)
-                    | ObjectBody::Diagram { .. } => return,
+                    | ObjectBody::Diagram { .. }
+                    | ObjectBody::Users { .. } => return,
                 };
                 if !tab.takes_inserts(self.target()) {
                     self.note("This view takes no inserts.".into(), cx);
@@ -192,7 +202,7 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
-        if !profile.session.may_stage_into(tab) {
+        if !profile.session.may_stage_into(tab) || profile.session.shows_key_tree(tab) {
             return;
         }
         if profile.session.running(tab) {
@@ -368,6 +378,8 @@ impl Workspace {
                 edits: false,
                 verify,
                 ran_on: None,
+                joining: false,
+                grants: None,
             });
         }
         cx.notify();
@@ -636,6 +648,11 @@ impl Workspace {
             table.clear_selection(cx);
             cx.notify();
         });
+        // The tree holds row indices, and the sort gave every index another
+        // row: rebuilt from the reordered grid, as a landing does.
+        if let Tab::Object(id) = tab {
+            self.sync_key_tree(id, cx);
+        }
     }
 
     /// The status bar's Server and Client chips: who orders the rows of the
@@ -948,7 +965,9 @@ impl Workspace {
         // A batch already on screen was generated from the pending set as it
         // stood. Another edit behind the modal would leave the statement the
         // user is reading describing something other than what the grid holds.
-        if !profile.session.may_stage_into(profile.session.active) {
+        if !profile.session.may_stage_into(profile.session.active)
+            || profile.session.shows_key_tree(profile.session.active)
+        {
             return;
         }
         let Some(results) = profile.session.active_results().cloned() else {
@@ -1064,6 +1083,12 @@ impl Workspace {
 
     /// The grid's own gestures stage on the active cell.
     fn stage_value(&mut self, value: NewValue, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.shows_key_tree(profile.session.active))
+        {
+            return;
+        }
         let Some(cell) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
@@ -1320,21 +1345,105 @@ impl Workspace {
     /// rows being replaced.
     pub(crate) fn refresh_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_stale_edit(cx);
-        // The statement that produced these rows, not the one under the cursor,
-        // which may be a different statement in the same buffer.
-        let rerun = self.profile().and_then(|profile| {
-            let tab = profile.session.active_query_tab()?;
-            Some((tab.id, tab.last_query.clone()?))
-        });
-        match rerun {
-            Some((_, statement)) if !sql::rerunnable(self.engine(), &statement) => self.note(
-                "These rows came from a statement that writes, and refreshing would run it again."
-                    .into(),
-                cx,
-            ),
-            Some((id, select)) => self.execute_sql(select, Tab::Query(id), cx),
-            None => self.run_query(&RunQuery, window, cx),
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let Some(query) = profile.session.active_query_tab() else {
+            self.run_query(&RunQuery, window, cx);
+            return;
+        };
+        if let Some(refusal) = self.snapshot_refresh_refusal(query, cx) {
+            self.note(refusal.into(), cx);
+            return;
         }
+        let Some((index, sql)) = query.snapshot_refresh(profile.config.engine(), cx) else {
+            self.note("There is no read to run again for this result.".into(), cx);
+            return;
+        };
+        let tab = Tab::Query(query.id);
+        if let Some(active) = self.active
+            && matches!(profile.state, ProfileState::Idle)
+        {
+            let waiting = ParkedRefresh {
+                query: query.id,
+                index,
+                sql: sql.to_string(),
+                binding: profile.binding_of(tab),
+                revision: query.shown().1.read(cx).delegate().fetched_revision(),
+            };
+            self.clear_notice();
+            self.begin_connect(active, cx);
+            self.profiles[active].session.refresh_on_connect = Some(waiting);
+            return;
+        }
+        self.execute_and_then(
+            sql.to_string(),
+            tab,
+            Some(Refresh::Return { index }),
+            true,
+            None,
+            cx,
+        );
+    }
+
+    fn snapshot_refresh_refusal(&self, query: &QueryTab, cx: &App) -> Option<&'static str> {
+        let tab = Tab::Query(query.id);
+        if self.profile()?.session.running(tab)
+            || query.lent.is_some()
+            || query
+                .queue
+                .as_ref()
+                .is_some_and(|queue| queue.awaiting || !queue.remaining.is_empty())
+        {
+            return Some("The statement was not run: this tab is already running.");
+        }
+        self.would_lose_on_close(tab, cx)
+            .then_some("The statement was not run: this tab has unapplied edits.")
+    }
+
+    pub(super) fn resume_snapshot_refresh(
+        &mut self,
+        id: &str,
+        waiting: ParkedRefresh,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile().filter(|profile| profile.id == id) else {
+            if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
+                profile.session.notice.get_or_insert_with(|| {
+                    "Refresh cancelled because the profile is no longer active.".into()
+                });
+            }
+            return;
+        };
+        let Some(query) = profile.session.query_tab(waiting.query) else {
+            return;
+        };
+        if let Some(refusal) = self.snapshot_refresh_refusal(query, cx) {
+            self.note(refusal.into(), cx);
+            return;
+        }
+        let tab = Tab::Query(waiting.query);
+        if waiting.binding != profile.binding_of(tab)
+            || !profile.connection_for(tab).is_available()
+            || query.snapshot_read_at(waiting.index, profile.config.engine(), cx)
+                != Some((waiting.sql.as_str(), waiting.revision))
+        {
+            self.note(
+                "Refresh cancelled because the result or connection changed.".into(),
+                cx,
+            );
+            return;
+        }
+        self.execute_and_then(
+            waiting.sql,
+            tab,
+            Some(Refresh::Return {
+                index: waiting.index,
+            }),
+            true,
+            None,
+            cx,
+        );
     }
 
     /// The status bar's Refresh on restored rows: the same prompt, so the
@@ -1416,18 +1525,26 @@ impl Workspace {
         self.note(action.reason.clone(), cx);
     }
 
-    /// Generate the one-row `DELETE` and show it. **Nothing runs here** — Run in
-    /// the review panel is the ask (`AGENTS.md` rule 1, spec §5).
+    /// Generate the active row's `DELETE`, or one per row where several are
+    /// selected ([`Workspace::delete_rows`]), and show it. **Nothing runs
+    /// here** — Run in the review panel is the ask (`AGENTS.md` rule 1, spec §5).
     ///
     /// Deliberately not on a keybinding, for the reason [`Workspace::apply_edits`]
     /// is not: a destructive write one fat finger from a navigation key is a
-    /// write nobody asked for. The palette row is how it is reached.
+    /// write nobody asked for. The palette row and the grid's row menu are how
+    /// it is reached.
     pub(crate) fn delete_row(
         &mut self,
         _: &DeleteRow,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profile()
+            .is_some_and(|profile| !profile.session.shows_table(cx))
+        {
+            return;
+        }
         // Does not route through `editable`: `row_key` answers "can this row be
         // named" and is true regardless of mode or engine, so both are asked
         // outright.
@@ -1459,12 +1576,11 @@ impl Workspace {
             self.note("Close the new row form before deleting a row.".into(), cx);
             return;
         }
+        let deletes = queries::row_deletes(target, tab, profile.session.edit_mode(tab));
         // In a Draft view of a table whose rows are written back, Delete row
         // marks the rows in the grid, where the mark is part of the draft and
-        // `apply_edits` writes it. Every other view reviews the one `DELETE`.
-        if matches!(tab, Tab::Object(_))
-            && profile.session.edit_mode(tab) == EditMode::Draft
-            && target.keeps_edits()
+        // `apply_edits` writes it. Every other view reviews its `DELETE`s.
+        if deletes == RowDeletes::Marks
             && let Some(results) = profile.session.active_results().cloned()
             && results.read(cx).delegate().insert_target().is_some()
         {
@@ -1476,7 +1592,7 @@ impl Workspace {
         // destroy rows -- bar an engine that takes them there
         // (`Target::edits_query_rows`), where the delete is reviewed as a
         // relation's is and the buffer is left be.
-        if !matches!(tab, Tab::Object(_)) && !target.edits_query_rows() {
+        if deletes == RowDeletes::Not {
             self.note(
                 "Deleting a row is offered on a table's rows, not on a query's results.".into(),
                 cx,
@@ -1490,20 +1606,41 @@ impl Workspace {
             return;
         }
         let grid = results.read(cx);
-        let unnameable = grid.delegate().read_only_reason().map_or_else(
-            || {
-                "dbdelve cannot name this row by its primary key, so it will not delete it."
-                    .to_string()
-            },
-            str::to_string,
-        );
-        let key = grid.delegate().active().and_then(|(row, _)| {
-            Some((
-                row,
-                grid.delegate().row_key(row)?,
-                grid.delegate().row_types(row),
-            ))
-        });
+        let unnameable = grid
+            .delegate()
+            .read_only_reason()
+            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
+        // The rows the selection says, as the row menu reads them: the active
+        // cell's row only where no row has been picked.
+        let rows = grid.delegate().selected_row_indices();
+        let row = match (rows.as_slice(), deletes) {
+            ([], _) => {
+                self.note("Select the row to delete.".into(), cx);
+                return;
+            }
+            ([row], _) => *row,
+            (_, RowDeletes::Selected) => {
+                self.delete_rows(tab, &results, &rows, unnameable, window, cx);
+                return;
+            }
+            (_, RowDeletes::One) => {
+                self.note(
+                    "Select one row to delete it: this connection deletes one row at a time."
+                        .into(),
+                    cx,
+                );
+                return;
+            }
+            // A Draft view with no edit target, whose rows cannot be named.
+            (_, RowDeletes::Marks | RowDeletes::Not) => {
+                self.note(unnameable, cx);
+                return;
+            }
+        };
+        let key = grid
+            .delegate()
+            .row_key(row)
+            .map(|key| (row, key, grid.delegate().row_types(row)));
         let Some((row, (schema, table, keys, null_keys), types)) = key else {
             self.note(unnameable, cx);
             return;
@@ -1577,6 +1714,102 @@ impl Workspace {
                 edits: false,
                 verify,
                 ran_on: None,
+                joining: false,
+                grants: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Delete row over several selected rows in a Classic or Row view: one
+    /// `DELETE` per row, each naming its own key, written, gated and verified
+    /// as a draft's marked rows are (`sql::draft_batch`,
+    /// `sql::draft_deletes_match`), so they run in its `BEGIN`/`COMMIT` and
+    /// each re-read must count one. Shown in a review; nothing runs here.
+    ///
+    /// All or nothing: a row that cannot be named refuses the whole delete,
+    /// since the rest would be a subset of what was asked.
+    fn delete_rows(
+        &mut self,
+        tab: Tab,
+        results: &Entity<gpui_component::table::TableState<ResultGrid>>,
+        rows: &[usize],
+        unnameable: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine();
+        let target = self.target();
+        let (deletes, keys, relation) = {
+            let grid = results.read(cx).delegate();
+            (
+                grid.deletes_of(rows),
+                grid.key_columns(),
+                grid.insert_target(),
+            )
+        };
+        let (Some(deletes), Some((schema, table, _))) = (deletes, relation) else {
+            self.note(unnameable, cx);
+            return;
+        };
+        if !self.confirm_stale(StaleResume::Delete, cx) {
+            return;
+        }
+        let batch = match sql::draft_batch(engine, &deletes, &[], &[]) {
+            Ok(batch) => batch,
+            Err(message) => {
+                self.note(message, cx);
+                return;
+            }
+        };
+        // Failing either check is dbdelve disagreeing with itself, a bug in
+        // dbdelve rather than a user error, so it is said and not run.
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if !sql::is_generated_write_on(engine, &batch)
+            || sql::draft_deletes_match(engine, &batch, &keys, &schema, &table) != Some(rows.len())
+        {
+            self.note(
+                "dbdelve refused to run a statement it wrote itself: it is not one DELETE of \
+                 each selected row by its primary key."
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        let verify = if target.verifies_applies() {
+            let order = rows.iter().copied().map(DraftRow::Marked).collect();
+            match verification_of(
+                engine,
+                results.read(cx).delegate(),
+                &batch,
+                false,
+                order,
+                false,
+            ) {
+                Ok(verify) => Some(verify),
+                Err(message) => {
+                    self.note(message, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if !self.review_slot_free(tab, false, window, cx) {
+            return;
+        }
+        if let Some(profile) = self.profile_mut() {
+            profile.session.apply_review = Some(ApplyReview {
+                tab,
+                title: "Delete rows",
+                notes: target.review_notes(&batch),
+                sql: batch,
+                error: None,
+                edits: false,
+                verify,
+                ran_on: None,
+                joining: false,
+                grants: None,
             });
         }
         cx.notify();
@@ -1596,19 +1829,17 @@ impl Workspace {
         let Some(profile) = self.profile() else {
             return;
         };
-        if !profile.session.may_stage_into(tab) {
+        if !profile.session.may_stage_into(tab) || profile.session.shows_key_tree(tab) {
             return;
         }
         if !self.confirm_stale(StaleResume::Delete, cx) {
             return;
         }
-        let unnameable = results.read(cx).delegate().read_only_reason().map_or_else(
-            || {
-                "dbdelve cannot name this row by its primary key, so it will not delete it."
-                    .to_string()
-            },
-            str::to_string,
-        );
+        let unnameable = results
+            .read(cx)
+            .delegate()
+            .read_only_reason()
+            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
         let marked = results.update(cx, |table, cx| {
             let grid = table.delegate_mut();
             let rows = grid.selected_draft_rows();
@@ -1630,6 +1861,7 @@ impl Workspace {
     /// the grid withholds the value while an input is open, where `cmd+c`
     /// belongs to the input's own text selection.
     pub(crate) fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
+        self.copies += 1;
         let Some(profile) = self.profile() else {
             return;
         };
@@ -1644,7 +1876,7 @@ impl Workspace {
         else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        views::copy_to_clipboard(ClipboardItem::new_string(value), cx);
     }
 
     /// `cmd+c` in the grid: the rows the gutter picked, or several selected
@@ -1655,20 +1887,141 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(results) = self
+        let format = self.effective_export_format(cx);
+        let Some(picked) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
+            .and_then(|results| results.read(cx).delegate().pick_copy(format))
         else {
             return;
         };
-        if let Some(item) = results.read(cx).delegate().copy() {
-            cx.write_to_clipboard(item);
+        // A single cell is copied as it is, and needs nothing from the table.
+        let inserts =
+            format == ExportFormat::Inserts && matches!(picked, result_grid::Picked::Rows(_));
+        self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
+            let Some(results) = workspace
+                .profile()
+                .and_then(|profile| profile.session.active_results())
+            else {
+                return;
+            };
+            let relation = workspace.insert_target(cx).relation;
+            match results
+                .read(cx)
+                .delegate()
+                .render_copy(format, &picked, relation)
+                .and_then(|copied| views::put_on_clipboard(copied, cx))
+            {
+                Ok(()) => {}
+                Err(message) => workspace.note(message, cx),
+            }
+        });
+    }
+
+    /// `then`, once the grid in front knows what the server fills of its
+    /// table, for a copy as INSERTs that leaves those columns out as a file
+    /// export does. Read on a session of its own and off this thread, once per
+    /// grid. A read that fails leaves it unknown and the copy names every
+    /// column, and the attempt is remembered, so a table whose structure cannot
+    /// be read costs one lookup rather than one per copy. Dropped if another
+    /// grid came to the front meanwhile, if a rerun or a sort replaced the rows
+    /// it was asked on (`rows_id`), if another copy was asked for, or if the
+    /// clipboard holds something other than what it held when this one was
+    /// asked for: whatever was put there since is the newer text.
+    fn knowing_the_table_then(
+        &mut self,
+        inserts: bool,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        self.copies += 1;
+        let asked = self.copies;
+        let engine = self.engine();
+        let relation = self.insert_target(cx).relation;
+        let pending = self.profile().and_then(|profile| {
+            let results = profile.session.active_results()?.clone();
+            let (schema, table) = relation?;
+            let grid = results.read(cx).delegate();
+            let unknown =
+                inserts && engine.syntax() == db::Syntax::Sql && !grid.knows_table_fills();
+            let rows_id = grid.rows_id();
+            unknown.then(|| {
+                let routed = profile.connection_for(profile.session.active);
+                (results, routed, schema, table, rows_id)
+            })
+        });
+        let Some((results, routed, schema, table, rows_id)) = pending else {
+            then(self, cx);
+            return;
+        };
+        let clipboard = cx.read_from_clipboard();
+        // The lookup can take a connection's time, so say what the copy waits on.
+        self.confirm(WAITING_ON_TABLE.to_string(), cx);
+        cx.spawn(async move |workspace, cx| {
+            let structure = spawn_blocking(cx.background_executor(), move || {
+                let (connection, _) = routed.resolve().ok()?;
+                connection.apart().ok()?.structure(&schema, &table).ok()
+            })
+            .await;
+            _ = workspace.update(cx, |workspace, cx| {
+                // Fills read for the old table must not land on a new grid.
+                if results.read(cx).delegate().rows_id() != rows_id {
+                    workspace.copy_dropped(cx);
+                    return;
+                }
+                // A failed read is learnt as nothing filled: every column is
+                // named, and the next copy does not look again.
+                let known = structure
+                    .map(|structure| InsertTarget::default().knowing(engine, &structure.columns))
+                    .unwrap_or_default();
+                results.update(cx, |state, _| {
+                    state
+                        .delegate_mut()
+                        .learn_table_fills(known.computed, known.numbered);
+                });
+                let in_front = workspace
+                    .profile()
+                    .and_then(|profile| profile.session.active_results())
+                    == Some(&results);
+                // Another copy, or anything else put on the clipboard since,
+                // is the newer text, and its own notice speaks for it.
+                let superseded = workspace.copies != asked || cx.read_from_clipboard() != clipboard;
+                match (in_front, superseded) {
+                    (true, false) => {
+                        workspace.take_down_waiting_note(cx);
+                        then(workspace, cx);
+                    }
+                    (false, false) => workspace.copy_dropped(cx),
+                    (_, true) => workspace.take_down_waiting_note(cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Say a copy that waited on the table was dropped, which would otherwise
+    /// leave the clipboard as it was with nothing to show why.
+    fn copy_dropped(&mut self, cx: &mut Context<Self>) {
+        self.note(
+            "The copy was dropped: the rows changed while the table was read.".to_string(),
+            cx,
+        );
+    }
+
+    /// Clear [`WAITING_ON_TABLE`], where it still shows.
+    fn take_down_waiting_note(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut()
+            && profile.session.notice.as_deref() == Some(WAITING_ON_TABLE)
+        {
+            profile.session.notice = None;
+            cx.notify();
         }
     }
 
     /// The active cell's row, whole values under a header, as TSV: what pastes
     /// into a spreadsheet as cells and into a ticket as something readable.
     pub(crate) fn copy_row(&mut self, _: &CopyRow, _: &mut Window, cx: &mut Context<Self>) {
+        self.copies += 1;
         let Some(results) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
@@ -1685,61 +2038,97 @@ impl Workspace {
             return;
         };
         let (rows, cell_types) = (rows, result.cell_types.get(row..=row).unwrap_or_default());
-        let text = export::render_rows(Format::Tsv, &result.columns, rows, cell_types);
-        cx.write_to_clipboard(result_grid::copied_row_slice(
-            text,
-            true,
-            &result.columns,
-            rows,
-            cell_types,
-        ));
+        let text = ExportFormat::Tsv
+            .render_rows(
+                self.engine(),
+                &InsertTarget::default(),
+                &result.columns,
+                rows,
+                cell_types,
+                true,
+            )
+            .expect("TSV is written whole");
+        views::copy_to_clipboard(
+            result_grid::copied_row_slice(text, true, &result.columns, rows, cell_types),
+            cx,
+        );
     }
 
     /// The selected rows, or the active cell's alone with nothing selected, in
     /// whichever format the "Copy Rows As" submenu was asked for.
     pub(crate) fn copy_rows(&mut self, action: &CopyRows, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(results) = self
+        let kind = action.kind;
+        let inserts = kind.format().0 == ExportFormat::Inserts;
+        let Some(picked) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
+            .and_then(|results| results.read(cx).delegate().pick_rows_as(kind))
         else {
             return;
         };
-        let Some(item) = results.read(cx).delegate().rows_as(action.kind) else {
-            return;
-        };
-        cx.write_to_clipboard(item);
+        self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
+            let Some(results) = workspace
+                .profile()
+                .and_then(|profile| profile.session.active_results())
+            else {
+                return;
+            };
+            let relation = workspace.insert_target(cx).relation;
+            let Some(item) = results
+                .read(cx)
+                .delegate()
+                .render_rows_as(kind, &picked, relation)
+            else {
+                return;
+            };
+            views::copy_to_clipboard(item, cx);
+        });
     }
 
     pub(crate) fn copy_results(&mut self, _: &CopyResults, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy_results_as(ClipboardFormat::Tsv, cx);
+        self.copy_results_as(ExportFormat::Tsv, cx);
     }
 
     /// The export's text on the clipboard rather than in a file, under the same
     /// rules: the rows the server returned, no pending edits, and a capped
     /// snapshot refused rather than copied short.
-    pub(crate) fn copy_results_as(&mut self, format: ClipboardFormat, cx: &mut Context<Self>) {
+    pub(crate) fn copy_results_as(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         if !self.has_results(cx) || self.refuse_capped("copying", cx) {
             return;
         }
+        let inserts =
+            format.effective(self.engine(), &self.insert_target(cx)) == ExportFormat::Inserts;
+        self.knowing_the_table_then(inserts, cx, move |workspace, cx| {
+            workspace.copy_results_now(format, cx);
+        });
+    }
+
+    fn copy_results_now(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let Some(results) = self
             .profile()
             .and_then(|profile| profile.session.active_results())
         else {
             return;
         };
-        let result = results.read(cx).delegate().result();
+        let grid = results.read(cx).delegate();
+        let result = grid.result();
         if result.columns.is_empty() {
             return;
         }
         let rows = result.rows.len();
-        let text = match format.render(self.engine(), result) {
-            Ok(text) => text,
+        let target = grid.with_table_fills(self.insert_target(cx));
+        let format = format.effective(self.engine(), &target);
+        let copied = match result_grid::copied_as(format, self.engine(), &target, result) {
+            Ok(copied) => copied,
             Err(message) => {
-                self.note(message.into(), cx);
+                self.note(message, cx);
                 return;
             }
         };
-        cx.write_to_clipboard(result_grid::copied_rows(text, result));
+        if let Err(message) = views::put_on_clipboard(copied, cx) {
+            self.note(message, cx);
+            return;
+        }
         // A copy changes nothing on screen, and a whole result set is too much
         // to take on trust. Unlike a refusal, the confirmation goes by itself.
         self.confirm(
@@ -1841,7 +2230,7 @@ impl Workspace {
             .delegate()
             .copied_value(row_ix, col_ix)
             .into_owned();
-        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        views::copy_to_clipboard(ClipboardItem::new_string(value), cx);
 
         let copied = Some((row_ix, col_ix));
         self.row_panel.copied = copied;
@@ -1875,7 +2264,7 @@ impl Workspace {
         let Some(explained) = &tab.plan else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(explained.plan.text.clone()));
+        views::copy_to_clipboard(ClipboardItem::new_string(explained.plan.text.clone()), cx);
 
         self.plan_copied = true;
         cx.notify();
@@ -1970,10 +2359,11 @@ impl Workspace {
             .and_then(|profile| profile.session.edit_mode_mut(tab))
         {
             *slot = mode;
+            let deletes = queries::row_deletes(self.target(), tab, mode);
             results.update(cx, |table, cx| {
-                table
-                    .delegate_mut()
-                    .set_row_washes(mode != EditMode::Classic);
+                let grid = table.delegate_mut();
+                grid.set_row_washes(mode != EditMode::Classic);
+                grid.set_row_deletes(deletes);
                 table.refresh(cx);
             });
             self.clear_draft_refusal();
@@ -2511,7 +2901,18 @@ impl Workspace {
         let pending = results.read(cx).delegate().pending_updates();
         // Nothing partial runs: a batch missing one of its rows is not the
         // change the user made.
-        let batch = match update_batch(self.engine(), &pending) {
+        // Inside the user's open transaction the edit joins it, as a single
+        // row's does, rather than bracketing itself and ending it: the one on
+        // the session the edit runs on, which for a bound tab is not the
+        // profile's own.
+        let joining = self
+            .profile()
+            .is_some_and(|profile| profile.transaction_open_for(tab));
+        let written = match joining {
+            true => sql::update_batch_joining(self.engine(), &pending),
+            false => update_batch(self.engine(), &pending),
+        };
+        let batch = match written {
             Ok(batch) => batch,
             Err(message) => {
                 self.note(message, cx);
@@ -2576,6 +2977,8 @@ impl Workspace {
                         edits: true,
                         verify,
                         ran_on: None,
+                        joining,
+                        grants: None,
                     });
                     cx.notify();
                 }
@@ -2672,6 +3075,8 @@ impl Workspace {
                 edits: true,
                 verify,
                 ran_on: None,
+                joining: false,
+                grants: None,
             });
             cx.notify();
         }
@@ -2724,6 +3129,12 @@ impl Workspace {
         let Some(review) = &profile.session.apply_review else {
             return;
         };
+        // Grant changes run batch by batch on sessions of their own, not
+        // through the tab the review is drawn over.
+        if review.grants.is_some() {
+            self.run_grant_review(cx);
+            return;
+        }
         let (tab, sql) = (review.tab, review.sql.clone());
         // Cloned, never taken: a refusal leaves the review open and the next
         // Run reads the rows again.
@@ -2731,6 +3142,12 @@ impl Workspace {
         // Without the refresh the grid would show the UPDATE's empty result set
         // and the user would watch their table vanish.
         let refresh = match tab {
+            Tab::Object(id)
+                if (profile.session.objects.iter())
+                    .any(|tab| tab.id == id && matches!(tab.body, ObjectBody::Users { .. })) =>
+            {
+                Refresh::Roles
+            }
             Tab::Object(id) => Refresh::Relation { id, verify },
             Tab::Query(id) => match profile
                 .session
@@ -2771,6 +3188,9 @@ impl Workspace {
         };
         if !profile.session.apply_review_covers(profile.session.active) {
             return false;
+        }
+        if (profile.session.apply_review.as_ref()).is_some_and(|review| review.grants.is_some()) {
+            return self.close_grant_review(cx);
         }
         // While its batch runs, Cancel and Esc stop it first, and close the
         // review only once a cancel is out or a reconnect has moved the
@@ -2822,7 +3242,7 @@ impl Workspace {
     ///
     /// Asked last, once the creator has nothing left of its own to refuse:
     /// a creator that would have refused anyway must not move the user.
-    fn review_slot_free(
+    pub(super) fn review_slot_free(
         &mut self,
         from: Tab,
         replaces_own: bool,
@@ -3015,6 +3435,13 @@ fn names_rows_by_every_column(grid: &ResultGrid) -> bool {
         .is_some_and(|edit| matches!(edit.row_match, db::RowMatch::EveryColumn { .. }))
 }
 
+/// Why Delete row refuses a row its grid gives no other reason for.
+/// What shows while a copy as INSERTs reads what the server fills of its table.
+const WAITING_ON_TABLE: &str = "Reading the table for the copy\u{2026}";
+
+const UNNAMEABLE: &str =
+    "dbdelve cannot name this row by its primary key, so it will not delete it.";
+
 /// The sentence for a draft whose statements cannot be paired with its rows.
 const UNPAIRED: &str = "dbdelve refused to run a statement it wrote itself: the draft and its statements do not match.";
 
@@ -3033,8 +3460,21 @@ pub(super) fn verification(
     batch: &str,
     read_back: bool,
 ) -> Result<Verification, String> {
+    verification_of(engine, grid, batch, read_back, grid.draft_order(), true)
+}
+
+/// [`verification`] against `order`, the row each statement was written for,
+/// where that is not the draft's own: Delete row over several selected rows,
+/// which leaves no draft (`leaves_draft`).
+fn verification_of(
+    engine: Engine,
+    grid: &ResultGrid,
+    batch: &str,
+    read_back: bool,
+    order: Vec<DraftRow>,
+    leaves_draft: bool,
+) -> Result<Verification, String> {
     let statements = sql::generated_writes(engine, batch).ok_or(UNPAIRED)?;
-    let order = grid.draft_order();
     let identities = grid.identities_of(order.clone());
     if statements.len() != order.len() || identities.len() != order.len() {
         return Err(UNPAIRED.into());
@@ -3075,6 +3515,7 @@ pub(super) fn verification(
         steps,
         rows,
         identities,
+        leaves_draft,
     })
 }
 
@@ -3130,6 +3571,7 @@ fn lone_verification(
         }],
         rows: vec![label],
         identities: Vec::new(),
+        leaves_draft: false,
     })
 }
 

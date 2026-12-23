@@ -704,10 +704,12 @@ mod tests {
         let structure = Structure {
             columns: ["_id", "email"]
                 .map(|name| ColumnDefinition {
+                    choices: Vec::new(),
                     name: name.into(),
                     data_type: "string".into(),
                     nullable: false,
                     default: None,
+                    comment: None,
                 })
                 .to_vec(),
             ..Default::default()

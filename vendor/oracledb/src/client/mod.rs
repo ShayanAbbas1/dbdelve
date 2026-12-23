@@ -172,8 +172,9 @@ impl Client {
                         continue;
                     }
                     constants::PACKET_TYPE_MARKER => {
-                        let packet = self
-                            .reset(packet.has_reset_marker())
+                        let packet = packet
+                            .has_reset_marker()
+                            .and_then(|received| self.reset(received))
                             .map_err(|_| self.unrecoverable_error())?;
                         return Ok((packet, false));
                     }
@@ -259,7 +260,7 @@ impl Client {
         let mut reset_received = reset_received;
         loop {
             let packet = self.transport.receive_packet()?;
-            if packet.has_reset_marker() {
+            if packet.has_reset_marker()? {
                 reset_received = true;
             } else if reset_received {
                 return Ok(packet);
@@ -677,30 +678,23 @@ impl Client {
             if connect_message.redirect_data_len > 0 {
                 let mut response = Response::new();
                 self.receive_response(&mut connect_message, &mut response)?;
-                let redirect_data =
-                    connect_message.redirect_data.take().unwrap();
-                if let Some((before, after)) =
-                    redirect_data.split_once('\u{0}')
-                {
-                    address = parse_redirect_data(before)?;
-                    connect_data = after.to_string();
-                    let new_stream =
-                        TcpStream::connect((address.host(), address.port()))?;
-                    self.transport.connect(
-                        new_stream,
-                        &address,
-                        &self.config,
-                    )?;
-                    connect_message = ConnectMessage::new(
-                        &connect_data,
-                        &address,
-                        description,
-                    );
-                    connect_message.packet_flags =
-                        constants::PACKET_FLAGS_REDIRECT;
-                } else {
-                    return Err(Error::invalid_redirect(&redirect_data));
-                }
+                (address, connect_data) = redirect_target(
+                    connect_message.redirect_data.as_deref(),
+                )?;
+                let new_stream =
+                    TcpStream::connect((address.host(), address.port()))?;
+                self.transport.connect(
+                    new_stream,
+                    &address,
+                    &self.config,
+                )?;
+                connect_message = ConnectMessage::new(
+                    &connect_data,
+                    &address,
+                    description,
+                );
+                connect_message.packet_flags =
+                    constants::PACKET_FLAGS_REDIRECT;
             }
             if connect_message.tls_renegotiation_needed {
                 self.transport.negotiate_tls(address.host(), &self.config)?;
@@ -1110,5 +1104,38 @@ impl Client {
         } else {
             self.caps.supports_ttc_field_version(version)
         }
+    }
+}
+
+// dbdelve patch: a REDIRECT announces the length, but a subsequent RESEND
+// can leave the body absent. Never dial a new address without a DATA reply.
+fn redirect_target(data: Option<&str>) -> Result<(Address, String), Error> {
+    let data = data.ok_or_else(|| Error::invalid_redirect(""))?;
+    let (descriptor, payload) = data
+        .split_once('\0')
+        .ok_or_else(|| Error::invalid_redirect(data))?;
+    Ok((parse_redirect_data(descriptor)?, payload.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redirect_target;
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn a_redirect_needs_the_following_data_reply() {
+        for reply in [None, Some("missing separator")] {
+            let Err(error) = redirect_target(reply) else {
+                panic!("accepted an incomplete redirect");
+            };
+            assert!(matches!(error.kind(), ErrorKind::InvalidRedirect(_)));
+        }
+        let (address, payload) = redirect_target(Some(
+            "(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1234))\0hello",
+        ))
+        .unwrap();
+        assert_eq!(address.host(), "db.example");
+        assert_eq!(address.port(), 1234);
+        assert_eq!(payload, "hello");
     }
 }

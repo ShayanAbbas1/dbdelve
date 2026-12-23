@@ -84,6 +84,12 @@ rustPlatform.buildRustPackage {
 
   strictDeps = true;
 
+  # nixpkgs' cargoUseSystemLibs hook forces system copies of the C libraries
+  # the crates vendor: aws-lc-sys then panics for want of a system AWS-LC,
+  # and libsqlite3-sys would link the system SQLite in place of the
+  # `bundled` one whose compile-time options Cargo.toml chose.
+  dontCargoUseSystemLibs = true;
+
   # The Nix Darwin sandbox cannot invoke Xcode's `xcrun metal` compiler;
   # compile Metal shaders at runtime instead.
   postPatch = lib.optionalString stdenv.hostPlatform.isDarwin /* bash */ ''
@@ -168,6 +174,7 @@ rustPlatform.buildRustPackage {
         	<key>LSMinimumSystemVersion</key><string>12.0</string>
         	<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
         	<key>NSHighResolutionCapable</key><true/>
+        $(cat assets/macos/document-types.plist)
         </dict>
         </plist>
         EOF

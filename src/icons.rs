@@ -24,7 +24,13 @@ use crate::db::Syntax;
 /// The gpui-component widgets ask for their own paths — those are Lucide names
 /// too, so they resolve here as well. Add a row when something asks for one;
 /// an unlisted path simply draws nothing.
-const ICONS: [(&str, &IconData); 87] = [
+/// Lucide draws its pin as an outline only; filled, it says a pin is on.
+const PIN_FILLED_DATA: IconData = IconData {
+    fill: Some("currentColor"),
+    ..*icondata_lu::LuPin
+};
+
+const ICONS: [(&str, &IconData); 100] = [
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -59,6 +65,15 @@ const ICONS: [(&str, &IconData); 87] = [
     ("icons/eye-off.svg", icondata_lu::LuEyeOff),
     ("icons/hard-drive.svg", icondata_lu::LuHardDrive),
     ("icons/globe.svg", icondata_lu::LuGlobe),
+    ("icons/map.svg", icondata_lu::LuMap),
+    ("icons/users.svg", icondata_lu::LuUsers),
+    ("icons/user.svg", icondata_lu::LuUser),
+    ("icons/shield.svg", icondata_lu::LuShield),
+    ("icons/lock.svg", icondata_lu::LuLock),
+    (
+        "icons/corner-down-right.svg",
+        icondata_lu::LuCornerDownRight,
+    ),
     ("icons/list-tree.svg", icondata_lu::LuListTree),
     ("icons/square-function.svg", icondata_lu::LuSquareFunction),
     ("icons/square-play.svg", icondata_lu::LuSquarePlay),
@@ -85,6 +100,7 @@ const ICONS: [(&str, &IconData); 87] = [
     ("icons/folder-minus.svg", icondata_lu::LuFolderMinus),
     ("icons/folder-plus.svg", icondata_lu::LuFolderPlus),
     ("icons/pin.svg", icondata_lu::LuPin),
+    ("icons/pin-filled.svg", &PIN_FILLED_DATA),
     ("icons/package.svg", icondata_lu::LuPackage),
     ("icons/code.svg", icondata_lu::LuCode),
     ("icons/braces.svg", icondata_lu::LuBraces),
@@ -97,6 +113,7 @@ const ICONS: [(&str, &IconData); 87] = [
     ),
     ("icons/keyboard.svg", icondata_lu::LuKeyboard),
     ("icons/link.svg", icondata_lu::LuLink),
+    ("icons/info.svg", icondata_lu::LuInfo),
     ("icons/network.svg", icondata_lu::LuNetwork),
     ("icons/import.svg", icondata_lu::LuImport),
     ("icons/ban.svg", icondata_lu::LuBan),
@@ -115,10 +132,33 @@ const ICONS: [(&str, &IconData); 87] = [
     ("icons/engine-oracle.svg", icondata_lu::LuHardDrive),
     ("icons/engine-mongodb.svg", icondata_si::SiMongodb),
     ("icons/engine-redis.svg", icondata_si::SiRedis),
+    ("icons/bot.svg", icondata_lu::LuBot),
     ("icons/engine-generic.svg", icondata_lu::LuDatabase),
     ("icons/plugin.svg", icondata_lu::LuPlug),
+    ("icons/mcp.svg", &MCP),
     ("icons/unplug.svg", icondata_lu::LuUnplug),
+    ("icons/harness-claude.svg", icondata_si::SiClaude),
+    ("icons/harness-codex.svg", icondata_si::SiOpenai),
+    ("icons/harness-antigravity.svg", icondata_si::SiGooglegemini),
 ];
+
+/// The Model Context Protocol's mark, the three strokes of the protocol's own
+/// logo with its wordmark left off. `icondata_si` at its pin has no entry for
+/// it, so the paths are written here.
+const MCP: IconData = IconData {
+    style: None,
+    x: None,
+    y: None,
+    width: None,
+    height: None,
+    view_box: Some("0 0 195 195"),
+    stroke_linecap: Some("round"),
+    stroke_linejoin: None,
+    stroke_width: Some("12"),
+    stroke: Some("currentColor"),
+    fill: Some("none"),
+    data: r#"<path d="M25 97.8528L92.8823 29.9706C102.255 20.598 117.451 20.598 126.823 29.9706V29.9706C136.196 39.3431 136.196 54.5391 126.823 63.9117L75.5581 115.177"/><path d="M76.2653 114.47L126.823 63.9117C136.196 54.5391 151.392 54.5391 160.765 63.9117L161.118 64.2652C170.491 73.6378 170.491 88.8338 161.118 98.2063L99.7248 159.6C96.6006 162.724 96.6006 167.789 99.7248 170.913L112.331 183.52"/><path d="M109.853 46.9411L59.6482 97.1457C50.2757 106.518 50.2757 121.714 59.6482 131.087V131.087C69.0208 140.459 84.2168 140.459 93.5894 131.087L143.794 80.8822"/>"#,
+};
 
 /// The Files group's icon for a connection's query language.
 pub fn queries_group_icon(syntax: Syntax) -> &'static str {
@@ -145,6 +185,7 @@ pub mod icon {
     /// Windows' caption buttons, which dbdelve draws itself there, and the
     /// same on a Linux window the compositor left undecorated.
     pub const MINIMIZE: &str = "icons/minus.svg";
+    pub const MINUS: &str = "icons/minus.svg";
     pub const MAXIMIZE: &str = "icons/square.svg";
     pub const RESTORE: &str = "icons/copy.svg";
     pub const CLOSE_WINDOW: &str = "icons/close.svg";
@@ -189,6 +230,8 @@ pub mod icon {
     pub const FOLDER: &str = "icons/folder.svg";
     /// The Pinned group's header, which is the icon alone.
     pub const PIN: &str = "icons/pin.svg";
+    /// A pin that is on: the Show Grants switch that keeps parents in view.
+    pub const PIN_FILLED: &str = "icons/pin-filled.svg";
     /// A schema: a box rather than a folder, since the folders beside it are
     /// the user's own.
     pub const SCHEMA: &str = "icons/package.svg";
@@ -196,6 +239,7 @@ pub mod icon {
     pub const LEAVE_PROJECT: &str = "icons/folder-minus.svg";
     pub const ADD_TO_PROJECT: &str = "icons/folder-plus.svg";
     pub const TABLE: &str = "icons/table.svg";
+    pub const MAP: &str = "icons/map.svg";
     pub const PARTITIONED_TABLE: &str = "icons/layers.svg";
     pub const VIEW: &str = "icons/eye.svg";
     pub const MATERIALIZED_VIEW: &str = "icons/hard-drive.svg";
@@ -205,6 +249,18 @@ pub mod icon {
     pub const SEQUENCE: &str = "icons/list-ordered.svg";
     pub const STRUCTURE: &str = "icons/list-tree.svg";
     pub const DIAGRAM: &str = "icons/network.svg";
+    /// Users and roles, and a role others belong to.
+    pub const USERS: &str = "icons/users.svg";
+    /// One login.
+    pub const USER: &str = "icons/user.svg";
+    /// Show Grants, and a superuser.
+    pub const SHIELD: &str = "icons/shield.svg";
+    /// A role that cannot log in.
+    pub const LOCK: &str = "icons/lock.svg";
+    /// PUBLIC, every role.
+    pub const PUBLIC: &str = "icons/globe.svg";
+    /// Held through a role the holder belongs to.
+    pub const THROUGH: &str = "icons/corner-down-right.svg";
     pub const FIT: &str = "icons/scan.svg";
     pub const EXPORT: &str = "icons/download.svg";
     pub const PLUS: &str = "icons/plus.svg";
@@ -236,10 +292,20 @@ pub mod icon {
     pub const KEYBOARD: &str = "icons/keyboard.svg";
     /// The welcome surface's URL field, before it knows the engine.
     pub const LINK: &str = "icons/link.svg";
+    pub const INFO: &str = "icons/info.svg";
     /// Connections read in from another client.
     pub const IMPORT: &str = "icons/import.svg";
     /// Back to the default: a font's family or size.
     pub const RESET: &str = "icons/rotate-ccw.svg";
+    /// A connection an agent may reach, beside its name.
+    pub const AGENT_VISIBLE: &str = "icons/bot.svg";
+    /// The titlebar's agent mark, the MCP logo: dim while DBDelve listens and
+    /// lit once an agent is attached.
+    pub const AGENT_MARK: &str = "icons/mcp.svg";
+    /// Brand icons for the MCP agent harnesses in Connect an agent.
+    pub const HARNESS_CLAUDE: &str = "icons/harness-claude.svg";
+    pub const HARNESS_CODEX: &str = "icons/harness-codex.svg";
+    pub const HARNESS_ANTIGRAVITY: &str = "icons/harness-antigravity.svg";
 }
 
 pub fn icon(path: &'static str) -> Icon {
@@ -403,6 +469,11 @@ mod tests {
             icon::IMPORT,
             icon::CHOOSE,
             icon::NO_COLOR,
+            icon::AGENT_VISIBLE,
+            icon::AGENT_MARK,
+            icon::HARNESS_CLAUDE,
+            icon::HARNESS_CODEX,
+            icon::HARNESS_ANTIGRAVITY,
         ] {
             assert_draws(path);
         }

@@ -5,8 +5,8 @@ on its welcome surface, where New connection takes one of the development
 database URLs listed in `AGENTS.md`.
 
 The ports can be moved with `DBDELVE_POSTGRES_PORT`, `DBDELVE_MYSQL_PORT`,
-`DBDELVE_MARIADB_PORT`, `DBDELVE_MSSQL_PORT`, `DBDELVE_REDIS_PORT`, `DBDELVE_MONGO_PORT` and
-`DBDELVE_CLICKHOUSE_PORT`. The SQL Server image is
+`DBDELVE_MARIADB_PORT`, `DBDELVE_MSSQL_PORT`, `DBDELVE_REDIS_PORT`, `DBDELVE_MONGO_PORT`,
+`DBDELVE_CLICKHOUSE_PORT` and `DBDELVE_HTTP_PROXY_PORT`. The SQL Server image is
 `linux/amd64` only, so on Apple silicon it runs under emulation and takes a
 while to come up.
 
@@ -36,10 +36,13 @@ paths. A test build alone accepts an `http://` host, which is how a
 connection reaches it; everywhere else the API is HTTPS. Its live tests are
 `#[ignore]`d and read `DBDELVE_SNOWFLAKE_ACCOUNT`, `_USER`, `_PRIVATE_KEY` (an
 absolute path) and `_DATABASE`, plus `_WAREHOUSE`, `_ROLE` and `_HOST` when set,
-run with `cargo test snowflake -- --ignored`. The catalog test creates and
-drops a `DBDELVE_TEST` schema. A recording that no longer matches what the
-server says is re-recorded from a live account, with handles and request ids
-replaced by placeholders.
+run with `cargo test snowflake -- --ignored`. The catalog test replaces and
+drops a `DBDELVE_TEST` schema, and creates and drops a `DBDELVE_TEST_ARCHIVE`
+schema beside it with plain `CREATE SCHEMA`, so an archive already in the
+database fails the test rather than being replaced; one it made, it drops
+however the run ends. A recording that no
+longer matches what the server says is re-recorded from a live account, with
+handles and request ids replaced by placeholders.
 
 SQLite has no server to connect to. Build the file once, then give the form its
 absolute path:
@@ -80,12 +83,18 @@ reseeds from scratch instead of colliding with what it left behind.
 
 The `live_` tests are `#[ignore]`d and read `PGHOST`, `PGPORT`, `PGDATABASE`,
 `PGUSER`, `PGPASSWORD`, `dbdelve_MYSQL_URL`, `dbdelve_MARIADB_URL`,
-`dbdelve_MSSQL_URL`, `dbdelve_REDIS_URL`, `dbdelve_MONGO_URL`, `dbdelve_CLICKHOUSE_URL`, `dbdelve_SQLITE_PATH`, `dbdelve_TURSO_PATH` and `dbdelve_SSH_CONFIG` (the
+`dbdelve_MSSQL_URL`, `dbdelve_REDIS_URL`, `dbdelve_MONGO_URL`, `dbdelve_CLICKHOUSE_URL`, `dbdelve_SQLITE_PATH`, `dbdelve_TURSO_PATH`, `dbdelve_HTTP_PROXY_URL` and `dbdelve_SSH_CONFIG` (the
 lowercase prefix is what they read; the last points `live_ssh_*` at the
 config `dev/ssh/setup.sh` generates, an `ssh -F` rather than a connection
 string); the `linux` job in `ci.yml` has the values
 for the dev databases. It has no Snowflake account, so it skips the Snowflake
 live tests but for the one that needs none; the mock tests stand in for them.
+CI runs every ignored test (`--run-ignored all`), so a live test against a
+server CI does not have must return early when its variable is unset, never
+panic. The MySQL users-and-roles and pre-8.0 tests are such: they read
+hand-seeded servers through `dbdelve_MYSQL56_URL`, `dbdelve_MYSQL_ROLES_URL`,
+`dbdelve_MARIADB_ROLES_URL` and the `*_NOPRIV_URL` logins (see the tests in
+`src/db/mysql_roles.rs` for what each is seeded with), and skip without them.
 CI has one job per platform: each lints and runs the unit tests (on Windows the
 storage tests are what exercise the `APPDATA` paths), and Linux alone runs the
 live tests, since macOS runners have no Docker. They run under nextest there,
@@ -108,6 +117,19 @@ image's default `pg_hba` trusts `local`, so peer authentication itself is not
 exercised, only the bridge. A stack created before the volume existed needs
 `docker compose up -d --build --force-recreate postgres bastion bastion2` to
 pick it up.
+
+## Proxies, for the live_proxy_ tests
+
+The SOCKS5 proxy is the bastion itself: `proxy::live_socks5` runs
+`ssh -N -D` to a free port, so it needs nothing beyond what the `live_ssh_*`
+tests do. The HTTP proxy is compose's `http-proxy`, tinyproxy built from
+`dev/proxy/` behind Basic credentials, reached through
+`dbdelve_HTTP_PROXY_URL`. Without a `ConnectPort` line tinyproxy allows every
+port, so its config allows exactly 5432, the port the tests reach `postgres`
+on; a test through it to another engine adds that engine's port there. Both proxies reach the databases by service name,
+which this machine cannot resolve, so the tests also prove the name is sent
+unresolved. `cargo test live_proxy_ -- --ignored` runs them with the stack up
+and `dev/ssh/setup.sh` run.
 
 ## Postgres through psqlODBC
 
@@ -161,6 +183,19 @@ sign-extends them. That is also why
 `isql` shows stale values in NULL cells. Linux uses `libdb2.so`; the
 bridge handles either `SQLLEN` width. CI runs the `db2` job with `continue-on-error` until it has
 proven stable.
+
+**MongoDB's AWS IAM login has no container and no live test**: it needs a
+deployment that trusts an AWS account. The unit tests in `src/db/aws.rs` cover
+profile listing, per-profile resolution and the cache against config written
+in the test, with no network. To check it end to end, by hand: in Atlas, add a
+database user with the AWS IAM method for a role's ARN; give an AWS profile
+that role (`role_arn` and `source_profile`, SSO, or a `credential_process`);
+run `DBDELVE_VARIANT=dev cargo run`, create a MongoDB connection with SRV host
+on, Authentication set to AWS IAM, that profile and a region, and press Test.
+Then check that it also connects with both fields blank under
+`AWS_PROFILE=<profile> AWS_REGION=<region>`, that a second connection on
+another profile connects alongside it, and that a profile name that does not
+exist fails by name rather than connecting as someone else.
 
 ## Oracle
 
