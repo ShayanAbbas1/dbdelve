@@ -39021,6 +39021,124 @@ fn a_restored_or_put_back_filter_bar_completes_its_own_columns_values(cx: &mut T
     });
 }
 
+/// Cancelling a switch between a column and raw SQL brings the bar back with
+/// the text and the completions it had, in both directions.
+#[gpui::test]
+fn cancelling_a_filter_bars_switch_of_shape_restores_its_box(cx: &mut TestAppContext) {
+    use crate::{
+        actions::{SetFilterColumn, SetFilterRaw},
+        result_grid::NewValue,
+    };
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            FEELINGS,
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let held = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let bar = workspace.filter_row_mut(id, 0).expect("a bar");
+                (bar.raw, bar.value.read(cx).value().to_string())
+            })
+        };
+        let mood = SetFilterColumn {
+            row: 0,
+            column: "mood".into(),
+        };
+
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(mood.clone());
+        settle(cx);
+        press(cx, "escape");
+        type_filter_value(cx, "happy");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "34");
+
+        let grid = relation_grid(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("ok".into()));
+        cx.dispatch_action(SetFilterRaw { row: 0 });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(held(cx), (false, "happy".into()));
+        click_selector(cx, "filter-value");
+        cx.simulate_keystrokes("ctrl-space");
+        settle(cx);
+        assert_eq!(offered_values(&workspace, cx, id), ["happy"]);
+        press(cx, "escape");
+        type_filter_value(cx, "s");
+        assert_eq!(offered_values(&workspace, cx, id), ["sad"]);
+        press(cx, "escape");
+
+        // The edits go with the switch this time, and the box is SQL's.
+        cx.dispatch_action(SetFilterRaw { row: 0 });
+        settle(cx);
+        if front_dialog(&workspace, cx) == Some("discard") {
+            press(cx, "enter");
+            settle(cx);
+        }
+        assert_eq!(held(cx), (true, "s".into()));
+        assert_eq!(feelings_shown(&workspace, cx, id), "1234");
+        type_filter_value(cx, "mood = 'sad'");
+        press(cx, "escape");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(feelings_shown(&workspace, cx, id), "1");
+
+        let grid = relation_grid(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("ok".into()));
+        cx.dispatch_action(mood);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(held(cx), (true, "mood = 'sad'".into()));
+        type_filter_value(cx, "moo");
+        assert!(offered_values(&workspace, cx, id).contains(&"mood".to_string()));
+        quit(workspace, cx);
+    });
+}
+
+/// The new box a switch of shape gives a bar takes the focus the old one had,
+/// with the caret after the text it kept.
+#[gpui::test]
+fn a_filter_bar_that_changes_shape_keeps_the_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_duckdb_seeded(cx, "", "", FEELINGS, "CREATE TABLE u (id INTEGER);");
+        let id = open_own_table(&workspace, cx, "feelings");
+        let pick = |cx: &mut VisualTestContext, keys: &str| {
+            click_selector(cx, "filter-column-0");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+        };
+        let text = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let bar = workspace.filter_row_mut(id, 0).expect("a bar");
+                (bar.raw, bar.value.read(cx).value().to_string())
+            })
+        };
+
+        click_selector(cx, "add-filter");
+        click_selector(cx, "filter-value");
+        pick(cx, "down enter");
+        cx.simulate_input("1");
+        settle(cx);
+        assert_eq!(text(cx), (false, "1".into()), "the id column's box");
+        pick(cx, "up enter");
+        cx.simulate_input("2");
+        settle(cx);
+        assert_eq!(text(cx), (true, "12".into()), "the raw box");
+        quit(workspace, cx);
+    });
+}
+
 /// In a Draft view Delete row is a mark on the selected rows: nothing is
 /// asked and nothing is sent, and pressing it again takes the mark back.
 #[gpui::test]

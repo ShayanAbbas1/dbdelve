@@ -1710,15 +1710,17 @@ one row would hide. Values go in unquoted, as the bar quotes what it holds, so
 the predicate and its gate are what they were. The provider looks its bar up as
 it is asked rather than holding the values: a restored bar is built before its
 structure lands, and a cancelled change puts the old column and operator back
-under the same box. Enter goes to an open popup first, so typing opens none
-over an emptied box, an item deleted from a list, an item that already is a
-value or any text under a substring operator, where a fragment is the point;
-`ctrl-space` still does. Over any other text Escape closes it and Enter then
-applies what was typed. Picking the column, or one of `=`, `!=`, `IN` and
-`NOT IN` over it, opens the values and moves the caret into the box
-(`Workspace::show_filter_choices`), but only while the box is empty and holds
-no applied value, and only once the change has gone ahead: a bar restored, put
-back or waiting on the tab's edits opens nothing.
+under the same box. Switching a bar between a column and raw SQL gives it a new
+box (`Workspace::switch_filter_shape`), so that a cancelled switch brings back
+the old one with its text, highlighting and completions. Enter goes to an open
+popup first, so typing opens none over an emptied box, an item deleted from a
+list, an item that already is a value or any text under a substring operator,
+where a fragment is the point; `ctrl-space` still does. Over any other text
+Escape closes it and Enter then applies what was typed. Picking the column, or
+one of `=`, `!=`, `IN` and `NOT IN` over it, opens the values and moves the
+caret into the box (`Workspace::show_filter_choices`), but only while the box
+is empty and holds no applied value, and only once the change has gone ahead: a
+bar restored, put back or waiting on the tab's edits opens nothing.
 
 ## Storage and platforms
 

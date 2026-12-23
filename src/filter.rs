@@ -371,7 +371,7 @@ pub(crate) fn filter_row(
 /// is; a column's bar holds a value to compare against, where a keyword's
 /// colour or a column offered would only be noise. `completions` is the
 /// shape's own source.
-pub(crate) fn shape_value(
+fn shape_value(
     state: &mut EditorState,
     engine: Engine,
     raw: bool,

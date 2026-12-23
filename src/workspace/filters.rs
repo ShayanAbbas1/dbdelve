@@ -9,8 +9,8 @@ use gpui::EntityId;
 use gpui_component::input::{CompletionProvider, EditorState};
 
 use super::*;
-use crate::completion::{ValueCompletions, offers_on_pick};
-use crate::filter::{refusal, shape_value};
+use crate::completion::offers_on_pick;
+use crate::filter::refusal;
 use crate::session::AfterEdits;
 
 impl Workspace {
@@ -311,32 +311,25 @@ impl Workspace {
             return;
         };
         filter.column = Some(action.column.clone());
-        let was_raw = std::mem::replace(&mut filter.raw, false);
-        if was_raw {
-            filter.applied.clear();
-        }
         // One the new column does not take would leave the bar narrowing
         // nothing under an operator the dropdown no longer lists.
         if !filter.operator.offered(engine, filter.column.as_deref()) {
             filter.operator = Operator::default();
         }
         let (operator, input) = (filter.operator, filter.value.clone());
-        let completions = ValueCompletions::new(cx.weak_entity(), id, input.entity_id());
-        input.update(cx, |input, cx| {
-            if was_raw {
-                input.set_value("", window, cx);
-            }
-            shape_value(
-                input,
-                engine,
-                false,
-                operator,
-                Some(Rc::new(completions)),
-                window,
-                cx,
-            );
-        });
-        if self.apply_changed_filter(id, before, cx) {
+        let was_raw = filter.raw;
+        if was_raw {
+            self.switch_filter_shape(id, action.row, false, String::new(), window, cx);
+        } else {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(value_placeholder(engine, false, operator), window, cx);
+            });
+        }
+        let ran = self.apply_changed_filter(id, before, cx);
+        if was_raw {
+            self.leave_filter_box(id, action.row, input, ran, window, cx);
+        }
+        if ran {
             self.show_filter_choices(id, action.row, window, cx);
         }
         cx.notify();
@@ -354,30 +347,89 @@ impl Workspace {
         let Some(id) = self.active_object_id() else {
             return;
         };
-        let engine = self.engine();
-        let completions = self.filter_completions(id);
         let before = self.filter_rows_mut(id).map(|rows| rows.clone());
         let Some(filter) = self.filter_row_mut(id, action.row) else {
             return;
         };
-        filter.raw = true;
-        // What it applied was a value to compare against, quoted; as raw SQL
-        // it would run as written, which nobody has asked for yet.
-        filter.applied.clear();
         let input = filter.value.clone();
-        input.update(cx, |input, cx| {
-            shape_value(
-                input,
-                engine,
-                true,
-                Operator::default(),
-                completions,
-                window,
-                cx,
-            );
-        });
-        self.apply_changed_filter(id, before, cx);
+        let text = input.read(cx).value().to_string();
+        let caret = input.read(cx).selected_range();
+        self.switch_filter_shape(id, action.row, true, text, window, cx);
+        if let Some(filter) = self.filter_row_mut(id, action.row) {
+            filter
+                .value
+                .clone()
+                .update(cx, |input, cx| input.set_selected_range(caret, cx));
+        }
+        let ran = self.apply_changed_filter(id, before, cx);
+        self.leave_filter_box(id, action.row, input, ran, window, cx);
         cx.notify();
+    }
+
+    /// Give a bar a new box, holding `text`, for the other of its two shapes.
+    /// A new one because the bars a cancelled change puts back hold the old
+    /// one, which has to come back with its own text and completions.
+    ///
+    /// Nothing is applied: a value to compare against would run as written
+    /// once raw, and SQL would be quoted once it is a value.
+    fn switch_filter_shape(
+        &mut self,
+        id: u64,
+        row: usize,
+        raw: bool,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(filter) = self.filter_row_mut(id, row) else {
+            return;
+        };
+        let bar = FilterBar {
+            column: filter.column.clone(),
+            operator: filter.operator,
+            conjunction: filter.conjunction,
+            raw,
+            value: text,
+        };
+        let completions = self.filter_completions(id);
+        let mut switched = filter_row(self.engine(), id, bar, completions, window, cx);
+        switched.applied.clear();
+        if let Some(filter) = self.filter_row_mut(id, row) {
+            *filter = switched;
+        }
+    }
+
+    /// Move the focus out of `old`, the box a bar had before its shape
+    /// changed: into the new one once the change `ran`, and to the tab while it
+    /// waits, since the bar may yet go back to the old box.
+    fn leave_filter_box(
+        &mut self,
+        id: u64,
+        row: usize,
+        old: Entity<EditorState>,
+        ran: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Deferred because the menu the shape was picked from hands focus back
+        // as it closes.
+        cx.defer_in(window, move |workspace, window, cx| {
+            let Some(input) = workspace
+                .filter_row_mut(id, row)
+                .map(|bar| bar.value.clone())
+            else {
+                return;
+            };
+            if input == old || !old.focus_handle(cx).is_focused(window) {
+                return;
+            }
+            if ran {
+                input.focus_handle(cx).focus(window, cx);
+            } else {
+                workspace.refocus_unless_asking();
+                cx.notify();
+            }
+        });
     }
 
     pub(crate) fn set_filter_operator(
@@ -533,7 +585,7 @@ impl Workspace {
         session.filter_completions(self.engine(), &tab.schema, &tab.name)
     }
 
-    /// What [`ValueCompletions`] reads for the bar of object tab `id` whose
+    /// What `ValueCompletions` reads for the bar of object tab `id` whose
     /// value box is `input`: its operator, and its column's values. `None` on
     /// a raw bar, and until the structure loads.
     pub(crate) fn filter_choices(&self, id: u64, input: EntityId) -> Option<(Operator, &[String])> {
