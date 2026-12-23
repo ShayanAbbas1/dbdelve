@@ -33,8 +33,9 @@ mod capabilities;
 
 use std::mem;
 use std::net::SocketAddr;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::bind_params::BindParameters;
 use crate::config::Address;
@@ -609,6 +610,12 @@ impl Client {
     /// Closes the connection to the database.
     pub(crate) fn close(&mut self) -> Result<(), Error> {
         self.dbobject_type_cache.clear();
+        // dbdelve patch: even without a statement timeout, a silent peer
+        // must not hold a dropped connection in rollback or logoff.
+        if self.transport.get_read_timeout()?.is_none() {
+            self.transport
+                .set_timeout(self.config.transport_connect_timeout())?;
+        }
         self.end_request()?;
         self.process_message(&mut LogoffMessage::new())?;
         self.send_message(&mut EofMessage::new())?;
@@ -641,7 +648,9 @@ impl Client {
         for option in options.iter() {
             match option.connect(self) {
                 Ok(_) => {
-                    return self.connect_phase_two();
+                    let info = self.connect_phase_two()?;
+                    self.transport.finish_login()?;
+                    return Ok(info);
                 }
                 Err(err) => {
                     result = Err(err);
@@ -661,13 +670,17 @@ impl Client {
         address: &Address,
         description: &Description,
     ) -> Result<(), Error> {
-        let stream =
-            if let Some(timeout) = self.config.transport_connect_timeout() {
-                TcpStream::connect_timeout(&sock_addr, timeout)?
-            } else {
-                TcpStream::connect(sock_addr)?
-            };
-        self.transport.connect(stream, address, &self.config)?;
+        // dbdelve patch: redirects and authentication share this attempt's
+        // deadline. A listener cannot extend it with another redirect.
+        let deadline = match self.config.transport_connect_timeout() {
+            Some(timeout) => Some(Instant::now().checked_add(timeout).ok_or_else(
+                || std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            )?),
+            None => None,
+        };
+        let stream = dial(sock_addr, deadline)?;
+        self.transport
+            .connect(stream, address, &self.config, deadline)?;
         self.transport.set_max_packet_size(description.sdu() as usize);
         let mut address = address.clone();
         let mut connect_data = connect_data.to_string();
@@ -678,15 +691,19 @@ impl Client {
             if connect_message.redirect_data_len > 0 {
                 let mut response = Response::new();
                 self.receive_response(&mut connect_message, &mut response)?;
-                (address, connect_data) = redirect_target(
+                let (next, payload) = redirect_target(
                     connect_message.redirect_data.as_deref(),
+                    address.protocol(),
                 )?;
-                let new_stream =
-                    TcpStream::connect((address.host(), address.port()))?;
+                address = next;
+                connect_data = payload;
+                let target = (address.host(), address.port());
+                let new_stream = dial(target, deadline)?;
                 self.transport.connect(
                     new_stream,
                     &address,
                     &self.config,
+                    deadline,
                 )?;
                 connect_message = ConnectMessage::new(
                     &connect_data,
@@ -756,7 +773,8 @@ impl Client {
     pub(crate) fn end_request(&mut self) -> Result<(), Error> {
         self.security_context = None;
         self.last_warning = None;
-        self.transport.set_timeout(None)?;
+        // dbdelve patch: keep the caller's timeout through rollback and
+        // logoff. Only a session returning to the pool needs it cleared.
         if self.in_request && self.pending_session_state != 0 {
             self.in_request = false;
         }
@@ -1107,14 +1125,45 @@ impl Client {
     }
 }
 
+// dbdelve patch: both the original address and a listener's redirect use
+// connect_timeout, including when a hostname resolves to several addresses.
+fn dial(
+    address: impl ToSocketAddrs,
+    deadline: Option<Instant>,
+) -> std::io::Result<TcpStream> {
+    let Some(deadline) = deadline else {
+        return TcpStream::connect(address);
+    };
+    let mut last = std::io::ErrorKind::AddrNotAvailable.into();
+    for target in address.to_socket_addrs()? {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(std::io::ErrorKind::TimedOut)?;
+        match TcpStream::connect_timeout(&target, remaining) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
 // dbdelve patch: a REDIRECT announces the length, but a subsequent RESEND
 // can leave the body absent. Never dial a new address without a DATA reply.
-fn redirect_target(data: Option<&str>) -> Result<(Address, String), Error> {
+fn redirect_target(
+    data: Option<&str>,
+    protocol: &str,
+) -> Result<(Address, String), Error> {
     let data = data.ok_or_else(|| Error::invalid_redirect(""))?;
     let (descriptor, payload) = data
         .split_once('\0')
         .ok_or_else(|| Error::invalid_redirect(data))?;
-    Ok((parse_redirect_data(descriptor)?, payload.to_string()))
+    let address = parse_redirect_data(descriptor)?;
+    // dbdelve patch: a TCPS login must stay encrypted at every hop.
+    if protocol == "tcps" && address.protocol() != "tcps" {
+        return Err(Error::invalid_redirect("TCPS downgrade"));
+    }
+    Ok((address, payload.to_string()))
 }
 
 #[cfg(test)]
@@ -1125,17 +1174,40 @@ mod tests {
     #[test]
     fn a_redirect_needs_the_following_data_reply() {
         for reply in [None, Some("missing separator")] {
-            let Err(error) = redirect_target(reply) else {
+            let Err(error) = redirect_target(reply, "tcp") else {
                 panic!("accepted an incomplete redirect");
             };
             assert!(matches!(error.kind(), ErrorKind::InvalidRedirect(_)));
         }
-        let (address, payload) = redirect_target(Some(
+        let reply = Some(
             "(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1234))\0hello",
-        ))
-        .unwrap();
+        );
+        assert!(redirect_target(reply, "tcps").is_err());
+        let (address, payload) = redirect_target(reply, "tcp").unwrap();
         assert_eq!(address.host(), "db.example");
         assert_eq!(address.port(), 1234);
         assert_eq!(payload, "hello");
+    }
+
+    #[test]
+    fn a_redirect_cannot_restart_an_expired_dial() {
+        let end = std::time::Instant::now();
+        let error = super::dial(("127.0.0.1", 1), Some(end)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn ending_a_request_keeps_the_timeout_for_logoff() {
+        let mut client = super::Client::new(super::Config::default(), String::new());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = super::dial(listener.local_addr().unwrap(), None).unwrap();
+        let _peer = listener.accept().unwrap();
+        client.transport
+            .connect(socket, &super::Address::new(None, None), &client.config, None)
+            .unwrap();
+        let timeout = Some(std::time::Duration::from_secs(2));
+        client.set_call_timeout(timeout).unwrap();
+        client.end_request().unwrap();
+        assert_eq!(client.get_call_timeout().unwrap(), timeout);
     }
 }

@@ -74,7 +74,13 @@ impl Packet {
     }
 
     /// Creates a new packet from the supplied buffer.
-    pub(crate) fn new(data: &[u8]) -> Packet {
+    pub(crate) fn new(data: &[u8]) -> Result<Packet, Error> {
+        // dbdelve patch: DATA has two extra flag bytes after the TNS header.
+        if data.len() < 8
+            || (data[4] == constants::PACKET_TYPE_DATA && data.len() < 10)
+        {
+            return Err(Error::out_of_data());
+        }
         let packet_type = data[4];
         let packet_flags = data[5];
         let mut data_flags: u16 = 0;
@@ -83,13 +89,25 @@ impl Packet {
             data_flags = u16::from_be_bytes(data[8..10].try_into().unwrap());
             buf = &data[10..];
         }
-        Packet { packet_type, packet_flags, data_flags, buf: buf.into() }
+        Ok(Packet { packet_type, packet_flags, data_flags, buf: buf.into() })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_headers_require_both_data_flag_bytes() {
+        let mut data = [0; 10];
+        data[4] = constants::PACKET_TYPE_DATA;
+        for length in 0..data.len() {
+            assert!(Packet::new(&data[..length]).is_err());
+        }
+        assert!(Packet::new(&data).is_ok());
+        data[4] = constants::PACKET_TYPE_MARKER;
+        assert!(Packet::new(&data[..8]).is_ok());
+    }
 
     #[test]
     fn only_a_complete_marker_can_signal_a_reset() {

@@ -141,7 +141,10 @@ impl ConnImpl {
 
     /// Sets the returned to pool instant which is used in pool management.
     pub(crate) fn set_returned_to_pool(&mut self) -> Result<(), Error> {
-        self.client_ref.lock()?.end_request()?;
+        // dbdelve patch: clear the borrower's timeout only after rollback.
+        let mut client = self.client_ref.lock()?;
+        client.end_request()?;
+        client.set_call_timeout(None)?;
         self.returned_to_pool = Instant::now();
         Ok(())
     }

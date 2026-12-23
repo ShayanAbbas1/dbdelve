@@ -89,6 +89,10 @@ pub(crate) fn string_to_utf16le_bytes(value: &str) -> Vec<u8> {
 
 /// Decodes big-endian UTF-16 bytes into a Rust string.
 pub(crate) fn utf16be_bytes_to_string(bytes: &[u8]) -> Result<String, Error> {
+    // dbdelve patch: never silently discard an incomplete code unit.
+    if !bytes.len().is_multiple_of(2) {
+        return Err(Error::invalid_encoded_string());
+    }
     let num_code_units = bytes.len() / 2;
     let mut code_units = Vec::<u16>::with_capacity(num_code_units);
     for i in 0..num_code_units {
@@ -102,6 +106,10 @@ pub(crate) fn utf16be_bytes_to_string(bytes: &[u8]) -> Result<String, Error> {
 
 /// Decodes little-endian UTF-16 bytes into a Rust string.
 pub(crate) fn utf16le_bytes_to_string(bytes: &[u8]) -> Result<String, Error> {
+    // dbdelve patch: never silently discard an incomplete code unit.
+    if !bytes.len().is_multiple_of(2) {
+        return Err(Error::invalid_encoded_string());
+    }
     let num_code_units = bytes.len() / 2;
     let mut code_units = Vec::<u16>::with_capacity(num_code_units);
     for i in 0..num_code_units {
@@ -148,10 +156,9 @@ pub fn enquote_name(value: &str, capitalize: bool) -> Result<String, Error> {
 /// whitespace), optionally followed by the '@' symbol and an additional simple
 /// SQL name referring to a database link name.
 pub fn is_qualified_sql_name(value: &str) -> bool {
-    let mut num_parts = 0;
+    // dbdelve patch: require a complete name after each period.
     let mut parser = Parser::new(value.trim());
     while parser.parse_simple_sql_name().is_some() {
-        num_parts += 1;
         parser.skip_whitespace();
         let ch_opt = parser.next_char();
         parser.skip_whitespace();
@@ -164,10 +171,10 @@ pub fn is_qualified_sql_name(value: &str) -> bool {
                     return false;
                 }
             }
-            None => break,
+            None => return true,
         }
     }
-    num_parts > 0 && parser.next_char().is_none()
+    false
 }
 
 /// Returns a boolean indicating if the supplied string contains a valid simple
@@ -179,4 +186,13 @@ pub fn is_qualified_sql_name(value: &str) -> bool {
 pub fn is_simple_sql_name(value: &str) -> bool {
     let mut parser = Parser::new(value.trim());
     parser.parse_simple_sql_name().is_some() && parser.next_char().is_none()
+}
+
+#[test]
+fn dbdelve_rejects_partial_units_and_qualified_names() {
+    assert!(utf16be_bytes_to_string(&[0, 65, 0]).is_err());
+    assert!(utf16le_bytes_to_string(&[65, 0, 0]).is_err());
+    assert!(is_qualified_sql_name("HR.EMPLOYEES"));
+    assert!(is_qualified_sql_name("HR.EMPLOYEES@REMOTE"));
+    assert!(!is_qualified_sql_name("HR."));
 }

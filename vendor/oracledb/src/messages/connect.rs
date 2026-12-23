@@ -97,7 +97,11 @@ impl ConnectMessage<'_> {
         resp.advance(12)?;
         let flags1: u8 = resp.read_u8()?;
         if flags1 & NSI_NA_REQUIRED != 0 {
-            todo!();
+            // dbdelve patch: this driver cannot negotiate Oracle Native
+            // Network Encryption. A listener requiring it refused this login.
+            return Err(Error::not_implemented(
+                "required native network services".to_string(),
+            ));
         }
         resp.advance(9)?;
         self.sdu = resp.read_u32be()?;
@@ -124,7 +128,9 @@ impl ConnectMessage<'_> {
             {
                 let error_num_str =
                     &message[start_pos + 5..start_pos + end_pos];
-                error_num = error_num_str.parse::<usize>().unwrap();
+                // dbdelve patch: malformed codes take the same refusal
+                // path as a listener that supplied no code.
+                error_num = error_num_str.parse::<usize>().unwrap_or_default();
             }
         }
         let connection_id = self.description.connection_id().to_string();
@@ -184,9 +190,8 @@ impl Message for ConnectMessage<'_> {
                         .to_string(),
                 );
             }
-            _ => {
-                todo!()
-            }
+            // dbdelve patch: an unknown listener packet fails the login.
+            _ => return Err(Error::unexpected_result()),
         }
         Ok(())
     }
@@ -248,5 +253,36 @@ impl Message for ConnectMessage<'_> {
         buf: &mut WriteBuffer,
     ) {
         buf.write_bytes(self.connect_data.as_bytes());
+    }
+}
+
+// dbdelve patch: malformed listener responses fail the login normally.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::error::ErrorKind;
+    use crate::packet::Packet;
+
+    #[test]
+    fn listener_refusals_and_unknown_packet_types_return_errors() {
+        let client = Client::new(Config::default(), String::new());
+        let address = Address::new(None, None);
+        let description = Description::new();
+        let mut connect = ConnectMessage::new("", &address, &description);
+        let mut reply = Response::new();
+        reply.add_packets(vec![Packet {
+            packet_type: constants::PACKET_TYPE_REFUSE,
+            packet_flags: 0,
+            data_flags: 0,
+            buf: b"\0\0\0\x07(ERR=x)".to_vec(),
+        }]);
+        let error = connect.deserialize(&client, &mut reply).unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::UnexpectedRefuse(_)));
+
+        let mut reply = Response::new();
+        reply.add_packets(vec![Packet::new(&[0; 8]).unwrap()]);
+        let error = connect.deserialize(&client, &mut reply).unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::UnexpectedResult));
     }
 }

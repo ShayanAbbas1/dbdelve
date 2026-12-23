@@ -613,6 +613,11 @@ impl Error {
         Error::new(ErrorKind::InvalidDescriptorNode(key, expected_type), None)
     }
 
+    // dbdelve patch: incomplete UTF-16 input has no conversion error.
+    pub(crate) fn invalid_encoded_string() -> Error {
+        Error::new(ErrorKind::InvalidEncodedString, None)
+    }
+
     pub(crate) fn invalid_encoded_vector() -> Error {
         Error::new(ErrorKind::InvalidEncodedVector, None)
     }

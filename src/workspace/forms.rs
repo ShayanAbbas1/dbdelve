@@ -557,20 +557,25 @@ impl Workspace {
             // reads as though it does. Beside a service it makes `require`
             // check, and the service may be what sets a verifying mode.
             if form.shows_root_certificate(cx) {
+                let browse =
+                    browse_button("browse-root-certificate", &form.root_certificate, t, cx);
                 security.push(
                     field_row(
                         "root-certificate",
-                        "Root certificate",
+                        if form.uses_oracle_wallet() {
+                            "Wallet directory"
+                        } else {
+                            "Root certificate"
+                        },
                         &form.root_certificate,
                         mono_field(&form.root_certificate),
                         t,
                     )
-                    .child(browse_button(
-                        "browse-root-certificate",
-                        &form.root_certificate,
-                        t,
-                        cx,
-                    ))
+                    .child(if form.uses_oracle_wallet() {
+                        browse.tooltip("Choose a directory")
+                    } else {
+                        browse
+                    })
                     .into_any_element(),
                 );
             }
@@ -2559,9 +2564,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wallet = self
+            .form
+            .as_ref()
+            .is_some_and(|form| form.uses_oracle_wallet() && input == form.root_certificate);
         let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !wallet,
+            directories: wallet,
             multiple: false,
             prompt: Some("Choose".into()),
         });
@@ -2576,7 +2585,9 @@ impl Workspace {
                     // The dialog does not hold the window: by now the form may
                     // be another one, or its field gone with the engine or a
                     // switch, and the pick no longer has anywhere to go.
-                    if !shown_file_fields(form, cx).contains(&&input) {
+                    if !shown_file_fields(form, cx).contains(&&input)
+                        || wallet != (form.uses_oracle_wallet() && input == form.root_certificate)
+                    {
                         return;
                     }
                     let path = path.to_string_lossy().into_owned();

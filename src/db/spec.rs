@@ -475,6 +475,9 @@ pub struct SqlSpec {
     /// One submission is already one transaction, so a generated batch
     /// needs no brackets.
     pub implicit_transaction: bool,
+    /// DML and locking reads start a transaction that outlives the statement.
+    /// A DDL statement commits it and the driver does not autocommit writes.
+    pub manual_dml: bool,
     pub skip_duplicates: SkipDuplicates,
     /// The markers the structure queries write into a column's default for
     /// one the server fills itself.
@@ -594,6 +597,7 @@ impl SqlSpec {
         count_all: CountAll::Count,
         transaction: Transaction::Begin,
         implicit_transaction: false,
+        manual_dml: false,
         skip_duplicates: SkipDuplicates::None,
         generated_defaults: &[],
         identity_defaults: &[],
@@ -2552,6 +2556,7 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
         // quoted `"emp"` is another table.
         identifier_folds_upper: true,
         paging: Paging::OffsetFetchDual,
+        manual_dml: true,
         select_top: SelectTop::FetchFirst,
         // The grammar the filter gate reads has no `ESCAPE`, and Oracle has no
         // default escape character: see `SubstringMatch::LikePlain`.

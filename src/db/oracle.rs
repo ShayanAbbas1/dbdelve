@@ -42,6 +42,7 @@ const CONNECT_TIMEOUT_SECONDS: u64 = 10;
 
 /// What Oracle answers a call with when it was stopped by an interrupt.
 const CANCELLED: usize = 1013;
+const TLS_CANCELLED: &str = "Cancelled by closing the Oracle TLS session.";
 
 const DATABASES_SQL: &str = "
 SELECT SYS_CONTEXT('USERENV', 'SERVICE_NAME') AS \"name\", 1 AS \"is_current\"
@@ -169,11 +170,22 @@ pub struct Connection {
     /// Taken in `open`, between calls, because the connection is locked for as
     /// long as one runs and a Cancel has to reach it then.
     interrupt: Arc<InterruptHandle>,
+    // Shutdown can wake the reader before interrupt() returns. The call
+    // and the cancelling thread must agree on which failure it caused.
+    call: Arc<Mutex<Call>>,
     /// Set once a Cancel had to shut the socket down.
     lost: Arc<AtomicBool>,
     server: ServerConfig,
     /// Held so ssh runs as long as any clone does.
     tunnel: Option<Arc<Tunnel>>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Call {
+    #[default]
+    Idle,
+    Running,
+    ShutDown,
 }
 
 impl Connection {
@@ -193,6 +205,7 @@ impl Connection {
             Ok(Self {
                 connection: Arc::new(Mutex::new(connection)),
                 interrupt: Arc::new(interrupt),
+                call: Arc::default(),
                 lost: Arc::default(),
                 server: server.clone(),
                 tunnel,
@@ -207,6 +220,7 @@ impl Connection {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             interrupt: Arc::new(interrupt),
+            call: Arc::default(),
             lost: Arc::default(),
             ..self.clone()
         })
@@ -226,9 +240,14 @@ impl Connection {
     /// holds the connection. Whether the session survives depends on the
     /// transport, and an engine tells the user so through [`Self::is_lost`].
     pub fn cancel(&self) -> Result<(), DbError> {
+        let mut call = self.call.lock().unwrap_or_else(|error| error.into_inner());
+        if *call != Call::Running {
+            return Ok(());
+        }
         match self.interrupt.interrupt() {
             Ok(Interrupted::Call) => Ok(()),
             Ok(Interrupted::Session) => {
+                *call = Call::ShutDown;
                 self.lost.store(true, Ordering::Relaxed);
                 Ok(())
             }
@@ -251,8 +270,12 @@ impl Connection {
             message: "The connection is unavailable after an earlier internal failure.".into(),
             position: None,
         })?;
+        let mut call = self.call.lock().unwrap_or_else(|error| error.into_inner());
         let held = fetch.hold()?;
+        *call = Call::Running;
+        drop(call);
         let result = self.run(&connection, sql, fetch);
+        *self.call.lock().unwrap_or_else(|error| error.into_inner()) = Call::Idle;
         drop(held);
         result
     }
@@ -418,8 +441,24 @@ impl Connection {
         if matches!(error.kind(), ErrorKind::DeadConnection) {
             self.lost.store(true, Ordering::Relaxed);
         }
-        query_error(error)
+        let call = self
+            .call
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        call_error(error, &call)
     }
+}
+
+fn call_error(error: &oracledb::Error, call: &Call) -> DbError {
+    if *call == Call::ShutDown
+        && matches!(
+            error.kind(),
+            ErrorKind::DeadConnection | ErrorKind::StreamOperation | ErrorKind::TlsOperation
+        )
+    {
+        return plain_error(TLS_CANCELLED.into());
+    }
+    query_error(error)
 }
 
 /// Oracle reads `''` as NULL, so a catalog column meant to be empty arrives as
@@ -467,9 +506,7 @@ fn block_needs_terminator(sql: &str) -> bool {
 
 /// `STRUCTURE_*_SQL`'s placeholders, filled with the quoted names.
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
-    template
-        .replace("{schema}", &literal(schema))
-        .replace("{relation}", &literal(relation))
+    super::fill_placeholders(template, &literal(schema), &literal(relation))
 }
 
 fn literal(value: &str) -> String {
@@ -486,7 +523,7 @@ fn query_error(error: &oracledb::Error) -> DbError {
 /// Whether a failure is the interrupt a Cancel sent, which the caller shows as
 /// a cancellation rather than as an error.
 pub fn is_cancel(message: &str) -> bool {
-    message.contains(&format!("ORA-{CANCELLED:05}"))
+    message == TLS_CANCELLED || message.contains(&format!("ORA-{CANCELLED:05}"))
 }
 
 fn unreachable_through_a_tunnel(server: &ServerConfig) -> DbError {
@@ -531,7 +568,10 @@ fn render(row: &OracleRow, index: usize, column: &Metadata) -> Option<String> {
         } else if name == "BOOLEAN" {
             row.get::<Option<bool>>(index)
                 .map(|value| value.map(|value| value.to_string()))
-        } else if name.starts_with("BINARY_") {
+        } else if name == "BINARY_FLOAT" {
+            row.get::<Option<f32>>(index)
+                .map(|value| value.map(|value| value.to_string()))
+        } else if name == "BINARY_DOUBLE" {
             row.get::<Option<f64>>(index)
                 .map(|value| value.map(|value| value.to_string()))
         } else {
@@ -639,6 +679,10 @@ mod tests {
             "EMP",
         );
         assert_eq!(sql, "WHERE owner = 'HR' AND table_name = 'EMP'");
+        assert_eq!(
+            structure_sql("{schema}, {relation}, {schema}", "{relation}", "O'{schema}"),
+            "'{relation}', 'O''{schema}', '{relation}'"
+        );
     }
 
     /// The server the `live_` tests talk to, from `dbdelve_ORACLE_URL`.
@@ -679,6 +723,21 @@ mod tests {
                 Some("NUMBER(12,2)")
             ]
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_both_binary_float_widths_and_null_render() {
+        let result = live()
+            .query(
+                "SELECT CAST(1.25 AS BINARY_FLOAT) AS f, CAST(-2.5 AS BINARY_DOUBLE) AS d, \
+             CAST(NULL AS BINARY_FLOAT) AS n FROM DUAL",
+                Fetch::default(),
+            )
+            .unwrap();
+        assert_eq!(cell(&result, 0, "F").as_deref(), Some("1.25"));
+        assert_eq!(cell(&result, 0, "D").as_deref(), Some("-2.5"));
+        assert_eq!(cell(&result, 0, "N"), None);
     }
 
     #[test]
@@ -893,6 +952,11 @@ mod tests {
 
     #[test]
     fn an_interrupted_call_is_told_from_any_other_error() {
+        let failure =
+            oracledb::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(!is_cancel(&call_error(&failure, &Call::Running).message));
+        assert!(is_cancel(&call_error(&failure, &Call::ShutDown).message));
+        assert!(!is_cancel(&call_error(&failure, &Call::Idle).message));
         assert!(is_cancel(
             "ORA-01013: user requested cancel of current operation"
         ));

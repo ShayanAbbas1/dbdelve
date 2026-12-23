@@ -133,20 +133,20 @@ impl Parser<'_> {
         &mut self,
         f: fn(char) -> bool,
     ) -> Option<String> {
-        let mut num_chars = 0;
+        // dbdelve patch: exclude any separator and slice at byte boundaries.
+        let start = self.temp_pos;
         while let Some(ch) = self.peek_char() {
             if !f(ch) {
                 break;
             }
             self.temp_pos += ch.len_utf8();
-            num_chars += 1;
         }
-        if num_chars == 0 {
+        if self.temp_pos == start {
             self.restore_pos();
             None
         } else {
-            let text = self.save_pos();
-            Some(text[text.len() - num_chars..].into())
+            self.save_pos();
+            Some(self.source[start..self.temp_pos].into())
         }
     }
 
@@ -173,6 +173,11 @@ impl Parser<'_> {
     /// Returns true if the current character being considered matches.
     pub(crate) fn peek_char_matches(&self, match_ch: char) -> bool {
         if let Some(ch) = self.peek_char() { ch == match_ch } else { false }
+    }
+
+    // dbdelve patch: identify SQL comments before consuming either byte.
+    pub(crate) fn starts_with(&self, prefix: &str) -> bool {
+        self.source[self.temp_pos..].starts_with(prefix)
     }
 
     pub(crate) fn restore_pos(&mut self) {
@@ -210,4 +215,11 @@ impl Parser<'_> {
         }
         self.pos = self.temp_pos;
     }
+}
+
+#[test]
+fn dbdelve_token_keeps_the_whole_unicode_host() {
+    let mut parser = Parser::new("/é東京:1521");
+    assert_eq!(parser.parse_token_with_sep(char::is_alphabetic, '/').as_deref(), Some("é東京"));
+    assert_eq!(parser.peek_char(), Some(':'));
 }

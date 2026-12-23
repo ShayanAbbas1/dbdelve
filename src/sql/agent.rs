@@ -1794,6 +1794,10 @@ mod tests {
     fn an_update_on_a_read_write_profile_is_approved_not_run() {
         let sql = "UPDATE t SET a = 1 WHERE id = 1";
         for engine in sql_engines() {
+            if engine.spec().sql.manual_dml {
+                always(engine, sql, refused(Refusal::Session));
+                continue;
+            }
             assert_eq!(
                 agent_gate(engine, sql, Mode::ReadOnly),
                 needs_read_write(),
@@ -1848,6 +1852,14 @@ mod tests {
     #[test]
     fn a_statement_needing_more_than_the_profile_is_refused_never_offered_an_upgrade() {
         for engine in sql_engines() {
+            if engine.spec().sql.manual_dml {
+                always(
+                    engine,
+                    "INSERT INTO t (a) VALUES (1)",
+                    refused(Refusal::Session),
+                );
+                continue;
+            }
             assert_eq!(
                 agent_gate(engine, "INSERT INTO t (a) VALUES (1)", Mode::ReadOnly),
                 needs_read_write(),
@@ -1921,6 +1933,10 @@ mod tests {
     fn full_class_statements_are_refused_on_every_profile() {
         for engine in sql_engines() {
             for sql in ["GRANT SELECT ON t TO u", "CALL p()"] {
+                if engine.spec().sql.manual_dml && sql == "CALL p()" {
+                    always(engine, sql, refused(Refusal::Session));
+                    continue;
+                }
                 let answer = agent_gate(engine, sql, Mode::Full);
                 assert!(
                     answer == refused(Refusal::NeedsFull) || answer == refused(Refusal::Unreadable),

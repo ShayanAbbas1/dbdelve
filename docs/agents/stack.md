@@ -158,12 +158,13 @@ added to `allow`.
 `oracledb` (Oracle's own pure-Rust driver, no Instant Client) is vendored in
 `vendor/oracledb` through `[patch.crates-io]`, pinned exactly to a beta
 (`26.0.0-beta.6`); its errors and API change between betas, so it is not bumped
-unasked. Three changes, each marked `dbdelve patch`, re-applied by hand on a bump:
+unasked. The changes, each marked `dbdelve patch`, re-applied by hand on a bump:
 
 - Its `rustls` dependency takes `ring` with default features off. Left alone
   the manifest selects `aws-lc-rs`, which builds C and assembly beside the
   `ring` every other crate here shares; `transport.rs`'s fallback provider is
-  `ring`'s too. `cargo tree -i aws-lc-rs` has to stay empty.
+  `ring`'s too. Check that `cargo tree -i aws-lc-rs` shows no path through
+  `oracledb`. Other dependencies can bring it in.
 - `Connection::interrupt_handle()` and `InterruptHandle::interrupt()`: the crate
   has no way to stop a call from another thread. On plain TCP it sends the
   interrupt marker the driver already sends when a call timeout expires, so the
@@ -172,6 +173,11 @@ unasked. Three changes, each marked `dbdelve patch`, re-applied by hand on a bum
 - A redirect without a DATA reply and a truncated cancellation marker return
   errors. The cancellation path reads the type before the marker decoder runs,
   so it checks the length itself and closes the session if recovery fails.
+- The connection deadline covers redirects, the TLS handshake and authentication
+  per address. DNS resolution uses the platform resolver. A TCPS redirect must
+  keep TCPS. Cleanup retains its timeout through rollback and logoff.
+- Token scanning uses UTF-8 byte offsets. JSON field separators survive SQL comments,
+  incomplete UTF-16 values are rejected and a qualified name cannot end in a period.
 
 The driver is blocking, so it runs on `workspace::spawn_blocking` like `mysql`
 and `rusqlite`; there is no tokio runtime for it.

@@ -52,6 +52,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Instant;
 
 use crate::config::Address;
 use crate::config::Config;
@@ -161,6 +163,7 @@ impl LowLevelTransport {
 
 pub(crate) struct Transport {
     low_level_transport: Option<LowLevelTransport>,
+    login: Option<(Instant, mpsc::Sender<()>)>,
     socket_num: String,
     max_packet_size: usize,
     read_buf: Vec<u8>,
@@ -248,14 +251,20 @@ impl Transport {
     /// Extracts a packet from the data that has been received from the
     /// database. If insufficient bytes have been read, None is returned which
     /// signals that the caller should wait for some more bytes to be received.
-    fn extract_packet(&mut self) -> Option<Packet> {
+    fn extract_packet(&mut self) -> Result<Option<Packet>, Error> {
         if self.residual_bytes <= 4 {
-            return None;
+            return Ok(None);
         }
-        self.last_packet_bytes = self.get_packet_size();
-        if self.residual_bytes < self.last_packet_bytes {
-            return None;
+        // dbdelve patch: timeout recovery resumes at the partial packet.
+        // Only a complete packet can move the consumed offset.
+        let size = self.get_packet_size();
+        if size < 8 || size > self.read_buf.len() {
+            return Err(Error::out_of_data());
         }
+        if self.residual_bytes < size {
+            return Ok(None);
+        }
+        self.last_packet_bytes = size;
         self.residual_bytes -= self.last_packet_bytes;
         let packet_buf = &self.read_buf[0..self.last_packet_bytes];
         if self.print_packets {
@@ -263,7 +272,7 @@ impl Transport {
             let header = self.get_op_header("Receiving packet");
             print_packet(&header, packet_buf);
         }
-        Some(Packet::new(packet_buf))
+        Packet::new(packet_buf).map(Some)
     }
 
     /// Returns the op header used when displaying packet data.
@@ -336,14 +345,45 @@ impl Transport {
         stream: TcpStream,
         address: &Address,
         config: &Config,
+        deadline: Option<Instant>,
     ) -> Result<(), Error> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
+        // dbdelve patch: a socket timeout restarts on every read, including
+        // inside rustls. Shut down this socket at the absolute deadline
+        // instead. Completion disarms the timer, as does dropping its
+        // sender on a redirect, a retry or an early error.
+        self.login = if let Some(end) = deadline {
+            let socket = stream.try_clone()?;
+            let (done, wait) = mpsc::channel();
+            std::thread::Builder::new().spawn(move || {
+                let left = end.saturating_duration_since(Instant::now());
+                if let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(left)
+                {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
+            })?;
+            Some((end, done))
+        } else {
+            None
+        };
+        self.last_packet_bytes = 0;
+        self.residual_bytes = 0;
         self.socket_num = get_socket_num(&stream);
         self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
         if address.protocol() == "tcps" {
             self.negotiate_tls(address.host(), config)?;
+        }
+        Ok(())
+    }
+
+    // dbdelve patch: a socket whose deadline won the race must never
+    // escape as a successfully authenticated connection.
+    pub(crate) fn finish_login(&mut self) -> Result<(), Error> {
+        if let Some((end, done)) = self.login.take()
+            && (done.send(()).is_err() || Instant::now() >= end)
+        {
+            let timeout = std::io::ErrorKind::TimedOut;
+            return Err(std::io::Error::from(timeout).into());
         }
         Ok(())
     }
@@ -379,6 +419,7 @@ impl Transport {
     pub(crate) fn new() -> Self {
         Self {
             low_level_transport: None,
+            login: None,
             socket_num: String::new(),
             max_packet_size: 0,
             read_buf: Vec::new(),
@@ -398,10 +439,12 @@ impl Transport {
             let start_pos = self.last_packet_bytes;
             let end_pos = self.last_packet_bytes + self.residual_bytes;
             self.read_buf.copy_within(start_pos..end_pos, 0);
-            self.last_packet_bytes = 0;
         }
+        // dbdelve patch: the last read can have ended exactly at a packet
+        // boundary. Its consumed offset cannot apply to new bytes either.
+        self.last_packet_bytes = 0;
         loop {
-            if let Some(packet) = self.extract_packet() {
+            if let Some(packet) = self.extract_packet()? {
                 return Ok(packet);
             }
             let num_bytes = self.read_packet()?;
@@ -670,5 +713,66 @@ impl InterruptHandle {
         (&self.sock).write_all(&packet)?;
         (&self.sock).flush()?;
         Ok(Interrupted::Call)
+    }
+}
+
+// dbdelve patch: test the transport without a database or any login data.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn connected(timeout: Duration) -> (Transport, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut transport = Transport::new();
+        transport
+            .connect(
+                socket,
+                &Address::new(None, None),
+                &Config::default(),
+                Some(Instant::now() + timeout),
+            )
+            .unwrap();
+        (transport, peer)
+    }
+
+    #[test]
+    fn a_silent_listener_loses_the_socket_at_the_login_deadline() {
+        let (mut transport, mut peer) = connected(Duration::from_millis(50));
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        assert!(transport.finish_login().is_err());
+    }
+
+    #[test]
+    fn a_completed_login_disarms_the_socket_deadline() {
+        let (mut transport, mut peer) = connected(Duration::from_millis(500));
+        transport.finish_login().unwrap();
+        assert!(transport.get_read_timeout().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(550));
+        transport.set_max_packet_size(8192);
+        transport
+            .send_packets(constants::PACKET_TYPE_DATA, 0, 0, &[42])
+            .unwrap();
+        let mut packet = [0; 11];
+        peer.read_exact(&mut packet).unwrap();
+        assert_eq!(packet[10], 42);
+    }
+
+    #[test]
+    fn an_incomplete_packet_is_not_a_consumed_prefix() {
+        let mut transport = Transport::new();
+        transport.set_max_packet_size(8192);
+        transport.read_buf[..2].copy_from_slice(&8192u16.to_be_bytes());
+        transport.residual_bytes = 128;
+        assert!(transport.extract_packet().unwrap().is_none());
+        assert_eq!(transport.last_packet_bytes, 0);
+        assert_eq!(transport.residual_bytes, 128);
+        // Recovery has no socket here, but must not compact past the buffer.
+        assert!(transport.receive_packet().is_err());
     }
 }

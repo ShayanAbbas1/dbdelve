@@ -22,17 +22,20 @@ passwords and usernames with `@` work.
 `Disable` is plaintext. `Prefer` tries TLS and falls back to plaintext when TLS
 could not be set up; a refused login is never retried. `Require`, `Verify CA`
 and `Verify Full` all verify the server certificate, which is stricter than
-`require` in other clients. For a wallet, give its directory in the certificate
-field: it holds `ewallet.pem`. A TLS connection through an SSH or SSM tunnel is
+`require` in other clients. For a wallet, select the directory containing
+`ewallet.pem` in **Wallet directory**. A TLS connection through an SSH or SSM tunnel is
 refused, because the certificate would be checked against the tunnel's address.
 
 ## What it does and does not do yet
 
-Oracle is read-only for now: browse the schemas, run queries, read a table's
-structure and Copy DDL. Editing cells, inserting and importing are not offered.
+You can browse schemas, run SQL, inspect table structure and copy DDL.
+The grid is read-only. The SQL editor can run writes when the profile and
+database permissions allow them.
 
-- A `DML` you run is **not committed**: run `COMMIT` to keep it. DBDelve never
-  commits for you.
+- After a write or a locking read such as `SELECT ... FOR UPDATE`, finish
+  the transaction with `COMMIT` or `ROLLBACK`. Oracle can commit outstanding
+  work when you run DDL. DBDelve treats procedure calls and PL/SQL blocks
+  as potentially leaving work pending, even when they commit internally.
 - A statement is sent as typed. A PL/SQL block cut from its final `;` gets it
   back, since a block needs one and plain SQL must not have one.
 - An empty string is NULL in Oracle, so an empty cell is shown as NULL.

@@ -1112,9 +1112,9 @@ source: src/sql_snapshots.rs
 [oracle] scalar function: SELECT lower(a) FROM t => |ro=run rw=run full=run|
 [oracle] user-defined function: SELECT my_udf(a) FROM t => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [oracle] deny-listed call => (none)
-[oracle] insert: INSERT INTO t (a) VALUES (1) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
-[oracle] update: UPDATE t SET a = 1 WHERE id = 1 => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
-[oracle] update without where: UPDATE t SET a = 1 => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
+[oracle] insert: INSERT INTO t (a) VALUES (1) => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
+[oracle] update: UPDATE t SET a = 1 WHERE id = 1 => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
+[oracle] update without where: UPDATE t SET a = 1 => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [oracle] create table: CREATE TABLE u (a INT) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [oracle] create view: CREATE VIEW v AS SELECT a FROM t => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [oracle] create schema: CREATE SCHEMA s => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
@@ -1133,7 +1133,7 @@ source: src/sql_snapshots.rs
 [oracle] truncate: TRUNCATE TABLE t => |ro=refuse(Truncate) rw=refuse(Truncate) full=refuse(Truncate)|
 [oracle] truncate, lower case: truncate t => |ro=refuse(Truncate) rw=refuse(Truncate) full=refuse(Truncate)|
 [oracle] grant: GRANT SELECT ON t TO u => |ro=refuse(NeedsFull) rw=refuse(NeedsFull) full=refuse(NeedsFull)|
-[oracle] call: CALL p() => |ro=refuse(NeedsFull) rw=refuse(NeedsFull) full=refuse(NeedsFull)|
+[oracle] call: CALL p() => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [oracle] copy to a file: COPY t TO '/tmp/x.csv' => |ro=refuse(NeedsFull) rw=refuse(NeedsFull) full=refuse(NeedsFull)|
 [oracle] show tables: SHOW TABLES => |ro=run rw=run full=run|
 [oracle] describe: DESCRIBE t => |ro=run rw=run full=run|
@@ -1143,7 +1143,7 @@ source: src/sql_snapshots.rs
 [oracle] plain explain of a delete: EXPLAIN DELETE FROM t WHERE id = 1 => |ro=run rw=run full=run|
 [oracle] explain analyze of a delete: EXPLAIN ANALYZE DELETE FROM t WHERE id = 1 => |ro=refuse(Delete) rw=refuse(Delete) full=refuse(Delete)|
 [oracle] explain with analyze on, of a delete: EXPLAIN (ANALYZE TRUE) DELETE FROM t WHERE id = 1 => |ro=refuse(Delete) rw=refuse(Delete) full=refuse(Delete)|
-[oracle] explain analyze of an update: EXPLAIN ANALYZE UPDATE t SET a = 1 WHERE id = 1 => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
+[oracle] explain analyze of an update: EXPLAIN ANALYZE UPDATE t SET a = 1 WHERE id = 1 => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [oracle] explain analyze of a select: EXPLAIN ANALYZE SELECT a FROM t => |ro=run rw=run full=run|
 [oracle] analyze of a delete: ANALYZE DELETE FROM t WHERE id = 1 => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [oracle] delete in an if: IF 1 = 1 DELETE FROM t WHERE id = 1 => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
@@ -1162,7 +1162,7 @@ source: src/sql_snapshots.rs
 [oracle] a delete as a second statement in an executable comment: SELECT 1 /*M!100100 ; DELETE FROM t WHERE id = 1 */ => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [oracle] a delete wholly in an executable comment: /*M!100100 DELETE FROM t WHERE id = 1 */ => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [oracle] a transaction block: BEGIN; DELETE FROM t WHERE id = 1; COMMIT => |ro=refuse(MoreThanOne) rw=refuse(MoreThanOne) full=refuse(MoreThanOne)|
-[oracle] merge that deletes: MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE => |ro=refuse(NeedsFull) rw=refuse(NeedsFull) full=refuse(NeedsFull)|
+[oracle] merge that deletes: MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [oracle] create or replace table: CREATE OR REPLACE TABLE t (a INT) => |ro=refuse(Drop) rw=refuse(Drop) full=refuse(Drop)|
 [oracle] insert overwrite: INSERT OVERWRITE TABLE t SELECT * FROM u => |ro=refuse(Truncate) rw=refuse(Truncate) full=refuse(Truncate)|
 [oracle] select into a table: SELECT * INTO u FROM t => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
@@ -1174,7 +1174,7 @@ source: src/sql_snapshots.rs
 [oracle] load data: LOAD DATA INFILE 'x.csv' INTO TABLE t => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [oracle] select into outfile: SELECT a INTO OUTFILE '/tmp/x' FROM t => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [oracle] select into outfile at the end: SELECT a FROM t INTO OUTFILE '/tmp/x' => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
-[oracle] declare a cursor: DECLARE c CURSOR FOR SELECT 1 => |ro=refuse(NeedsFull) rw=refuse(NeedsFull) full=refuse(NeedsFull)|
+[oracle] declare a cursor: DECLARE c CURSOR FOR SELECT 1 => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [oracle] fetch from a cursor: FETCH NEXT FROM c => |ro=refuse(NeedsFull) rw=refuse(NeedsFull) full=refuse(NeedsFull)|
 [oracle] listen: LISTEN c => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [oracle] notify: NOTIFY c => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
@@ -1214,10 +1214,10 @@ source: src/sql_snapshots.rs
 [oracle] read a sequence's current value: SELECT currval('s') => |ro=run rw=run full=run|
 [oracle] read the last insert id: SELECT last_insert_id() => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
 [oracle] named argument: SELECT make_interval(days := 10) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
-[oracle] replace into: REPLACE INTO t (a) VALUES (1) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
-[oracle] insert or replace: INSERT OR REPLACE INTO t (a) VALUES (1) => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
-[oracle] select for update: SELECT a FROM t FOR UPDATE => |ro=run rw=run full=run|
-[oracle] insert on conflict: INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING => |ro=refuse(NeedsMode { needed: ReadWrite, held: ReadOnly }) rw=approve(ReadWrite) full=approve(ReadWrite)|
+[oracle] replace into: REPLACE INTO t (a) VALUES (1) => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
+[oracle] insert or replace: INSERT OR REPLACE INTO t (a) VALUES (1) => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
+[oracle] select for update: SELECT a FROM t FOR UPDATE => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
+[oracle] insert on conflict: INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING => |ro=refuse(Session) rw=refuse(Session) full=refuse(Session)|
 [oracle] pragma read: PRAGMA table_info(t) => |ro=refuse(Unreadable) rw=refuse(Unreadable) full=refuse(Unreadable)|
 [oracle] empty:  => |ro=refuse(NoStatement) rw=refuse(NoStatement) full=refuse(NoStatement)|
 [oracle] whitespace only:     => |ro=refuse(NoStatement) rw=refuse(NoStatement) full=refuse(NoStatement)|

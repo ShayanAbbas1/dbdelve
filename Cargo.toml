@@ -608,11 +608,11 @@ gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # query gives object keys and literals distinct roles. Every change is marked
 # `dbdelve patch`; re-apply them on a gpui-component bump.
 gpui-component = { path = "vendor/gpui-component" }
-# oracledb is vendored for three changes, each marked `dbdelve patch`: its rustls
+# oracledb is vendored for local changes, each marked `dbdelve patch`: its rustls
 # dependency takes `ring` with default features off, so the aws-lc-rs C build
 # its manifest would bring in stays out of the graph, and it exposes an
 # interrupt a Cancel can send from another thread. Incomplete redirects and
-# markers return errors. Re-apply these changes on a bump. The
+# markers return errors. See docs/agents/stack.md for the full patch list. The
 # pin is exact because it is a beta and its errors change between betas.
 oracledb = { path = "vendor/oracledb" }
 

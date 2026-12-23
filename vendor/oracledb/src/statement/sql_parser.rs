@@ -231,10 +231,20 @@ impl SqlParser<'_> {
                     self.parse_quoted_string()?;
                 }
             } else if !ch.is_whitespace() {
-                if ch == '-' && last_ch == '-' {
+                // dbdelve patch: a comment, like whitespace, preserves a
+                // preceding string for the JSON key separator.
+                if self.parser.starts_with("--") {
                     self.parse_single_line_comment();
-                } else if ch == '*' && last_ch == '/' {
+                    last_ch = ' ';
+                    last_was_alpha = false;
+                    continue;
+                } else if self.parser.starts_with("/*") {
+                    self.parser.next_char();
                     self.parse_multiple_line_comment()?;
+                    self.parser.next_char();
+                    last_ch = ' ';
+                    last_was_alpha = false;
+                    continue;
                 } else if ch == '"' {
                     self.parse_quoted_string()?;
                 } else if ch == ':' && !last_was_string {
@@ -249,5 +259,15 @@ impl SqlParser<'_> {
             last_ch = ch;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn dbdelve_json_separator_after_comments_is_not_a_bind() {
+    let options = super::StatementOptions::new();
+    for comment in ["/* note */", "-- note\n", "/**/ -- note\n"] {
+        let sql = format!("SELECT JSON_OBJECT('k' {comment} : some_column), :id FROM t");
+        let stmt = CachedStatement::new(&sql, &options).unwrap();
+        assert_eq!(stmt.bind_names(), &["ID"]);
     }
 }
