@@ -3482,20 +3482,20 @@ fn render_row_inspector(
                                                         .document_order(order),
                                                     )
                                                 }
-                                                Some(text) if field.unparsed => {
-                                                    value.text_color(t.text_muted).child(
-                                                        SelectableStyledText::new(
+                                                Some(text) => value
+                                                    .text_color(if field.unparsed {
+                                                        t.text_muted
+                                                    } else {
+                                                        t.text
+                                                    })
+                                                    .child(
+                                                        SelectableStyledText::value(
                                                             id,
                                                             text,
-                                                            Vec::new(),
+                                                            t.text_muted.into(),
                                                         )
                                                         .document_order(order),
-                                                    )
-                                                }
-                                                Some(text) => value.text_color(t.text).child(
-                                                    SelectableStyledText::new(id, text, Vec::new())
-                                                        .document_order(order),
-                                                ),
+                                                    ),
                                                 None if field.missing => value,
                                                 // Italic so a NULL cannot be read
                                                 // as the four-letter string.
