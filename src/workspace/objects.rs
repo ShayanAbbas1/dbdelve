@@ -435,6 +435,18 @@ impl Workspace {
         if connected
             && page_needs_structure(profile.config.target(), structure, new_offset, &new_sort)
         {
+            // The snapshot still shows the old page. A page turn cannot
+            // commit an offset until the pending metadata request succeeds.
+            // A refresh of the current page resumes on metadata arrival.
+            if matches!(structure, StructureState::Loading) {
+                if *offset != new_offset {
+                    self.note(
+                        "Wait for the table structure before changing pages.".into(),
+                        cx,
+                    );
+                }
+                return;
+            }
             *stale = false;
             let message = "Could not load the table key. Refresh the structure or choose a server sort before changing pages.";
             match refuse(query, message) {
@@ -1529,6 +1541,23 @@ impl Workspace {
         let routed = profile.connection_for(Tab::Object(id));
         if !routed.is_available() {
             return;
+        }
+        // On a retry, defer the current page exactly as on its first load.
+        // The completion handler will resume it once, even after a failure.
+        if let Some(ObjectBody::Relation {
+            structure,
+            offset,
+            sort,
+            ..
+        }) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .map(|tab| &mut tab.body)
+            && page_needs_structure(profile.config.target(), structure, *offset, sort)
+        {
+            *structure = StructureState::Loading;
         }
         let profile_id = profile.id.clone();
         let generation = profile.generation;
@@ -3479,7 +3508,10 @@ fn page_needs_structure(
     target == crate::db::Target::built_in(crate::db::Engine::SqlServer)
         && offset > 0
         && sort.is_empty()
-        && matches!(structure, StructureState::Failed(_))
+        && matches!(
+            structure,
+            StructureState::Loading | StructureState::Failed(_)
+        )
 }
 
 #[cfg(test)]
@@ -3494,6 +3526,23 @@ mod tests {
         let server = Target::built_in(Engine::SqlServer);
         let failed = StructureState::Failed("permission denied".into());
         assert!(page_needs_structure(server, &failed, 10, &[]));
+        assert!(page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &[]
+        ));
+        let sort = [SortKey {
+            expression: "id".into(),
+            ascending: true,
+        }];
+        assert!(!page_needs_structure(server, &failed, 10, &sort));
+        assert!(!page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &sort
+        ));
         assert!(!page_needs_structure(server, &failed, 0, &[]));
         let keyless = StructureState::Loaded(Structure::default());
         assert!(!page_needs_structure(server, &keyless, 10, &[]));
