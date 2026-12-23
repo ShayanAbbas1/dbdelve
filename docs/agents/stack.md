@@ -166,10 +166,12 @@ unasked. The changes, each marked `dbdelve patch`, re-applied by hand on a bump:
   `ring`'s too. Check that `cargo tree -i aws-lc-rs` shows no path through
   `oracledb`. Other dependencies can bring it in.
 - `Connection::interrupt_handle()` and `InterruptHandle::interrupt()`: the crate
-  has no way to stop a call from another thread. On plain TCP it sends the
-  interrupt marker the driver already sends when a call timeout expires, so the
-  session and its transaction survive. Over TLS a second writer would corrupt
-  the record layer, so the socket is shut down and the session is lost.
+  has no way to stop a call from another thread. Plain TCP uses urgent data
+  when the listener negotiated it, otherwise an in-band interrupt marker.
+  A server executing PL/SQL can defer that marker until the next statement.
+  Retire the session after two seconds without an acknowledgement, or when
+  a normal reply beats the break. Over TLS a second writer would corrupt
+  the record layer, so the socket is shut down immediately.
 - A redirect without a DATA reply and a truncated cancellation marker return
   errors. The cancellation path reads the type before the marker decoder runs,
   so it checks the length itself and closes the session if recovery fails.

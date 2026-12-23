@@ -40,6 +40,7 @@ use crate::response::Response;
 use crate::write_buffer::WriteBuffer;
 
 // Global Service Options
+const GSO_CAN_RECV_ATTENTION: u16 = 0x0400;
 const GSO_DONT_CARE: u16 = 0x0001;
 
 // NSI constants
@@ -59,6 +60,7 @@ pub struct ConnectMessage<'a> {
     pub sdu: u32,
     pub protocol_version: u16,
     pub protocol_flags: u32,
+    pub accepts_attention: bool,
     pub accepted: bool,
     pub tls_renegotiation_needed: bool,
     pub redirect_data: Option<String>,
@@ -79,6 +81,7 @@ impl ConnectMessage<'_> {
             sdu: description.sdu(),
             protocol_version: 0,
             protocol_flags: 0,
+            accepts_attention: false,
             accepted: false,
             tls_renegotiation_needed: false,
             redirect_data: None,
@@ -94,7 +97,9 @@ impl ConnectMessage<'_> {
         if self.protocol_version < constants::PROTOCOL_VERSION_12 {
             return Err(Error::server_version_not_supported());
         }
-        resp.advance(12)?;
+        // The server must agree before a TCP urgent byte can interrupt a call.
+        self.accepts_attention = resp.read_u16be()? & GSO_CAN_RECV_ATTENTION != 0;
+        resp.advance(10)?;
         let flags1: u8 = resp.read_u8()?;
         if flags1 & NSI_NA_REQUIRED != 0 {
             // dbdelve patch: this driver cannot negotiate Oracle Native
@@ -223,7 +228,11 @@ impl Message for ConnectMessage<'_> {
         let nsi_flags = NSI_SUPPORT_SECURITY_RENEG | NSI_DISABLE_NA;
         buf.write_u16be(constants::PROTOCOL_VERSION_23);
         buf.write_u16be(constants::PROTOCOL_VERSION_MIN);
-        buf.write_u16be(GSO_DONT_CARE);
+        let mut options = GSO_DONT_CARE;
+        if self.address.protocol() == "tcp" {
+            options |= GSO_CAN_RECV_ATTENTION;
+        }
+        buf.write_u16be(options);
         buf.write_u16be(short_sdu);
         buf.write_u16be(short_sdu);
         buf.write_u16be(PROTOCOL_CHARACTERISTICS);

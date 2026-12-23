@@ -6,11 +6,9 @@
 //!
 //! The driver has no way to stop a call from another thread, so the crate is
 //! vendored with an interrupt (`dbdelve patch` in `vendor/oracledb`). On a
-//! plain TCP session it sends the marker the driver already sends when a call
-//! timeout expires, and the session, with whatever transaction it holds,
-//! survives. Over TLS a second writer would corrupt the record layer, so the
-//! socket is shut down and the session is lost: [`Connection::cancel`] says
-//! which it was.
+//! plain TCP session it sends urgent data or a marker and waits for Oracle
+//! to acknowledge the break. Over TLS a second writer would corrupt the record
+//! layer. TLS and unacknowledged breaks close the session.
 //!
 //! Oracle has no autocommit, and DBDelve does not add one: a `DML` the user
 //! runs stays in their transaction until they run `COMMIT`, and the result
@@ -42,7 +40,7 @@ const CONNECT_TIMEOUT_SECONDS: u64 = 10;
 
 /// What Oracle answers a call with when it was stopped by an interrupt.
 const CANCELLED: usize = 1013;
-const TLS_CANCELLED: &str = "Cancelled by closing the Oracle TLS session.";
+const SESSION_CANCELLED: &str = "Cancelled by closing the Oracle session.";
 
 const DATABASES_SQL: &str = "
 SELECT SYS_CONTEXT('USERENV', 'SERVICE_NAME') AS \"name\", 1 AS \"is_current\"
@@ -185,6 +183,7 @@ enum Call {
     #[default]
     Idle,
     Running,
+    Cancelling(Arc<()>),
     ShutDown,
 }
 
@@ -245,7 +244,21 @@ impl Connection {
             return Ok(());
         }
         match self.interrupt.interrupt() {
-            Ok(Interrupted::Call) => Ok(()),
+            Ok(Interrupted::Call) => {
+                // A server inside PL/SQL may ignore in-band breaks until the
+                // next statement. Bound the wait and never close a later call.
+                let ticket = Arc::new(());
+                *call = Call::Cancelling(ticket.clone());
+                let connection = self.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let mut call = connection.call.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(&*call, Call::Cancelling(active) if Arc::ptr_eq(active, &ticket)) {
+                        connection.retire(&mut call);
+                    }
+                });
+                Ok(())
+            }
             Ok(Interrupted::Session) => {
                 *call = Call::ShutDown;
                 self.lost.store(true, Ordering::Relaxed);
@@ -256,6 +269,12 @@ impl Connection {
                 position: None,
             }),
         }
+    }
+
+    fn retire(&self, call: &mut Call) {
+        *call = Call::ShutDown;
+        self.lost.store(true, Ordering::Relaxed);
+        let _ = self.interrupt.shutdown();
     }
 
     /// Run one statement verbatim, keeping what `fetch` asks for of its rows;
@@ -275,7 +294,16 @@ impl Connection {
         *call = Call::Running;
         drop(call);
         let result = self.run(&connection, sql, fetch);
-        *self.call.lock().unwrap_or_else(|error| error.into_inner()) = Call::Idle;
+        let mut call = self.call.lock().unwrap_or_else(|error| error.into_inner());
+        // A normal reply can beat the break. Keep that result, but discard
+        // the session before its pending ORA-01013 reaches another query.
+        if matches!(*call, Call::Cancelling(_))
+            && !matches!(&result, Err(error) if is_cancel(&error.message))
+        {
+            self.retire(&mut call);
+        }
+        *call = Call::Idle;
+        drop(call);
         drop(held);
         result
     }
@@ -456,7 +484,7 @@ fn call_error(error: &oracledb::Error, call: &Call) -> DbError {
             ErrorKind::DeadConnection | ErrorKind::StreamOperation | ErrorKind::TlsOperation
         )
     {
-        return plain_error(TLS_CANCELLED.into());
+        return plain_error(SESSION_CANCELLED.into());
     }
     query_error(error)
 }
@@ -523,7 +551,7 @@ fn query_error(error: &oracledb::Error) -> DbError {
 /// Whether a failure is the interrupt a Cancel sent, which the caller shows as
 /// a cancellation rather than as an error.
 pub fn is_cancel(message: &str) -> bool {
-    message == TLS_CANCELLED || message.contains(&format!("ORA-{CANCELLED:05}"))
+    message == SESSION_CANCELLED || message.contains(&format!("ORA-{CANCELLED:05}"))
 }
 
 fn unreachable_through_a_tunnel(server: &ServerConfig) -> DbError {
@@ -940,8 +968,7 @@ mod tests {
         thread.join().unwrap();
         assert!(is_cancel(&error.message), "{}", error.message);
         assert!(started.elapsed() < Duration::from_secs(10));
-        // Over plain TCP the session survives. Over TLS the socket was shut,
-        // and the connection says so.
+        // A session that acknowledged the break can still run a query.
         if !connection.is_lost() {
             let again = connection
                 .query("SELECT 1 AS one FROM DUAL", Fetch::default())

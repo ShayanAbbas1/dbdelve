@@ -170,6 +170,7 @@ pub(crate) struct Transport {
     write_buf: Vec<u8>,
     residual_bytes: usize,
     last_packet_bytes: usize,
+    pub(crate) accepts_attention: bool,
     full_packet_size: bool,
     print_packets: bool,
     op_num: usize,
@@ -426,6 +427,7 @@ impl Transport {
             write_buf: Vec::new(),
             residual_bytes: 0,
             last_packet_bytes: 0,
+            accepts_attention: false,
             full_packet_size: false,
             print_packets: env::var_os("RSO_DEBUG_PACKETS").is_some(),
             op_num: 0,
@@ -540,6 +542,7 @@ impl Transport {
         };
         Ok(InterruptHandle {
             sock: sock.try_clone()?,
+            accepts_attention: self.accepts_attention,
             full_packet_size: self.full_packet_size,
             tls,
         })
@@ -671,6 +674,7 @@ impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
 /// to the call being stopped.
 pub struct InterruptHandle {
     sock: TcpStream,
+    accepts_attention: bool,
     full_packet_size: bool,
     tls: bool,
 }
@@ -686,8 +690,14 @@ pub enum Interrupted {
 }
 
 impl InterruptHandle {
-    /// Stops the call in flight. A plain TCP connection sends the interrupt
-    /// marker the driver already sends when a call timeout expires. A TLS one
+    /// Closes a session that has not acknowledged an interrupt.
+    pub fn shutdown(&self) -> Result<(), Error> {
+        self.sock.shutdown(std::net::Shutdown::Both)?;
+        Ok(())
+    }
+
+    /// Stops the call in flight. Plain TCP uses urgent data if negotiated,
+    /// otherwise the same marker as a call timeout. A TLS connection
     /// cannot: the record layer is owned by the thread reading, and a second
     /// writer would corrupt it, so the socket is shut down instead.
     ///
@@ -698,8 +708,14 @@ impl InterruptHandle {
     /// the transport.
     pub fn interrupt(&self) -> Result<Interrupted, Error> {
         if self.tls {
-            self.sock.shutdown(std::net::Shutdown::Both)?;
+            self.shutdown()?;
             return Ok(Interrupted::Session);
+        }
+        // A server inside PL/SQL may not read an in-band marker until the
+        // entire call finishes. Use TCP urgent data when negotiated.
+        if self.accepts_attention {
+            socket2::SockRef::from(&self.sock).send_out_of_band(b"!")?;
+            return Ok(Interrupted::Call);
         }
         let mut packet = Vec::with_capacity(11);
         if self.full_packet_size {

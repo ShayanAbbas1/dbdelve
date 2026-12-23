@@ -7104,6 +7104,7 @@ dependencies = [
  "rustls 0.23.46",
  "sha1 0.11.0",
  "sha2 0.11.0",
+ "socket2",
  "uuid",
  "webpki-roots",
  "whoami",

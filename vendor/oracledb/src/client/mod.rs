@@ -721,6 +721,7 @@ impl Client {
             connect_message.protocol_version,
             connect_message.protocol_flags,
         );
+        self.transport.accepts_attention = connect_message.accepts_attention;
         self.transport.set_full_packet_size();
         Ok(())
     }

@@ -41,6 +41,9 @@ name = "oracledb"
 path = "src/lib.rs"
 doctest = false
 
+[dependencies.socket2]
+version = "0.6"
+
 [dependencies.aes]
 version = "0.9.1"
 

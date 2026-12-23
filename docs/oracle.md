@@ -39,9 +39,11 @@ database permissions allow them.
 - A statement is sent as typed. A PL/SQL block cut from its final `;` gets it
   back, since a block needs one and plain SQL must not have one.
 - An empty string is NULL in Oracle, so an empty cell is shown as NULL.
-- **Cancel** stops the running call. On a TLS connection it closes the session
-  instead, which rolls back an open transaction; you are told when that
-  happens.
+- **Cancel** asks Oracle to stop the running call. If Oracle acknowledges
+  the interruption, the session and any open transaction survive. Over TLS,
+  or if the server does not acknowledge the interruption within two seconds,
+  DBDelve closes the session. This can roll back uncommitted work. Disconnecting
+  does not guarantee that a statement stopped on the server.
 - The catalog hides Oracle's own schemas, which needs Oracle 12.1 or later.
 - Types the grid cannot render yet (JSON, VECTOR, objects) show as `<TYPE>`.
 
