@@ -283,6 +283,18 @@ the model for any other that must.
   persists the arrangement. Put new geometry in `diagram/` with a test, and keep
   the view to drawing it.
 
+## Comparing query results
+
+Compare pins the fetched `Arc<QueryResult>` in a query tab, so a rerun can
+replace the table without changing the baseline. It pins neither SQL nor
+staged edits and writes nothing to disk. A key must be unique and non-NULL
+on each side, using the exact text the grid received. The column names and
+order must agree because a label can occur more than once. Compare only the
+rows in hand, flagging an incomplete result on either side. Each pair and
+key has its own read-only table so a late comparison cannot replace a newer
+one. The background task returns row indices and visible cells read from
+the two shared results.
+
 ## The map
 
 A geometry or geography value in the row panel draws on a map above its text

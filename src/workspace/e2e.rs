@@ -7496,6 +7496,35 @@ fn the_street_map_answer_is_saved_once_given_from_the_map_or_settings(cx: &mut T
 }
 
 #[gpui::test]
+fn comparison_keeps_the_pinned_result_through_a_rerun_until_unpinned(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(1) });
+        run_in_front(
+            &workspace,
+            cx,
+            "select 1 as id, 'robin' as name union all select 2, 'owl'",
+        );
+        click_selector(cx, "compare-results");
+        click_selector(cx, "pin-result");
+        assert!(cx.debug_bounds("compare-key").is_some());
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: None });
+        run_in_front(&workspace, cx, "select 1 as id, 'wren' as name");
+        click_selector(cx, "compare-results");
+        assert!(cx.debug_bounds("comparison-grid").is_some());
+        assert!(cx.debug_bounds("comparison-partial").is_some());
+        click_selector(cx, "pin-result");
+        assert!(cx.debug_bounds("comparison-partial").is_none());
+        assert!(cx.debug_bounds("comparison-grid").is_none());
+        assert!(cx.debug_bounds("compare-key").is_none());
+        click_selector(cx, "table-results");
+        assert!(cx.debug_bounds("pin-result").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_map_view_draws_every_row_and_a_click_selects_one(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
