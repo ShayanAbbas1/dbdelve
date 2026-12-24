@@ -45,6 +45,11 @@ and permission to modify the table. Views do not support imports.
 DBDelve refuses generated imports when a schema, table or mapped column
 name contains a backtick.
 
+When the warehouse supports `DESCRIBE TABLE EXTENDED … AS JSON`, Import
+Rows checks for column defaults. You can leave a required column unmapped
+when the warehouse reports a default. If that metadata is unavailable,
+map every required column.
+
 Each chunk commits independently. A failure or cancellation stops later
 chunks and leaves earlier commits in place. If a response is lost, check
 the table and warehouse query history before retrying. Replaying the same

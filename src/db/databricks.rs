@@ -331,6 +331,9 @@ impl Connection {
                         ));
                     }
                     _ => {
+                        // The statement may still be running. A successful
+                        // cancel request does not confirm its outcome.
+                        let _ = self.stop(&id);
                         return Err(lost_reply(
                             "Databricks did not report a valid statement state.",
                         ));
@@ -423,6 +426,48 @@ impl Connection {
         catalog.schemas.extend(empty);
         catalog.schemas.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(catalog)
+    }
+
+    /// Unity Catalog reserves COLUMN_DEFAULT but reports NULL. Only Import
+    /// Rows needs an extra metadata request. Older warehouses without JSON
+    /// DESCRIBE must keep treating unmapped NOT NULL columns as required.
+    pub fn import_structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        let cancel = CancelToken::default();
+        let mut structure = self.structure_cancellable(schema, relation, &cancel)?;
+        if !structure
+            .columns
+            .iter()
+            .any(|c| !c.nullable && c.default.is_none())
+        {
+            return Ok(structure);
+        }
+        let mut body = self.config.statement(
+            None,
+            "DESCRIBE TABLE EXTENDED IDENTIFIER(:table_name) AS JSON",
+        );
+        let name = super::Engine::Databricks.qualified(schema, relation);
+        body["parameters"] = json!([{"name":"table_name","value":name}]);
+        let Ok(description) = self.submit(body, &cancel, Fetch::default(), false) else {
+            return Ok(structure);
+        };
+        if let [row] = description.rows.as_slice()
+            && let Some(text) = row.get(0)
+            && let Ok(table) = serde_json::from_str::<Value>(text)
+            && let Some(columns) = table["columns"].as_array()
+        {
+            for column in &mut structure.columns {
+                let Some(field) = columns.iter().find(|field| field["name"] == column.name) else {
+                    continue;
+                };
+                if let Some(default) = field["default"].as_str().map(str::trim)
+                    && !default.is_empty()
+                    && !default.eq_ignore_ascii_case("null")
+                {
+                    column.default = Some(default.to_owned());
+                }
+            }
+        }
+        Ok(structure)
     }
 
     pub fn structure_cancellable(
@@ -719,6 +764,51 @@ mod tests {
     }
 
     #[test]
+    fn databricks_import_allows_only_confirmed_defaults_to_be_omitted() {
+        use crate::db::Engine;
+        use crate::import_rows::{Format, Options, Plan, TargetColumn, prepare};
+
+        let mock = mock::Warehouse::start();
+        let connection = crate::db::Connection::Databricks(connected(&mock));
+        let engine = Engine::Databricks;
+        let structure = connection.import_structure("main", "events").unwrap();
+        let columns = TargetColumn::from_structure(&structure, engine);
+        assert!(!columns[0].has_default);
+        assert!(columns[1].has_default);
+        let csv = b"id\n42\n";
+        let options = Options::detected(Format::Csv, csv);
+        let checked = prepare(csv, &options, &columns, None, engine)
+            .unwrap()
+            .checked;
+        assert!(checked.problems.is_empty());
+        let plan = Plan::new(
+            engine,
+            "main".into(),
+            "events".into(),
+            checked,
+            &options,
+            false,
+        );
+        assert_eq!(
+            plan.statement(0).unwrap(),
+            "INSERT INTO `main`.`events` (`id`) VALUES ('42')"
+        );
+        let missing = prepare(b"label\nx\n", &options, &columns, None, engine).unwrap();
+        assert!(
+            missing
+                .checked
+                .problems
+                .iter()
+                .any(|p| p.message.contains("`id`"))
+        );
+
+        // A warehouse without DESCRIBE AS JSON supplies no evidence that
+        // the server would fill a missing required column.
+        let fallback = connection.import_structure("main", "people").unwrap();
+        assert!(!TargetColumn::from_structure(&fallback, engine)[0].has_default);
+    }
+
+    #[test]
     fn databricks_import_reviews_and_gates_each_independent_chunk() {
         use crate::db::{Engine, Target};
         use crate::import_rows::{
@@ -797,6 +887,7 @@ mod tests {
                 .unwrap_err();
             assert!(err.lost_reply());
             assert!(cancel.0.lock().unwrap().handles.is_empty());
+            assert_eq!(mock.cancel.is_asked(), sql.contains("missing_status"));
         }
     }
 

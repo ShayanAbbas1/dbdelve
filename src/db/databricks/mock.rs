@@ -108,6 +108,10 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
         .strip_prefix("/api/2.0/sql/statements")
         .unwrap();
     match (method, path) {
+        ("POST", "/lost/cancel" | "/unknown/cancel") => {
+            pending.ask();
+            Some(json!({}))
+        }
         ("POST", "/update/cancel" | "/read/cancel") => {
             assert!(pending.is_asked());
             *cancelled = true;
@@ -232,8 +236,39 @@ fn answer(stream: &mut TcpStream, pending: &CancelToken, cancelled: &mut bool) -
                         ]),
                     )
                 }
+                "DESCRIBE TABLE EXTENDED IDENTIFIER(:table_name) AS JSON" => {
+                    assert!(body.get("schema").is_none());
+                    match body["parameters"][0]["value"].as_str().unwrap() {
+                        "`main`.`events`" => {
+                            let description = json!({"columns":[
+                                {"name":"label","default":"'welcome'"},
+                                {"name":"id","default":null}
+                            ]});
+                            result(&["json"], json!([[description.to_string()]]))
+                        }
+                        "`main`.`people`" => {
+                            json!({"statement_id":"older","status":{"state":"FAILED"}})
+                        }
+                        other => panic!("unexpected table {other}"),
+                    }
+                }
                 _ if sql.contains("information_schema.columns") && sql.contains(":table_name") => {
                     assert!(sql.contains("table_catalog = current_catalog()"));
+                    if body["parameters"][1]["value"] == "events" {
+                        return Some(result(
+                            &[
+                                "column_name",
+                                "full_data_type",
+                                "is_nullable",
+                                "column_default",
+                                "comment",
+                            ],
+                            json!([
+                                ["id", "BIGINT", "NO", null, null],
+                                ["label", "STRING", "NO", null, null]
+                            ]),
+                        ));
+                    }
                     assert_eq!(
                         body["parameters"],
                         json!([{"name":"schema_name","value":"main"},{"name":"table_name","value":"people"}])

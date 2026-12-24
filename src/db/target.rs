@@ -969,14 +969,13 @@ mod tests {
     fn each_target_has_the_levels_its_abilities_give() {
         for engine in Engine::ALL {
             let levels = match engine {
+                Engine::Databricks => Levels::Flat,
                 Engine::Postgres | Engine::SqlServer | Engine::Snowflake | Engine::DuckDb => {
                     Levels::DatabaseThenSchema
                 }
                 Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
                 Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
-                Engine::Sqlite | Engine::Turso | Engine::Databricks | Engine::Generic => {
-                    Levels::Flat
-                }
+                Engine::Sqlite | Engine::Turso | Engine::Generic => Levels::Flat,
             };
             assert_eq!(Target::built_in(engine).levels(), levels, "{engine:?}");
             // A plugin has none of the abilities whatever dialect it speaks.

@@ -576,7 +576,7 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; Self::Generic as usize + 1] = [
         Self::Postgres,
         Self::MySql,
         Self::MariaDb,
@@ -795,6 +795,8 @@ impl Engine {
     /// [`Connection::generated`], and one added later must be decided here.
     pub fn verifies_applies(self) -> bool {
         match self {
+            // The warehouse commits submissions independently.
+            Self::Databricks => false,
             Self::Sqlite
             | Self::DuckDb
             | Self::Postgres
@@ -802,12 +804,7 @@ impl Engine {
             | Self::MariaDb
             | Self::SqlServer
             | Self::MongoDb => true,
-            Self::Turso
-            | Self::Databricks
-            | Self::Snowflake
-            | Self::ClickHouse
-            | Self::Redis
-            | Self::Generic => false,
+            Self::Turso | Self::Snowflake | Self::ClickHouse | Self::Redis | Self::Generic => false,
         }
     }
 
@@ -3240,6 +3237,9 @@ impl Connection {
     /// session is stored (`set_read_only`).
     pub fn on_database(&self, database: &str) -> Result<Self, DbError> {
         match self {
+            Self::Databricks(_) => Err(plain_error(
+                "A Databricks profile is bound to one catalog.".into(),
+            )),
             Self::DuckDb(connection) => connection.on_database(database).map(Self::DuckDb),
             Self::MySql(connection) => connection.on_database(database).map(Self::MySql),
             Self::Redis(connection) => connection.on_database(database).map(Self::Redis),
@@ -3248,9 +3248,9 @@ impl Connection {
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::Databricks(_) | Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Err(
-                plain_error("This connection has no other database to open a session on.".into()),
-            ),
+            Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Err(plain_error(
+                "This connection has no other database to open a session on.".into(),
+            )),
         }
     }
 
@@ -3501,9 +3501,9 @@ impl Connection {
                 connection.routines_cancellable(cancel),
                 || connection.sequences_cancellable(cancel),
             ),
-            Self::Databricks(_) | Self::ClickHouse(_) => Ok(Catalog::default()),
+            Self::ClickHouse(_) => Ok(Catalog::default()),
             Self::MongoDb(connection) => connection.routines(),
-            Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
+            Self::Databricks(_) | Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
         Ok(shown.narrow_routines(routines))
     }
@@ -3703,6 +3703,8 @@ impl Connection {
     /// [`Self::references`] keeps only the one-column ones of.
     fn incoming_keys(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         match self {
+            // Informational keys are drawn only in the schema diagram.
+            Self::Databricks(_) => Ok(Vec::new()),
             Self::Postgres(connection) => connection.references(schema, relation),
             Self::MySql(connection) => connection.references(schema, relation),
             Self::SqlServer(connection) => connection.references(schema, relation),
@@ -3711,11 +3713,9 @@ impl Connection {
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
             // Nothing declares one document's field a reference to another's.
-            Self::Databricks(_)
-            | Self::Snowflake(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::Redis(_) => Ok(Vec::new()),
+            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -3857,6 +3857,13 @@ impl Connection {
         }
     }
 
+    pub fn import_structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        match self {
+            Self::Databricks(connection) => connection.import_structure(schema, relation),
+            _ => self.structure(schema, relation),
+        }
+    }
+
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
         match self {
             Self::Postgres(connection) => connection.structure(schema, relation),
@@ -3911,6 +3918,7 @@ impl Connection {
         }
         let schemas = distinct.as_slice();
         match self {
+            Self::Databricks(connection) => connection.schema_graph(schemas, cancel),
             Self::Postgres(connection) => connection.schema_graph(schemas),
             Self::MySql(connection) => connection.schema_graph(schemas),
             Self::SqlServer(connection) => connection.schema_graph(schemas),
@@ -3918,7 +3926,6 @@ impl Connection {
             Self::Turso(connection) => connection.schema_graph(schemas),
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
-            Self::Databricks(connection) => connection.schema_graph(schemas, cancel),
             Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
                 "This engine declares no foreign keys to draw.".into(),
             )),
@@ -4032,6 +4039,8 @@ impl Connection {
             return Err(plain_error(CANCELLED_UNSENT.into()));
         }
         match self {
+            // Informational keys are drawn only in the schema diagram.
+            Self::Databricks(_) => Ok(Vec::new()),
             Self::Postgres(connection) => connection.references(schema, relation),
             Self::MySql(connection) => connection.references_cancellable(schema, relation, cancel),
             Self::SqlServer(connection) => {
@@ -4041,11 +4050,9 @@ impl Connection {
             Self::Turso(connection) => connection.references(schema, relation),
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
-            Self::Databricks(_)
-            | Self::Snowflake(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::Redis(_) => Ok(Vec::new()),
+            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -7938,7 +7945,11 @@ mod tests {
     #[test]
     fn the_agent_timeout_is_set_on_every_kind_of_connection() {
         let shapes = every_shape();
-        assert_eq!(shapes.len(), 13, "a variant was added without a shape here");
+        assert_eq!(
+            shapes.len(),
+            Engine::ALL.len(),
+            "a variant was added without a shape here"
+        );
         for config in shapes {
             let engine = config.engine();
             let bounded = config.clone().with_statement_timeout(17);
@@ -8343,22 +8354,21 @@ mod tests {
     }
 
     #[test]
-    fn new_row_and_import_are_independent_on_a_read_only_grid() {
-        // Generic SQL is left out: it has no abilities of its own, since a
-        // plugin target forces every write off.
-        for engine in Target::tiles(&[]).map(|target| target.engine) {
+    fn a_reviewed_import_can_be_available_on_a_read_only_grid() {
+        for target in Target::tiles(&[]) {
+            let engine = target.engine;
             assert_eq!(
-                Target::built_in(engine).takes_inserts(RelationKind::Table),
-                engine != Engine::Databricks,
+                target.takes_inserts(RelationKind::Table),
+                target.edits_rows(),
                 "{engine:?}"
             );
             assert_eq!(
-                Target::built_in(engine).takes_inserts(RelationKind::View),
-                !matches!(engine, Engine::MongoDb | Engine::Databricks),
+                target.takes_inserts(RelationKind::View),
+                target.edits_rows() && engine != Engine::MongoDb,
                 "{engine:?}"
             );
             assert_eq!(
-                Target::built_in(engine).takes_imports(RelationKind::Table),
+                target.takes_imports(RelationKind::Table),
                 engine != Engine::Redis,
                 "{engine:?}"
             );
@@ -8826,7 +8836,11 @@ mod tests {
         {
             assert_eq!(
                 engine.quote_literal("odd'value"),
-                "'odd''value'",
+                if engine == Engine::Databricks {
+                    r"'odd\u0027value'"
+                } else {
+                    "'odd''value'"
+                },
                 "{engine:?}"
             );
         }
