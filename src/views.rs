@@ -297,7 +297,7 @@ pub fn render_main_content(
                 }));
             let body = surface(tab, cx);
             let body = if !active && query.is_none() {
-                inactive_preview(body)
+                inactive_preview(body, tab, cx)
             } else {
                 body
             };
@@ -371,7 +371,7 @@ fn scratch_label(position: usize) -> String {
 
 /// Grids can have a live edit under the pointer. The first press
 /// selects the pane without changing a cell or firing a grid command.
-fn inactive_preview(body: AnyElement) -> AnyElement {
+fn inactive_preview(body: AnyElement, tab: Tab, cx: &mut Context<Workspace>) -> AnyElement {
     div()
         .relative()
         .size_full()
@@ -383,7 +383,16 @@ fn inactive_preview(body: AnyElement) -> AnyElement {
                 .left_0()
                 .size_full()
                 .occlude()
-                .cursor_pointer(),
+                .debug_selector(|| "split-preview".into())
+                .cursor_pointer()
+                // Occlusion hides the parent hitbox from capture too.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |workspace, _, window, cx| {
+                        workspace.activate_tab(tab, window, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
         )
         .into_any_element()
 }
@@ -683,7 +692,7 @@ fn render_query_surface(
         if row_panel.is_some() {
             bottom
         } else {
-            bottom.map(inactive_preview)
+            bottom.map(|body| inactive_preview(body, Tab::Query(tab.id), cx))
         },
         cx,
     )

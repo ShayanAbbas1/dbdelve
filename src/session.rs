@@ -2859,6 +2859,8 @@ pub(crate) enum AfterEdits {
     /// (or asked about, when the server refused it): a Draft view's draft stays
     /// with its tab, so a tab switch asks nothing.
     Activate(Tab),
+    /// Only while the requested pane still exists when the save lands.
+    FocusPane(Tab),
     /// Switch the view's edit mode. Only a Row view's row waits on this, being
     /// sent before the view becomes Draft or Classic (or asked about, when the
     /// server refused it).
@@ -2879,7 +2881,7 @@ impl AfterEdits {
             Self::Run | Self::Rerun { .. } => ("Discard edits", "Running the statement"),
             // Reached only over a row the server refused: any other Row view's
             // row is sent first, and a Draft view is not asked.
-            Self::Activate(_) => ("Discard edits", "Switching to another tab"),
+            Self::Activate(_) | Self::FocusPane(_) => ("Discard edits", "Switching to another tab"),
             Self::EditMode(_) => ("Discard edits", "Switching the edit mode"),
         }
     }

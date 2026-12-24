@@ -861,26 +861,21 @@ impl Workspace {
         if !session.is_open(active) {
             return;
         }
-        if let Some(other) = session.fallback(active) {
-            session.split = Some(TabSplit {
+        let Some(other) = session
+            .fallback(active)
+            .or_else(|| self.create_query_tab(None, window, cx))
+        else {
+            return;
+        };
+        if let Some(profile) = self.profile_mut() {
+            profile.session.split = Some(TabSplit {
                 other,
                 active_right: false,
             });
-            // A Row save can delay activation, but the peer is visible now.
-            self.hydrate_tab(other, window, cx);
-            self.activate_tab(other, window, cx);
-        } else {
-            self.new_query(&NewQuery, window, cx);
-            // Persisting the old buffer can refuse the new tab, and a
-            // pending Row save can delay bringing it forward.
-            if let Some(profile) = self.profile_mut() {
-                let session = &mut profile.session;
-                session.split = session.fallback(session.active).map(|other| TabSplit {
-                    other,
-                    active_right: session.active != active,
-                });
-            }
         }
+        // A Row save can delay activation, but the peer is visible now.
+        self.hydrate_tab(other, window, cx);
+        self.activate_tab(other, window, cx);
         cx.notify();
     }
 
@@ -2503,6 +2498,17 @@ impl Workspace {
                 self.rerun_queued(tab, index, sql, cx);
             }
             AfterEdits::Activate(next) => self.activate_tab(next, window, cx),
+            AfterEdits::FocusPane(next) => {
+                if self.profile().is_some_and(|profile| {
+                    profile.session.active == tab
+                        && profile
+                            .session
+                            .split
+                            .is_some_and(|split| split.other == next)
+                }) {
+                    self.activate_tab(next, window, cx);
+                }
+            }
             AfterEdits::EditMode(mode) => self.set_edit_mode(mode, cx),
         }
     }

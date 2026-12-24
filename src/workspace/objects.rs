@@ -3061,11 +3061,19 @@ impl Workspace {
             return;
         };
         let front = profile.session.active;
-        if front != tab
-            && profile.session.edit_mode(front) == EditMode::Row
-            && self.held_for_edits(front, AfterEdits::Activate(tab), cx)
-        {
-            return;
+        if front != tab && profile.session.edit_mode(front) == EditMode::Row {
+            let then = if profile
+                .session
+                .split
+                .is_some_and(|split| split.other == tab)
+            {
+                AfterEdits::FocusPane(tab)
+            } else {
+                AfterEdits::Activate(tab)
+            };
+            if self.held_for_edits(front, then, cx) {
+                return;
+            }
         }
         if let Some(profile) = self.profile_mut() {
             if let Some(split) = &mut profile.session.split

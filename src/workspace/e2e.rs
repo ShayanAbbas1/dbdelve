@@ -1849,7 +1849,7 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
             assert!(matches!(tab.query, QueryState::Complete { rows: 1, .. }));
         });
 
-        click_selector(cx, "focus-other-pane");
+        click_selector(cx, "split-preview");
         assert_eq!(buffer(&workspace, cx), "select 2");
         query_tab(&workspace, cx, |tab, _, _| {
             assert!(matches!(tab.query, QueryState::Idle))
@@ -1915,6 +1915,12 @@ fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut T
         let id = open_own_table(&workspace, cx, "items");
         click_selector(cx, "toggle-split");
         assert!(editor_has_keyboard(&workspace, cx));
+        click_selector(cx, "split-preview");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().session.active, Tab::Object(id))
+        });
+        click_selector(cx, "split-preview");
+        assert!(editor_has_keyboard(&workspace, cx));
         cx.simulate_keystrokes("secondary-t");
         settle(cx);
         workspace.read_with(cx, |w, _| {
@@ -1928,6 +1934,35 @@ fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut T
         workspace.read_with(cx, |w, _| {
             assert_eq!(w.profile().unwrap().session.active, Tab::Object(id));
             assert_eq!(w.strip_chips().len(), 2);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn exiting_split_screen_during_a_row_save_keeps_the_current_tab(cx: &mut TestAppContext) {
+    use crate::{actions::ToggleSplit, result_grid::NewValue};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update_in(cx, |w, window, cx| {
+            w.toggle_split(&ToggleSplit, window, cx);
+            assert!(w.profile().unwrap().session.running(Tab::Object(id)));
+            w.toggle_split(&ToggleSplit, window, cx);
+        });
+        settle(cx);
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        workspace.read_with(cx, |w, _| {
+            let session = &w.profile().unwrap().session;
+            assert!(session.split.is_none());
+            assert_eq!(session.active, Tab::Object(id));
         });
         quit(workspace, cx);
     });

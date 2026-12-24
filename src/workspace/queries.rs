@@ -1502,13 +1502,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(tab) = self.create_query_tab(binding, window, cx) {
+            self.activate_tab(tab, window, cx);
+        }
+    }
+
+    /// A split must know both tabs before activation, which can wait for a Row save.
+    pub(super) fn create_query_tab(
+        &mut self,
+        binding: Option<Binding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Tab> {
         if let Err(message) = self.persist_buffer(cx) {
             self.note(message, cx);
-            return;
+            return None;
         }
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
+        let profile = self.profile_mut()?;
         let id = profile.session.next_query_id;
         profile.session.next_query_id += 1;
         profile.session.notice = None;
@@ -1526,9 +1536,7 @@ impl Workspace {
             cx,
         );
         tab.binding = binding;
-        let Some(profile) = self.profile_mut() else {
-            return;
-        };
+        let profile = self.profile_mut()?;
         profile.session.queries.push(tab);
         // Placed at the end of the strip rather than left for `strip_order`'s
         // default, which groups every untitled buffer ahead of the file tabs
@@ -1538,7 +1546,7 @@ impl Workspace {
         // its database's; the upgrade is a provider per (profile, database)
         // catalog.
         self.install_completions(&profile_id, cx);
-        self.activate_tab(Tab::Query(id), window, cx);
+        Some(Tab::Query(id))
     }
 
     /// Close a query tab, and its scratch file with it: an untitled buffer is
