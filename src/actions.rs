@@ -220,6 +220,9 @@ actions!(
         SetNull,
         SetEmpty,
         SetDefault,
+        // Drops the active cell's staged edit alone, back to the value the
+        // server sent; the row's other edits stay.
+        RevertCell,
         RequestWriteMode,
         // Dispatched by the grid when a step key finds no cell to step to and an
         // input is open; no key binds it. The grid does not know the view's edit
