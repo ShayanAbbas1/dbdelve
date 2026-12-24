@@ -1639,6 +1639,10 @@ keywords that carry a statement's shape, and the dialect's built-in functions
 and values. It is a `CompletionProvider` implementation and nothing else: the
 popup, its scroll and its keys all belong to gpui-component.
 
+The query editor also offers common table definition words and column types.
+These suggestions stay out of raw filters and the lexer's list of keywords,
+since a name like `text` can still refer to a relation or alias.
+
 The built-ins are data, one table per dialect under `src/db/builtins/` read
 through `Engine::builtins`, offered wherever keywords are and never where a
 relation belongs; a keyword spelled like one is offered once, as the built-in,
