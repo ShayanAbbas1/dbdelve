@@ -19,6 +19,8 @@
 //! shared assemblers in `mod.rs` read. Their `ORACLE_MAINTAINED` column is
 //! what tells a user's schema from the dictionary's, which needs 12.1.
 
+mod wkt;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -508,7 +510,7 @@ impl Connection {
         let (mut returned, mut kept) = (0usize, 0usize);
         let mut filled = None;
         for row in cursor {
-            let row = row.map_err(|error| self.failed(&error))?;
+            let mut row = row.map_err(|error| self.failed(&error))?;
             returned += 1;
             if fetch.limit.is_some_and(|limit| kept >= limit) {
                 // One past the limit proves there were more. A statement that
@@ -528,7 +530,12 @@ impl Connection {
                 }
             }
             for (index, column) in described.iter().enumerate() {
-                builder.push(render(&row, index, column).as_deref());
+                let value = if columns[index].data_type.as_deref() == Some(SDO) {
+                    spatial_cell(&mut row, index)
+                } else {
+                    render(&row, index, column)
+                };
+                builder.push(value.as_deref());
             }
             let cells = builder.finish()?;
             bytes += cells.text_len();
@@ -854,7 +861,69 @@ fn unreachable_through_a_tunnel(server: &ServerConfig) -> DbError {
 /// The type as the structure view and the grid header name it: `NUMBER(10,2)`,
 /// `VARCHAR2(40)`, `TIMESTAMP(6)`.
 fn type_name(column: &Metadata) -> String {
+    if let Ok(Some(ty)) = column.object_type()
+        && ty.schema() == "MDSYS"
+        && ty.name() == "SDO_GEOMETRY"
+        && ty.package_name().is_none()
+    {
+        return SDO.into();
+    }
     column.data_type()
+}
+
+const SDO: &str = "MDSYS.SDO_GEOMETRY";
+
+/// Take ownership of the object once. This works for both table previews and
+/// arbitrary projections without calling a server function or changing SQL.
+fn spatial_cell(row: &mut OracleRow, index: usize) -> Option<String> {
+    match row.take::<Option<oracledb::DbObject>>(index) {
+        Ok(None) => None,
+        Ok(Some(object)) => {
+            Some(geometry(object).unwrap_or_else(|| "<unsupported SDO_GEOMETRY>".into()))
+        }
+        Err(_) => Some("<unreadable SDO_GEOMETRY>".into()),
+    }
+}
+
+fn geometry(mut object: oracledb::DbObject) -> Option<String> {
+    use oracledb::{DbCollection, DbObject};
+    let gtype = object.get::<String>("SDO_GTYPE").ok()?.parse().ok()?;
+    let srid = object
+        .get::<Option<String>>("SDO_SRID")
+        .ok()?
+        .map(|id| id.parse())
+        .transpose()
+        .ok()?;
+    let info = object.take::<Option<DbCollection>>("SDO_ELEM_INFO").ok()?;
+    let ordinates = object.take::<Option<DbCollection>>("SDO_ORDINATES").ok()?;
+    match (info, ordinates) {
+        (None, None) => {
+            let point = object.take::<DbObject>("SDO_POINT").ok()?;
+            wkt::ewkt(
+                gtype,
+                srid,
+                Some([
+                    point.get("X").ok()?,
+                    point.get("Y").ok()?,
+                    point.get("Z").ok()?,
+                ]),
+                &[],
+                &[],
+            )
+        }
+        // Oracle ignores SDO_POINT when both arrays are present.
+        (Some(info), Some(ordinates)) => {
+            let offsets = Vec::<String>::try_from(info)
+                .ok()?
+                .into_iter()
+                .map(|n| n.parse())
+                .collect::<Result<Vec<u32>, _>>()
+                .ok()?;
+            let coords = Vec::<String>::try_from(ordinates).ok()?;
+            wkt::ewkt(gtype, srid, None, &offsets, &coords)
+        }
+        _ => None,
+    }
 }
 
 /// One cell as text, `None` for a NULL. Chosen by the column's type rather than
@@ -1118,6 +1187,49 @@ mod tests {
     fn cell(result: &QueryResult, row: usize, column: &str) -> Option<String> {
         let index = result.columns.iter().position(|c| c.name == column)?;
         result.rows[row].get(index).map(str::to_string)
+    }
+
+    #[test]
+    #[ignore]
+    fn live_spatial_objects_reach_the_map_and_exports() {
+        use crate::export::{ExportFormat, InsertTarget};
+        let connection = live();
+        // The default slim development image omits Spatial. On a server
+        // with the type installed, decoding and export must both succeed.
+        let types = connection.query(
+            "SELECT COUNT(*) AS n FROM all_types WHERE owner = 'MDSYS' AND type_name = 'SDO_GEOMETRY'",
+            Fetch::default(),
+        ).unwrap();
+        if cell(&types, 0, "N").as_deref() == Some("0") {
+            return;
+        }
+        let result = connection
+            .query(
+                "SELECT 7 AS id,
+             MDSYS.SDO_GEOMETRY(2001,4326,MDSYS.SDO_POINT_TYPE(-1.25,52,NULL),NULL,NULL) AS pt,
+             MDSYS.SDO_GEOMETRY(2002,NULL,NULL,MDSYS.SDO_ELEM_INFO_ARRAY(1,2,1),
+                 MDSYS.SDO_ORDINATE_ARRAY(1,2,3,4)) AS line,
+             CAST(NULL AS MDSYS.SDO_GEOMETRY) AS absent FROM dual",
+                Fetch::default(),
+            )
+            .unwrap();
+        assert_eq!(cell(&result, 0, "ID").as_deref(), Some("7"));
+        for column in &result.columns[1..] {
+            assert_eq!(column.data_type.as_deref(), Some(SDO));
+        }
+        assert_eq!(cell(&result, 0, "ABSENT"), None);
+        let pt = cell(&result, 0, "PT").unwrap();
+        assert_eq!(pt, "SRID=4326;POINT (-1.25 52)");
+        assert_eq!(crate::map::parse(&pt).unwrap().srid, Some(4326));
+        let line = cell(&result, 0, "LINE").unwrap();
+        assert_eq!(line, "LINESTRING (1 2, 3 4)");
+        assert!(crate::map::parse(&line).is_some());
+        for format in [ExportFormat::Json, ExportFormat::Csv] {
+            let text = format
+                .render(crate::db::Engine::Oracle, &InsertTarget::default(), &result)
+                .unwrap();
+            assert!(text.contains(&pt) && text.contains(&line));
+        }
     }
 
     #[test]

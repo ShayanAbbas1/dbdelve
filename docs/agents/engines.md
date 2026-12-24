@@ -1397,6 +1397,12 @@ Database field is a **service name** (Easy Connect cannot name a SID), which is
 why the DBeaver and TablePlus importers still refuse Oracle: their connections
 may name a SID, and an imported profile that cannot connect is worse than none.
 
+- **Spatial results** use the driver's resolved object type. Only
+  `MDSYS.SDO_GEOMETRY` gets the map tag. Taking the object after fetch keeps
+  aliases, duplicate column names, paging and user-written SQL intact. Keep
+  the original decimal digits and SRID in EWKT for CSV and JSON. SQL INSERT
+  export cannot replay these objects. An unsupported shape gets a visible
+  marker so it cannot be confused with SQL NULL or a partial shape.
 - **Editor writes stay pending.** Oracle has no autocommit and DBDelve
   adds none: a `DML` stays in the user's transaction, and the result's notice
   says to run `COMMIT`. A session dropped with work open rolls it back.

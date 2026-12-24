@@ -4427,7 +4427,7 @@ pub fn is_numeric_type(data_type: &str) -> bool {
 pub fn is_spatial_type(data_type: &str) -> bool {
     matches!(
         data_type.to_ascii_lowercase().as_str(),
-        "geometry" | "geography"
+        "geometry" | "geography" | "mdsys.sdo_geometry"
     )
 }
 
@@ -8436,10 +8436,18 @@ mod tests {
 
     #[test]
     fn spatial_types_are_geometry_and_geography_and_not_their_lookalikes() {
-        for spatial in ["geometry", "geography", "GEOMETRY"] {
+        for spatial in ["geometry", "geography", "GEOMETRY", "MDSYS.SDO_GEOMETRY"] {
             assert!(is_spatial_type(spatial), "{spatial}");
         }
-        for other in ["point", "text", "geometry_columns", "box", "jsonb"] {
+        for other in [
+            "point",
+            "text",
+            "geometry_columns",
+            "box",
+            "jsonb",
+            "APP.SDO_GEOMETRY",
+            "SDO_GEOMETRY",
+        ] {
             assert!(!is_spatial_type(other), "{other}");
         }
     }

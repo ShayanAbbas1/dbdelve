@@ -288,7 +288,8 @@ the model for any other that must.
 A geometry or geography value in the row panel draws on a map above its text
 (`map_view.rs`, one `MapView` per spatial field of the selected row, held in
 `RowPanel::maps`). `db::is_spatial_type` says which columns, so the panel never
-names an engine. Postgres renders PostGIS to WKT at its boundary; the map reads
+names an engine. Postgres renders PostGIS to WKT and Oracle renders SDO_GEOMETRY to EWKT.
+Oracle SRID 8307 is WGS 84 only for the Oracle type. The map reads
 the grid's whole cell (`cell()`), never the clipped `Field::value`.
 
 The result pane's Map view (`workspace/result_map.rs`) is the same `MapView`
