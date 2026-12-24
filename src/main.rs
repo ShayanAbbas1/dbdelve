@@ -85,8 +85,8 @@ use actions::{
     ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
     SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
     ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
-    ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn,
-    ZoomEditorOut,
+    ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleSplit, ToggleStructure,
+    ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -525,6 +525,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Split Screen", ToggleSplit),
                 MenuItem::action("Toggle Results", ToggleResults),
                 MenuItem::action("Toggle Row Panel", ToggleRowPanel),
                 MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),

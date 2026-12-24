@@ -46,7 +46,7 @@ use crate::{
         ShowReferences, SortActiveColumn, SubmitConnection, SwitchConnection, TickDialogBox,
         ToggleAutoCommit, ToggleComment, ToggleJsonResults, ToggleMapResults, ToggleNextJoin,
         TogglePinColumn, ToggleResults, ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel,
-        ToggleSidebar, ToggleStructure, UsersListFirst, UsersListLast, UsersListNext,
+        ToggleSidebar, ToggleSplit, ToggleStructure, UsersListFirst, UsersListLast, UsersListNext,
         UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
     },
     db::ExplainMode,
@@ -242,6 +242,7 @@ registry! {
     ("toggle_sidebar", "Toggle Sidebar", None, ["secondary-shift-s"], ToggleSidebar),
     // The kill switch for agent access. Unscoped, so it fires wherever focus is.
     ("disconnect_agents", "Disconnect Agents", None, ["secondary-shift-k"], DisconnectAgents),
+    ("toggle_split", "Toggle Split Screen", None, ["secondary-k s"], ToggleSplit),
     // The chord VS Code folds its bottom panel with.
     ("toggle_results", "Toggle Results", None, ["secondary-j"], ToggleResults),
     ("toggle_row_panel", "Toggle Row Panel", None, ["secondary-shift-i"], ToggleRowPanel),

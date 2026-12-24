@@ -256,6 +256,7 @@ actions!(
         DisconnectAgents,
         ShowAgentActivity,
         ToggleResults,
+        ToggleSplit,
         ToggleRowPanel,
         ToggleRowEdit,
         ToggleJsonResults,

@@ -53,7 +53,7 @@ use crate::{
         LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, RemoveFilter, RollbackTransaction,
         RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
         SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit, ToggleComment,
-        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
+        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel, ToggleSplit,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -211,42 +211,110 @@ pub fn render_main_content(
     row_panel: &RowPanel,
     plan_copied: bool,
     strip: &TabStrip,
+    other_focus: &gpui::FocusHandle,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     keybindings: &HashMap<String, String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let body = match profile.session.active_object() {
-        Some(tab) => render_object(
-            tab,
-            profile,
-            // A diagram reads the connection's own database, so a tab of
-            // another one offers none.
-            profile.draws_diagrams() && tab.database.is_none(),
-            matches!(profile.state, ProfileState::Failed(_)),
-            row_panel,
-            profile
-                .session
-                .insert_form
-                .as_ref()
-                .filter(|form| form.tab == profile.session.active),
-            (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
-                .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
-            bottom_corners,
-            window,
-            cx,
-        ),
-        None => render_query_surface(
-            profile,
-            editor_font_size,
-            row_panel,
-            plan_copied,
-            custom_limit,
-            bottom_corners,
-            window,
-            cx,
-        ),
+    let session = &profile.session;
+    let mut surface = |tab: Tab, cx: &mut Context<Workspace>| {
+        let active = tab == session.active;
+        let row_panel = active.then_some(row_panel);
+        let object = match tab {
+            Tab::Object(id) => session.objects.iter().find(|object| object.id == id),
+            Tab::Query(_) => None,
+        };
+        match object {
+            Some(tab) => render_object(
+                tab,
+                profile,
+                // A diagram reads the connection's own database, so a tab of
+                // another one offers none.
+                profile.draws_diagrams() && tab.database.is_none(),
+                matches!(profile.state, ProfileState::Failed(_)),
+                row_panel,
+                profile
+                    .session
+                    .insert_form
+                    .as_ref()
+                    .filter(|form| form.tab == Tab::Object(tab.id)),
+                (tab.takes_imports(profile.config.target()) && profile.mode >= Mode::ReadWrite)
+                    .then(|| chord_hint("import_rows_from_clipboard", keybindings)),
+                bottom_corners,
+                window,
+                cx,
+            ),
+            None => render_query_surface(
+                profile,
+                match tab {
+                    Tab::Query(id) => session.query_tab(id),
+                    Tab::Object(_) => None,
+                },
+                editor_font_size,
+                row_panel,
+                plan_copied,
+                custom_limit,
+                bottom_corners,
+                window,
+                cx,
+            ),
+        }
+    };
+    let body = if let Some(split) = session.split {
+        let t = *theme(cx);
+        let mut pane = |tab: Tab, cx: &mut Context<Workspace>| {
+            let active = tab == session.active;
+            let header = control_row()
+                .border_b_1()
+                .border_color(if active { t.accent.opaque() } else { t.border })
+                .text_color(if active { t.text } else { t.text_muted })
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .child(div().flex_1().truncate().child(pane_label(session, tab)));
+            let content = div()
+                .id(SharedString::from(tab.scroll_scope(&profile.id)))
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(header)
+                .child(div().flex_1().min_h_0().child(surface(tab, cx)))
+                // The first click changes the command target through the same
+                // edit checks as a chip click. It must never also press Run,
+                // edit a cell or leave focus in a pane whose activation failed.
+                .when(!active, |pane| {
+                    pane.track_focus(other_focus).child(
+                        div()
+                            .id("focus-other-pane")
+                            .debug_selector(|| "focus-other-pane".into())
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .occlude()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                workspace.activate_tab(tab, window, cx);
+                            })),
+                    )
+                });
+            resizable_panel()
+                .size_range(px(180.)..gpui::Pixels::MAX)
+                .child(content)
+        };
+        let (left, right) = if split.active_right {
+            (split.other, session.active)
+        } else {
+            (session.active, split.other)
+        };
+        h_resizable("split-screen")
+            .child(pane(left, cx))
+            .child(pane(right, cx))
+            .into_any_element()
+    } else {
+        surface(session.active, cx)
     };
 
     div()
@@ -266,6 +334,35 @@ pub fn render_main_content(
         ))
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
+}
+
+fn scratch_label(position: usize) -> String {
+    match position {
+        0 => "New Query".to_string(),
+        _ => format!("New Query {}", position + 1),
+    }
+}
+
+fn pane_label(session: &Session, tab: Tab) -> String {
+    match tab {
+        Tab::Object(id) => session
+            .objects
+            .iter()
+            .find(|object| object.id == id)
+            .map(|object| object.label().to_owned()),
+        Tab::Query(id) => session.query_tab(id).map(|query| match &query.file {
+            Some(file) => file.path.display().to_string(),
+            None => scratch_label(
+                session
+                    .queries
+                    .iter()
+                    .take_while(|q| q.id != id)
+                    .filter(|q| q.file.is_none())
+                    .count(),
+            ),
+        }),
+    }
+    .unwrap_or_default()
 }
 
 fn completion_target(editor: &Entity<EditorState>) -> Div {
@@ -394,15 +491,16 @@ fn render_editor_surface(
 #[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
+    tab: Option<&QueryTab>,
     editor_font_size: f32,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     plan_copied: bool,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let Some(tab) = profile.session.active_query_tab() else {
+    let Some(tab) = tab else {
         let t = *theme(cx);
         return div()
             .size_full()
@@ -479,7 +577,11 @@ fn render_query_surface(
         tab.file
             .as_ref()
             .and_then(|file| render_file_banner(tab.id, file, cx)),
-        render_query_toolbar(&profile.session, profile.config.target(), custom_limit, cx),
+        if row_panel.is_some() {
+            render_query_toolbar(&profile.session, profile.config.target(), custom_limit, cx)
+        } else {
+            div().into_any_element()
+        },
         bottom,
         cx,
     )
@@ -1061,7 +1163,7 @@ fn render_object(
     profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     bottom_corners: gpui::Corners<gpui::Pixels>,
@@ -1154,19 +1256,23 @@ fn render_object(
     let key_tree_controls = engine
         .groups_keys_as_tree()
         .then_some((key_tree.enabled, key_delimiter_input.as_ref()));
-    let controls = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(layout::SPACE_SM))
-        .children(result_view_tabs(&profile.session, cx))
-        .child(relation_controls(
-            false,
-            takes_inserts,
-            key_tree_controls,
-            cx,
-        ))
-        .into_any_element();
+    let controls = if row_panel.is_none() {
+        div().into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_SM))
+            .children(result_view_tabs(&profile.session, cx))
+            .child(relation_controls(
+                false,
+                takes_inserts,
+                key_tree_controls,
+                cx,
+            ))
+            .into_any_element()
+    };
     div()
         .size_full()
         .flex()
@@ -1751,7 +1857,7 @@ fn render_results(
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     form: Option<&InsertForm>,
     // The chord that pastes, when an empty table should say rows can be
     // brought in: one that takes imports, in a mode that writes them.
@@ -1764,7 +1870,11 @@ fn render_results(
 ) -> AnyElement {
     let t = *theme(cx);
     let grid = results.read(cx).delegate();
-    let shown = session.shown_view(cx);
+    let shown = if row_panel.is_some() {
+        session.shown_view(cx)
+    } else {
+        ResultView::Table
+    };
     // The switch between the views sits on the bar above (`result_view_tabs`).
     let (json, map) = match shown {
         ResultView::Json if let Some(json) = session.json_results() => {
@@ -2282,7 +2392,7 @@ fn render_result_body(
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
-    row_panel: &RowPanel,
+    row_panel: Option<&RowPanel>,
     form: Option<&InsertForm>,
     import_invite: Option<String>,
     key_tree: Option<(u64, &crate::key_tree::KeyTreeState, &gpui::FocusHandle)>,
@@ -2618,7 +2728,8 @@ fn render_result_body(
     let panel = match form {
         _ if query_tab.is_some_and(QueryTab::messages_shown) => None,
         Some(form) => Some((render_new_row_panel(engine, form, scope, cx), false)),
-        None => render_row_inspector(results, folded, edit, row_panel, scope, cx)
+        None => row_panel
+            .and_then(|panel| render_row_inspector(results, folded, edit, panel, scope, cx))
             .map(|panel| (panel, folded)),
     };
     let body = div().size_full().flex().min_h_0();
@@ -4538,10 +4649,7 @@ fn render_tab_strip(
                 let group = format!("unsaved-query-tab-{pid}-{id}");
                 let open_workspace = workspace.clone();
                 let close_workspace = workspace.clone();
-                let label = match position {
-                    0 => "New Query".to_string(),
-                    _ => format!("New Query {}", position + 1),
-                };
+                let label = scratch_label(position);
                 let active = active_is(this);
                 chip(active, &group)
                     .id(SharedString::from(format!("unsaved-query-tab-{pid}-{id}")))
@@ -4853,6 +4961,23 @@ fn render_tab_strip(
                 }),
             ),
         )
+        .children(session.is_open(session.active).then(|| {
+            let label = if session.split.is_some() {
+                "Exit split screen"
+            } else {
+                "Split screen"
+            };
+            icon_button(
+                "toggle-split",
+                icon::SPLIT,
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .debug_selector(|| "toggle-split".into())
+            .tooltip_with_action(label, &ToggleSplit, None)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSplit), cx))
+        }))
         .children((!zoom.is_empty()).then(|| {
             div()
                 .flex_shrink_0()

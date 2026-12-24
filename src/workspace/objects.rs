@@ -3064,6 +3064,12 @@ impl Workspace {
             return;
         }
         if let Some(profile) = self.profile_mut() {
+            if let Some(split) = &mut profile.session.split
+                && split.other == tab
+            {
+                split.other = profile.session.active;
+                split.active_right = !split.active_right;
+            }
             profile.session.active = tab;
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;

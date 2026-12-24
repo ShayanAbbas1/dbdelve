@@ -145,6 +145,12 @@ InterSystems IRIS, Microsoft Access and more. See
 
   ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
 
+- **Split screen.** Click the two columns beside **+** or press `Ctrl+K S`
+  (`Cmd+K S` on macOS) to open the neighbouring tab alongside the current
+  one. With only one tab, you get a new query. Drag the divider to resize,
+  click a pane to focus it, then pick another tab on that connection to
+  replace just that pane. Toggle the split off to keep both tabs open.
+
 - **Keyboard-first.** One palette for commands, tables, saved queries, history
   and connections, and every shortcut rebindable.
 

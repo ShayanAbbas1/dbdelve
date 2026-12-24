@@ -508,6 +508,7 @@ pub enum Command {
     ExpandAllSchemas,
     ToggleResultsFocus,
     ToggleResults,
+    ToggleSplit,
     ToggleRowPanel,
     ToggleRowEdit,
     /// Show the result in front as the view the row names, even if a chord
@@ -5529,6 +5530,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 WINDOW,
             ),
             "collapse_all_schemas",
+        ));
+    }
+    if session.is_open(session.active) {
+        items.push(bound(
+            command(
+                "Toggle split screen",
+                icon::SPLIT,
+                Command::ToggleSplit,
+                WINDOW,
+            ),
+            "toggle_split",
         ));
     }
     if session.active_results().is_some() || session.active_object().is_some() {

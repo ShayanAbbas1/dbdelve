@@ -1828,6 +1828,66 @@ fn a_note_about_one_tab_shows_only_while_that_tab_is_in_front(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(buffer(&workspace, cx), "");
+        cx.simulate_input("select 2");
+        let left = cx.debug_bounds("focus-other-pane").unwrap();
+        click_selector(cx, "focus-other-pane");
+        let right = cx.debug_bounds("focus-other-pane").unwrap();
+        assert!(left.center().x < right.center().x);
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(buffer(&workspace, cx), "select 1");
+        cx.simulate_keystrokes("secondary-enter");
+        cx.run_until_parked();
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Complete { rows: 1, .. }));
+        });
+
+        click_selector(cx, "focus-other-pane");
+        assert_eq!(buffer(&workspace, cx), "select 2");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle))
+        });
+        click_selector(cx, "toggle-split");
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.read_with(cx, |w, _| assert_eq!(w.strip_chips().len(), 2));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_replaces_only_the_focused_pane_and_closes_to_its_peer(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table items(id integer)");
+        let id = open_own_table(&workspace, cx, "items");
+        click_selector(cx, "toggle-split");
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let session = &w.profile().unwrap().session;
+            assert_eq!(session.split.unwrap().other, Tab::Object(id));
+            assert_eq!(session.queries.len(), 2);
+        });
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().session.active, Tab::Object(id));
+            assert_eq!(w.strip_chips().len(), 2);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_move_tab_chords_reorder_the_strip(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

@@ -1291,6 +1291,7 @@ pub(crate) struct Session {
     pub(crate) queries: Vec<QueryTab>,
     pub(crate) objects: Vec<ObjectTab>,
     pub(crate) active: Tab,
+    pub(crate) split: Option<TabSplit>,
     /// The order the strip was last left in, by a drag or by a tab opening at
     /// its end. Chips it does not mention -- every tab restored at launch,
     /// until either happens -- follow it, in their default order.
@@ -1975,6 +1976,7 @@ impl Session {
             queries,
             objects: Vec::new(),
             active: Tab::Query(active),
+            split: None,
             tab_order: Vec::new(),
             next_query_id,
             next_object_id: 0,
@@ -2080,6 +2082,12 @@ impl Session {
     /// find both, and a review holds the session's one slot with no tab left
     /// to bring it forward from.
     pub(crate) fn forget(&mut self, tab: Tab) {
+        if self
+            .split
+            .is_some_and(|split| tab == split.other || tab == self.active)
+        {
+            self.split = None;
+        }
         forget_tab(&mut self.insert_form, &mut self.apply_review, tab);
     }
 
@@ -2245,7 +2253,10 @@ impl Session {
     /// looked at since launch has its snapshot read and its rows refreshed
     /// there and nowhere else.
     pub(crate) fn fallback(&self, closing: Tab) -> Option<Tab> {
-        neighbour(&self.strip_tabs(), closing)
+        self.split
+            .filter(|_| closing == self.active)
+            .map(|split| split.other)
+            .or_else(|| neighbour(&self.strip_tabs(), closing))
     }
 
     /// The tab a chip opens or shows, where it has one.
@@ -3406,6 +3417,14 @@ pub(crate) struct Behaviour {
 pub(crate) enum Tab {
     Query(u64),
     Object(u64),
+}
+
+/// Only the other pane needs a tab of its own. Opening a third tab
+/// replaces the focused pane without moving its neighbour.
+#[derive(Clone, Copy)]
+pub(crate) struct TabSplit {
+    pub(crate) other: Tab,
+    pub(crate) active_right: bool,
 }
 
 impl Tab {

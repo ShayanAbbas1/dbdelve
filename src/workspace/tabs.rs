@@ -5,7 +5,9 @@
 
 use super::sidebar::front_row_id;
 use super::*;
-use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
+use crate::actions::{
+    FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus, ToggleSplit,
+};
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
 use crate::map_view::{MapView, Mount};
@@ -838,6 +840,43 @@ impl Workspace {
         if self.active == Some(index) {
             self.ask_before_close(tab, window, cx);
         }
+    }
+
+    pub(crate) fn toggle_split(
+        &mut self,
+        _: &ToggleSplit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let session = &mut profile.session;
+        let active = session.active;
+        if session.split.take().is_some() {
+            self.refocus_front();
+            cx.notify();
+            return;
+        }
+        if !session.is_open(active) {
+            return;
+        }
+        if let Some(other) = session.fallback(active) {
+            session.split = Some(crate::session::TabSplit { other, active_right: false });
+            self.activate_tab(other, window, cx);
+        } else {
+            self.new_query(&NewQuery, window, cx);
+            // Persisting the old buffer can refuse the new tab, and a
+            // pending Row save can delay bringing it forward.
+            if let Some(profile) = self.profile_mut() {
+                let session = &mut profile.session;
+                session.split = session.fallback(session.active).map(|other| crate::session::TabSplit {
+                    other,
+                    active_right: session.active != active,
+                });
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
