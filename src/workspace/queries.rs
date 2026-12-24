@@ -2198,6 +2198,9 @@ impl Workspace {
         let id = profile.id.clone();
         let generation = profile.generation;
         let issued_under = profile.mode;
+        let holds = engine
+            .read_only_needs_idle_session()
+            .then(|| profile.holds.clone());
         let read_only = issued_under == Mode::ReadOnly;
         let alongside = lane.is_some();
         // A tab bound to a database -- a query tab opened with New Query Here,
@@ -3100,6 +3103,12 @@ impl Workspace {
             // may hold one of the executor's threads (`spawn_blocking`).
             let (result, lost, read_back, unknown, (applied, written), written_rows, bound) = match ready {
                 Ok((connection, bound)) => {
+                    if let Some(holds) = holds {
+                        match &bound {
+                            Some(session) => session.holds.wait_for_hold().await,
+                            None => holds.wait_for_hold().await,
+                        }
+                    }
                     let (result, lost, read_back, unknown, applied, written_rows) =
                         spawn_blocking(cx.background_executor(), {
                             let bound = bound.clone();

@@ -28,6 +28,30 @@ impl Workspace {
             && profile.connection().is_some()
             && (script_refused(profile, mode)
                 || startup_refused(profile, &profile.connected_script, mode));
+        // A failed transaction rejects SET. Even a healthy one's ROLLBACK
+        // would undo it, leaving the titlebar and the session at odds. A
+        // bound tab can still be waiting to mark its BEGIN on the worker.
+        let needs_idle = profile.config.engine().read_only_needs_idle_session();
+        let busy = needs_idle
+            && (profile.any_transaction_open()
+                || profile
+                    .session
+                    .queries
+                    .iter()
+                    .any(|tab| matches!(tab.query, QueryState::Running { .. })));
+        if busy && (regate || (mode == Mode::ReadOnly) != (profile.mode == Mode::ReadOnly)) {
+            let next = if !profile.any_transaction_open() {
+                "Wait for the running query to finish, then try again."
+            } else if !profile.auto_commit {
+                "Choose Auto to finish the transaction, then try again."
+            } else if profile.transaction_failed() {
+                "Roll back the failed transaction first."
+            } else {
+                "Commit or roll back the open transaction first."
+            };
+            self.note(format!("The mode was not changed. {next}"), cx);
+            return;
+        }
         let id = profile.id.clone();
         if regate && profile.any_transaction_open() {
             // The reconnect would drop the sessions, and the server would
@@ -63,7 +87,9 @@ impl Workspace {
             return;
         };
         profile.mode = mode;
-        profile.held = false;
+        if !busy {
+            profile.held = false;
+        }
         // Every open grid caches the mode `editable` reads (`result_grid.rs`),
         // because that predicate is asked from the mouse and the palette with
         // no route back to the profile. Without this push a grid opened before
@@ -77,6 +103,11 @@ impl Workspace {
         self.remember_profiles(cx);
         cx.notify();
 
+        // Read-write and Full share a hold. Send no redundant SET
+        // inside the transaction, even if the picker is reselected.
+        if busy {
+            return;
+        }
         // The server-side backstop behind the gate this door already guards --
         // see `Connection::set_read_only`. `query` blocks on the connection
         // mutex, so it goes to the background executor rather than running
@@ -90,6 +121,9 @@ impl Workspace {
         // (`HoldLine`). A connect under way has no connection here at all; its
         // landing checks the mode again (`begin_connect`).
         let entering_read_only = mode == Mode::ReadOnly;
+        // A failed release leaves the session stricter than requested,
+        // but a rejected transaction default also needs a visible retry.
+        let report_failure = entering_read_only || needs_idle;
         let Some(profile) = self.profile() else {
             return;
         };
@@ -120,13 +154,8 @@ impl Workspace {
                     profile.held = matches!(result, Ok(true));
                     cx.notify();
                 }
-                // Only entering Read-only is worth a notice: a failure here
-                // leaves the user believing they have protection they don't.
-                // Leaving Read-only on a failed statement leaves the server
-                // still held to reads -- more than asked for, not less -- so
-                // that direction fails silently on purpose.
                 if let Err(error) = result
-                    && entering_read_only
+                    && report_failure
                 {
                     workspace.note(error.message, cx);
                 }
@@ -143,7 +172,7 @@ impl Workspace {
             });
             cx.spawn(async move |workspace, cx| {
                 if let Err(error) = read_only_task.await
-                    && entering_read_only
+                    && report_failure
                 {
                     _ = workspace.update(cx, |workspace, cx| workspace.note(error.message, cx));
                 }
@@ -304,6 +333,14 @@ impl Workspace {
         match stop {
             Stop::Upgrade(mode) => {
                 self.set_mode(mode, cx);
+                // A refused upgrade must neither commit the pending cell nor
+                // re-enter the same upgrade prompt with a frozen queue.
+                if self.profile().is_none_or(|profile| profile.mode != mode) {
+                    if let Some(run) = resume {
+                        self.stop_queue_on(run.tab, cx);
+                    }
+                    return;
+                }
                 if commit_cell
                     && let Some(results) = self
                         .profile()

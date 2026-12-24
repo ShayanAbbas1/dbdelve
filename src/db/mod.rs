@@ -1089,6 +1089,12 @@ impl Engine {
         self.spec().sql.read_only_session != ReadOnlySession::None
     }
 
+    /// A change to the transaction default cannot change the current
+    /// transaction, and rolling it back would undo the change itself.
+    pub fn read_only_needs_idle_session(self) -> bool {
+        self.spec().sql.read_only_session == ReadOnlySession::DefaultTransaction
+    }
+
     /// Whether the agent's read connection is held to reads by the database
     /// itself when the engine's own driver opens it: a file engine's is opened
     /// read-only, and a server session is held where

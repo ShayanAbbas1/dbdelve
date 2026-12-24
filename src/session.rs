@@ -237,6 +237,7 @@ pub(crate) struct Profile {
 #[derive(Default)]
 pub(crate) struct HoldLine {
     latest: AtomicU64,
+    finished: tokio::sync::watch::Sender<u64>,
     turn: Mutex<()>,
 }
 
@@ -261,7 +262,17 @@ impl HoldLine {
         if !self.is_latest(stamp) {
             return Ok(false);
         }
-        hold().map(|()| true)
+        let result = hold();
+        self.finished.send_replace(stamp);
+        result.map(|()| true)
+    }
+
+    /// A BEGIN issued immediately after choosing a mode must not overtake
+    /// its SET. Wait off the blocking pool that the SET itself needs.
+    pub(crate) async fn wait_for_hold(&self) {
+        let stamp = self.latest.load(Ordering::SeqCst);
+        let mut finished = self.finished.subscribe();
+        let _ = finished.wait_for(|done| *done >= stamp).await;
     }
 }
 

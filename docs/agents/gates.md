@@ -779,6 +779,14 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   served. `Profile::held` is cleared as it goes and set only when the latest
   lands, or when a connect lands, which fails rather than open unheld; until
   then an unreadable statement in Read-only asks even with the opt-in on.
+- **Postgres changes Read-only between transactions.** An aborted transaction
+  rejects `SET default_transaction_read_only`, and rolling back a healthy one
+  would undo it. Refuse a switch into or out of Read-only while any session
+  has a transaction open or a query is in flight. In Manual, choose Auto to
+  finish the transaction without opening the next one. A refused upgrade
+  stops its queue and leaves any pending edit alone. The next statement
+  waits for the session's hold before taking the connection, so an immediate
+  `BEGIN` cannot race ahead of it.
 
 ## Startup script
 

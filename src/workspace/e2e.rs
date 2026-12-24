@@ -44508,6 +44508,100 @@ fn the_servers_word_on_the_transaction_outranks_what_was_sent(cx: &mut TestAppCo
     });
 }
 
+#[gpui::test]
+fn a_postgres_mode_upgrade_waits_for_the_user_to_end_the_transaction(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, cx| workspace.set_mode(Mode::ReadOnly, cx));
+        settle(cx);
+        toggle_auto_commit(cx);
+        assert!(in_transaction(&workspace, cx));
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("INSERT INTO t VALUES (1)".into(), tab, None, cx);
+            assert!(workspace.profile().unwrap().session.pending_run.is_some());
+            workspace.approve_pending_run(cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert_eq!(profile.mode, Mode::ReadOnly);
+            assert!(profile.session.pending_run.is_none());
+            assert!(profile.in_transaction && !profile.auto_commit);
+            assert!(
+                profile
+                    .session
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("Choose Auto")
+            );
+        });
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
+        run_in_front(&workspace, cx, "ROLLBACK");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn live_postgres_changes_read_only_only_between_transactions(cx: &mut TestAppContext) {
+    use crate::sql::Mode;
+
+    if std::env::var_os("PGHOST").is_none() {
+        return;
+    }
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let mode = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.profile().unwrap().mode)
+        };
+        let change = |mode, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| workspace.set_mode(mode, cx));
+            settle(cx);
+        };
+
+        // Issue BEGIN in the same turn as the change. A SET that runs
+        // second would leave this transaction writable.
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(Mode::ReadOnly, cx);
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("BEGIN".into(), tab, None, cx);
+        });
+        settle(cx);
+        assert!(in_transaction(&workspace, cx));
+        run_in_front(&workspace, cx, "SHOW transaction_read_only");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("on"));
+        workspace.update(cx, |workspace, cx| {
+            let tab = workspace.profile().unwrap().session.active;
+            workspace.execute_own("SELECT 1/0".into(), tab, None, cx);
+        });
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.profile().unwrap().transaction_failed()));
+        change(Mode::ReadWrite, cx);
+        assert_eq!(mode(cx), Mode::ReadOnly);
+        run_in_front(&workspace, cx, "ROLLBACK");
+        change(Mode::ReadWrite, cx);
+        run_in_front(&workspace, cx, "SHOW default_transaction_read_only");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("off"));
+
+        run_in_front(&workspace, cx, "BEGIN");
+        change(Mode::ReadOnly, cx);
+        assert_eq!(mode(cx), Mode::ReadWrite);
+        assert!(in_transaction(&workspace, cx));
+        run_in_front(&workspace, cx, "ROLLBACK");
+        change(Mode::ReadOnly, cx);
+        run_in_front(&workspace, cx, "SHOW default_transaction_read_only");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("on"));
+        quit(workspace, cx);
+    });
+}
+
 /// Against the Postgres the environment names, as CI's live job sets: a
 /// statement failing inside the transaction leaves it able only to roll
 /// back, and a `COMMIT` sent anyway is said to have rolled it back.
