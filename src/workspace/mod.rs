@@ -396,10 +396,8 @@ pub(crate) struct Workspace {
     /// Whether the palette was opened from inside the settings panel -- a
     /// theme or a font being picked -- and so hands the keyboard back there.
     pub(crate) palette_from_settings: bool,
-    /// The action id currently listening for its next keystroke, if a
-    /// keyboard row has one mid-capture. Not persisted: a capture in progress
-    /// does not survive the panel closing, let alone a relaunch.
-    pub(crate) rebinding: Option<&'static str>,
+    /// Action and unfinished chord. Closing the panel discards both.
+    pub(crate) rebinding: Option<(&'static str, String)>,
     /// Whether the explorer column is folded away. Not persisted: a hidden
     /// sidebar is a thing done for the next minute, not a preference.
     pub(crate) sidebar_hidden: bool,
@@ -1128,7 +1126,7 @@ impl Workspace {
             this.update(cx, |workspace, cx| {
                 // The palette opens over the panel and holds the keyboard
                 // while it does, as the connection form does in its place.
-                let Some(id) = workspace.rebinding.filter(|_| {
+                let Some((id, prefix)) = workspace.rebinding.as_ref().filter(|_| {
                     workspace.settings_open
                         && workspace.palette.is_none()
                         && workspace.form.is_none()
@@ -1152,10 +1150,22 @@ impl Workspace {
                 }
                 if keystroke.key == "escape" {
                     workspace.cancel_rebind(cx);
+                } else if !prefix.is_empty() && keystroke.unparse() == "enter" {
+                    workspace.apply_rebind(id, prefix.clone(), cx);
                 } else {
                     // `unparse`, not `to_string` -- the latter is the glyphs
                     // a menu draws, and nothing reads those back.
-                    workspace.apply_rebind(id, keystroke.unparse(), cx);
+                    let mut chord = prefix.clone();
+                    if !prefix.is_empty() {
+                        chord.push(' ');
+                    }
+                    chord.push_str(&keystroke.unparse());
+                    if keybindings::is_prefix(&chord, &workspace.settings.custom_keybindings) {
+                        workspace.rebinding = Some((id, chord));
+                        cx.notify();
+                    } else {
+                        workspace.apply_rebind(id, chord, cx);
+                    }
                 }
                 cx.stop_propagation();
             })

@@ -1773,11 +1773,19 @@ fn render_keybinding(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let id = spec.id;
-    if workspace.rebinding == Some(id) {
+    if let Some((_, prefix)) = workspace
+        .rebinding
+        .as_ref()
+        .filter(|(action, _)| *action == id)
+    {
         return div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.accent)
-            .child("Press any key… (Esc to cancel)")
+            .child(if prefix.is_empty() {
+                "Press any key… (Esc to cancel)".to_string()
+            } else {
+                format!("{prefix} … Next key, Enter to save, Esc to cancel")
+            })
             .into_any_element();
     }
     let overrides = &workspace.settings.custom_keybindings;

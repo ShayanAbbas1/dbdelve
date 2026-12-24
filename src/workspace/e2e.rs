@@ -8227,6 +8227,77 @@ fn tab_reaches_the_default_sorting_choice_in_settings(cx: &mut TestAppContext) {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn linux_ctrl_tilde_cycles_to_the_previous_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profiles = sqlite_profile("a", "A", "")
+            + &sqlite_profile("b", "B", "")
+            + &sqlite_profile("c", "C", "");
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        cx.simulate_keystrokes("ctrl-~");
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "c");
+        cx.simulate_keystrokes("ctrl-`");
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn rebinding_a_chord_waits_for_the_next_key(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        let first = gpui::Keystroke::parse("secondary-k").unwrap().unparse();
+        let capture = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.start_rebind("close_all_tabs", window, cx);
+            });
+            settle(cx);
+            cx.simulate_keystrokes("secondary-k");
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.rebinding.as_ref().unwrap().1, first);
+            });
+        };
+        capture(cx);
+        cx.simulate_keystrokes("escape");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.rebinding.is_none());
+            assert!(
+                !workspace
+                    .settings
+                    .custom_keybindings
+                    .contains_key("close_all_tabs")
+            );
+        });
+        capture(cx);
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.settings.custom_keybindings["close_all_tabs"],
+                first
+            );
+        });
+        capture(cx);
+        cx.simulate_keystrokes("w");
+        settle(cx);
+        let saved = store::peek_profiles(&[])
+            .unwrap()
+            .settings
+            .unwrap()
+            .custom_keybindings
+            .unwrap();
+        assert_eq!(saved["close_all_tabs"], format!("{first} w"));
+        quit(workspace, cx);
+    });
+}
+
 #[cfg(target_os = "macos")]
 #[gpui::test]
 fn an_existing_cmd_m_binding_can_be_recaptured_in_settings(cx: &mut TestAppContext) {

@@ -826,7 +826,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rebinding = Some(id);
+        self.rebinding = Some((id, String::new()));
         self.settings_focus.focus(window, cx);
         cx.notify();
     }

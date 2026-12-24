@@ -1770,7 +1770,12 @@ one waiting on a column ignores whatever is typed into it.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
-  a rebind takes effect on the next launch.
+  a rebind takes effect on the next launch. The recorder intercepts keys
+  before GPUI can assemble a chord, so it waits for another stroke when
+  the keys so far start a longer binding. Enter saves just the prefix and
+  Escape cancels. Linux XKB reports shifted punctuation as the resulting
+  symbol, so Previous Connection uses Ctrl+~ there and yields to an existing
+  override starting with that stroke.
   Minimize, Hide and Hide Others are macOS-only (`@macos`); each such default
   (Cmd-M, Cmd-H, Opt-Cmd-H) yields to any valid override starting with that
   chord, including a multi-stroke one.
