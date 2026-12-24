@@ -1438,7 +1438,7 @@ source: src/sql_snapshots.rs
 [oracle] switches_database => |false|
 [oracle] switches_database_in_session => |false|
 [oracle] picks_schema => |false|
-[oracle] draws_diagrams => |false|
+[oracle] draws_diagrams => |true|
 [oracle] edits_query_rows => |false|
 [oracle] sort_clause => |an ORDER BY|
 [oracle] raw_filter_placeholder => |SQL…|
@@ -1447,9 +1447,9 @@ source: src/sql_snapshots.rs
 [oracle] reads_literal_offsets => |true|
 [oracle] backslash_escapes => |false|
 [oracle] takes_inserts Table => |false|
-[oracle] takes_imports Table => |false|
+[oracle] takes_imports Table => |true|
 [oracle] takes_inserts PartitionedTable => |false|
-[oracle] takes_imports PartitionedTable => |false|
+[oracle] takes_imports PartitionedTable => |true|
 [oracle] takes_inserts View => |false|
 [oracle] takes_imports View => |false|
 [oracle] takes_inserts MaterializedView => |false|

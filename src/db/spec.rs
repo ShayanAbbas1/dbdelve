@@ -1042,7 +1042,7 @@ pub struct Abilities {
     pub exact_row_estimates: bool,
     pub schema_switch_waits_for_transaction: bool,
     /// The catalog declares foreign keys that
-    /// [`Connection::schema_graph`](super::Connection::schema_graph) reads.
+    /// [`Connection::schema_graph_with`](super::Connection::schema_graph_with) reads.
     pub draws_diagrams: bool,
     /// The server's logins, roles and grants can be read and changed through
     /// [`Connection::roles`](super::Connection::roles) and the statements
@@ -2557,6 +2557,11 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
         identifier_folds_upper: true,
         paging: Paging::OffsetFetchDual,
         manual_dml: true,
+        generated_defaults: &[
+            DefaultMarker::Exact("GENERATED AS IDENTITY"),
+            DefaultMarker::Exact("GENERATED ALWAYS AS VIRTUAL"),
+        ],
+        identity_defaults: &[DefaultMarker::Exact("GENERATED AS IDENTITY")],
         select_top: SelectTop::FetchFirst,
         // The grammar the filter gate reads has no `ESCAPE`, and Oracle has no
         // default escape character: see `SubstringMatch::LikePlain`.
@@ -2578,10 +2583,12 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
         builtins: builtins::ansi::BUILTINS,
         ..SqlSpec::ANSI
     },
-    // The read-only tier: browsing and queries first. Editing waits for a
-    // transaction the apply can bracket and a literal the write gate reads.
+    // Imports own a session and can commit its implicit transaction.
+    // Grid writes would share the user's pending work.
     abilities: Abilities {
+        imports: true,
         copies_ddl: true,
+        draws_diagrams: true,
         ..Abilities::NONE
     },
     hooks: Hooks {

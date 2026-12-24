@@ -995,6 +995,12 @@ impl Engine {
         }
     }
 
+    /// The first INSERT opens the import's transaction. Its own connection
+    /// has no auto-commit, so only a final COMMIT makes the rows durable.
+    pub fn implicit_import_transaction(self) -> bool {
+        self.spec().sql.manual_dml
+    }
+
     /// The statement that opens a transaction spanning an import's chunks, or
     /// why there cannot be one.
     pub fn all_or_nothing(self) -> Result<&'static str, &'static str> {
@@ -3840,6 +3846,11 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+        self.schema_graph_with(schemas, &CancelToken::default())
+    }
+
     /// The tables and foreign keys of `schemas` in bulk, for the ER diagram:
     /// a few catalog statements for whole schemas rather than
     /// [`Connection::structure`]'s several per relation. Run it on a
@@ -3852,7 +3863,11 @@ impl Connection {
     /// key pairs would arrive twice and no single-column key would be unique.
     ///
     /// Asked only where [`Target::draws_diagrams`].
-    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph_with(
+        &self,
+        schemas: &[String],
+        cancel: &CancelToken,
+    ) -> Result<SchemaGraph, DbError> {
         let mut distinct: Vec<String> = Vec::with_capacity(schemas.len());
         for schema in schemas {
             if !distinct.contains(schema) {
@@ -3873,9 +3888,10 @@ impl Connection {
             Self::Turso(connection) => connection.schema_graph(schemas),
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
-            Self::ClickHouse(_) | Self::Oracle(_) | Self::MongoDb(_) | Self::Redis(_) => Err(
-                plain_error("This engine declares no foreign keys to draw.".into()),
-            ),
+            Self::Oracle(connection) => connection.schema_graph(schemas, cancel),
+            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
+                "This engine declares no foreign keys to draw.".into(),
+            )),
             Self::External(connection) => connection.schema_graph(schemas),
         }
     }
@@ -3943,7 +3959,7 @@ impl Connection {
         }
     }
 
-    /// Whether [`Self::schema_graph`] answers on this connection: what
+    /// Whether [`Self::schema_graph_with`] answers on this connection: what
     /// `target`, the profile's, says for a built-in driver, and for a plugin
     /// whether it offered `graph` when it opened, which `target` cannot know.
     pub fn draws_diagrams(&self, target: Target) -> bool {

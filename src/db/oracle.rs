@@ -84,12 +84,7 @@ WHERE o.object_type IN ('FUNCTION', 'PROCEDURE')
   AND u.oracle_maintained = 'N'
 ORDER BY o.owner, o.object_name";
 
-// `DATA_DEFAULT` is a `LONG`, which a `CASE` or a concatenation refuses, so a
-// column's default is not read here; an identity or a virtual column says so
-// instead, which is what the user needs to know before an insert.
-const STRUCTURE_COLUMNS_SQL: &str = "
-SELECT column_name AS \"column_name\",
-       CASE
+const COLUMN_TYPE_SQL: &str = "CASE
            WHEN data_type IN ('VARCHAR2', 'NVARCHAR2', 'CHAR', 'NCHAR')
                THEN data_type || '(' || char_length || ')'
            WHEN data_type = 'RAW' THEN 'RAW(' || data_length || ')'
@@ -97,11 +92,18 @@ SELECT column_name AS \"column_name\",
                THEN 'NUMBER(' || data_precision
                     || CASE WHEN NVL(data_scale, 0) <> 0 THEN ',' || data_scale END || ')'
            ELSE data_type
-       END AS \"data_type\",
+       END";
+
+// `DATA_DEFAULT` is a LONG, which CASE refuses. DEFAULT_LENGTH still
+// tells Import Rows whether a required column can be left to its default.
+const STRUCTURE_COLUMNS_SQL: &str = "
+SELECT column_name AS \"column_name\",
+       {type} AS \"data_type\",
        CASE nullable WHEN 'Y' THEN 'yes' ELSE 'no' END AS \"nullable\",
        CASE
            WHEN identity_column = 'YES' THEN 'GENERATED AS IDENTITY'
            WHEN virtual_column = 'YES' THEN 'GENERATED ALWAYS AS VIRTUAL'
+           WHEN default_length > 0 THEN 'DEFAULT (expression not shown)'
            ELSE ''
        END AS \"column_default\"
 FROM all_tab_cols
@@ -156,6 +158,57 @@ WHERE c.owner = {schema}
   AND c.table_name = {relation}
   AND c.constraint_type IN ('P', 'U', 'R')
 ORDER BY c.constraint_type, c.constraint_name";
+
+// Keep the diagram's tables in step with RELATIONS_SQL. ALL_TAB_COLS
+// alone would draw both views and materialized views.
+const GRAPH_COLUMNS_SQL: &str = r#"
+SELECT o.owner AS "table_schema", o.object_name AS "table_name",
+       t.column_name AS "column_name", {type} AS "data_type",
+       CASE t.nullable WHEN 'Y' THEN 'yes' ELSE 'no' END AS "nullable"
+FROM all_objects o
+JOIN all_users u ON u.username = o.owner
+JOIN all_tab_cols t ON t.owner = o.owner AND t.table_name = o.object_name
+WHERE o.owner IN ({schemas}) AND o.object_type = 'TABLE'
+  AND u.oracle_maintained = 'N'
+  AND o.object_name NOT LIKE 'BIN$%'
+  AND o.secondary = 'N'
+  AND t.hidden_column = 'NO'
+  AND NOT EXISTS (SELECT 1 FROM all_mviews m
+                  WHERE m.owner = o.owner AND m.mview_name = o.object_name)
+ORDER BY o.owner, o.object_name, t.column_id"#;
+
+// A constraint and a standalone index can share a name. They must never
+// become one composite key, nor should a backing index count a second time.
+const GRAPH_UNIQUE_SQL: &str = r#"
+SELECT c.owner AS "table_schema", c.table_name AS "table_name",
+       'C:' || c.constraint_name AS "constraint_name", k.column_name AS "column_name",
+       CASE c.constraint_type WHEN 'P' THEN 'primary' ELSE 'unique' END AS "key_kind"
+FROM all_constraints c
+JOIN all_cons_columns k ON k.owner = c.owner AND k.constraint_name = c.constraint_name
+WHERE c.owner IN ({schemas}) AND c.constraint_type IN ('P', 'U')
+UNION ALL
+SELECT i.table_owner, i.table_name, 'I:' || i.owner || ':' || i.index_name,
+       k.column_name, 'unique'
+FROM all_indexes i
+JOIN all_ind_columns k ON k.index_owner = i.owner AND k.index_name = i.index_name
+WHERE i.table_owner IN ({schemas}) AND i.uniqueness = 'UNIQUE'
+  AND i.index_type IN ('NORMAL', 'NORMAL/REV')
+  AND NOT EXISTS (SELECT 1 FROM all_constraints c
+                  WHERE c.index_owner = i.owner AND c.index_name = i.index_name
+                    AND c.constraint_type IN ('P', 'U'))"#;
+
+// Only restrict the child owner. A parent outside the diagram is a stub.
+const GRAPH_FOREIGN_SQL: &str = r#"
+SELECT c.owner AS "table_schema", c.table_name AS "table_name",
+       c.constraint_name AS "constraint_name", k.column_name AS "column_name",
+       r.owner AS "referenced_schema", r.table_name AS "referenced_table",
+       r.column_name AS "referenced_column"
+FROM all_constraints c
+JOIN all_cons_columns k ON k.owner = c.owner AND k.constraint_name = c.constraint_name
+JOIN all_cons_columns r ON r.owner = c.r_owner AND r.constraint_name = c.r_constraint_name
+                       AND r.position = k.position
+WHERE c.owner IN ({schemas}) AND c.constraint_type = 'R'
+ORDER BY c.owner, c.table_name, c.constraint_name, k.position"#;
 
 /// A live connection. Cloneable so a background task can take one without
 /// borrowing the view.
@@ -495,6 +548,21 @@ impl Connection {
         )
     }
 
+    pub fn schema_graph(
+        &self,
+        schemas: &[String],
+        cancel: &CancelToken,
+    ) -> Result<super::SchemaGraph, DbError> {
+        let owners = super::schema_literals(super::Engine::Oracle, schemas);
+        let ask = |sql: &str| self.internal_query(&graph_sql(sql, &owners), cancel);
+        super::assemble_schema_graph(
+            schemas,
+            &ask(GRAPH_COLUMNS_SQL)?,
+            &ask(GRAPH_UNIQUE_SQL)?,
+            &ask(GRAPH_FOREIGN_SQL)?,
+        )
+    }
+
     /// Fetch the CLOB directly. The driver reads it as LONG text, avoiding
     /// both SQL VARCHAR2 limits and offsets inside UTF-16 surrogate pairs.
     pub fn ddl(
@@ -597,7 +665,14 @@ fn block_needs_terminator(sql: &str) -> bool {
 
 /// `STRUCTURE_*_SQL`'s placeholders, filled with the quoted names.
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
-    super::fill_placeholders(template, &literal(schema), &literal(relation))
+    let template = template.replace("{type}", COLUMN_TYPE_SQL);
+    super::fill_placeholders(&template, &literal(schema), &literal(relation))
+}
+
+fn graph_sql(template: &str, owners: &str) -> String {
+    template
+        .replace("{type}", COLUMN_TYPE_SQL)
+        .replace("{schemas}", owners)
 }
 
 fn literal(value: &str) -> String {
@@ -829,7 +904,26 @@ mod tests {
     }
 
     #[test]
-    fn oracle_menus_offer_ddl_but_no_import_schema_dump_or_diagram() {
+    fn graph_queries_quote_each_owner_once() {
+        let owners = crate::db::schema_literals(
+            crate::db::Engine::Oracle,
+            &["HR".into(), "O'{type}{schemas}".into()],
+        );
+        for (template, count) in [
+            (GRAPH_COLUMNS_SQL, 1),
+            (GRAPH_UNIQUE_SQL, 2),
+            (GRAPH_FOREIGN_SQL, 1),
+        ] {
+            let sql = graph_sql(template, &owners);
+            assert_eq!(
+                sql.matches("IN ('HR', 'O''{type}{schemas}')").count(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn oracle_menus_offer_ddl_and_diagrams_but_no_schema_dump() {
         use crate::db::{Engine, RelationKind, Target};
         let target = Target::built_in(Engine::Oracle);
         for kind in [
@@ -839,10 +933,12 @@ mod tests {
         ] {
             let [reads, _] = crate::explorer::relation_copies(target, "HR", "STAFF", kind);
             assert!(reads.iter().any(|(label, _)| *label == "Copy DDL"));
-            assert!(!target.takes_imports(kind));
+            assert_eq!(target.takes_imports(kind), kind == RelationKind::Table);
+            assert!(!target.takes_inserts(kind));
+            assert!(!target.edits_rows());
         }
         assert!(target.exports_schema().is_none());
-        assert!(!target.draws_diagrams());
+        assert!(target.draws_diagrams());
     }
 
     #[test]
@@ -1045,6 +1141,54 @@ mod tests {
                 .constraints
                 .iter()
                 .any(|c| c.definition.contains("REFERENCES"))
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_schema_graph_reads_the_seeds_keys_back() {
+        use crate::db::graph::{KeyTarget, seed};
+
+        let profile = crate::db::Connection::Oracle(live());
+        let side = profile.apart().unwrap();
+        let schemas = ["DBDELVE".into(), "O'NEIL".into(), "DBDELVE".into()];
+        let cancel = CancelToken::default();
+        side.cancel(&cancel).unwrap();
+        assert_eq!(
+            side.schema_graph_with(&schemas, &cancel)
+                .unwrap_err()
+                .message,
+            CANCELLED_UNSENT
+        );
+
+        let graph = side.schema_graph(&schemas).unwrap();
+        assert_eq!(graph.schemas.len(), 2);
+        assert!(
+            graph
+                .tables
+                .iter()
+                .all(|t| t.name.as_ref() != "RICH_ACCOUNTS")
+        );
+        let id = seed::column(&graph, "ACCOUNTS", "ID");
+        assert!(id.primary && id.unique && !id.nullable);
+        let email = seed::column(&graph, "ACCOUNTS", "EMAIL");
+        assert!(email.unique && email.nullable);
+        let balance = seed::column(&graph, "ACCOUNTS", "BALANCE");
+        assert_eq!(
+            graph.types[balance.type_label as usize].as_ref(),
+            "NUMBER(12,2)"
+        );
+        let child = seed::column(&graph, "ORDERS", "ACCOUNT_ID");
+        assert!(child.foreign && !child.unique && !child.nullable);
+        let orders = seed::table_index(&graph, "ORDERS");
+        let key = graph.keys.iter().find(|key| key.table == orders).unwrap();
+        assert_eq!(seed::names(&graph, orders, &key.columns), ["ACCOUNT_ID"]);
+        assert_eq!(
+            key.referenced,
+            KeyTarget::Table {
+                table: seed::table_index(&graph, "ACCOUNTS"),
+                columns: vec![0],
+            }
         );
     }
 

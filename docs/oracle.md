@@ -32,15 +32,31 @@ You can browse schemas, run SQL, inspect table structure and copy DDL.
 Copy DDL and Show DDL use `DBMS_METADATA` for tables, views and materialized
 views. Oracle may restrict definitions outside your own schema.
 
+An **ER diagram** shows base tables and their declared foreign keys. It uses
+the catalog your login can see, so a link to a table in another schema may
+be missing if Oracle hides the referenced key. Views and materialized views
+are omitted.
+
 You can export query results to CSV and JSON. For SQL INSERT exports, prefer
 CSV or JSON when a value exceeds Oracle’s standard literal limit (4000 bytes
 of text or 2000 bytes of binary), or includes time zones or intervals. The
 exporter refuses those INSERTs. Check empty LOBs and unsupported column types
 before moving data. Result exports use the values displayed in the grid.
 
-Import Rows, DBeaver and TablePlus profile imports, SQL schema dumps and ER
-diagrams are unavailable for Oracle. The grid is read-only. The SQL editor can run writes when the profile and
-database permissions allow them.
+**Import Rows** accepts CSV, TSV, JSON or clipboard data for tables on a
+Read-write or Full profile. It uses a separate session and commits the whole
+file after every row succeeds. A failure or cancellation before commit rolls
+the import back. The editor's pending work stays separate.
+
+Map text, numeric and RAW columns. Use pairs of hexadecimal digits for RAW,
+optionally prefixed with `0x`. Each input value can contain up to 4000 bytes.
+Empty strings become NULL. Identity and virtual columns are skipped. Leave
+unsupported columns such as dates and timestamps unmapped when the table
+can supply their defaults. Review the SQL before importing.
+
+DBeaver and TablePlus profile imports and SQL schema dumps are unavailable
+for Oracle. The grid is read-only. The SQL editor can run writes when the
+profile and database permissions allow them.
 
 - After a write or a locking read such as `SELECT ... FOR UPDATE`, finish
   the transaction with `COMMIT` or `ROLLBACK`. Oracle can commit outstanding

@@ -1391,18 +1391,23 @@ Decided, and not to be re-litigated:
 ## Oracle
 
 Oracle runs on its own driver (`src/db/oracle.rs`, the vendored `oracledb`, see
-`stack.md`) and is at the **read-only tier** with Copy and Show DDL enabled. No cell
-edits, inserts or imports until the writes below are admitted. A profile's
+`stack.md`). The grid stays read-only. Copy DDL, Show DDL and Import Rows
+are independent capabilities. A profile's
 Database field is a **service name** (Easy Connect cannot name a SID), which is
 why the DBeaver and TablePlus importers still refuse Oracle: their connections
 may name a SID, and an imported profile that cannot connect is worse than none.
 
-- **Nothing is committed for the user.** Oracle has no autocommit and DBDelve
+- **Editor writes stay pending.** Oracle has no autocommit and DBDelve
   adds none: a `DML` stays in the user's transaction, and the result's notice
   says to run `COMMIT`. A session dropped with work open rolls it back.
 - **`''` is NULL.** A catalog column meant to be empty arrives NULL, which the
   shared assemblers refuse; `oracle::emptied` gives those columns the empty
   string back. A grid cell that is empty reads as NULL for the same reason.
+- **ER diagrams** read base tables and declared keys from the `ALL_*` views.
+  Oracle names the referenced constraint, so matching child and parent columns
+  takes the referenced owner and constraint name, then each column’s position.
+  A unique index can stand alone or back a constraint. Count it once and
+  leave out function-based indexes, whose expressions can change equality.
 - **Pages are `OFFSET n ROWS FETCH NEXT m ROWS ONLY`**, ordered by
   `(SELECT NULL FROM DUAL)` when nothing else orders them
   (`Paging::OffsetFetchDual`; Oracle has no `FROM`-less `SELECT`).
@@ -1427,7 +1432,14 @@ may name a SID, and an imported profile that cannot connect is worse than none.
 - **Cancel** targets the active run. A TCP session survives when the server
   acknowledges the break. A late reply, an unacknowledged break or TLS
   cancellation retires the session and rolls back outstanding work.
-- **Writes wait on** a transaction the apply can bracket (`BEGIN` opens a PL/SQL
+- **Import Rows** uses a separate session. The first INSERT starts the
+  transaction and the last step commits it. A failure or cancellation before
+  commit rolls it back. Cleanup gets a fresh token, since the cancelled one
+  refuses further submissions. One INSERT per row works before Oracle 23.
+  A decimal is quoted as digits and an exponent to avoid a session-dependent
+  decimal separator. Dates, intervals and unsupported types are refused at
+  validation, keeping the generated write gate unchanged.
+- **Grid writes wait on** a transaction the apply can bracket (`BEGIN` opens a PL/SQL
   block, and a transaction opens itself with the first statement:
   `Transaction` has no Oracle spelling yet) and on the write gate reading
   Oracle's date literals, which it does not. The planned answer is session
