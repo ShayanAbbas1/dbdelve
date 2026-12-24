@@ -23,8 +23,13 @@ passwords and usernames with `@` work.
 could not be set up; a refused login is never retried. `Require`, `Verify CA`
 and `Verify Full` all verify the server certificate, which is stricter than
 `require` in other clients. For a wallet, select the directory containing
-`ewallet.pem` in **Wallet directory**. A TLS connection through an SSH or SSM tunnel is
-refused, because the certificate would be checked against the tunnel's address.
+`ewallet.pem` in **Wallet directory**. When the wallet includes a client
+private key, the driver uses its certificates for client authentication
+only. If the server's CA is trusted only through that wallet, certificate
+verification fails.
+
+A TLS connection through an SSH or SSM tunnel is refused because the
+certificate would be checked against the tunnel's address.
 
 ## What it does and does not do yet
 
@@ -40,13 +45,15 @@ are omitted.
 You can export query results to CSV and JSON. For SQL INSERT exports, prefer
 CSV or JSON when a value exceeds Oracle’s standard literal limit (4000 bytes
 of text or 2000 bytes of binary), or includes time zones or intervals. The
-exporter refuses those INSERTs. Check empty LOBs and unsupported column types
-before moving data. Result exports use the values displayed in the grid.
+exporter refuses those INSERTs and unsupported column types such as JSON,
+VECTOR and objects. Check empty LOBs before moving data. CSV and JSON
+exports use the values displayed in the grid, including any placeholders.
 
 **Import Rows** accepts CSV, TSV, JSON or clipboard data for tables on a
 Read-write or Full profile. It uses a separate session and commits the whole
-file after every row succeeds. A failure or cancellation before commit rolls
-the import back. The editor's pending work stays separate.
+file after every row succeeds. A failed INSERT or a cancellation while
+inserting rows triggers a rollback. Once the final INSERT has succeeded,
+Cancel cannot stop the queued COMMIT. The editor's pending work stays separate.
 
 Map text, numeric and RAW columns. Use pairs of hexadecimal digits for RAW,
 optionally prefixed with `0x`. Each input value can contain up to 4000 bytes.
@@ -66,10 +73,12 @@ profile and database permissions allow them.
   back, since a block needs one and plain SQL must not have one.
 - An empty string is NULL in Oracle, so an empty cell is shown as NULL.
 - **Cancel** asks Oracle to stop the running call. If Oracle acknowledges
-  the interruption, the session and any open transaction survive. Over TLS,
-  or if the server does not acknowledge the interruption within two seconds,
-  DBDelve closes the session. This can roll back uncommitted work. Disconnecting
-  does not guarantee that a statement stopped on the server.
+  the interruption, the session and any open transaction survive. If a normal
+  reply arrives first over plain TCP, DBDelve keeps the result and immediately
+  closes the session. DBDelve also closes the session over TLS or when Oracle
+  does not acknowledge the interruption within two seconds. Uncommitted work
+  may roll back. Disconnecting does not guarantee that the statement stopped.
+  Check the server before retrying a write whose outcome is unclear.
 - The catalog hides Oracle's own schemas, which needs Oracle 12.1 or later.
 - Types the grid cannot render yet (JSON, VECTOR, objects) show as `<TYPE>`.
 

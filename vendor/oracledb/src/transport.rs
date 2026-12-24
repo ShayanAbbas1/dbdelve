@@ -51,9 +51,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use crate::config::Address;
 use crate::config::Config;
@@ -164,6 +164,8 @@ impl LowLevelTransport {
 pub(crate) struct Transport {
     low_level_transport: Option<LowLevelTransport>,
     login: Option<(Instant, mpsc::Sender<()>)>,
+    // dbdelve patch: the interrupt handle writes to this same stream.
+    sending: Arc<Mutex<()>>,
     socket_num: String,
     max_packet_size: usize,
     read_buf: Vec<u8>,
@@ -389,6 +391,12 @@ impl Transport {
         Ok(())
     }
 
+    // dbdelve patch: shutdown at the login deadline wakes a pending read
+    // with EOF on some platforms and a socket error on others.
+    pub(crate) fn login_expired(&self) -> bool {
+        self.login.as_ref().is_some_and(|(end, _)| Instant::now() >= *end)
+    }
+
     /// Returns the read timeout associated with the transport.
     pub(crate) fn get_read_timeout(
         &self,
@@ -421,6 +429,7 @@ impl Transport {
         Self {
             low_level_transport: None,
             login: None,
+            sending: Arc::default(),
             socket_num: String::new(),
             max_packet_size: 0,
             read_buf: Vec::new(),
@@ -449,7 +458,12 @@ impl Transport {
             if let Some(packet) = self.extract_packet()? {
                 return Ok(packet);
             }
-            let num_bytes = self.read_packet()?;
+            let read = self.read_packet();
+            if matches!(read, Ok(0) | Err(_)) && self.login_expired() {
+                self.low_level_transport = None;
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            let num_bytes = read?;
             if num_bytes == 0 {
                 self.low_level_transport = None;
                 break;
@@ -466,6 +480,10 @@ impl Transport {
         data_flags: u16,
         mut data: &[u8],
     ) -> Result<(), Error> {
+        // dbdelve patch: a request can span multiple packets. Release
+        // the stream only after flushing the last one, before the read.
+        let sending = self.sending.clone();
+        let _guard = sending.lock().unwrap_or_else(|e| e.into_inner());
         let mut header_size = 8;
         if packet_type == constants::PACKET_TYPE_DATA {
             header_size += 2;
@@ -542,6 +560,7 @@ impl Transport {
         };
         Ok(InterruptHandle {
             sock: sock.try_clone()?,
+            sending: self.sending.clone(),
             accepts_attention: self.accepts_attention,
             full_packet_size: self.full_packet_size,
             tls,
@@ -674,6 +693,7 @@ impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
 /// to the call being stopped.
 pub struct InterruptHandle {
     sock: TcpStream,
+    sending: Arc<Mutex<()>>,
     accepts_attention: bool,
     full_packet_size: bool,
     tls: bool,
@@ -701,11 +721,9 @@ impl InterruptHandle {
     /// cannot: the record layer is owned by the thread reading, and a second
     /// writer would corrupt it, so the socket is shut down instead.
     ///
-    /// ponytail: the marker is written beside whatever the connection's thread
-    /// may be writing. A call is cancelled while the server runs it, when that
-    /// thread only reads; a cancel landing while a very large statement is
-    /// still being sent could interleave. Upgrade path: a send lock shared with
-    /// the transport.
+    /// dbdelve patch: if a stalled request prevents sending a complete
+    /// marker, retire the session. The caller cannot start its timer for
+    /// the server's acknowledgement until this method returns.
     pub fn interrupt(&self) -> Result<Interrupted, Error> {
         if self.tls {
             self.shutdown()?;
@@ -717,6 +735,20 @@ impl InterruptHandle {
             socket2::SockRef::from(&self.sock).send_out_of_band(b"!")?;
             return Ok(Interrupted::Call);
         }
+        let wait = Duration::from_millis(250);
+        let start = Instant::now();
+        let _guard = loop {
+            match self.sending.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => {
+                    self.shutdown()?;
+                    return Ok(Interrupted::Session);
+                }
+            }
+        };
         let mut packet = Vec::with_capacity(11);
         if self.full_packet_size {
             packet.extend(11u32.to_be_bytes());
@@ -726,8 +758,17 @@ impl InterruptHandle {
         }
         packet.extend([constants::PACKET_TYPE_MARKER, 0, 0, 0]);
         packet.extend([1, 0, constants::MARKER_TYPE_INTERRUPT]);
-        (&self.sock).write_all(&packet)?;
-        (&self.sock).flush()?;
+        // Even an idle writer can leave a full TCP send buffer. A short
+        // write leaves an incomplete marker, so only shutdown is safe.
+        let previous = self.sock.write_timeout()?;
+        self.sock.set_write_timeout(Some(previous.unwrap_or(wait).min(wait)))?;
+        let sent = (&self.sock).write(&packet);
+        if self.sock.set_write_timeout(previous).is_err()
+            || !matches!(sent, Ok(n) if n == packet.len())
+        {
+            self.shutdown()?;
+            return Ok(Interrupted::Session);
+        }
         Ok(Interrupted::Call)
     }
 }
@@ -762,6 +803,46 @@ mod tests {
         let mut byte = [0];
         assert_eq!(peer.read(&mut byte).unwrap(), 0);
         assert!(transport.finish_login().is_err());
+    }
+
+    #[test]
+    fn a_listener_closing_before_the_deadline_is_not_a_timeout() {
+        let (mut transport, peer) = connected(Duration::from_secs(5));
+        transport.set_max_packet_size(8192);
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let Err(error) = transport.receive_packet() else {
+            panic!("the closed listener sent a packet");
+        };
+        assert_eq!(error.kind(), &crate::error::ErrorKind::DeadConnection);
+    }
+
+    #[test]
+    fn an_in_band_cancel_never_splits_a_stalled_request() {
+        let (mut transport, mut peer) = connected(Duration::from_secs(5));
+        transport.finish_login().unwrap();
+        let interrupt = transport.interrupt_handle().unwrap();
+        let _writing = transport.sending.lock().unwrap();
+        assert_eq!(interrupt.interrupt().unwrap(), Interrupted::Session);
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_in_band_cancel_follows_all_packets_and_restores_the_timeout() {
+        let (mut transport, mut peer) = connected(Duration::from_secs(5));
+        transport.finish_login().unwrap();
+        transport.set_max_packet_size(12);
+        let interrupt = transport.interrupt_handle().unwrap();
+        transport
+            .send_packets(constants::PACKET_TYPE_DATA, 0, 0, &[1, 2, 3])
+            .unwrap();
+        assert_eq!(interrupt.interrupt().unwrap(), Interrupted::Call);
+        assert_eq!(interrupt.sock.write_timeout().unwrap(), None);
+        let mut bytes = [0; 34];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes[10..12], &[1, 2]);
+        assert_eq!(bytes[22], 3);
+        assert_eq!(bytes[27], constants::PACKET_TYPE_MARKER);
+        assert_eq!(bytes[33], constants::MARKER_TYPE_INTERRUPT);
     }
 
     #[test]

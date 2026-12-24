@@ -2993,7 +2993,9 @@ impl Workspace {
             // behind another tab's long statement.
             let failed = result.is_err() || matches!(read_back, Some(Err(_)));
             let apart = role_change && generated && verification.is_none() && binding.is_none();
-            let lost = !alongside && !apart && connection.lost_after_query(failed);
+            // A lane that could not open its own connection can retire
+            // this one. Check its local flag, without probing over the wire.
+            let lost = !apart && connection.lost_after_query(failed, alongside);
             (
                 result,
                 lost,
@@ -3262,6 +3264,11 @@ impl Workspace {
                                 // hold a transaction's locks.
                                 (None, _) => {
                                     profile.drop_sessions();
+                                    if alongside {
+                                        // The lane fell back to this session. Any
+                                        // pending transaction went with it.
+                                        profile.ended_by_server(profile.transaction_sends());
+                                    }
                                     profile.state = ProfileState::Failed(format!(
                                         "Connection to {} was lost.",
                                         profile.config.endpoint()

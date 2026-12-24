@@ -461,19 +461,18 @@ pub fn unpaged(statement: &str) -> String {
         let rows = tail.strip_suffix(" ROWS ONLY")?;
         offset.parse::<usize>().ok()?;
         rows.parse::<usize>().ok()?;
-        // A sort the user asked for ends in its direction, never in a quoted
-        // key column, so one inside a filter's string literal is left alone.
-        // A filter literal may contain the other dialect's marker.
-        // The one the pager appended is always farther right.
-        let head = [UNORDERED, UNORDERED_DUAL]
-            .iter()
-            .filter_map(|marker| {
-                head.rsplit_once(*marker).filter(|(_, key)| {
-                    key.is_empty() || (key.starts_with(", ") && key.ends_with('"'))
-                })
-            })
-            .max_by_key(|(prefix, _)| prefix.len())
-            .map_or(head, |(head, _)| head);
+        // Only a real ORDER token starts the pager's marker. Both a
+        // filter literal and a quoted key can contain a marker of their own.
+        let tokens = located_tokens(&GenericDialect {}, head)?;
+        let head = tokens.iter().rev().find_map(|(token, range)| {
+            if !matches!(token, Token::Word(word) if word.keyword == Keyword::ORDER && word.quote_style.is_none()) {
+                return None;
+            }
+            let start = range.start.checked_sub(1)?;
+            let order = head.get(start..)?;
+            let key = order.strip_prefix(UNORDERED).or_else(|| order.strip_prefix(UNORDERED_DUAL))?;
+            (key.is_empty() || (key.starts_with(", ") && key.ends_with('"'))).then(|| &head[..start])
+        }).unwrap_or(head);
         Some(format!("{head} LIMIT {rows} OFFSET {offset}"))
     };
     unpage().unwrap_or_else(|| statement.to_string())
@@ -11150,8 +11149,14 @@ mod tests {
             (Engine::SqlServer, UNORDERED_DUAL),
         ] {
             let sql = format!(r#"SELECT * FROM "t" WHERE "v" = '{marker}, x' LIMIT 10 OFFSET 2"#);
-            let page = paged(engine, &sql, &["ID".into()]).unwrap();
-            assert_eq!(unpaged(&page), sql);
+            for key in [
+                "ID".to_string(),
+                format!("ID{marker}, X"),
+                format!("ID{UNORDERED_DUAL}{UNORDERED}, X"),
+            ] {
+                let page = paged(engine, &sql, &[key]).unwrap();
+                assert_eq!(unpaged(&page), sql);
+            }
         }
     }
 

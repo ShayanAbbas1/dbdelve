@@ -89,13 +89,32 @@ impl fmt::Display for OracleIntervalDS {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "P{}DT{}H{}M{}",
-            self.days, self.hours, self.minutes, self.seconds,
+            "P{}DT{}H{}M",
+            self.days, self.hours, self.minutes,
         )?;
+        // dbdelve patch: a negative subsecond interval has no whole
+        // seconds to carry its sign. The fractional digits never carry it.
+        if self.seconds == 0 && self.nanoseconds < 0 {
+            f.write_char('-')?;
+        }
+        write!(f, "{}", self.seconds)?;
         if self.nanoseconds != 0 {
-            write!(f, ".{:09}", self.nanoseconds)?;
+            write!(f, ".{:09}", self.nanoseconds.unsigned_abs())?;
         }
         f.write_char('S')
+    }
+}
+
+#[test]
+fn fractional_seconds_have_one_sign_before_the_decimal_point() {
+    for (seconds, nanos, text) in [
+        (0, -500_000_000, "P0DT0H0M-0.500000000S"),
+        (-2, -1, "P0DT0H0M-2.000000001S"),
+        (2, 1, "P0DT0H0M2.000000001S"),
+        (-2, 0, "P0DT0H0M-2S"),
+    ] {
+        let value = OracleIntervalDS::new(0, 0, 0, seconds, nanos);
+        assert_eq!(value.to_string(), text);
     }
 }
 
@@ -106,6 +125,9 @@ impl fmt::Debug for OracleIntervalDS {
 }
 
 impl FromBuf for OracleIntervalDS {
+    // dbdelve patch: accepted wire widths for ReadBuffer::read_value.
+    const WIDTHS: &'static [usize] = &[constants::ORA_TYPE_SIZE_INTERVAL_DS];
+
     fn from_buf(buf: &[u8]) -> Self {
         let days = u32::from_be_bytes(buf[0..4].try_into().unwrap());
         let nanoseconds = u32::from_be_bytes(buf[7..11].try_into().unwrap());

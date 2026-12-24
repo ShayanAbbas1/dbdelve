@@ -267,12 +267,39 @@ impl Call {
             ran.transaction_open = Some(false);
             ran.notice = Some(
                 "The statement finished, but Cancel closed the Oracle session. \
-                 Any uncommitted work will be rolled back."
+                 Uncommitted work may be rolled back."
                     .into(),
             );
         }
         retire
     }
+}
+
+/// A rollback runs last on a private import session. The user can no
+/// longer cancel it. Bound the entire call, even on a connection with no
+/// statement timeout, and disarm the watchdog before returning.
+fn bounded_rollback(
+    timeout: Duration,
+    close: impl FnOnce() + Send,
+    run: impl FnOnce() -> Result<QueryResult, DbError>,
+) -> Result<QueryResult, DbError> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel();
+        scope.spawn(move || {
+            if wait.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+                // Signal expiry before shutdown wakes the blocked reader.
+                drop(wait);
+                close();
+            }
+        });
+        let result = run();
+        done.send(()).map_err(|_| {
+            plain_error("Oracle import rollback timed out. The session was closed.".into())
+        })?;
+        result
+    })
 }
 
 impl Connection {
@@ -368,6 +395,21 @@ impl Connection {
         *call = Call::ShutDown;
         self.lost.store(true, Ordering::Relaxed);
         let _ = self.interrupt.shutdown();
+    }
+
+    pub(super) fn rollback_import(
+        &self,
+        sql: &str,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        bounded_rollback(
+            Duration::from_secs(5),
+            || {
+                self.lost.store(true, Ordering::Relaxed);
+                let _ = self.interrupt.shutdown();
+            },
+            || self.query_with(sql, cancel, Fetch::default()),
+        )
     }
 
     #[cfg(test)]
@@ -683,10 +725,10 @@ fn literal(value: &str) -> String {
 /// literal. A binary value takes two hex digits per byte. Do not emit SQL
 /// that would fail, or silently turn an empty LOB into NULL.
 pub(super) fn check_insert_value(value: &str, data_type: &str) -> Result<(), &'static str> {
-    let binary = matches!(
-        data_type.split('(').next(),
-        Some("RAW" | "LONG RAW" | "BLOB")
-    );
+    // Unknown types can be displayed as <TYPE>. Reject by metadata,
+    // since the same characters in a text column may be genuine data.
+    let base = data_type.split('(').next().unwrap_or_default().trim();
+    let binary = matches!(base, "RAW" | "LONG RAW" | "BLOB");
     if binary {
         let payload = value.strip_prefix("0x").unwrap_or_default();
         if payload.is_empty()
@@ -702,6 +744,28 @@ pub(super) fn check_insert_value(value: &str, data_type: &str) -> Result<(), &'s
         return Err(
             "Cannot replay this Oracle time zone or interval as an INSERT. Choose CSV or JSON.",
         );
+    } else if !matches!(
+        base,
+        "CHAR"
+            | "NCHAR"
+            | "VARCHAR2"
+            | "NVARCHAR2"
+            | "CLOB"
+            | "NCLOB"
+            | "LONG"
+            | "LONG NVARCHAR"
+            | "NUMBER"
+            | "FLOAT"
+            | "BINARY_INTEGER"
+            | "BINARY_FLOAT"
+            | "BINARY_DOUBLE"
+            | "BOOLEAN"
+            | "DATE"
+            | "TIMESTAMP"
+            | "ROWID"
+            | "UROWID"
+    ) {
+        return Err("Cannot replay an unsupported Oracle column type as an INSERT.");
     }
     Ok(())
 }
@@ -718,6 +782,38 @@ pub(super) fn fetched_literal(value: &str, data_type: &str) -> Option<String> {
                 .then(|| format!("HEXTORAW('{}')", payload))
         }
         "LONG" if value.parse::<f64>().is_ok() => Some(literal(value)),
+        // The driver pads the signed year including its minus sign.
+        // Oracle's SYYYY takes the sign in addition to the four digits.
+        "DATE" | "TIMESTAMP" if !ty.contains("TIME ZONE") && value.starts_with('-') => {
+            let (year, rest) = value[1..].split_once('-')?;
+            let text = literal(&format!("-{year:0>4}-{rest}"));
+            let function = if base == "DATE" {
+                "TO_DATE"
+            } else {
+                "TO_TIMESTAMP"
+            };
+            let fraction = if rest.contains('.') { ".FF9" } else { "" };
+            Some(format!(
+                "{function}({text}, 'SYYYY-MM-DD\"T\"HH24:MI:SS{fraction}')"
+            ))
+        }
+        // A D suffix makes this a binary double before Oracle can round
+        // or overflow a NUMBER. A numeric literal is independent of NLS.
+        "BINARY_DOUBLE" => {
+            let number = value.parse::<f64>().ok()?;
+            Some(if number.is_nan() {
+                "BINARY_DOUBLE_NAN".into()
+            } else if number.is_infinite() {
+                if number.is_sign_negative() {
+                    "-BINARY_DOUBLE_INFINITY"
+                } else {
+                    "BINARY_DOUBLE_INFINITY"
+                }
+                .into()
+            } else {
+                format!("{number:e}D")
+            })
+        }
         "DATE" => Some(format!(
             "TO_DATE({}, 'YYYY-MM-DD\"T\"HH24:MI:SS')",
             literal(value)
@@ -958,9 +1054,39 @@ mod tests {
     }
 
     #[test]
+    fn oracle_exports_keep_signed_years_and_binary_double_exponents() {
+        assert!(check_insert_value("<JSON>", "VARCHAR2(12)").is_ok());
+        assert_eq!(
+            fetched_literal("-044-03-15T00:00:00", "DATE").as_deref(),
+            Some("TO_DATE('-0044-03-15T00:00:00', 'SYYYY-MM-DD\"T\"HH24:MI:SS')")
+        );
+        assert_eq!(
+            fetched_literal("-044-03-15T01:02:03.123000000", "TIMESTAMP(3)").as_deref(),
+            Some(
+                "TO_TIMESTAMP('-0044-03-15T01:02:03.123000000', 'SYYYY-MM-DD\"T\"HH24:MI:SS.FF9')"
+            )
+        );
+        for n in [1e200_f64, 1e-200, -0.0, 1.25] {
+            let literal = fetched_literal(&n.to_string(), "BINARY_DOUBLE").unwrap();
+            assert_eq!(
+                literal
+                    .strip_suffix('D')
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+                    .to_bits(),
+                n.to_bits()
+            );
+        }
+    }
+
+    #[test]
     fn oracle_insert_exports_refuse_lossy_or_oversized_values() {
         use crate::export::{ExportFormat, InsertTarget};
         for (ty, value) in [
+            ("JSON", "<JSON>".into()),
+            ("VECTOR(3,FLOAT32)", "<VECTOR(3,FLOAT32)>".into()),
+            ("OBJECT", "<OBJECT>".into()),
             ("LONG RAW", "0x".into()),
             ("BLOB", format!("0x{}", "AB".repeat(2001))),
             ("LONG", "é".repeat(2001)),
@@ -1323,6 +1449,62 @@ mod tests {
         assert_eq!(result.rows_affected, Some(1));
         assert!(result.notice.is_some());
         connection.query("ROLLBACK", Fetch::default()).unwrap();
+    }
+
+    #[test]
+    fn oracle_cleanup_closes_a_stalled_session_but_disarms_after_a_reply() {
+        let (close, socket) = std::sync::mpsc::channel();
+        let error = bounded_rollback(
+            Duration::from_millis(1),
+            move || close.send(()).unwrap(),
+            || {
+                socket.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err(plain_error("Connection closed".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(error.message.contains("timed out"));
+        bounded_rollback(
+            Duration::from_secs(5),
+            || panic!("a completed rollback must disarm the timer"),
+            || Ok(QueryResult::default()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_oracle_lane_loss_only_invalidates_the_profile_on_fallback() {
+        let profile = live();
+        let own = profile.alongside().unwrap();
+        let wrapped = crate::db::Connection::Oracle(profile.clone());
+        let close =
+            |connection: &Connection| connection.retire(&mut connection.call.lock().unwrap());
+        close(&own);
+        assert!(!wrapped.lost_after_query(true, true));
+        close(&profile);
+        assert!(wrapped.lost_after_query(false, true));
+        assert!(wrapped.lost_after_query(true, true));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_oracle_exports_replay_binary_doubles_outside_number_range() {
+        let connection = live();
+        for n in [1e200_f64, 1e-200] {
+            let literal = fetched_literal(&n.to_string(), "BINARY_DOUBLE").unwrap();
+            let result = connection
+                .query(
+                    &format!("SELECT {literal} AS N FROM DUAL"),
+                    Fetch::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                result.columns[0].data_type.as_deref(),
+                Some("BINARY_DOUBLE")
+            );
+            assert_eq!(result.rows[0].get(0).unwrap().parse::<f64>().unwrap(), n);
+        }
     }
 
     #[test]

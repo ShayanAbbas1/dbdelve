@@ -98,35 +98,27 @@ impl VectorData {
         num_elements: usize,
         vector_format: VectorStorageFormat,
     ) -> Result<Self, Error> {
+        // dbdelve patch: check the entire payload before allocating
+        // element storage from the dimension count.
+        let size = |width| num_elements.checked_mul(width)
+            .ok_or_else(Error::invalid_encoded_vector);
         match vector_format {
-            VectorStorageFormat::Float32 => {
-                let mut values = Vec::with_capacity(num_elements);
-                for _ in 0..num_elements {
-                    values.push(f32::from_buf(buf.read_bytes(4)?));
-                }
-                Ok(Self::Float32(values))
-            }
-            VectorStorageFormat::Float64 => {
-                let mut values = Vec::with_capacity(num_elements);
-                for _ in 0..num_elements {
-                    values.push(f64::from_buf(buf.read_bytes(8)?));
-                }
-                Ok(Self::Float64(values))
-            }
-            VectorStorageFormat::Int8 => {
-                let mut values = Vec::with_capacity(num_elements);
-                for _ in 0..num_elements {
-                    values.push(buf.read_i8()?);
-                }
-                Ok(Self::Int8(values))
-            }
+            VectorStorageFormat::Float32 => Ok(Self::Float32(
+                buf.read_bytes(size(4)?)?.chunks_exact(4)
+                    .map(f32::from_buf).collect(),
+            )),
+            VectorStorageFormat::Float64 => Ok(Self::Float64(
+                buf.read_bytes(size(8)?)?.chunks_exact(8)
+                    .map(f64::from_buf).collect(),
+            )),
+            VectorStorageFormat::Int8 => Ok(Self::Int8(
+                buf.read_bytes(num_elements)?.iter().map(|&b| b as i8).collect(),
+            )),
             VectorStorageFormat::Binary => {
-                let byte_count = num_elements / 8;
-                let mut values = Vec::with_capacity(byte_count);
-                for _ in 0..byte_count {
-                    values.push(buf.read_u8()?);
+                if !num_elements.is_multiple_of(8) {
+                    return Err(Error::invalid_encoded_vector());
                 }
-                Ok(Self::Binary(values))
+                Ok(Self::Binary(buf.read_bytes(num_elements / 8)?.to_vec()))
             }
         }
     }
@@ -353,5 +345,22 @@ impl ToBuf for Vector {
         let mut encode_buf = WriteBuffer::new();
         self.encode(&mut encode_buf);
         buf.write_qlocator(&encode_buf);
+    }
+}
+
+// dbdelve patch
+#[test]
+fn vector_dimensions_require_complete_elements() {
+    for (format, count, size) in [
+        (VectorStorageFormat::Float32, 2, 8),
+        (VectorStorageFormat::Float64, 2, 16),
+        (VectorStorageFormat::Int8, 2, 2),
+        (VectorStorageFormat::Binary, 16, 2),
+    ] {
+        let mut short = ReadBuffer::from_bytes(&vec![0; size - 1]);
+        assert!(VectorData::decode(&mut short, count, format.clone()).is_err());
+        let mut full = ReadBuffer::from_bytes(&vec![0; size]);
+        assert!(VectorData::decode(&mut full, count, format).is_ok());
+        assert_eq!(full.get_pos(), size);
     }
 }

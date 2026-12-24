@@ -73,6 +73,9 @@ impl fmt::Debug for OracleIntervalYM {
 }
 
 impl FromBuf for OracleIntervalYM {
+    // dbdelve patch: accepted wire widths for ReadBuffer::read_value.
+    const WIDTHS: &'static [usize] = &[constants::ORA_TYPE_SIZE_INTERVAL_YM];
+
     fn from_buf(buf: &[u8]) -> Self {
         let years = u32::from_be_bytes(buf[0..4].try_into().unwrap());
         Self {

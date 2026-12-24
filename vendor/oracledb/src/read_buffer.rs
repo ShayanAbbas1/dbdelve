@@ -102,13 +102,11 @@ impl ReadBuffer {
         &mut self,
         num_bytes: usize,
     ) -> Result<&[u8], Error> {
-        if self.pos + num_bytes > self.buf.len() {
-            Err(Error::out_of_data())
-        } else {
-            let buf = &self.buf[self.pos..self.pos + num_bytes];
-            self.pos += num_bytes;
-            Ok(buf)
-        }
+        // dbdelve patch: a VECTOR's byte count may approach usize::MAX.
+        let end = self.pos.checked_add(num_bytes).ok_or_else(Error::out_of_data)?;
+        let bytes = self.buf.get(self.pos..end).ok_or_else(Error::out_of_data)?;
+        self.pos = end;
+        Ok(bytes)
     }
 
     /// Reads an unsigned integer length followed by length-encoded bytes.
@@ -286,6 +284,11 @@ impl ReadBuffer {
         if bytes.is_empty() {
             Ok(None)
         } else {
+            // dbdelve patch: a complete length-prefixed field can still
+            // have the wrong width for its scalar decoder.
+            if !T::WIDTHS.is_empty() && !T::WIDTHS.contains(&bytes.len()) {
+                return Err(Error::unexpected_result());
+            }
             Ok(Some(<T>::from_buf(&bytes)))
         }
     }
@@ -321,6 +324,7 @@ impl ReadBuffer {
 }
 
 pub(crate) trait FromBuf {
+    const WIDTHS: &'static [usize] = &[];
     fn from_buf(buf: &[u8]) -> Self;
 }
 
@@ -331,6 +335,9 @@ impl FromBuf for bool {
 }
 
 impl FromBuf for f32 {
+    // dbdelve patch: accepted wire widths for ReadBuffer::read_value.
+    const WIDTHS: &'static [usize] = &[constants::ORA_TYPE_SIZE_BINARY_FLOAT];
+
     fn from_buf(buf: &[u8]) -> f32 {
         let mut raw_bytes: [u8; 4] = [0; 4];
         raw_bytes.copy_from_slice(buf);
@@ -347,6 +354,9 @@ impl FromBuf for f32 {
 }
 
 impl FromBuf for f64 {
+    // dbdelve patch: accepted wire widths for ReadBuffer::read_value.
+    const WIDTHS: &'static [usize] = &[constants::ORA_TYPE_SIZE_BINARY_DOUBLE];
+
     fn from_buf(buf: &[u8]) -> f64 {
         let mut raw_bytes: [u8; 8] = [0; 8];
         raw_bytes.copy_from_slice(buf);
@@ -416,4 +426,32 @@ pub(crate) trait FromBufFallible {
     fn from_buf_fallible(buf: &mut ReadBuffer) -> Result<Self, Error>
     where
         Self: Sized;
+}
+
+// dbdelve patch
+#[test]
+fn scalar_widths_preserve_nulls_and_accept_complete_fields() {
+    fn check<T: FromBuf>(width: usize) {
+        let field = |n| {
+            let mut bytes = vec![0; n + 1];
+            bytes[0] = n as u8;
+            ReadBuffer::from_bytes(&bytes).read_value::<T>()
+        };
+        assert!(field(0).unwrap().is_none());
+        assert!(field(width - 1).is_err());
+        assert!(field(width + 1).is_err());
+        assert!(field(width).unwrap().is_some());
+    }
+    check::<f32>(4);
+    check::<f64>(8);
+    check::<crate::OracleIntervalYM>(5);
+    check::<crate::OracleIntervalDS>(11);
+    for width in [7, 11, 13] {
+        let mut data = vec![width as u8, 120, 124, 1, 1, 1, 1, 1];
+        data.resize(width + 1, 0);
+        let mut buf = ReadBuffer::from_bytes(&data);
+        assert!(buf.read_value::<crate::OracleTimestamp>().unwrap().is_some());
+    }
+    assert!(ReadBuffer::from_bytes(&[1, 1])
+        .read_value::<crate::OracleTimestamp>().is_err());
 }

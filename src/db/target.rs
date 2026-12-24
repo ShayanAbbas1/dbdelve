@@ -592,7 +592,7 @@ pub fn cancel_cost(
                 .into(),
         ),
         Engine::Oracle => Some(
-            "Cancel closes encrypted sessions and sessions that do not acknowledge the break. Uncommitted changes on a closed session roll back."
+            "Cancel closes encrypted sessions and sessions that do not acknowledge the break. Uncommitted changes may roll back. Check the server before retrying."
                 .into(),
         ),
         Engine::ClickHouse if !reads => Some(

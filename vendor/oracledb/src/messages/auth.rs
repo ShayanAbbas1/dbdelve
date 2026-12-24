@@ -340,6 +340,39 @@ impl AuthMessage {
         self.combo_key.is_none() && self.session_data.is_empty()
     }
 
+    // dbdelve patch: validate the complete first reply before the
+    // infallible request builder consumes its fields. Never include
+    // authentication data in an error.
+    fn validate_challenge(&self) -> Result<(), Error> {
+        let hex_len = |name: &str| {
+            let value = self.session_data.get(name).ok_or_else(Error::unexpected_result)?;
+            if value.is_empty() || !value.len().is_multiple_of(2)
+                || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+            {
+                return Err(Error::unexpected_result());
+            }
+            Ok(value.len() / 2)
+        };
+        let count = |name: &str| {
+            self.session_data.get(name)
+                .and_then(|s| s.parse::<std::num::NonZeroU32>().ok())
+                .ok_or_else(Error::unexpected_result)
+        };
+        hex_len("AUTH_VFR_DATA")?;
+        let length = hex_len("AUTH_SESSKEY")?;
+        if length < 32 || !length.is_multiple_of(16) {
+            return Err(Error::unexpected_result());
+        }
+        if self.verifier_type == constants::VERIFIER_TYPE_12C {
+            count("AUTH_PBKDF2_VGEN_COUNT")?;
+        }
+        if length != 48 {
+            count("AUTH_PBKDF2_SDER_COUNT")?;
+            hex_len("AUTH_PBKDF2_CSK_SALT")?;
+        }
+        Ok(())
+    }
+
     /// Returns the TTC meessage type to use when sending the request to the
     /// database.
     fn get_ttc_message_type(&self) -> u8 {
@@ -517,6 +550,18 @@ impl Message for AuthMessage {
         Ok(())
     }
 
+    fn post_deserialize(
+        &mut self,
+        _client: &mut Client,
+        resp: &mut Response,
+    ) -> Result<(), Error> {
+        resp.check_for_error()?;
+        if self.resend_needed {
+            self.validate_challenge()?;
+        }
+        Ok(())
+    }
+
     fn pre_process(&mut self, client: &mut Client) {
         self.pairs.clear();
         if self.get_is_phase_one() {
@@ -585,5 +630,31 @@ impl Message for AuthMessage {
         for pair in self.pairs.iter() {
             self.write_pair(buf, pair);
         }
+    }
+}
+
+// dbdelve patch: validate metadata only, without starting a login.
+#[test]
+fn first_reply_requires_complete_fields_before_resend() {
+    let mut reply = AuthMessage::new();
+    reply.verifier_type = constants::VERIFIER_TYPE_12C;
+    reply.session_data.insert("AUTH_SESSKEY".into(), "00".repeat(32));
+    assert!(reply.validate_challenge().is_err());
+    reply.session_data.extend([
+        ("AUTH_VFR_DATA".into(), "00".repeat(16)),
+        ("AUTH_PBKDF2_VGEN_COUNT".into(), "1".into()),
+        ("AUTH_PBKDF2_SDER_COUNT".into(), "1".into()),
+        ("AUTH_PBKDF2_CSK_SALT".into(), "00".repeat(16)),
+    ]);
+    assert!(reply.validate_challenge().is_ok());
+    for (name, bad) in [
+        ("AUTH_PBKDF2_SDER_COUNT", "bad"),
+        ("AUTH_PBKDF2_VGEN_COUNT", "0"),
+        ("AUTH_VFR_DATA", "invalid"),
+        ("AUTH_SESSKEY", "00"),
+    ] {
+        let value = reply.session_data.insert(name.into(), bad.into()).unwrap();
+        assert!(reply.validate_challenge().is_err());
+        reply.session_data.insert(name.into(), value);
     }
 }

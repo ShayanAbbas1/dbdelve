@@ -356,12 +356,11 @@ impl Response {
     /// Finalizes pending objects, LOBs and cursors after type discovery.
     fn finalize_rows(
         &mut self,
-        client: &Client,
+        client: &mut Client,
         client_ref: &ClientRef,
         metadata: &[Metadata],
     ) -> Result<(), Error> {
-        let values = std::mem::take(&mut self.pending_values);
-        if !values.is_empty() {
+        if !self.pending_values.is_empty() {
             let column_nums: Vec<usize> = metadata
                 .iter()
                 .enumerate()
@@ -369,10 +368,34 @@ impl Response {
                     metadata.should_defer_value().then_some(column_num)
                 })
                 .collect();
-            let mut values = values.into_iter();
-            for row in self.rows.as_mut().unwrap() {
+            // dbdelve patch: object decoding is the only fallible conversion.
+            // Check all images against the same immutable metadata first.
+            // Dropping an attached LOB or cursor while the client is locked
+            // would deadlock. Keep pending handles available for cleanup.
+            let rows = self.rows.as_mut().ok_or_else(Error::unexpected_result)?;
+            if rows.len().checked_mul(column_nums.len())
+                != Some(self.pending_values.len())
+            {
+                return Err(Error::unexpected_result());
+            }
+            let locators = std::cell::RefCell::default();
+            for (value, &column) in self.pending_values.iter()
+                .zip(column_nums.iter().cycle())
+            {
+                if let Some(PendingDbValue::DbObject(obj)) = value
+                    && let Err(err) = obj.validate(&metadata[column], client, &locators)
+                {
+                    for locator in locators.into_inner() {
+                        client.add_lob_to_close(locator);
+                    }
+                    return Err(err);
+                }
+            }
+            drop(locators);
+            let mut values = self.pending_values.iter_mut();
+            for row in rows {
                 for column_num in &column_nums {
-                    if let Some(data) = values.next().unwrap() {
+                    if let Some(data) = values.next().unwrap().take() {
                         row.finalize_column(
                             *column_num,
                             client,
@@ -383,6 +406,7 @@ impl Response {
                     }
                 }
             }
+            self.pending_values.clear();
         }
         Ok(())
     }
@@ -421,14 +445,13 @@ impl Response {
         self.error_info.as_ref().map(|i| i.rowcount()).unwrap_or(0)
     }
 
-    pub(crate) fn is_duplicate_data(&self, column_num: usize) -> bool {
-        if let Some(bit_vector) = self.bit_vector.as_ref() {
-            let byte_num = column_num / 8;
-            let bit_num = column_num % 8;
-            bit_vector[byte_num] & (1 << bit_num) == 0
-        } else {
-            false
-        }
+    // dbdelve patch: the row header may precede the column metadata.
+    pub(crate) fn is_duplicate_data(&self, column_num: usize) -> Result<bool, Error> {
+        let Some(bits) = self.bit_vector.as_ref() else {
+            return Ok(false);
+        };
+        let byte = bits.get(column_num / 8).ok_or_else(Error::unexpected_result)?;
+        Ok(byte & (1 << (column_num % 8)) == 0)
     }
 
     pub(crate) fn is_end_of_fetch(&self) -> bool {
@@ -480,7 +503,11 @@ impl Response {
         if num_bytes == 0 {
             self.bit_vector = None;
         } else {
+            let required = self.num_columns.div_ceil(8);
             let bit_vector = self.read_bytes_with_length()?;
+            if bit_vector.len() < required {
+                return Err(Error::unexpected_result());
+            }
             self.bit_vector = Some(bit_vector.into());
         }
         Ok(())
@@ -675,4 +702,59 @@ impl std::fmt::Display for ResponseLocation {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(fmt, "packet {}, offset {}", self.packet_num, self.offset)
     }
+}
+
+// dbdelve patch
+#[test]
+fn row_header_covers_every_described_column() {
+    let mut resp = Response::new();
+    resp.set_num_columns(9);
+    resp.buf = ReadBuffer::from_bytes(&[1, 1, 1, 255]);
+    assert!(resp.read_bit_vector().is_err());
+    resp.buf = ReadBuffer::from_bytes(&[1, 2, 2, 255, 0]);
+    resp.read_bit_vector().unwrap();
+    assert!(!resp.is_duplicate_data(7).unwrap());
+    assert!(resp.is_duplicate_data(8).unwrap());
+    assert!(resp.is_duplicate_data(16).is_err());
+}
+
+// dbdelve patch: errors must leave cursors and LOBs pending for cleanup.
+#[cfg(test)]
+#[test]
+fn invalid_object_preserves_pending_handles() {
+    use crate::dbobject::PendingDbObject;
+    use crate::lob::PendingLobData;
+    use crate::statement::StatementOptions;
+    use std::sync::{Arc, Mutex};
+
+    let client_ref = Arc::new(Mutex::new(Client::new(
+        crate::Config::default(), String::new(),
+    )));
+    let mut client = client_ref.lock().unwrap();
+    let (object, metadata) = PendingDbObject::invalid_lob_object();
+    let locators = std::cell::RefCell::default();
+    assert!(object.validate(&metadata, &client, &locators).is_err());
+    assert_eq!(locators.into_inner(), vec![vec![0u8; 8]]);
+
+    let mut response = Response::new();
+    response.rows = Some(vec![DbRow::new(vec![None, None, None])]);
+    response.pending_values = vec![
+        Some(PendingDbValue::Cursor(
+            CachedStatement::new("select 1", &StatementOptions::new()).unwrap(),
+        )),
+        Some(PendingDbValue::DbObject(object)),
+        Some(PendingDbValue::Lob(PendingLobData::from_locator(
+            crate::DB_TYPE_CLOB, vec![0; 8],
+        ))),
+    ];
+    let columns = [
+        Metadata::new_scalar("C", crate::DB_TYPE_CURSOR, 0),
+        metadata,
+        Metadata::new_scalar("L", crate::DB_TYPE_CLOB, 0),
+    ];
+    assert!(response.finalize_rows(&mut client, &client_ref, &columns).is_err());
+    drop(client);
+    assert_eq!(response.pending_values.iter().flatten().count(), 3);
+    response.cleanup_pending_values(&mut client_ref.lock().unwrap());
+    assert!(response.pending_values.is_empty());
 }

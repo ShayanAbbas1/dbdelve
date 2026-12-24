@@ -187,7 +187,13 @@ impl DbValue {
                 .map(DbValue::IntervalYM)),
             constants::ORA_TYPE_NUM_BINARY_INTEGER
             | constants::ORA_TYPE_NUM_NUMBER => {
-                Ok(resp.read_value::<OracleNumber>()?.map(DbValue::Number))
+                // dbdelve patch: NUMBER also validates each base-100 digit.
+                let bytes = resp.read_bytes_with_length()?;
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(DbValue::Number(OracleNumber::from_buf(&bytes)?)))
+                }
             }
             constants::ORA_TYPE_NUM_CHAR
             | constants::ORA_TYPE_NUM_LONG
@@ -296,7 +302,7 @@ impl DbValue {
     ) -> Result<Option<DbValue>, Error> {
         if in_fetch && metadata.is_null_by_describe() {
             return Ok(None);
-        } else if resp.is_duplicate_data(column_num) {
+        } else if resp.is_duplicate_data(column_num)? {
             let last_row = resp.get_last_row_fetched();
             return Ok(last_row.clone_column(column_num));
         }

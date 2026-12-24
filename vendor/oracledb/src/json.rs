@@ -340,12 +340,22 @@ impl OsonDecoder {
         self.decode_node(buf)
     }
 
+    // dbdelve patch: relative child offsets start at the node type, not
+    // the first offset entry. A child must not recurse into its own parent.
+    fn child_pos(&self, parent: usize, offset: usize) -> Result<usize, Error> {
+        let base = if self.relative_offsets { parent } else { self.tree_seg_pos };
+        base.checked_add(offset)
+            .filter(|pos| *pos > parent)
+            .ok_or_else(Error::invalid_oson_encoded_bytes)
+    }
+
     /// Decodes a container node (array or object) and returns it.
     fn decode_array_node(
         &mut self,
         buf: &mut ReadBuffer,
         node_type: u8,
     ) -> Result<JsonValue, Error> {
+        let parent = buf.get_pos() - 1;
         let (_, num_children) = get_container_info(buf, node_type)?;
         let mut offsets_pos = buf.get_pos();
         let mut array: Vec<JsonValue> = Vec::new();
@@ -353,7 +363,7 @@ impl OsonDecoder {
             buf.set_pos(offsets_pos);
             let offset = get_offset(buf, node_type)?;
             offsets_pos = buf.get_pos();
-            buf.set_pos(self.tree_seg_pos + offset);
+            buf.set_pos(self.child_pos(parent, offset)?);
             let value = self.decode_node(buf)?;
             array.push(value);
         }
@@ -366,6 +376,7 @@ impl OsonDecoder {
         buf: &mut ReadBuffer,
         node_type: u8,
     ) -> Result<JsonValue, Error> {
+        let parent = buf.get_pos() - 1;
         let (is_shared, mut num_children) =
             get_container_info(buf, node_type)?;
         let mut obj: HashMap<String, JsonValue> = HashMap::new();
@@ -390,11 +401,15 @@ impl OsonDecoder {
                 _ => buf.read_u32be()? as usize,
             };
             field_ids_pos = buf.get_pos();
-            let name = self.field_names[field_id - 1].to_string();
+            // dbdelve patch: a missing field ID is a decoding error.
+            let name = field_id.checked_sub(1)
+                .and_then(|index| self.field_names.get(index))
+                .ok_or_else(Error::invalid_oson_encoded_bytes)?
+                .to_string();
             buf.set_pos(offsets_pos);
             let offset = get_offset(buf, node_type)?;
             offsets_pos = buf.get_pos();
-            buf.set_pos(self.tree_seg_pos + offset);
+            buf.set_pos(self.child_pos(parent, offset)?);
             let value = self.decode_node(buf)?;
             obj.insert(name, value);
         }
@@ -458,6 +473,11 @@ impl OsonDecoder {
                 let value = OracleIntervalYM::from_buf(bytes);
                 Ok(JsonValue::IntervalYM(value))
             }
+            // dbdelve patch: an OSON ID is distinct from raw binary.
+            OSON_TYPE_ID => {
+                let len = buf.read_u8()? as usize;
+                Ok(JsonValue::JsonId(buf.read_bytes(len)?.to_vec()))
+            }
             OSON_TYPE_BINARY_LENGTH_UINT16 => {
                 let len = buf.read_u16be()? as usize;
                 let bytes = buf.read_bytes(len)?;
@@ -471,7 +491,7 @@ impl OsonDecoder {
             OSON_TYPE_NUMBER_LENGTH_UINT8 => {
                 let len = buf.read_u8()? as usize;
                 let bytes = buf.read_bytes(len)?;
-                let value = OracleNumber::from_buf(bytes);
+                let value = OracleNumber::from_buf(bytes)?;
                 Ok(JsonValue::Number(value))
             }
             OSON_TYPE_STRING_LENGTH_UINT8 => {
@@ -510,13 +530,13 @@ impl OsonDecoder {
             0x20..=0x2f | 0x60..=0x6f => {
                 let num_bytes = ((node_type & 0x0f) + 1) as usize;
                 let bytes = buf.read_bytes(num_bytes)?;
-                let value = OracleNumber::from_buf(bytes);
+                let value = OracleNumber::from_buf(bytes)?;
                 Ok(JsonValue::Number(value))
             }
             0x40..=0x5f => {
                 let num_bytes = (node_type & 0x0f) as usize;
                 let bytes = buf.read_bytes(num_bytes)?;
-                let value = OracleNumber::from_buf(bytes);
+                let value = OracleNumber::from_buf(bytes)?;
                 Ok(JsonValue::Number(value))
             }
             _ => Err(Error::unsupported_oson_node_type(node_type)),
@@ -995,4 +1015,41 @@ impl fmt::Debug for JsonValue {
 /// Encodes a JSON value into raw OSON bytes.
 pub(crate) fn encode_oson(value: &JsonValue) -> Vec<u8> {
     OsonEncoder::new().encode(value).get_buf().to_vec()
+}
+
+// dbdelve patch: exercise nested offsets without a database.
+#[cfg(test)]
+mod oson_tests {
+    use super::*;
+
+    #[test]
+    fn relative_children_are_based_at_their_own_container() {
+        let mut decoder = OsonDecoder::new();
+        decoder.relative_offsets = true;
+        decoder.field_id_length = 1;
+        decoder.field_names.push("a".into());
+        // [[true]]
+        let bytes = [0xc0, 1, 0, 4, 0xc0, 1, 0, 4, OSON_TYPE_TRUE];
+        let actual = decoder.decode_node(&mut ReadBuffer::from_bytes(&bytes)).unwrap();
+        assert_eq!(actual, JsonValue::JsonArray(vec![JsonValue::JsonArray(
+            vec![JsonValue::Boolean(true)],
+        )]));
+        // [{"a": true}]
+        let bytes = [0xc0, 1, 0, 4, 0x84, 1, 1, 0, 5, OSON_TYPE_TRUE];
+        let actual = decoder.decode_node(&mut ReadBuffer::from_bytes(&bytes)).unwrap();
+        assert_eq!(actual, JsonValue::JsonArray(vec![JsonValue::JsonObject(
+            HashMap::from([("a".into(), JsonValue::Boolean(true))]),
+        )]));
+        let mut cyclic = ReadBuffer::from_bytes(&[0xc0, 1, 0, 0]);
+        assert!(decoder.decode_node(&mut cyclic).is_err());
+    }
+
+    #[test]
+    fn json_id_and_raw_bytes_remain_distinct() {
+        let value = JsonValue::JsonArray(vec![
+            JsonValue::JsonId(vec![1]), JsonValue::Raw(vec![1]),
+        ]);
+        let mut buf = ReadBuffer::from_bytes(&encode_oson(&value));
+        assert_eq!(OsonDecoder::new().decode(&mut buf).unwrap(), value);
+    }
 }

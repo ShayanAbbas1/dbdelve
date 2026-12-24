@@ -45,6 +45,13 @@ pub struct ProtocolMessage {
     server_runtime_caps: Vec<u8>,
 }
 
+fn fdo_charset(fdo: &[u8]) -> Result<u16, Error> {
+    let offsets = fdo.get(5..7).ok_or_else(Error::unexpected_result)?;
+    let pos = 9 + usize::from(offsets[0]) + usize::from(offsets[1]);
+    let bytes = fdo.get(pos..pos + 2).ok_or_else(Error::unexpected_result)?;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
 impl ProtocolMessage {
     pub fn new() -> Self {
         Self {
@@ -82,16 +89,13 @@ impl Message for ProtocolMessage {
         resp.advance(1)?; // skip server flags
         let num_elem = resp.read_u16le()?;
         if num_elem > 0 {
-            let graph_len: usize = (num_elem * 5).into();
+            let graph_len = usize::from(num_elem) * 5;
             resp.advance(graph_len)?; // character set graph
         }
         let fdo_len = resp.read_u16be()? as usize;
-        resp.advance(5)?; // skip first part of FDO
-        let offset1 = resp.read_u8()? as usize;
-        let offset2 = resp.read_u8()? as usize;
-        resp.advance(offset1 + offset2 + 2)?;
-        self.ncharset_id = resp.read_u16be()?;
-        resp.advance(fdo_len - offset1 - offset2 - 11)?;
+        // dbdelve patch: offsets are relative to the declared FDO.
+        // They cannot borrow bytes from the capabilities following it.
+        self.ncharset_id = fdo_charset(resp.read_bytes(fdo_len)?)?;
         self.server_compile_caps = resp.read_bytes_with_length()?.into();
         self.server_runtime_caps = resp.read_bytes_with_length()?.into();
         Ok(())
@@ -129,4 +133,16 @@ impl Message for ProtocolMessage {
         buf.write_str(constants::DRIVER_NAME);
         buf.write_u8(0); // "NULL" terminator
     }
+}
+
+// dbdelve patch
+#[test]
+fn fdo_charset_stays_within_its_declared_field() {
+    let mut fdo = [0; 13];
+    fdo[5] = 1;
+    fdo[6] = 1;
+    fdo[11..].copy_from_slice(&873u16.to_be_bytes());
+    assert_eq!(fdo_charset(&fdo).unwrap(), 873);
+    assert!(fdo_charset(&fdo[..12]).is_err());
+    assert!(fdo_charset(&fdo[..5]).is_err());
 }

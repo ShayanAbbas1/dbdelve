@@ -571,7 +571,7 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; Self::Generic as usize + 1] = [
         Self::Postgres,
         Self::MySql,
         Self::MariaDb,
@@ -3286,6 +3286,9 @@ impl Connection {
         limit: Option<usize>,
     ) -> Result<QueryResult, DbError> {
         match self {
+            Self::Oracle(connection) if sql == "ROLLBACK" => {
+                connection.rollback_import(sql, cancel)
+            }
             Self::SqlServer(connection) => connection.generated(
                 sql,
                 Fetch {
@@ -4198,8 +4201,8 @@ impl Connection {
 
     /// A late Cancel can retire an Oracle session even on success. Checking
     /// the flag costs no round trip and cannot wait on the next statement.
-    pub fn lost_after_query(&self, failed: bool) -> bool {
-        if failed {
+    pub fn lost_after_query(&self, failed: bool, alongside: bool) -> bool {
+        if failed && !alongside {
             self.is_lost()
         } else {
             matches!(self, Self::Oracle(connection) if connection.retired())
@@ -8329,25 +8332,21 @@ mod tests {
     }
 
     #[test]
-    fn new_row_is_withheld_only_from_a_mongo_view() {
-        // Generic SQL is left out: it has no abilities of its own, since a
-        // plugin target forces every write off. So is Oracle, until its writes
-        // are admitted.
-        for engine in Target::tiles(&[])
-            .map(|target| target.engine)
-            .filter(|engine| *engine != Engine::Oracle)
-        {
-            assert!(
-                Target::built_in(engine).takes_inserts(RelationKind::Table),
+    fn a_reviewed_import_can_be_available_on_a_read_only_grid() {
+        for target in Target::tiles(&[]) {
+            let engine = target.engine;
+            assert_eq!(
+                target.takes_inserts(RelationKind::Table),
+                target.edits_rows(),
                 "{engine:?}"
             );
             assert_eq!(
-                Target::built_in(engine).takes_inserts(RelationKind::View),
-                engine != Engine::MongoDb,
+                target.takes_inserts(RelationKind::View),
+                target.edits_rows() && engine != Engine::MongoDb,
                 "{engine:?}"
             );
             assert_eq!(
-                Target::built_in(engine).takes_imports(RelationKind::Table),
+                target.takes_imports(RelationKind::Table),
                 engine != Engine::Redis,
                 "{engine:?}"
             );

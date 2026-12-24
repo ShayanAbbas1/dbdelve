@@ -143,6 +143,22 @@ impl PendingDbObject {
         }
     }
 
+    // dbdelve patch: validate before constructing any client-backed handles.
+    // A Lob dropped on a later attribute error would lock the client again.
+    pub(crate) fn validate(
+        &self,
+        metadata: &Metadata,
+        client: &Client,
+        locators: &std::cell::RefCell<Vec<Vec<u8>>>,
+    ) -> Result<(), Error> {
+        let typ = metadata.object_type()?.ok_or_else(|| {
+            Error::unsupported_db_type(metadata.db_type())
+        })?;
+        DbObjectReadBuffer::new(&self.bytes, client, Lobs::Collect(locators))
+            .decode_image(&typ)?;
+        Ok(())
+    }
+
     /// Attempt to decode a database object and return it upon success.
     pub(crate) fn try_into_db_value(
         self,
@@ -150,7 +166,9 @@ impl PendingDbObject {
         client: &Client,
         client_ref: &ClientRef,
     ) -> Result<DbValue, Error> {
-        let mut buf = DbObjectReadBuffer::new(&self.bytes, client, client_ref);
+        let mut buf = DbObjectReadBuffer::new(
+            &self.bytes, client, Lobs::Attach(client_ref),
+        );
         match buf.decode_image(object_type)? {
             DbObjectOrCollection::DbCollection(coll) => {
                 Ok(DbValue::DbCollection(coll))
@@ -189,10 +207,17 @@ impl<'a> FromDbValue<'a> for DbCollection {
     }
 }
 
+// dbdelve patch: nested objects share the same locator collection.
+#[derive(Clone, Copy)]
+enum Lobs<'a> {
+    Collect(&'a std::cell::RefCell<Vec<Vec<u8>>>),
+    Attach(&'a ClientRef),
+}
+
 struct DbObjectReadBuffer<'a> {
     buf: ReadBuffer,
     client: &'a Client,
-    client_ref: &'a ClientRef,
+    lobs: Lobs<'a>,
 }
 
 impl DbObjectReadBuffer<'_> {
@@ -258,7 +283,7 @@ impl DbObjectReadBuffer<'_> {
         metadata: &Metadata,
     ) -> Result<Option<DbValue>, Error> {
         let client = self.client;
-        let client_ref = self.client_ref;
+        let lobs = self.lobs;
         let marker = self.peek_u8()?;
         let typ = metadata.db_type();
         if typ == crate::DB_TYPE_OBJECT {
@@ -278,7 +303,7 @@ impl DbObjectReadBuffer<'_> {
                 let mut child_buf = DbObjectReadBuffer::new(
                     self.read_bytes_with_length()?,
                     client,
-                    client_ref,
+                    lobs,
                 );
                 child_buf.decode_image(&child_object_type)?
             } else {
@@ -328,7 +353,7 @@ impl DbObjectReadBuffer<'_> {
             }
             crate::DB_TYPE_RAW => DbValue::Bytes(bytes.to_vec()),
             crate::DB_TYPE_NUMBER => {
-                DbValue::Number(crate::OracleNumber::from_buf(bytes))
+                DbValue::Number(crate::OracleNumber::from_buf(bytes)?)
             }
             crate::DB_TYPE_BINARY_INTEGER => {
                 let value =
@@ -359,10 +384,21 @@ impl DbObjectReadBuffer<'_> {
             crate::DB_TYPE_CLOB
             | crate::DB_TYPE_NCLOB
             | crate::DB_TYPE_BLOB
-            | crate::DB_TYPE_BFILE => DbValue::Lob(Lob::new(
-                client_ref.clone(),
-                PendingLobData::from_locator(typ, bytes.to_vec()),
-            )),
+            | crate::DB_TYPE_BFILE => match lobs {
+                Lobs::Collect(locators) => {
+                    if typ != crate::DB_TYPE_BFILE {
+                        if bytes.len() <= constants::TTC_LOB_LOC_OFFSET_FLAG_4 {
+                            return Err(Error::unexpected_result());
+                        }
+                        locators.borrow_mut().push(bytes.to_vec());
+                    }
+                    return Ok(None);
+                }
+                Lobs::Attach(client_ref) => DbValue::Lob(Lob::new(
+                    client_ref.clone(),
+                    PendingLobData::from_locator(typ, bytes.to_vec()),
+                )),
+            },
             _ => return Err(Error::unsupported_db_type(typ)),
         };
         Ok(Some(scalar))
@@ -372,12 +408,12 @@ impl DbObjectReadBuffer<'_> {
     fn new<'a>(
         data: &[u8],
         client: &'a Client,
-        client_ref: &'a ClientRef,
+        lobs: Lobs<'a>,
     ) -> DbObjectReadBuffer<'a> {
         DbObjectReadBuffer {
             buf: ReadBuffer::from_bytes(data),
             client,
-            client_ref,
+            lobs,
         }
     }
 
@@ -445,4 +481,36 @@ fn validate_scalar_length(
         return Err(Error::unexpected_result());
     }
     Ok(())
+}
+
+// dbdelve patch: a LOB followed by an unsupported region timestamp.
+#[cfg(test)]
+impl PendingDbObject {
+    pub(crate) fn invalid_lob_object() -> (Self, Metadata) {
+        use super::type_impl::{DbObjectTypeBody, DbObjectTypeIdentity};
+
+        let typ = Arc::new(DbObjectType::new_internal(DbObjectTypeIdentity {
+            name: "T".into(),
+            schema: "S".into(),
+            package_name: None,
+        }));
+        typ.set_body(DbObjectTypeBody {
+            attrs: vec![
+                Metadata::new_scalar("C", crate::DB_TYPE_CLOB, 0),
+                Metadata::new_scalar("TS", crate::DB_TYPE_TIMESTAMP_TZ, 0),
+            ],
+            element: None,
+            oid: Vec::new(),
+            version: 1,
+            collection_type: None,
+        }).unwrap();
+        let mut metadata = Metadata::new_scalar("O", crate::DB_TYPE_OBJECT, 0);
+        metadata.set_object_type(typ);
+        let mut bytes = vec![TTC_OBJ_NO_PREFIX_SEG, 1, 26, 8];
+        bytes.extend([0; 8]);
+        bytes.push(13);
+        bytes.extend([0; 11]);
+        bytes.extend([0x80, 0]);
+        (Self { bytes }, metadata)
+    }
 }

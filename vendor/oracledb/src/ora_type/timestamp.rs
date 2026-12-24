@@ -269,6 +269,9 @@ impl fmt::Debug for OracleTimestamp {
 }
 
 impl FromBuf for OracleTimestamp {
+    // dbdelve patch: accepted wire widths for ReadBuffer::read_value.
+    const WIDTHS: &'static [usize] = &[constants::ORA_TYPE_SIZE_DATE, constants::ORA_TYPE_SIZE_TIMESTAMP, constants::ORA_TYPE_SIZE_TIMESTAMP_TZ];
+
     fn from_buf(buf: &[u8]) -> Self {
         let mut nanoseconds: u32 = 0;
         if buf.len() >= constants::ORA_TYPE_SIZE_TIMESTAMP {

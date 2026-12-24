@@ -35,7 +35,6 @@ use std::str::FromStr;
 use crate::constants;
 use crate::db_type::DbType;
 use crate::error::Error;
-use crate::read_buffer::FromBuf;
 use crate::write_buffer::ToBuf;
 use crate::write_buffer::WriteBuffer;
 
@@ -246,8 +245,13 @@ impl fmt::Display for OracleNumber {
     }
 }
 
-impl FromBuf for OracleNumber {
-    fn from_buf(buf: &[u8]) -> Self {
+impl OracleNumber {
+    // dbdelve patch: rows, object attributes and JSON all supply
+    // variable-length NUMBERs. Reject bad digits before rendering.
+    pub(crate) fn from_buf(buf: &[u8]) -> Result<Self, Error> {
+        if buf.is_empty() || buf.len() > 1 + constants::ORA_NUM_MAX_DIGITS / 2 {
+            return Err(Error::unexpected_result());
+        }
         // the first byte is the exponent; positive numbers have the highest
         // order bit set, whereas negative numbers have the highest order bit
         // cleared and the bits inverted
@@ -264,7 +268,10 @@ impl FromBuf for OracleNumber {
         // byte for negative numbers and, if present, reduce the number of
         // mantissa digits
         let mut num_mantissa_digits = buf.len() - 1;
-        if !is_positive && buf[num_mantissa_digits] == 102 {
+        if !is_positive && buf.last() == Some(&102) {
+            if num_mantissa_digits < 2 {
+                return Err(Error::unexpected_result());
+            }
             num_mantissa_digits -= 1;
         }
 
@@ -281,8 +288,13 @@ impl FromBuf for OracleNumber {
         for i in 0..num_mantissa_digits {
             // positive numbers have 1 added to them whereas negative numbers
             // are subtracted from the value 101
-            let mantissa_byte =
-                if is_positive { buf[i + 1] - 1 } else { 101 - buf[i + 1] };
+            let mantissa_byte = match (is_positive, buf[i + 1]) {
+                (true, byte @ 1..=100) => byte - 1,
+                (false, byte @ 2..=101) => 101 - byte,
+                // Preserve the special positive infinity encoding.
+                (true, 101) if buf == [0xff, 101] => 100,
+                _ => return Err(Error::unexpected_result()),
+            };
 
             // process the first digit; leading zeroes are ignored
             let mut digit = mantissa_byte / 10;
@@ -305,12 +317,12 @@ impl FromBuf for OracleNumber {
             }
         }
 
-        Self {
+        Ok(Self {
             is_positive,
             decimal_point_index,
             num_digits: num_digits.try_into().unwrap(),
             digits,
-        }
+        })
     }
 }
 
@@ -455,4 +467,16 @@ impl ToBuf for OracleNumber {
             buf.write_u8(102);
         }
     }
+}
+
+// dbdelve patch
+#[test]
+fn number_digits_and_terminators_are_checked_before_conversion() {
+    assert_eq!(OracleNumber::from_buf(&[128]).unwrap().to_string(), "0");
+    assert_eq!(OracleNumber::from_buf(&[193, 43]).unwrap().to_string(), "42");
+    assert_eq!(OracleNumber::from_buf(&[62, 59, 102]).unwrap().to_string(), "-42");
+    assert!(OracleNumber::from_buf(&[193, 0]).is_err());
+    assert!(OracleNumber::from_buf(&[193, 102]).is_err());
+    assert!(OracleNumber::from_buf(&[62, 102, 59]).is_err());
+    assert!(OracleNumber::from_buf(&[193; 22]).is_err());
 }

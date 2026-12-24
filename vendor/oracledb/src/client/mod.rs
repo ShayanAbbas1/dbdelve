@@ -182,7 +182,9 @@ impl Client {
                     _ => return Ok((packet, true)),
                 },
                 Err(err) => {
-                    if err.is_call_timeout_exceeded() {
+                    // dbdelve patch: a login deadline already shut down
+                    // the socket. There is no session to reset yet.
+                    if err.is_call_timeout_exceeded() && !self.transport.login_expired() {
                         let packet = self.recover_from_error(err)?;
                         return Ok((packet, false));
                     }
@@ -1195,6 +1197,27 @@ mod tests {
         let end = std::time::Instant::now();
         let error = super::dial(("127.0.0.1", 1), Some(end)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_silent_listener_reports_a_login_timeout_without_a_reset() {
+        use std::time::{Duration, Instant};
+
+        let mut client = super::Client::new(super::Config::default(), String::new());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = super::dial(listener.local_addr().unwrap(), None).unwrap();
+        let _peer = listener.accept().unwrap();
+        client.transport.connect(
+            socket,
+            &super::Address::new(None, None),
+            &client.config,
+            Some(Instant::now() + Duration::from_millis(50)),
+        ).unwrap();
+        client.transport.set_max_packet_size(8192);
+        let Err(error) = client.receive_data_packet() else {
+            panic!("a silent listener sent a packet");
+        };
+        assert_eq!(error.kind(), &ErrorKind::CallTimeoutExceeded);
     }
 
     #[test]

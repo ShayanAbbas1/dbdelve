@@ -1431,11 +1431,14 @@ may name a SID, and an imported profile that cannot connect is worse than none.
   the three refuse by name: the driver verifies against the address it dials.
 - **Cancel** targets the active run. A TCP session survives when the server
   acknowledges the break. A late reply, an unacknowledged break or TLS
-  cancellation retires the session and rolls back outstanding work.
+  cancellation retires the session. Uncommitted work may roll back once
+  Oracle detects the disconnect. The statement's outcome can remain unknown.
 - **Import Rows** uses a separate session. The first INSERT starts the
-  transaction and the last step commits it. A failure or cancellation before
-  commit rolls it back. Cleanup gets a fresh token, since the cancelled one
-  refuses further submissions. One INSERT per row works before Oracle 23.
+  transaction and the last step commits it. An INSERT failure or cancellation
+  during insertion triggers rollback. After the last INSERT lands, Cancel
+  no longer stops the queued COMMIT. Cleanup gets a fresh token because the
+  cancelled one refuses further submissions. A five-second watchdog closes
+  the import session if rollback stalls. One INSERT per row works before Oracle 23.
   A decimal is quoted as digits and an exponent to avoid a session-dependent
   decimal separator. Dates, intervals and unsupported types are refused at
   validation, keeping the generated write gate unchanged.
