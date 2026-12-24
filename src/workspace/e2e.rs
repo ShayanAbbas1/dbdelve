@@ -14431,6 +14431,37 @@ fn a_service_launch_does_not_reuse_a_profiles_explicit_port(cx: &mut TestAppCont
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut TestAppContext) {
+    use gpui_component::scroll::{ScrollbarHandle as _, ScrollbarMode};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table wide as select 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24;",
+        );
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(720.)));
+        cx.update(|_, cx| gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+        let id = open_own_table(&workspace, cx, "wide");
+        let grid = relation_grid(&workspace, cx, id);
+        let scroll = grid.read_with(cx, |grid, _| grid.horizontal_scroll_handle.clone());
+        assert_eq!(scroll.offset().x, gpui::px(0.));
+
+        // No keystroke or wheel event to wake the scrollbar first.
+        let track = cx.debug_bounds("table-scrollbar-horizontal").unwrap();
+        assert!(scroll.content_size().width > track.size.width);
+        let at = gpui::point(track.right() - gpui::px(5.), track.center().y);
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        settle(cx);
+        cx.simulate_click(at, gpui::Modifiers::default());
+        settle(cx);
+        assert!(scroll.offset().x < gpui::px(0.));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn result_grid_scrollbars_stay_outside_the_viewport(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
