@@ -263,6 +263,24 @@ impl SortKey {
     }
 }
 
+/// Select Top's `FETCH FIRST` is outside the grammar. For sorting alone,
+/// parse a copy with a LIMIT at the same byte and require it to be the
+/// outer query's entire limit. Only offsets up to its start are used, so
+/// the splice always keeps the original FETCH clause.
+fn sort_tree(engine: Engine, sql: &str) -> Option<Tree> {
+    parse(sql).or_else(|| {
+        if engine.spec().sql.paging != Paging::OffsetFetchByKey {
+            return None;
+        }
+        let (head, rows) = first_page(sql)?;
+        let copy = format!("{head} LIMIT {rows}");
+        let tree = parse(&copy)?;
+        let anchor = clause_anchor(&tree, &copy)?;
+        let limit = child_of_kind(&anchor, "limit")?;
+        (limit.byte_range() == (head.len() + 1..copy.len())).then_some(tree)
+    })
+}
+
 /// The keys of a statement's `ORDER BY`, in order. `Some(empty)` is a statement
 /// that could carry one and does not; `None` is a statement dbdelve cannot read
 /// well enough to say without guessing.
@@ -274,7 +292,7 @@ pub fn order_by(engine: Engine, statement: &str) -> Option<Vec<SortKey>> {
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let Some(clause) = child_of_kind(&anchor, "order_by") else {
         return Some(Vec::new());
@@ -326,7 +344,7 @@ pub fn with_order_by(engine: Engine, statement: &str, keys: &[SortKey]) -> Optio
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let clause = match keys.is_empty() {
         true => String::new(),
@@ -461,6 +479,14 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     ))
 }
 
+fn first_page(statement: &str) -> Option<(&str, &str)> {
+    let (head, rows) = statement
+        .strip_suffix(" ROWS ONLY")?
+        .rsplit_once(" FETCH FIRST ")?;
+    rows.parse::<usize>().ok()?;
+    Some((head, rows))
+}
+
 /// [`paged`] undone: the `LIMIT … OFFSET …` spelling back from the
 /// `OFFSET … FETCH` and `FETCH FIRST` ones, so the preview that runs can be
 /// read by the same parse that wrote it. Anything not in exactly the shape
@@ -468,13 +494,6 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
 /// carries no marker and stays: its caller reads the statement it was paged
 /// from instead (`statement_before_paging`).
 pub fn unpaged(statement: &str) -> String {
-    let first_page = || {
-        let (head, rows) = statement
-            .strip_suffix(" ROWS ONLY")?
-            .rsplit_once(" FETCH FIRST ")?;
-        rows.parse::<usize>().ok()?;
-        Some(format!("{head} LIMIT {rows}"))
-    };
     let unpage = || {
         let (head, tail) = statement.rsplit_once(" OFFSET ")?;
         let (offset, tail) = tail.split_once(" ROWS FETCH NEXT ")?;
@@ -490,7 +509,7 @@ pub fn unpaged(statement: &str) -> String {
         Some(format!("{head} LIMIT {rows} OFFSET {offset}"))
     };
     unpage()
-        .or_else(first_page)
+        .or_else(|| first_page(statement).map(|(head, rows)| format!("{head} LIMIT {rows}")))
         .unwrap_or_else(|| statement.to_string())
 }
 
@@ -11152,6 +11171,38 @@ mod tests {
         .unwrap();
         let quoted_page = paged(Engine::SqlServer, &quoted, &key).unwrap();
         assert_eq!(unpaged(&quoted_page), quoted);
+    }
+
+    #[test]
+    fn an_oracle_select_top_sorts_before_the_fetch_and_keeps_its_bound() {
+        let engine = Engine::Oracle;
+        let sql = crate::explorer::select_top_sql(engine, "HR", "EMPLOYEES").unwrap();
+        assert_eq!(
+            Buffer::for_engine(engine, &sql).statement_at(0),
+            Some(0..sql.len())
+        );
+        assert_eq!(order_by(engine, &sql), Some(vec![]));
+        let keys = [SortKey::new(r#""NAME""#, false)];
+        let sorted = with_order_by(engine, &sql, &keys).unwrap();
+        assert_eq!(
+            sorted,
+            r#"SELECT * FROM "HR"."EMPLOYEES" ORDER BY "NAME" DESC FETCH FIRST 100 ROWS ONLY"#
+        );
+        assert_eq!(classify(engine, &sorted).mode, Mode::ReadOnly);
+        assert_eq!(order_by(engine, &sorted).unwrap(), keys);
+        let other = [SortKey::new(r#""ID""#, true)];
+        let replaced = with_order_by(engine, &sorted, &other).unwrap();
+        assert_eq!(order_by(engine, &replaced).unwrap(), other);
+        assert_eq!(with_order_by(engine, &replaced, &[]), Some(sql));
+        for bad in [
+            "DELETE FROM t FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t; SELECT * FROM u FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t FETCH FIRST ? ROWS ONLY",
+            "SELECT * FROM t WHERE x = ' FETCH FIRST 100 ROWS ONLY",
+        ] {
+            assert!(order_by(engine, bad).is_none(), "{bad}");
+            assert!(with_order_by(engine, bad, &keys).is_none(), "{bad}");
+        }
     }
 
     #[test]

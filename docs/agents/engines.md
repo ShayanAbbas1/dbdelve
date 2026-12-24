@@ -1387,7 +1387,10 @@ Decided, and not to be re-litigated:
   later). An unsorted page is ordered by the relation's key alone: SQL
   Server's `ORDER BY (SELECT NULL)` needs a `FROM` on Oracle before 23, so a
   keyless page is left unordered, and the sort is read back from the
-  statement it was paged from, as on ClickHouse. Everything else, the gates
+  statement it was paged from, as on ClickHouse. Select Top puts the first
+  page directly in the editor. For a header sort, `sql::sort_tree` checks
+  that the equivalent `LIMIT` parses at the same byte in the outer query,
+  then the splice keeps the original `FETCH FIRST`. Everything else, the gates
   included, is Generic's; rows are read-only, since no conformance subject
   proves Oracle's writes (`external::writes_rows`).
 - **An engine through ODBC is its built-in spec with the plugin's driver.** The
