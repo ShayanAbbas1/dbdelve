@@ -29,7 +29,9 @@ I wanted something which is performant, modern and consumes little ram. The exis
 
 ## Install
 
-**macOS** (Apple Silicon, macOS 12 or later):
+**macOS** (Apple Silicon, macOS 12 or later)
+
+The cask requires Homebrew 6.0.13 or later. If yours is older, run `brew update` first.
 
 ```sh
 brew install --cask ShayanAbbas1/dbdelve/dbdelve
