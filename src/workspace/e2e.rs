@@ -38159,6 +38159,35 @@ fn databricks_mock_opens_a_read_only_table_and_fetches_the_next_chunk(cx: &mut T
         assert_eq!(first_column(&grid, cx), ["1", "2"]);
         assert_eq!(front_edit_mode(&workspace, cx), None);
         assert_eq!(drawn(cx, &["edit-mode"]), [false]);
+
+        // Export the grid the user saw, including the NULL in the second chunk.
+        use crate::export::ExportFormat;
+        let directory = store::dbdelve_directory().unwrap();
+        for (format, name) in [
+            (ExportFormat::Csv, "people.csv"),
+            (ExportFormat::Json, "people.json"),
+        ] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.export_results(format, cx);
+                workspace.answer_pending_export(false, cx);
+            });
+            settle(cx);
+            let path = directory.join(name);
+            cx.simulate_new_path_selection(|_| Some(path.clone()));
+            let bytes = exported_file(&path, cx);
+            if format == ExportFormat::Csv {
+                let csv = String::from_utf8(bytes).unwrap();
+                assert_eq!(csv.lines().collect::<Vec<_>>(), ["id,name", "1,Ada", "2,"]);
+            } else {
+                let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    rows,
+                    serde_json::json!([
+                        {"id":"1","name":"Ada"}, {"id":"2","name":null}
+                    ])
+                );
+            }
+        }
         quit(workspace, cx);
     });
 }

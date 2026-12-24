@@ -94,8 +94,15 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn open(config: &DatabricksConfig) -> Result<Self, DbError> {
+    fn client(config: &DatabricksConfig) -> Result<(String, ureq::Agent), DbError> {
         let url = config.endpoint()?;
+        #[cfg(test)]
+        if let Some(port) = mock::port(config) {
+            return Ok((
+                format!("http://127.0.0.1:{port}/api/2.0/sql/statements"),
+                ureq::Agent::config_builder().proxy(None).build().into(),
+            ));
+        }
         // Use the same system trust store as the other verified database
         // connections, including locally installed enterprise authorities.
         let certificates = crate::tls::root_certificates(None)
@@ -116,14 +123,11 @@ impl Connection {
             .user_agent(crate::channel::user_agent())
             .build()
             .into();
-        #[cfg(test)]
-        let (url, agent) = match mock::port(config) {
-            Some(port) => (
-                format!("http://127.0.0.1:{port}/api/2.0/sql/statements"),
-                ureq::Agent::config_builder().proxy(None).build().into(),
-            ),
-            None => (url, agent),
-        };
+        Ok((url, agent))
+    }
+
+    pub fn open(config: &DatabricksConfig) -> Result<Self, DbError> {
+        let (url, agent) = Self::client(config)?;
         let connection = Self {
             url,
             config: Arc::new(config.clone()),
@@ -552,6 +556,15 @@ mod tests {
             token: "synthetic-token".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_warehouse_offers_neither_imports_nor_schema_exports_or_diagrams() {
+        let target = crate::db::Target::built_in(crate::db::Engine::Databricks);
+        assert!(!target.takes_imports(crate::db::RelationKind::Table));
+        assert!(!target.takes_imports(crate::db::RelationKind::View));
+        assert!(target.exports_schema().is_none());
+        assert!(!target.draws_diagrams());
     }
 
     #[test]

@@ -22,7 +22,9 @@ Your identity needs permission to use the warehouse, catalog and schema,
 and permission to read the tables you want to browse. DBDelve lists the
 tables and views visible through the catalog's information schema.
 
-You can page, sort, filter and export results. The grid is read-only.
+You can page, sort, filter and export results, including CSV and JSON files.
+The grid is read-only. Import Rows, SQL schema exports and entity-relationship
+diagrams are unavailable for Databricks connections.
 SQL you type runs under the profile's connection mode and your Databricks
 permissions. Use an identity with read-only grants if you need the server
 to enforce read-only access.
